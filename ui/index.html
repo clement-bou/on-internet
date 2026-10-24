@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>deployman — admin</title>
+<title>deployman</title>
 <style>
   :root { --bg:#0f1115; --card:#181b22; --line:#262b36; --txt:#e6e9ef; --mut:#8b93a3;
           --acc:#5b8cff; --ok:#3fbf7f; --bad:#ff5b6a; --warn:#e0a84a; }
@@ -11,6 +11,7 @@
   body { background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,sans-serif;
          min-height:100vh; padding:16px; max-width:760px; margin:0 auto; }
   h1 { font-size:1.15rem; margin-bottom:4px; }
+  h2 { font-size:.95rem; margin-bottom:8px; }
   .mut { color:var(--mut); font-size:.85rem; }
   header { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; gap:8px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:12px; }
@@ -22,6 +23,7 @@
            font-size:.9rem; cursor:pointer; margin-top:12px; width:100%; }
   button.ghost { background:transparent; border:1px solid var(--line); }
   button.danger { background:var(--bad); }
+  button.warn { background:var(--warn); color:#10131a; }
   .tabs { display:flex; gap:8px; margin-bottom:14px; }
   .tabs button { margin:0; width:auto; flex:1; background:transparent; border:1px solid var(--line); }
   .tabs button.active { background:var(--acc); border-color:var(--acc); }
@@ -32,28 +34,82 @@
   .badge.ok { background:rgba(63,191,127,.15); color:var(--ok); }
   .badge.wait { background:rgba(224,168,74,.15); color:var(--warn); }
   .badge.down { background:rgba(255,91,106,.15); color:var(--bad); }
-  .site .actions { display:flex; gap:6px; }
-  .site .actions button { margin:0; width:auto; padding:6px 10px; font-size:.8rem; }
+  .badge.role { background:rgba(91,140,255,.15); color:var(--acc); }
+  .site .actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .site .actions button, .row-actions button, .chip button { margin:0; width:auto; padding:6px 10px; font-size:.8rem; }
   table { width:100%; border-collapse:collapse; font-size:.9rem; }
   td, th { text-align:left; padding:8px 4px; border-bottom:1px solid var(--line); }
   .token-box { background:#10131a; border:1px solid var(--acc); border-radius:8px; padding:10px;
                margin-top:10px; font-family:ui-monospace,monospace; font-size:.75rem; word-break:break-all; }
+  pre { background:#10131a; border:1px solid var(--line); border-radius:8px; padding:10px; margin-top:10px;
+        font-size:.72rem; overflow-x:auto; white-space:pre-wrap; word-break:break-all; font-family:ui-monospace,monospace; }
   .error { color:var(--bad); font-size:.85rem; margin-top:8px; min-height:1em; }
+  .ok-msg { color:var(--ok); font-size:.85rem; margin-top:8px; min-height:1em; }
   #login { max-width:380px; margin:18vh auto 0; }
+  .agents { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:12px; }
+  .agents button { margin:0; }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
+  .chip { display:inline-flex; align-items:center; gap:6px; background:#10131a; border:1px solid var(--line);
+          border-radius:99px; padding:4px 6px 4px 12px; font-size:.78rem; }
+  .chip button { background:none; border:none; color:var(--bad); padding:0 6px; margin:0; width:auto; font-size:.85rem; }
+  .row-actions { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+  .row-actions button { margin:0; }
   .hidden { display:none; }
 </style>
 </head>
 <body>
 
+<!-- ===== Vue : acceptation d'un magic link (invitation / reset) ===== -->
+<div id="accept" class="hidden">
+  <div class="card" id="acc-form">
+    <h1>deployman</h1>
+    <p class="mut">Choisis ton mot de passe (8 caractères minimum). Tu seras connecté juste après.</p>
+    <label for="acc-pw">Mot de passe</label>
+    <input id="acc-pw" type="password">
+    <label for="acc-pw2">Confirmation</label>
+    <input id="acc-pw2" type="password">
+    <button id="btn-accept">Valider</button>
+    <div class="error" id="acc-err"></div>
+  </div>
+  <div class="card hidden" id="onboard">
+    <h1>C'est prêt !</h1>
+    <p class="mut">Ton compte est actif. Dernière étape : brancher ton agent sur le MCP deployman. Quel agent utilises-tu ?</p>
+    <div class="agents">
+      <button data-agent="vibe">Vibe (CLI)</button>
+      <button data-agent="web">Vibe (web)</button>
+      <button data-agent="claude">Claude</button>
+      <button data-agent="gemini">Gemini CLI</button>
+      <button data-agent="codex">Codex</button>
+    </div>
+    <div id="agent-info"></div>
+  </div>
+</div>
+
+<!-- ===== Vue : login ===== -->
 <div id="login" class="card">
   <h1>deployman</h1>
-  <p class="mut">Panel admin — entre ton token</p>
-  <label for="token">Token</label>
-  <input id="token" type="password" placeholder="dm-… (64 hex)">
-  <button id="btn-login">Se connecter</button>
+  <div class="tabs">
+    <button id="tab-pw" class="active">Mot de passe</button>
+    <button id="tab-token">Token</button>
+  </div>
+  <div id="login-pw">
+    <label for="login-id">Email ou nom</label>
+    <input id="login-id" autocomplete="username">
+    <label for="login-pw">Mot de passe</label>
+    <input id="login-pw" type="password" autocomplete="current-password">
+    <button id="btn-login">Se connecter</button>
+    <p class="mut" style="margin-top:10px">Mot de passe oublié ? Demande un lien de reset à ton administrateur.</p>
+  </div>
+  <div id="login-token" class="hidden">
+    <label for="token">Token (64 hex)</label>
+    <input id="token" type="password" placeholder="…">
+    <button id="btn-login-token">Se connecter</button>
+    <p class="mut" style="margin-top:10px">Le login par token sert au démarrage et aux agents.</p>
+  </div>
   <div class="error" id="login-err"></div>
 </div>
 
+<!-- ===== Vue : app ===== -->
 <div id="app" class="hidden">
   <header>
     <div>
@@ -66,6 +122,7 @@
   <div class="tabs" id="tabs">
     <button data-tab="sites" class="active">Sites</button>
     <button data-tab="users">Users</button>
+    <button data-tab="account">Mon compte</button>
   </div>
 
   <div id="tab-sites">
@@ -82,18 +139,47 @@
 
   <div id="tab-users" class="hidden">
     <div class="card">
-      <label for="user-name">Nom d'utilisateur</label>
-      <input id="user-name" placeholder="clement">
-      <label for="user-role">Rôle</label>
-      <select id="user-role">
+      <h2>Inviter un utilisateur</h2>
+      <p class="mut">Le lien d'invitation (valide 24 h) s'affiche ici : copie-le et envoie-le à la main.</p>
+      <label for="inv-name">Nom</label>
+      <input id="inv-name" placeholder="clement">
+      <label for="inv-email">Email</label>
+      <input id="inv-email" placeholder="clement@…">
+      <label for="inv-role">Rôle</label>
+      <select id="inv-role">
         <option value="user">user</option>
         <option value="admin">admin</option>
       </select>
-      <button id="btn-create-user">Créer le token</button>
-      <div id="new-token"></div>
-      <div class="error" id="user-err"></div>
+      <button id="btn-invite">Générer l'invitation</button>
+      <div id="invite-out"></div>
+      <div class="error" id="inv-err"></div>
     </div>
-    <div class="card"><table id="users-table"></table></div>
+    <div id="users-list"></div>
+  </div>
+
+  <div id="tab-account" class="hidden">
+    <div class="card">
+      <h2>Mot de passe</h2>
+      <label for="pw-cur">Mot de passe actuel (si tu en as un)</label>
+      <input id="pw-cur" type="password">
+      <label for="pw-new">Nouveau mot de passe</label>
+      <input id="pw-new" type="password">
+      <label for="pw-new2">Confirmation</label>
+      <input id="pw-new2" type="password">
+      <button id="btn-pw">Enregistrer</button>
+      <div class="error" id="pw-err"></div>
+      <div class="ok-msg" id="pw-ok"></div>
+    </div>
+    <div class="card">
+      <h2>Mes tokens d'agents</h2>
+      <p class="mut">Un token par agent ou appareil, révocable individuellement.</p>
+      <div id="my-tokens"></div>
+      <label for="tok-name">Nom du nouveau token</label>
+      <input id="tok-name" placeholder="vibe-cli">
+      <button id="btn-tok">Créer le token</button>
+      <div id="tok-out"></div>
+      <div class="error" id="tok-err"></div>
+    </div>
   </div>
 </div>
 
@@ -103,33 +189,116 @@ let TOKEN = localStorage.getItem('deployman_token') || '';
 let ME = null;
 
 async function api(method, path, body) {
-  const opts = { method, headers: { 'Authorization': 'Bearer ' + TOKEN } };
+  const opts = { method, headers: {} };
+  if (TOKEN) opts.headers['Authorization'] = 'Bearer ' + TOKEN;
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);
-  if (res.status === 401) { logout(); throw new Error('token invalide'); }
+  if (res.status === 401) { logoutLocal(); throw new Error('authentification requise'); }
   if (!res.ok) throw new Error((await res.text()) || res.status);
   return res.status === 204 ? null : res.json();
 }
+function logoutLocal() { localStorage.removeItem('deployman_token'); }
 
-async function login() {
-  TOKEN = $('token').value.trim();
-  try {
-    ME = await api('GET', '/auth/whoami');
-    localStorage.setItem('deployman_token', TOKEN);
-    $('login').classList.add('hidden'); $('app').classList.remove('hidden');
-    $('whoami').textContent = ME.name + ' · ' + ME.role;
-    refresh();
-  } catch (e) { $('login-err').textContent = 'Token invalide'; }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtDate(ep) { return ep ? new Date(ep * 1000).toLocaleDateString('fr-FR') : ''; }
+
+function show(view) {
+  ['accept','login','app'].forEach(v => $(v).classList.add('hidden'));
+  $(view).classList.remove('hidden');
 }
 
-function logout() {
-  localStorage.removeItem('deployman_token');
-  location.reload();
+function enterApp() {
+  show('app');
+  $('whoami').textContent = ME.name + ' · ' + ME.role;
+  refresh();
 }
 
 async function refresh() {
-  await Promise.all([loadSites(), ME.role === 'admin' ? loadUsers() : Promise.resolve()]);
+  await Promise.all([loadSites(),
+    ME.role === 'admin' ? loadUsers() : Promise.resolve(),
+    loadMyTokens()]);
 }
+
+// ---------- Login ----------
+
+$('tab-pw').onclick = () => { $('tab-pw').classList.add('active'); $('tab-token').classList.remove('active');
+  $('login-pw').classList.remove('hidden'); $('login-token').classList.add('hidden'); };
+$('tab-token').onclick = () => { $('tab-token').classList.add('active'); $('tab-pw').classList.remove('active');
+  $('login-token').classList.remove('hidden'); $('login-pw').classList.add('hidden'); };
+
+async function loginPw() {
+  $('login-err').textContent = '';
+  try {
+    TOKEN = '';
+    ME = await api('POST', '/auth/login', { login: $('login-id').value.trim(), password: $('login-pw').value });
+    enterApp();
+  } catch (e) { $('login-err').textContent = 'Identifiants invalides'; }
+}
+async function loginToken() {
+  $('login-err').textContent = '';
+  try {
+    TOKEN = $('token').value.trim();
+    ME = await api('GET', '/auth/whoami');
+    localStorage.setItem('deployman_token', TOKEN);
+    enterApp();
+  } catch (e) { $('login-err').textContent = 'Token invalide'; TOKEN = ''; }
+}
+$('btn-login').onclick = loginPw;
+$('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') loginPw(); });
+$('btn-login-token').onclick = loginToken;
+$('token').addEventListener('keydown', e => { if (e.key === 'Enter') loginToken(); });
+
+$('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} logoutLocal(); location.href = '/'; };
+
+// ---------- Magic link : acceptation + onboarding ----------
+
+const MAGIC = new URLSearchParams(location.search).get('token');
+const MCP_URL = location.origin + '/mcp';
+
+const AGENTS = {
+  vibe:   { tokenName: 'vibe-cli', doc: () => 'Ajoute ce bloc À LA FIN de ~/.vibe/config.toml (jamais au milieu) :\n\n[[mcp_servers]]\nname = "deployman"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
+  web:    { tokenName: 'vibe-web', doc: () => 'Dans Vibe web : Connecteurs ▸ Add custom connector.\nServer : ' + MCP_URL + '\nAuthentication : API Token — valeur de header : Bearer <TOKEN>' },
+  claude: { tokenName: 'claude', doc: () => 'Dans claude_desktop_config.json :\n\n{\n  "mcpServers": {\n    "deployman": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  gemini: { tokenName: 'gemini', doc: () => 'Dans ~/.gemini/settings.json :\n\n{\n  "mcpServers": {\n    "deployman": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  codex:  { tokenName: 'codex', doc: () => 'Dans ~/.codex/config.toml :\n\n[mcp_servers.deployman]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
+};
+
+if (MAGIC && location.pathname.startsWith('/auth/accept')) {
+  show('accept');
+  $('btn-accept').onclick = async () => {
+    $('acc-err').textContent = '';
+    const pw = $('acc-pw').value, pw2 = $('acc-pw2').value;
+    if (pw !== pw2) { $('acc-err').textContent = 'Les mots de passe ne correspondent pas'; return; }
+    try {
+      ME = await api('POST', '/auth/accept', { token: MAGIC, password: pw });
+      $('acc-form').classList.add('hidden');
+      $('onboard').classList.remove('hidden');
+    } catch (e) { $('acc-err').textContent = e.message; }
+  };
+  $('onboard').querySelectorAll('[data-agent]').forEach(b => b.onclick = () => showAgent(b.dataset.agent));
+}
+
+function showAgent(key) {
+  const a = AGENTS[key];
+  const div = $('agent-info');
+  div.innerHTML = '<p class="mut" style="margin-top:14px">Instructions pour <strong>' + key + '</strong> :</p>'
+    + '<pre id="agent-doc">' + esc(a.doc()) + '</pre>'
+    + '<button id="btn-agent-token">Créer mon token d\'agent</button>'
+    + '<div class="error" id="agent-err"></div>';
+  $('btn-agent-token').onclick = async () => {
+    try {
+      const t = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
+      $('agent-doc').textContent = a.doc().replace('<TOKEN>', t.token);
+      $('btn-agent-token').classList.add('hidden');
+      const p = document.createElement('p');
+      p.className = 'ok-msg';
+      p.textContent = 'Token créé et inséré ci-dessus — copie la config telle quelle. Il ne sera plus affiché.';
+      div.appendChild(p);
+    } catch (e) { $('agent-err').textContent = e.message; }
+  };
+}
+
+// ---------- Sites ----------
 
 function badge(s) {
   if (s.ready_replicas >= 1) return '<span class="badge ok">Running</span>';
@@ -148,20 +317,20 @@ async function loadSites() {
       const st = statuses[i];
       const div = document.createElement('div');
       div.className = 'card site';
-      div.innerHTML = `<div class="meta"><strong>${s.name}</strong> ${st ? badge(st) : ''}
-        <br><a href="${s.url}" target="_blank">${s.url}</a></div>
-        <div class="actions">
-          <button class="ghost" data-edit="${s.name}">Éditer</button>
-          <button class="ghost" data-ren="${s.name}">Renommer</button>
-          <button class="danger" data-del="${s.name}">Suppr.</button>
-        </div>`;
+      div.innerHTML = '<div class="meta"><strong>' + esc(s.name) + '</strong> ' + (st ? badge(st) : '')
+        + ' <span class="badge role">' + esc(s.environment) + '</span>'
+        + '<br><a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a></div>'
+        + '<div class="actions">'
+        + '<button class="ghost" data-edit="' + esc(s.name) + '">Éditer</button>'
+        + '<button class="ghost" data-ren="' + esc(s.name) + '">Renommer</button>'
+        + '<button class="danger" data-del="' + esc(s.name) + '">Suppr.</button></div>';
       list.appendChild(div);
     });
     list.querySelectorAll('[data-del]').forEach(b =>
-      b.onclick = async () => { if (confirm('Supprimer ' + b.dataset.del + ' ?')) { await api('DELETE', '/sites/' + b.dataset.del); refresh(); } });
+      b.onclick = async () => { if (confirm('Supprimer ' + b.dataset.del + ' ?')) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
     list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
     list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
-  } catch (e) { list.innerHTML = '<p class="error">' + e.message + '</p>'; }
+  } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 
 async function editSite(name) {
@@ -172,11 +341,11 @@ async function editSite(name) {
     list.innerHTML = '';
     const div = document.createElement('div');
     div.className = 'card';
-    div.innerHTML = `<p class="mut">Édition de <strong>${name}</strong></p>
-      <textarea id="edit-html" style="min-height:240px"></textarea>
-      <button id="btn-save-edit">Enregistrer</button>
-      <button class="ghost" id="btn-cancel-edit">Annuler</button>
-      <div class="error" id="edit-err"></div>`;
+    div.innerHTML = '<p class="mut">Édition de <strong>' + esc(name) + '</strong></p>'
+      + '<textarea id="edit-html" style="min-height:240px"></textarea>'
+      + '<button id="btn-save-edit">Enregistrer</button>'
+      + '<button class="ghost" id="btn-cancel-edit">Annuler</button>'
+      + '<div class="error" id="edit-err"></div>';
     list.appendChild(div);
     $('edit-html').value = data.html;
     $('btn-save-edit').onclick = async () => {
@@ -185,7 +354,7 @@ async function editSite(name) {
       catch (e) { $('edit-err').textContent = e.message; }
     };
     $('btn-cancel-edit').onclick = () => loadSites();
-  } catch (e) { list.innerHTML = '<p class="error">' + e.message + '</p>'; }
+  } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 
 async function renameSite(name) {
@@ -195,49 +364,142 @@ async function renameSite(name) {
   catch (e) { alert(e.message); }
 }
 
-async function loadUsers() {
-  try {
-    const users = await api('GET', '/users');
-    $('users-table').innerHTML = '<tr><th>Nom</th><th>Rôle</th><th></th></tr>' +
-      users.map(u => `<tr><td>${u.name}</td><td>${u.role}</td>
-        <td style="text-align:right">${u.name !== ME.name ? `<button class="ghost" style="width:auto;padding:4px 8px;font-size:.75rem" data-udel="${u.name}">Révoquer</button>` : ''}</td></tr>`).join('');
-    $('users-table').querySelectorAll('[data-udel]').forEach(b =>
-      b.onclick = async () => { if (confirm('Révoquer ' + b.dataset.udel + ' ?')) { await api('DELETE', '/users/' + b.dataset.udel); loadUsers(); } });
-  } catch (e) { /* role user : ignore */ }
-}
-
-$('btn-login').onclick = login;
-$('token').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
-$('btn-logout').onclick = logout;
-
 $('btn-create').onclick = async () => {
   $('create-err').textContent = '';
   try {
-    const s = await api('POST', '/sites', { name: $('new-name').value.trim(), html: $('new-html').value });
+    await api('POST', '/sites', { name: $('new-name').value.trim(), html: $('new-html').value });
     $('new-name').value = ''; $('new-html').value = '';
     refresh();
   } catch (e) { $('create-err').textContent = e.message; }
 };
 
-$('btn-create-user').onclick = async () => {
-  $('user-err').textContent = ''; $('new-token').innerHTML = '';
+// ---------- Users (admin) ----------
+
+$('btn-invite').onclick = async () => {
+  $('inv-err').textContent = ''; $('invite-out').innerHTML = '';
   try {
-    const u = await api('POST', '/users', { name: $('user-name').value.trim(), role: $('user-role').value });
-    $('new-token').innerHTML = `<p class="mut">Token de ${u.name} (affiché une seule fois) :</p>
-      <div class="token-box">${u.token}</div>`;
-    $('user-name').value = '';
+    const r = await api('POST', '/auth/invites',
+      { name: $('inv-name').value.trim(), email: $('inv-email').value.trim(), role: $('inv-role').value });
+    $('invite-out').innerHTML = '<p class="mut">Lien d\'invitation (valide 24 h) — copie et envoie-le :</p>'
+      + '<div class="token-box">' + esc(r.invite_url) + '</div>';
+    $('inv-name').value = ''; $('inv-email').value = '';
     loadUsers();
-  } catch (e) { $('user-err').textContent = e.message; }
+  } catch (e) { $('inv-err').textContent = e.message; }
 };
+
+function tokenChips(user) {
+  return user.tokens.map(t =>
+    '<span class="chip">' + esc(t.name) + ' <button data-revoke="' + esc(user.name) + '|' + esc(t.name) + '" title="Révoquer">×</button></span>').join('')
+    || '<span class="mut">aucun</span>';
+}
+
+async function loadUsers() {
+  const list = $('users-list');
+  try {
+    const users = await api('GET', '/users');
+    list.innerHTML = '';
+    users.forEach(u => {
+      const div = document.createElement('div');
+      div.className = 'card';
+      div.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
+        + '<div><strong>' + esc(u.name) + '</strong> <span class="badge role">' + esc(u.role) + '</span>'
+        + (u.password_set ? ' <span class="badge ok">mdp</span>' : ' <span class="badge wait">non inscrit</span>') + '</div>'
+        + '<div class="mut" style="font-size:.78rem">' + esc(u.email || '') + '</div></div>'
+        + '<div class="chips">' + tokenChips(u) + '</div>'
+        + '<div class="row-actions">'
+        + '<button class="ghost" data-utok="' + esc(u.name) + '">+ token</button>'
+        + '<button class="warn" data-ureset="' + esc(u.name) + '">Reset mdp</button>'
+        + (u.name !== ME.name ? '<button class="danger" data-udel="' + esc(u.name) + '">Suppr.</button>' : '')
+        + '</div><div class="user-out"></div>';
+      list.appendChild(div);
+    });
+    list.querySelectorAll('[data-utok]').forEach(b => b.onclick = async () => {
+      const name = prompt('Nom du token pour ' + b.dataset.utok + ' :', 'agent');
+      if (!name) return;
+      try {
+        const t = await api('POST', '/users/' + encodeURIComponent(b.dataset.utok) + '/tokens', { name: name.trim() });
+        b.closest('.card').querySelector('.user-out').innerHTML =
+          '<div class="token-box">' + esc(t.token) + '</div><p class="mut">Token affiché une seule fois.</p>';
+      } catch (e) { alert(e.message); }
+    });
+    list.querySelectorAll('[data-revoke]').forEach(b => b.onclick = async () => {
+      const [un, tn] = b.dataset.revoke.split('|');
+      if (!confirm('Révoquer le token ' + tn + ' de ' + un + ' ?')) return;
+      try { await api('DELETE', '/users/' + encodeURIComponent(un) + '/tokens/' + encodeURIComponent(tn)); loadUsers(); }
+      catch (e) { alert(e.message); }
+    });
+    list.querySelectorAll('[data-ureset]').forEach(b => b.onclick = async () => {
+      try {
+        const r = await api('POST', '/auth/resets', { name: b.dataset.ureset });
+        b.closest('.card').querySelector('.user-out').innerHTML =
+          '<p class="mut">Lien de reset (valide 1 h, usage unique) — copie et envoie-le :</p>'
+          + '<div class="token-box">' + esc(r.reset_url) + '</div>';
+      } catch (e) { alert(e.message); }
+    });
+    list.querySelectorAll('[data-udel]').forEach(b => b.onclick = async () => {
+      if (!confirm('Supprimer l\'utilisateur ' + b.dataset.udel + ' ?')) return;
+      try { await api('DELETE', '/users/' + encodeURIComponent(b.dataset.udel)); loadUsers(); }
+      catch (e) { alert(e.message); }
+    });
+  } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+}
+
+// ---------- Mon compte ----------
+
+$('btn-pw').onclick = async () => {
+  $('pw-err').textContent = ''; $('pw-ok').textContent = '';
+  if ($('pw-new').value !== $('pw-new2').value) { $('pw-err').textContent = 'Les mots de passe ne correspondent pas'; return; }
+  try {
+    await api('POST', '/auth/set-password',
+      { current_password: $('pw-cur').value || null, new_password: $('pw-new').value });
+    $('pw-ok').textContent = 'Mot de passe enregistré.';
+    $('pw-cur').value = ''; $('pw-new').value = ''; $('pw-new2').value = '';
+  } catch (e) { $('pw-err').textContent = e.message; }
+};
+
+async function loadMyTokens() {
+  const box = $('my-tokens');
+  try {
+    const tokens = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
+    box.innerHTML = '<div class="chips">' + (tokens.map(t =>
+      '<span class="chip">' + esc(t.name) + ' <span class="mut" style="font-size:.68rem">' + fmtDate(t.last_used_at || t.created_at) + '</span>'
+      + ' <button data-mrevoke="' + esc(t.name) + '" title="Révoquer">×</button></span>').join('') || '<span class="mut">aucun</span>') + '</div>';
+    box.querySelectorAll('[data-mrevoke]').forEach(b => b.onclick = async () => {
+      if (!confirm('Révoquer le token ' + b.dataset.mrevoke + ' ?')) return;
+      try { await api('DELETE', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(b.dataset.mrevoke)); refresh(); }
+      catch (e) { alert(e.message); }
+    });
+  } catch (e) { /* silencieux : on réessaiera au refresh */ }
+}
+
+$('btn-tok').onclick = async () => {
+  $('tok-err').textContent = ''; $('tok-out').innerHTML = '';
+  try {
+    const t = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: $('tok-name').value.trim() });
+    $('tok-out').innerHTML = '<p class="mut">Token affiché une seule fois :</p><div class="token-box">' + esc(t.token) + '</div>';
+    $('tok-name').value = '';
+    refresh();
+  } catch (e) { $('tok-err').textContent = e.message; }
+};
+
+// ---------- Tabs ----------
 
 $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
   $('tabs').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
-  $('tab-sites').classList.toggle('hidden', b.dataset.tab !== 'sites');
-  $('tab-users').classList.toggle('hidden', b.dataset.tab !== 'users');
+  ['sites','users','account'].forEach(t =>
+    $('tab-' + t).classList.toggle('hidden', b.dataset.tab !== t));
 });
 
-if (TOKEN) login();
+// ---------- Boot ----------
+
+if (MAGIC && location.pathname.startsWith('/auth/accept')) {
+  // vue accept déjà affichée
+} else if (TOKEN) {
+  api('GET', '/auth/whoami').then(m => { ME = m; enterApp(); }).catch(() => { TOKEN = ''; logoutLocal(); show('login'); });
+} else {
+  show('login');
+}
 </script>
 </body>
 </html>

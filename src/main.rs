@@ -32,22 +32,51 @@ async fn main() -> Result<()> {
     let (cfg, config_path) = config::Config::load()?;
     let cfg = Arc::new(RwLock::new(cfg));
 
-    // Bootstrap : si aucun user, on crée un admin avec un token affiché une seule fois.
+    // Bootstrap : admin initial si aucun user, migration des tokens legacy
+    // (token_hash -> tokens[]), et secret de session auto-généré.
     {
         let mut c = cfg.write().expect("lock config");
+        let mut changed = false;
         if c.auth.users.is_empty() {
             let token = auth::generate_token();
             c.auth.users.push(auth::AuthUser {
                 name: "admin".to_string(),
-                token_hash: auth::hash_token(&token),
+                email: None,
                 role: auth::ROLE_ADMIN.to_string(),
+                password_hash: None,
+                tokens: vec![auth::AuthToken {
+                    name: "principal".to_string(),
+                    token_hash: auth::hash_token(&token),
+                    created_at: Some(auth::now_epoch()),
+                    last_used_at: None,
+                }],
+                token_hash: None,
+                reset_token_hash: None,
             });
-            c.save(&config_path)?;
+            changed = true;
             eprintln!("\n==========================================");
             eprintln!("ADMIN BOOTSTRAP");
             eprintln!("Token admin (affiché une seule fois) :");
             eprintln!("{token}");
             eprintln!("==========================================\n");
+        }
+        for user in &mut c.auth.users {
+            if let Some(hash) = user.token_hash.take() {
+                user.tokens.push(auth::AuthToken {
+                    name: "principal".to_string(),
+                    token_hash: hash,
+                    created_at: None,
+                    last_used_at: None,
+                });
+                changed = true;
+            }
+        }
+        if c.auth.session_secret.is_none() {
+            c.auth.session_secret = Some(auth::generate_token());
+            changed = true;
+        }
+        if changed {
+            c.save(&config_path)?;
         }
     }
 

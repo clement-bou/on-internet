@@ -1,17 +1,51 @@
+//! Auth : users, mots de passe (argon2), sessions cookie signées HMAC,
+//! magic links (invitations / resets) et tokens Bearer pour les agents.
+
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::StatusCode;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_USER: &str = "user";
 
+pub const SESSION_COOKIE: &str = "deployman_session";
+pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+pub const INVITE_TTL_SECS: i64 = 24 * 3600;
+pub const RESET_TTL_SECS: i64 = 3600;
+
+/// Token d'agent rattaché à un user (un par agent/appareil).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthToken {
+    pub name: String,
+    pub token_hash: String,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthUser {
     pub name: String,
-    pub token_hash: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
     pub role: String,
+    /// Hash argon2 du mot de passe (None = pas encore inscrit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    /// Tokens d'agents (multiples par user).
+    #[serde(default)]
+    pub tokens: Vec<AuthToken>,
+    /// Legacy : token unique d'avant la v2, migré vers tokens[] au boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
+    /// Hash du magic link de reset en cours (usage unique).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_token_hash: Option<String>,
 }
 
 /// Hash SHA-256 d'un token, préfixé pour distinguer le schéma.
@@ -30,7 +64,93 @@ pub fn generate_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Identité authentifiée d'une requête, extraite du header Bearer.
+pub fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// ---------- Mots de passe (argon2) ----------
+
+pub fn hash_password(password: &str) -> anyhow::Result<String> {
+    use argon2::password_hash::SaltString;
+    use argon2::{Argon2, PasswordHasher};
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| anyhow::anyhow!("lecture /dev/urandom: {e}"))?;
+    let salt = SaltString::encode_b64(&buf).map_err(|e| anyhow::anyhow!("salt: {e}"))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| anyhow::anyhow!("hash argon2: {e}"))
+}
+
+pub fn verify_password(hash: &str, password: &str) -> bool {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    match PasswordHash::new(hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+// ---------- Valeurs signées HMAC : sessions + magic links ----------
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn hmac_hex(secret: &str, payload: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("clé hmac");
+    mac.update(payload.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Valeur signée : "<purpose>:<user>:<exp>:<hmac>".
+pub fn sign_token(secret: &str, purpose: &str, user: &str, ttl_secs: i64) -> String {
+    let exp = now_epoch() + ttl_secs;
+    let payload = format!("{purpose}:{user}:{exp}");
+    format!("{payload}:{}", hmac_hex(secret, &payload))
+}
+
+/// Vérifie une valeur signée → (purpose, user). None si invalide ou expirée.
+pub fn verify_token(secret: &str, value: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let exp: i64 = parts[2].parse().ok()?;
+    if exp < now_epoch() {
+        return None;
+    }
+    let payload = format!("{}:{}:{}", parts[0], parts[1], parts[2]);
+    if hmac_hex(secret, &payload) != parts[3] {
+        return None;
+    }
+    Some((parts[0].to_string(), parts[1].to_string()))
+}
+
+pub fn session_cookie(value: &str, secure: bool) -> String {
+    format!(
+        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+pub fn clear_session_cookie(secure: bool) -> String {
+    format!(
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// Identité authentifiée d'une requête (Bearer agent ou session humaine).
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub name: String,
@@ -51,28 +171,64 @@ impl FromRequestParts<crate::api::AppState> for Identity {
         state: &crate::api::AppState,
     ) -> Result<Self, Self::Rejection> {
         let err = |msg: &str| (StatusCode::UNAUTHORIZED, msg.to_string());
-        let header = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| err("header Authorization manquant"))?;
 
-        let token = header
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| err("authentification Bearer attendue"))?;
+        // 1) Bearer : tokens d'agents (tokens[] + legacy token_hash).
+        if let Some(value) = parts.headers.get(axum::http::header::AUTHORIZATION) {
+            let header = value
+                .to_str()
+                .map_err(|_| err("header Authorization invalide"))?;
+            let token = header
+                .strip_prefix("Bearer ")
+                .ok_or_else(|| err("authentification Bearer attendue"))?;
+            let hash = hash_token(token);
+            let mut cfg = state.cfg.write().expect("lock config");
+            for user in &mut cfg.auth.users {
+                if let Some(tok) = user.tokens.iter_mut().find(|t| t.token_hash == hash) {
+                    // last_used rafraîchi au maximum toutes les heures (mémoire,
+                    // persisté à la prochaine sauvegarde de la config).
+                    if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
+                        tok.last_used_at = Some(now_epoch());
+                    }
+                    return Ok(Identity {
+                        name: user.name.clone(),
+                        role: user.role.clone(),
+                    });
+                }
+                if user.token_hash.as_deref() == Some(hash.as_str()) {
+                    return Ok(Identity {
+                        name: user.name.clone(),
+                        role: user.role.clone(),
+                    });
+                }
+            }
+            return Err(err("token invalide"));
+        }
 
-        let cfg = state.cfg.read().expect("lock config");
-        let user = cfg
-            .auth
-            .users
-            .iter()
-            .find(|u| u.token_hash == hash_token(token))
-            .ok_or_else(|| err("token invalide"))?;
+        // 2) Cookie de session : humains.
+        if let Some(value) = parts.headers.get(axum::http::header::COOKIE) {
+            let cookies = value.to_str().map_err(|_| err("cookie invalide"))?;
+            let prefix = format!("{SESSION_COOKIE}=");
+            let token = cookies
+                .split(';')
+                .map(|c| c.trim())
+                .find_map(|c| c.strip_prefix(&prefix));
+            if let Some(token) = token {
+                let cfg = state.cfg.read().expect("lock config");
+                let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+                if let Some((purpose, user_name)) = verify_token(&secret, token) {
+                    if purpose == "session" {
+                        if let Some(user) = cfg.auth.users.iter().find(|u| u.name == user_name) {
+                            return Ok(Identity {
+                                name: user.name.clone(),
+                                role: user.role.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
-        Ok(Identity {
-            name: user.name.clone(),
-            role: user.role.clone(),
-        })
+        Err(err("authentification requise (Bearer ou session)"))
     }
 }
 

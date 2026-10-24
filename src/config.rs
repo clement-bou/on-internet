@@ -38,6 +38,9 @@ pub struct KubernetesConfig {
 pub struct AuthConfig {
     #[serde(default)]
     pub users: Vec<AuthUser>,
+    /// Secret HMAC des sessions et magic links (auto-généré au boot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
 }
 
 pub const ENV_KUBERNETES: &str = "kubernetes";
