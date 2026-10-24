@@ -15,6 +15,7 @@ use crate::k8s::{SiteInfo, SiteStatus};
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const I18N_JS_A: &str = include_str!("../ui/i18n-a.js");
 const I18N_JS_B: &str = include_str!("../ui/i18n-b.js");
+const I18N_JS_C: &str = include_str!("../ui/i18n-c.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -210,6 +211,13 @@ async fn i18n_b() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         I18N_JS_B,
+    )
+}
+
+async fn i18n_c() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        I18N_JS_C,
     )
 }
 
@@ -800,11 +808,36 @@ async fn set_max_sites(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Métriques de capacité des hôtes (admin) — polymorphes par type d'env.
+async fn metrics_host(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+) -> Result<Json<Vec<deploy::HostMetrics>>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    deploy::host_metrics(&cfg)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Activité des sites : dernier accès et visites du jour (admin).
+async fn metrics_sites(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+) -> Result<Json<Vec<deploy::SiteActivity>>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    deploy::sites_activity(&cfg)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/i18n-a.js", get(i18n_a))
         .route("/i18n-b.js", get(i18n_b))
+        .route("/i18n-c.js", get(i18n_c))
         .route("/healthz", get(healthz))
         .route("/auth/whoami", get(whoami))
         .route("/mcp", post(crate::mcp::post_mcp))
@@ -822,6 +855,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_token),
         )
         .route("/users/{name}/max-sites", axum::routing::put(set_max_sites))
+        .route("/metrics/host", get(metrics_host))
+        .route("/metrics/sites", get(metrics_sites))
         .route("/sites", post(create_site).get(list_sites))
         .route(
             "/sites/{name}",

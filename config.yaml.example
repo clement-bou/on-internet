@@ -31,6 +31,9 @@ environments:
     webroot: /var/www/on-internet
     identity_file: "~/.ssh/id_on-internet"   # clé SSH dédiée, SANS passphrase (BatchMode)
     subdomain_base: "on-internet.cloud"    # -> URL finale https://<site>.on-internet.cloud
+    # Capacité (contrôle d'admission : le déploiement est refusé si dépassé)
+    # max_sites_per_host: 50
+    # min_free_disk_mb: 1024        # défaut : 1024
 
 auth:
   users:

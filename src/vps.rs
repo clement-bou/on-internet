@@ -46,36 +46,94 @@ async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Re
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Crée un site : répertoire webroot/<name>/index.html + méta propriétaire.
+/// Site tel que listé sur un VPS (méta .on-internet.json).
+#[derive(Debug, Clone)]
+pub struct VpsSite {
+    pub name: String,
+    pub owner: Option<String>,
+    pub created_at: Option<i64>,
+}
+
+/// Crée un site : répertoire webroot/<name>/index.html + méta
+/// (propriétaire + date de création).
 pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Option<&str>) -> Result<()> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let meta = match owner {
+    let owner = match owner {
         Some(o) if o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) => {
-            format!("{{\"owner\":\"{o}\"}}")
+            format!("\"{}\"", o)
         }
-        _ => "{\"owner\":null}".to_string(),
+        _ => "null".to_string(),
     };
+    let meta = format!("{{\"owner\":{owner},\"created_at\":{}}}", crate::auth::now_epoch());
     let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.on-internet.json' && cat > '{dir}/index.html'");
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
 
-/// Propriétaire d'un site (None si la méta est absente).
-pub async fn site_owner(env: &Environment, name: &str) -> Result<Option<String>> {
+/// Méta d'un site (None si absente) : propriétaire + date de création.
+pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<(Option<String>, Option<i64>)>> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d'\"' -f4"
+        "o=$(grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d: -f2); echo \"$o|$c\""
     );
     let out = run_ssh(env, &remote, None).await?;
-    let owner = out.trim();
-    Ok(if owner.is_empty() { None } else { Some(owner.to_string()) })
+    let line = out.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let (owner, created) = line.split_once('|').unwrap_or((line, ""));
+    Ok(Some((
+        if owner.is_empty() { None } else { Some(owner.to_string()) },
+        if created.is_empty() { None } else { created.parse().ok() },
+    )))
 }
 
-/// Liste les sites du webroot avec leur propriétaire (méta .on-internet.json).
-pub async fn list_sites(env: &Environment) -> Result<Vec<(String, Option<String>)>> {
+/// Métriques de la machine hôte (CPU, RAM, disque du webroot, load).
+pub async fn host_metrics(env: &Environment) -> Result<(String, String, String, String, String)> {
     let root = env.webroot.trim_end_matches('/');
     let remote = format!(
-        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); echo \"$n|$o\"; done; fi"
+        "echo \"$(nproc)|$(awk '/MemTotal/{{print $2}}' /proc/meminfo)|$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)|$(df -k '{root}' | tail -1 | awk '{{print $2\"/\"$3}}')|$(cut -d' ' -f1 /proc/loadavg)\""
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    let parts: Vec<&str> = out.trim().split('|').collect();
+    if parts.len() != 5 {
+        return Err(anyhow!("métriques host illisibles"));
+    }
+    Ok((
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts[2].to_string(),
+        parts[3].to_string(),
+        parts[4].to_string(),
+    ))
+}
+
+/// Activité par site : dernier accès (epoch) + requêtes du jour,
+/// lues dans les logs nginx par sous-domaine.
+pub async fn site_activity(env: &Environment) -> Result<Vec<(String, Option<i64>, i64)>> {
+    let remote = r#"for f in /var/log/nginx/sites/*.access.log; do [ -f "$f" ] || continue; n=$(basename "$f" .access.log); t=$(tail -1 "$f" | awk '{gsub(/^\[/,"",$4); print $4}'); dd=${t%%/*}; mon=${t#*/}; mon=${mon%%/*}; ymd=${t##*/}; y=${ymd%%:*}; hm=${ymd#*:}; mm=$(echo "$mon" | sed 's/Jan/01/;s/Feb/02/;s/Mar/03/;s/Apr/04/;s/May/05/;s/Jun/06/;s/Jul/07/;s/Aug/08/;s/Sep/09/;s/Oct/10/;s/Nov/11/;s/Dec/12/'); e=$(date -d "$y-$mm-$dd $hm" +%s 2>/dev/null || echo 0); h=$(grep -c "$(date +%d/%b/%Y)" "$f" 2>/dev/null || true); echo "$n|$e|$h"; done"#;
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            if l.is_empty() {
+                return None;
+            }
+            let mut it = l.splitn(3, '|');
+            let name = it.next()?.to_string();
+            let last = it.next().and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0);
+            let hits = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            Some((name, last, hits))
+        })
+        .collect())
+}
+
+/// Liste les sites du webroot avec leur méta (owner, created_at).
+pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
+    let root = env.webroot.trim_end_matches('/');
+    let remote = format!(
+        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); echo \"$n|$o|$c\"; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -85,11 +143,14 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<(String, Option<String>
             if l.is_empty() {
                 return None;
             }
-            let (name, owner) = l.split_once('|')?;
-            Some((
-                name.to_string(),
-                if owner.is_empty() { None } else { Some(owner.to_string()) },
-            ))
+            let mut it = l.splitn(3, '|');
+            let name = it.next()?.to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
+            let created = it.next().and_then(|s| s.parse::<i64>().ok());
+            Some(VpsSite { name, owner, created_at: created })
         })
         .collect())
 }

@@ -74,6 +74,13 @@ pub struct Environment {
     /// Kubernetes : contexte à utiliser dans le kubeconfig
     #[serde(default)]
     pub context: Option<String>,
+    /// Capacité : nombre maximum de sites hébergés (None = illimité).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sites_per_host: Option<usize>,
+    /// Capacité : refuser tout déploiement sous ce seuil d'espace disque
+    /// libre (Mo). Défaut si absent : 1024.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_disk_mb: Option<u64>,
 }
 
 fn default_vps_user() -> String {
