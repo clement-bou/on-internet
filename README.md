@@ -1,0 +1,84 @@
+# deployman
+
+API standalone et config-based qui déploie des pages HTML statiques sur un cluster
+Kubernetes. V0 du panel admin du projet MSSF (MCP Static Site Framework) :
+l'objectif long terme est de permettre à un agent (via MCP) de soumettre un
+artifact HTML et d'obtenir en retour une URL qui l'héberge, avec le versioning
+Git et la CI/CD gérés en background.
+
+## Principe
+
+- **Config-based** : tout le comportement est piloté par `config.yaml`
+  (namespace, image des sites, IP du node, limites).
+- **Standalone** : un binaire unique, aucune dépendance externe hors du
+  kubeconfig (ou d'un ServiceAccount in-cluster).
+- **API-first** : le MCP et l'UI React à venir ne seront que des wrappers de
+  cette API.
+
+## Endpoints
+
+| Méthode | Route | Description |
+|---|---|---|
+| GET | `/healthz` | sonde de santé |
+| POST | `/sites` | crée un site : `{"name": "mon-site", "html": "<h1>...</h1>"}` → `{"name", "url"}` |
+| GET | `/sites` | liste les sites gérés |
+| GET | `/sites/{name}` | statut d'un site (répliques prêtes, URL) |
+| DELETE | `/sites/{name}` | supprime le site (idempotent) |
+
+## Fonctionnement
+
+`POST /sites` crée dans le namespace configuré (défaut : `mssf`) :
+
+1. une **ConfigMap** `<name>-html` contenant l'`index.html` ;
+2. un **Deployment** `<name>` (nginx:alpine) montant la ConfigMap ;
+3. un **Service** NodePort `<name>` exposant le pod.
+
+L'URL retournée est `http://<node_ip>:<node_port>/`.
+
+Toutes les ressources créées portent les labels `deployman.io/managed-by=deployman`
+et `deployman.io/site=<name>`, ce qui permet de les distinguer et de les nettoyer.
+
+## Lancer en local
+
+```bash
+cargo run            # lit ./config.yaml et le kubeconfig par défaut
+```
+
+```bash
+curl -X POST localhost:8080/sites \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo","html":"<h1>Hello</h1>"}'
+```
+
+## Lancer en container (in-cluster)
+
+```bash
+docker build -t registry.local/deployman:0.1.0 .
+# push vers un registry atteignable par le cluster, puis :
+kubectl apply -f k8s/deployman.yaml
+```
+
+Le RBAC est limité : gestion des ConfigMaps/Services/Deployments dans le
+namespace `mssf`, création/lecture de namespaces au niveau cluster.
+
+## Configuration (`config.yaml`)
+
+```yaml
+server:
+  listen: "0.0.0.0:8080"
+kubernetes:
+  namespace: "mssf"        # namespace hébergeant les sites
+  site_image: "nginx:alpine"
+  node_ip: "192.168.68.114" # base des URLs retournées
+  max_html_bytes: 900000
+```
+
+## Roadmap
+
+- [x] v0 : soumettre un HTML → pod → URL
+- [ ] container in-cluster (en attente d'un builder d'images sur la machine)
+- [ ] Ingress + wildcard DNS (remplacer NodePort par `http://<name>.mssf.local`)
+- [ ] versioning Git automatique + CI/CD (chaîne Gitea/Woodpecker)
+- [ ] wrapper MCP (stdio) pour les agents
+- [ ] users, RBAC, quotas, environnements on-prem/cloud (panel complet)
+- [ ] provisioner DB par artifact
