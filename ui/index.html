@@ -96,8 +96,22 @@
   .feat { display:flex; gap:11px; align-items:flex-start; padding:7px 0; color:var(--txt); font-size:.92rem; }
   .feat i { flex:none; width:8px; height:8px; border-radius:99px; margin-top:7px;
             background:linear-gradient(135deg,var(--acc),#9a6dff); }
-  .agents { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:12px; }
-  .agents button { margin:0; }
+  .agent-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; }
+  .acard { display:flex; gap:12px; align-items:center; background:var(--bg2); border:1px solid var(--line);
+           border-radius:12px; padding:12px; cursor:pointer; transition:border-color .15s, transform .15s; }
+  .acard:hover { border-color:var(--acc); transform:translateY(-1px); }
+  .tile { width:38px; height:38px; flex:none; }
+  .tile svg { width:38px; height:38px; display:block; border-radius:10px; }
+  .aname { font-weight:600; font-size:.92rem; }
+  .token-row { display:flex; align-items:center; gap:8px; margin-top:4px; }
+  .token-row code { flex:1; background:var(--bg2); border:1px solid var(--line); border-radius:10px; padding:10px;
+                    font-family:ui-monospace,monospace; font-size:.74rem; word-break:break-all; }
+  .copyb { display:inline-flex; align-items:center; gap:6px; background:var(--bg2); border:1px solid var(--line);
+           color:var(--txt); border-radius:8px; padding:8px 11px; cursor:pointer; font-size:.74rem;
+           margin-top:0; width:auto; font-weight:500; }
+  .copyb:hover { border-color:var(--acc); }
+  .copyb.ok { color:var(--ok); border-color:var(--ok); }
+  .copyb svg { display:block; }
   .ulist { display:grid; grid-template-columns:1fr; gap:8px; }
   table.mini { width:100%; border-collapse:collapse; font-size:.82rem; margin-top:6px; }
   table.mini td { padding:7px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
@@ -133,14 +147,8 @@
   <div class="card hidden" id="onboard">
     <h2 data-i18n="onboard_title"></h2>
     <p class="mut" data-i18n="onboard_intro"></p>
-    <div class="agents">
-      <button data-agent="vibe">Vibe (CLI)</button>
-      <button data-agent="web">Vibe (web)</button>
-      <button data-agent="claude">Claude</button>
-      <button data-agent="gemini">Gemini CLI</button>
-      <button data-agent="codex">Codex</button>
-    </div>
-    <div id="agent-info"></div>
+    <div class="agent-grid" id="agent-grid"></div>
+    <div id="agent-setup"></div>
   </div>
 </div>
 
@@ -360,15 +368,52 @@ $('btn-login-token').onclick = loginToken;
 $('token').addEventListener('keydown', e => { if (e.key === 'Enter') loginToken(); });
 $('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} logoutLocal(); location.href = '/'; };
 
+// ---------- logos & icônes (SVG inline, pas d'assets externes) ----------
+const ICO = {
+  copy: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="5.5" y="5.5" width="8.5" height="8.5" rx="2"/><path d="M10.5 5.5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v4.5a2 2 0 0 0 2 2h1.5"/></svg>',
+  rotate: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.8 8A5.8 5.8 0 1 1 12 3.6"/><path d="M12.3 1.2v3h3"/></svg>',
+  check: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8.5 6.5 12 13 4.5"/></svg>'
+};
+const LOGO = {
+  vibe: '<svg viewBox="0 0 32 32"><defs><linearGradient id="lv" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF8205"/><stop offset="1" stop-color="#FFC169"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#lv)"/><path d="M8 24V8h4.2l3.8 6.6L19.8 8H24v16h-4v-8.2l-4 6.8-4-6.8V24z" fill="#fff"/></svg>',
+  claude: '<svg viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#D97757"/><g stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M16 6.5v19M6.5 16h19M9.3 9.3l13.4 13.4M22.7 9.3L9.3 22.7"/></g></svg>',
+  gemini: '<svg viewBox="0 0 32 32"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4D9BFF"/><stop offset="1" stop-color="#9A6DFF"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#lg)"/><path d="M16 5l2.6 8.4L27 16l-8.4 2.6L16 27l-2.6-8.4L5 16l8.4-2.6z" fill="#fff"/></svg>',
+  codex: '<svg viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#151a26"/><path d="M10.5 11 6 16l4.5 5M21.5 11 26 16l-4.5 5" stroke="#7ee787" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 9l-4 14" stroke="#9ab0ff" stroke-width="2.2" stroke-linecap="round"/></svg>'
+};
+
+// ---------- copier partout : registre + handler délégué ----------
+const COPYTEXT = {};
+let copySeq = 0;
+function copyBtn(text, label) {
+  const id = 'cp' + (++copySeq);
+  COPYTEXT[id] = text;
+  return '<button class="copyb" data-copyid="' + id + '">' + ICO.copy + '<span>' + esc(label || t('copy')) + '</span></button>';
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-copyid]');
+  if (!b) return;
+  navigator.clipboard.writeText(COPYTEXT[b.dataset.copyid]).then(() => {
+    const prev = b.innerHTML;
+    b.innerHTML = ICO.check + '<span>OK</span>';
+    b.classList.add('ok');
+    setTimeout(() => { b.innerHTML = prev; b.classList.remove('ok'); }, 1400);
+  });
+});
+
 // ---------- landing (magic link) + onboarding ----------
 const MAGIC = new URLSearchParams(location.search).get('token');
 const MCP_URL = location.origin + '/mcp';
 const AGENTS = {
-  vibe:   { tokenName: 'vibe-cli', doc: () => 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):\n\n[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
-  web:    { tokenName: 'vibe-web', doc: () => 'In Vibe web: Connectors ▸ Add custom connector.\nServer: ' + MCP_URL + '\nAuthentication: API Token — header value: Bearer <TOKEN>' },
-  claude: { tokenName: 'claude', doc: () => 'In claude_desktop_config.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
-  gemini: { tokenName: 'gemini', doc: () => 'In ~/.gemini/settings.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
-  codex:  { tokenName: 'codex', doc: () => 'In ~/.codex/config.toml:\n\n[mcp_servers.on-internet]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
+  vibe:   { tokenName: 'vibe-cli', logo: 'vibe', label: 'Vibe CLI', sub: 'agent_sub_cli',
+            doc: () => 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):\n\n[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
+  web:    { tokenName: 'vibe-web', logo: 'vibe', label: 'Vibe web', sub: 'agent_sub_web', doc: () => null,
+            hint: () => 'In Vibe web: Connectors ▸ Add custom connector.\nServer: ' + MCP_URL + '\nAuthentication: API Token — header value:\nBearer <TOKEN>' },
+  claude: { tokenName: 'claude', logo: 'claude', label: 'Claude', sub: 'agent_sub_claude',
+            doc: () => 'In claude_desktop_config.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  gemini: { tokenName: 'gemini', logo: 'gemini', label: 'Gemini CLI', sub: 'agent_sub_gemini',
+            doc: () => 'In ~/.gemini/settings.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  codex:  { tokenName: 'codex', logo: 'codex', label: 'Codex', sub: 'agent_sub_codex',
+            doc: () => 'In ~/.codex/config.toml:\n\n[mcp_servers.on-internet]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
 };
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
   show('landing');
@@ -380,28 +425,44 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
       $('acc-form').classList.add('hidden');
       document.querySelector('.hero').classList.add('hidden');
       $('onboard').classList.remove('hidden');
+      renderAgentGrid();
     } catch (e) { $('acc-err').textContent = e.message; }
   };
-  $('onboard').querySelectorAll('[data-agent]').forEach(b => b.onclick = () => showAgent(b.dataset.agent));
 }
-function showAgent(key) {
+function renderAgentGrid() {
+  $('agent-setup').innerHTML = '';
+  $('agent-grid').classList.remove('hidden');
+  $('agent-grid').innerHTML = Object.entries(AGENTS).map(([key, a]) =>
+    '<div class="acard" data-agent="' + key + '"><div class="tile">' + LOGO[a.logo] + '</div>'
+    + '<div><div class="aname">' + a.label + '</div><div class="mut small">' + t(a.sub) + '</div></div></div>').join('');
+  $('agent-grid').querySelectorAll('[data-agent]').forEach(c => c.onclick = () => showAgentSetup(c.dataset.agent));
+}
+async function showAgentSetup(key) {
   const a = AGENTS[key];
-  const div = $('agent-info');
-  div.innerHTML = '<p class="mut" style="margin-top:14px">Instructions for <strong>' + key + '</strong>:</p>'
-    + '<pre id="agent-doc">' + esc(a.doc()) + '</pre>'
-    + '<button id="btn-agent-token">' + esc(t('create_agent_token')) + '</button>'
-    + '<div class="error" id="agent-err"></div>';
-  $('btn-agent-token').onclick = async () => {
-    try {
-      const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
-      $('agent-doc').textContent = a.doc().replace('<TOKEN>', tok.token);
-      $('btn-agent-token').classList.add('hidden');
-      const p = document.createElement('p');
-      p.className = 'ok-msg';
-      p.textContent = t('token_inserted');
-      div.appendChild(p);
-    } catch (e) { $('agent-err').textContent = e.message; }
-  };
+  const box = $('agent-setup');
+  $('agent-grid').classList.add('hidden');
+  box.innerHTML = '<p class="mut">' + t('loading') + '</p>';
+  let tok;
+  try {
+    tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
+  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; return; }
+  const docFn = a.doc();
+  let html = '<div class="row-actions" style="margin:0 0 10px"><button class="ghost mini" id="btn-back-agent">' + t('back') + '</button></div>'
+    + '<label>' + t('your_token') + '</label>'
+    + '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>';
+  if (docFn) {
+    const config = docFn.replace('<TOKEN>', tok.token);
+    html += '<label>' + t('config_for', a.label) + '</label>'
+      + '<pre>' + esc(config) + '</pre>'
+      + '<div style="margin-top:8px">' + copyBtn(config) + '</div>';
+  } else {
+    const hint = a.hint().replace('<TOKEN>', tok.token);
+    html += '<label>' + t('config_for', a.label) + '</label>'
+      + '<pre>' + esc(hint) + '</pre>'
+      + '<div style="margin-top:8px">' + copyBtn(hint) + '</div>';
+  }
+  box.innerHTML = html;
+  $('btn-back-agent').onclick = renderAgentGrid;
 }
 
 // ---------- dashboard (sites) ----------
@@ -487,6 +548,7 @@ function renderSites() {
           + (ME.role === 'admin' && a.last_access ? ' · ' + esc(t('last_visit')) + ' ' + fmtDateTime(a.last_access) + ' · ' + (a.hits_today || 0) + ' ' + esc(t('visits_today')) : '')
           + '</div></div>'
           + '<div class="actions">'
+          + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
           + '<button class="ghost mini" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
           + '<button class="ghost mini" data-ren="' + esc(s.name) + '">' + t('rename') + '</button>'
           + '<button class="danger mini" data-del="' + esc(s.name) + '">' + t('delete') + '</button></div>';
@@ -496,6 +558,13 @@ function renderSites() {
         b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
       list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
       list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
+      list.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
+        try {
+          await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility',
+            { public: b.dataset.pub !== '1' });
+          loadSites();
+        } catch (e) { alert(e.message); }
+      });
     });
 }
 
@@ -543,7 +612,7 @@ $('btn-invite').onclick = async () => {
     const r = await api('POST', '/auth/invites',
       { name: $('inv-name').value.trim(), email: $('inv-email').value.trim(), role: $('inv-role').value });
     $('invite-out').innerHTML = '<p class="mut">' + esc(t('invite_link')) + '</p>'
-      + '<div class="token-box">' + esc(r.invite_url) + '</div>';
+      + '<div class="token-row"><code>' + esc(r.invite_url) + '</code>' + copyBtn(r.invite_url) + '</div>';
     $('inv-name').value = ''; $('inv-email').value = '';
     loadUsers();
   } catch (e) { $('inv-err').textContent = e.message; }
@@ -551,7 +620,9 @@ $('btn-invite').onclick = async () => {
 
 function tokenChips(user) {
   return user.tokens.map(tok =>
-    '<span class="chip">' + esc(tok.name) + ' <button data-revoke="' + esc(user.name) + '|' + esc(tok.name) + '" title="' + t('delete') + '">×</button></span>').join('')
+    '<span class="chip">' + esc(tok.name)
+    + ' <button data-rotate="' + esc(user.name) + '|' + esc(tok.name) + '" title="' + t('rotate') + '">' + ICO.rotate + '</button>'
+    + ' <button data-revoke="' + esc(user.name) + '|' + esc(tok.name) + '" title="' + t('delete') + '">×</button></span>').join('')
     || '<span class="mut small">' + t('no_tokens') + '</span>';
 }
 
@@ -593,7 +664,7 @@ async function loadUsers() {
       try {
         const tok = await api('POST', '/users/' + encodeURIComponent(b.dataset.utok) + '/tokens', { name: name.trim() });
         b.closest('.card').querySelector('.user-out').innerHTML =
-          '<div class="token-box">' + esc(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
+          '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
       } catch (e) { alert(e.message); }
     });
     list.querySelectorAll('[data-revoke]').forEach(b => b.onclick = async () => {
@@ -602,12 +673,22 @@ async function loadUsers() {
       try { await api('DELETE', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1])); loadUsers(); }
       catch (e) { alert(e.message); }
     });
+    list.querySelectorAll('[data-rotate]').forEach(b => b.onclick = async () => {
+      const parts = b.dataset.rotate.split('|');
+      if (!confirm(t('confirm_rotate_token', parts[1], parts[0]))) return;
+      try {
+        const tok = await api('POST', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1]) + '/rotate');
+        b.closest('.card').querySelector('.user-out').innerHTML =
+          '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>'
+          + '<p class="mut small">' + t('shown_once') + '</p>';
+      } catch (e) { alert(e.message); }
+    });
     list.querySelectorAll('[data-ureset]').forEach(b => b.onclick = async () => {
       try {
         const r = await api('POST', '/auth/resets', { name: b.dataset.ureset });
         b.closest('.card').querySelector('.user-out').innerHTML =
           '<p class="mut small">' + esc(t('reset_link')) + '</p>'
-          + '<div class="token-box">' + esc(r.reset_url) + '</div>';
+          + '<div class="token-row"><code>' + esc(r.reset_url) + '</code>' + copyBtn(r.reset_url) + '</div>';
       } catch (e) { alert(e.message); }
     });
     list.querySelectorAll('[data-uquota]').forEach(b => b.onclick = async () => {
@@ -689,11 +770,20 @@ async function loadMyTokens() {
     const tokens = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
     box.innerHTML = '<div class="tokens-chips">' + (tokens.map(tok =>
       '<span class="chip">' + esc(tok.name) + ' <span class="mut small">' + fmtDate(tok.last_used_at || tok.created_at) + '</span>'
+      + ' <button data-mrotate="' + esc(tok.name) + '" title="' + t('rotate') + '">' + ICO.rotate + '</button>'
       + ' <button data-mrevoke="' + esc(tok.name) + '" title="' + t('delete') + '">×</button></span>').join('') || '<span class="mut small">' + t('no_tokens') + '</span>') + '</div>';
     box.querySelectorAll('[data-mrevoke]').forEach(b => b.onclick = async () => {
       if (!confirm(t('confirm_revoke_token', b.dataset.mrevoke, ME.name))) return;
       try { await api('DELETE', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(b.dataset.mrevoke)); refresh(); }
       catch (e) { alert(e.message); }
+    });
+    box.querySelectorAll('[data-mrotate]').forEach(b => b.onclick = async () => {
+      if (!confirm(t('confirm_rotate_token', b.dataset.mrotate, ME.name))) return;
+      try {
+        const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(b.dataset.mrotate) + '/rotate');
+        $('tok-out').innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
+        refresh();
+      } catch (e) { alert(e.message); }
     });
   } catch (e) { /* retry at next refresh */ }
 }
@@ -701,7 +791,7 @@ $('btn-tok').onclick = async () => {
   $('tok-err').textContent = ''; $('tok-out').innerHTML = '';
   try {
     const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: $('tok-name').value.trim() });
-    $('tok-out').innerHTML = '<p class="mut small">' + t('shown_once') + '</p><div class="token-box">' + esc(tok.token) + '</div>';
+    $('tok-out').innerHTML = '<p class="mut small">' + t('shown_once') + '</p><div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>';
     $('tok-name').value = '';
     refresh();
   } catch (e) { $('tok-err').textContent = e.message; }

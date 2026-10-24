@@ -7,7 +7,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use crate::auth::{self, AdminOnly, AuthToken, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
+use crate::auth::{self, AdminOnly, AuthToken, AuthUser, Identity, OptionalIdentity, ROLE_ADMIN, ROLE_USER};
 use crate::config::Config;
 use crate::deploy;
 use crate::k8s::{SiteInfo, SiteStatus};
@@ -96,6 +96,16 @@ pub struct MaxSitesRequest {
     pub max_sites: Option<usize>,
 }
 
+#[derive(Deserialize)]
+pub struct SiteAccessQuery {
+    pub site: String,
+}
+
+#[derive(Deserialize)]
+pub struct VisibilityRequest {
+    pub public: bool,
+}
+
 // ---------- Réponses ----------
 
 #[derive(serde::Serialize)]
@@ -167,6 +177,16 @@ fn secure_request(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("https"))
         .unwrap_or(false)
+}
+
+/// Domaine du cookie de session : partagé avec les sous-domaines des sites
+/// pour que le auth_request nginx voie l'identité du visiteur.
+fn cookie_domain(cfg: &Config) -> Option<String> {
+    cfg.environments.values().find_map(|e| {
+        e.subdomain_base
+            .as_ref()
+            .map(|b| b.trim_start_matches('.').to_string())
+    })
 }
 
 fn base_url(headers: &HeaderMap) -> String {
@@ -255,11 +275,12 @@ async fn login(
     let secret = cfg.auth.session_secret.clone().unwrap_or_default();
     let session = auth::sign_token(&secret, "session", &user.name, auth::SESSION_TTL_SECS);
     let secure = secure_request(&headers);
+    let domain = cookie_domain(&cfg);
     Ok((
         StatusCode::OK,
         [(
             header::SET_COOKIE,
-            auth::session_cookie(&session, secure),
+            auth::session_cookie(&session, secure, domain.as_deref()),
         )],
         Json(Whoami {
             name: user.name.clone(),
@@ -272,7 +293,7 @@ async fn logout(headers: HeaderMap) -> impl IntoResponse {
     let secure = secure_request(&headers);
     (
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, auth::clear_session_cookie(secure))],
+        [(header::SET_COOKIE, auth::clear_session_cookie(secure, None))],
     )
 }
 
@@ -435,6 +456,7 @@ async fn accept_invite(
         );
         user.role.clone()
     };
+    let domain = cookie_domain(&cfg);
     persist(&state, cfg)?;
     let session = auth::sign_token(&secret, "session", &user_name, auth::SESSION_TTL_SECS);
     let secure = secure_request(&headers);
@@ -442,7 +464,7 @@ async fn accept_invite(
         StatusCode::OK,
         [(
             header::SET_COOKIE,
-            auth::session_cookie(&session, secure),
+            auth::session_cookie(&session, secure, domain.as_deref()),
         )],
         Json(Whoami {
             name: user_name,
@@ -789,6 +811,41 @@ async fn delete_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Remplace un token par une nouvelle valeur (l'ancien meurt immédiatement).
+async fn rotate_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((name, token_name)): Path<(String, String)>,
+) -> Result<Json<TokenCreated>, (StatusCode, String)> {
+    if identity.name != name && !identity.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+        ));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let token = auth::generate_token();
+    let tok = user
+        .tokens
+        .iter_mut()
+        .find(|t| t.name == token_name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token introuvable".into()))?;
+    tok.token_hash = auth::hash_token(&token);
+    tok.created_at = Some(auth::now_epoch());
+    tok.last_used_at = None;
+    persist(&state, cfg)?;
+    Ok(Json(TokenCreated {
+        name: token_name,
+        token,
+    }))
+}
+
 /// Fixe le quota de sites d'un utilisateur (None = illimité).
 async fn set_max_sites(
     State(state): State<AppState>,
@@ -806,6 +863,38 @@ async fn set_max_sites(
     user.max_sites = req.max_sites;
     persist(&state, cfg)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Check interne pour le auth_request nginx : le contenu du site peut-il
+/// être servi à l'appelant (anonyme, session partagée ou Bearer) ?
+async fn site_access(
+    State(state): State<AppState>,
+    OptionalIdentity(identity): OptionalIdentity,
+    Query(q): Query<SiteAccessQuery>,
+) -> StatusCode {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    match deploy::site_access_allowed(&cfg, identity.as_ref(), &q.site).await {
+        Ok(true) => StatusCode::OK,
+        Ok(false) => StatusCode::FORBIDDEN,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Change la visibilité d'un site (owner ou admin).
+async fn set_site_visibility(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<VisibilityRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let st = deploy::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::set_site_visibility(&cfg, Some(&st.environment), &name, req.public)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// Métriques de capacité des hôtes (admin) — polymorphes par type d'env.
@@ -847,12 +936,17 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/invites", post(create_invite))
         .route("/auth/resets", post(create_reset))
         .route("/auth/accept", post(accept_invite).get(index))
+        .route("/auth/site-access", get(site_access))
         .route("/users", get(list_users).post(create_user))
         .route("/users/{name}", axum::routing::delete(delete_user))
         .route("/users/{name}/tokens", get(list_tokens).post(create_token))
         .route(
             "/users/{name}/tokens/{token_name}",
             axum::routing::delete(delete_token),
+        )
+        .route(
+            "/users/{name}/tokens/{token_name}/rotate",
+            post(rotate_token),
         )
         .route("/users/{name}/max-sites", axum::routing::put(set_max_sites))
         .route("/metrics/host", get(metrics_host))
@@ -863,6 +957,10 @@ pub fn router(state: AppState) -> Router {
             get(site_status).put(update_site).delete(delete_site),
         )
         .route("/sites/{name}/rename", post(rename_site))
+        .route(
+            "/sites/{name}/visibility",
+            axum::routing::put(set_site_visibility),
+        )
         .route("/sites/{name}/html", get(site_html))
         .with_state(state)
 }

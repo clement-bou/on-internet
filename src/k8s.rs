@@ -25,6 +25,8 @@ pub struct SiteInfo {
     pub owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    /// Visibilité : false = réservé au owner/admin (non appliqué sur k8s).
+    pub public: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,6 +40,7 @@ pub struct SiteStatus {
     pub owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    pub public: bool,
 }
 
 /// Valide un nom de site (DNS-1123 : minuscules, chiffres, tirets).
@@ -235,6 +238,7 @@ pub async fn create_site(
         environment: String::new(),
         owner: owner.map(str::to_string),
         created_at: None,
+        public: true,
     })
 }
 
@@ -271,6 +275,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
             environment: String::new(),
             owner,
             created_at,
+            public: true,
         });
     }
     Ok(sites)
@@ -313,6 +318,7 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
         replicas: status.replicas.unwrap_or(0),
         owner,
         created_at,
+        public: true,
     })
 }
 

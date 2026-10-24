@@ -139,17 +139,19 @@ pub fn verify_token(secret: &str, value: &str) -> Option<(String, String)> {
     Some((parts[0].to_string(), parts[1].to_string()))
 }
 
-pub fn session_cookie(value: &str, secure: bool) -> String {
+pub fn session_cookie(value: &str, secure: bool, domain: Option<&str>) -> String {
     format!(
-        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{}",
-        if secure { "; Secure" } else { "" }
+        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{}{}",
+        if secure { "; Secure" } else { "" },
+        domain.map(|d| format!("; Domain={d}")).unwrap_or_default(),
     )
 }
 
-pub fn clear_session_cookie(secure: bool) -> String {
+pub fn clear_session_cookie(secure: bool, domain: Option<&str>) -> String {
     format!(
-        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
-        if secure { "; Secure" } else { "" }
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}{}",
+        if secure { "; Secure" } else { "" },
+        domain.map(|d| format!("; Domain={d}")).unwrap_or_default(),
     )
 }
 
@@ -250,6 +252,24 @@ impl FromRequestParts<crate::api::AppState> for AdminOnly {
             Ok(AdminOnly(id))
         } else {
             Err((StatusCode::FORBIDDEN, "privilèges admin requis".to_string()))
+        }
+    }
+}
+
+/// Identité optionnelle : None si l'appelant est anonyme (pas d'erreur).
+/// Utilisé pour les checks de visibilité des sites (auth_request nginx).
+pub struct OptionalIdentity(pub Option<Identity>);
+
+impl FromRequestParts<crate::api::AppState> for OptionalIdentity {
+    type Rejection = (StatusCode, String);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &crate::api::AppState,
+    ) -> Result<Self, Self::Rejection> {
+        match Identity::from_request_parts(parts, state).await {
+            Ok(id) => Ok(OptionalIdentity(Some(id))),
+            Err(_) => Ok(OptionalIdentity(None)),
         }
     }
 }

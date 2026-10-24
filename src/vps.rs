@@ -46,16 +46,25 @@ async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Re
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Site tel que listé sur un VPS (méta .on-internet.json).
+/// Méta d'un site (.on-internet.json) : propriétaire, date de création,
+/// visibilité (public = servi à tout le monde, privé = owner/admin uniquement).
+#[derive(Debug, Clone)]
+pub struct VpsMeta {
+    pub owner: Option<String>,
+    pub created_at: Option<i64>,
+    pub public: bool,
+}
+
+/// Site tel que listé sur un VPS.
 #[derive(Debug, Clone)]
 pub struct VpsSite {
     pub name: String,
     pub owner: Option<String>,
     pub created_at: Option<i64>,
+    pub public: bool,
 }
 
-/// Crée un site : répertoire webroot/<name>/index.html + méta
-/// (propriétaire + date de création).
+/// Crée un site : répertoire webroot/<name>/index.html + méta complète.
 pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Option<&str>) -> Result<()> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let owner = match owner {
@@ -64,28 +73,43 @@ pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Optio
         }
         _ => "null".to_string(),
     };
-    let meta = format!("{{\"owner\":{owner},\"created_at\":{}}}", crate::auth::now_epoch());
+    let meta = format!(
+        "{{\"owner\":{owner},\"created_at\":{},\"public\":true}}",
+        crate::auth::now_epoch()
+    );
     let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.on-internet.json' && cat > '{dir}/index.html'");
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
 
-/// Méta d'un site (None si absente) : propriétaire + date de création.
-pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<(Option<String>, Option<i64>)>> {
+/// Méta d'un site (None si la méta ou le site est absent).
+pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<VpsMeta>> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "o=$(grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d: -f2); echo \"$o|$c\""
+        "o=$(grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' '{dir}/.on-internet.json' 2>/dev/null || true); echo \"$o|$c|$p\""
     );
     let out = run_ssh(env, &remote, None).await?;
     let line = out.trim();
     if line.is_empty() {
         return Ok(None);
     }
-    let (owner, created) = line.split_once('|').unwrap_or((line, ""));
-    Ok(Some((
-        if owner.is_empty() { None } else { Some(owner.to_string()) },
-        if created.is_empty() { None } else { created.parse().ok() },
-    )))
+    let mut it = line.splitn(3, '|');
+    let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
+    let created_at = it.next().and_then(|s| s.parse::<i64>().ok());
+    let private = it.next().map(|p| p.trim().parse::<u32>().unwrap_or(0) > 0).unwrap_or(false);
+    Ok(Some(VpsMeta { owner, created_at, public: !private }))
+}
+
+/// Change la visibilité d'un site en réécrivant sa méta (champs conservés).
+pub async fn set_public(env: &Environment, name: &str, public: bool) -> Result<()> {
+    let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
+    let m = format!("{dir}/.on-internet.json");
+    let vis = if public { "true" } else { "false" };
+    let remote = format!(
+        "if [ ! -f '{m}' ]; then echo \"site {name} introuvable\" >&2; exit 1; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' '{m}' | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{m}' | head -1 | cut -d: -f2); ow=null; [ -n \"$o\" ] && ow=\"\\\"$o\\\"\"; cw=null; [ -n \"$c\" ] && cw=$c; printf '{{\"owner\":%s,\"created_at\":%s,\"public\":{vis}}}' \"$ow\" \"$cw\" > '{m}'"
+    );
+    run_ssh(env, &remote, None).await?;
+    Ok(())
 }
 
 /// Métriques de la machine hôte (CPU, RAM, disque du webroot, load).
@@ -129,11 +153,11 @@ pub async fn site_activity(env: &Environment) -> Result<Vec<(String, Option<i64>
         .collect())
 }
 
-/// Liste les sites du webroot avec leur méta (owner, created_at).
+/// Liste les sites du webroot avec leur méta (owner, created_at, public).
 pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = env.webroot.trim_end_matches('/');
     let remote = format!(
-        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); echo \"$n|$o|$c\"; done; fi"
+        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$n|$o|$c|$p\"; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -143,14 +167,15 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             if l.is_empty() {
                 return None;
             }
-            let mut it = l.splitn(3, '|');
+            let mut it = l.splitn(4, '|');
             let name = it.next()?.to_string();
             if name.is_empty() {
                 return None;
             }
             let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
-            let created = it.next().and_then(|s| s.parse::<i64>().ok());
-            Some(VpsSite { name, owner, created_at: created })
+            let created_at = it.next().and_then(|s| s.parse::<i64>().ok());
+            let private = it.next().map(|p| p.trim().parse::<u32>().unwrap_or(0) > 0).unwrap_or(false);
+            Some(VpsSite { name, owner, created_at, public: !private })
         })
         .collect())
 }

@@ -103,6 +103,19 @@ fn tools_definition() -> Value {
                 },
                 "required": ["name"]
             }
+        },
+        {
+            "name": "set_site_visibility",
+            "description": "Définit si un site est servi à tout le monde (public: true) ou réservé à son propriétaire et aux admins (public: false).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "public": { "type": "boolean" },
+                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                },
+                "required": ["name", "public"]
+            }
         }
     ])
 }
@@ -245,6 +258,30 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         }
                     }
                     Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        "set_site_visibility" => match arg_str("name") {
+            Ok(name) => {
+                let public = args
+                    .get("public")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "argument manquant: public".to_string());
+                match (public, crate::deploy::require_site_access(&cfg, identity, &name).await) {
+                    (Ok(public), Ok(st)) => {
+                        let environment = env_arg();
+                        if environment.map_or(false, |e| e != st.environment) {
+                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                        } else {
+                            crate::deploy::set_site_visibility(&cfg, Some(&st.environment), &name, public)
+                                .await
+                                .map(|_| json!({ "name": name, "public": public }))
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                    (Err(e), _) => Err(e),
+                    (_, Err(e)) => Err(e.to_string()),
                 }
             }
             Err(e) => Err(e),

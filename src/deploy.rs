@@ -56,7 +56,7 @@ impl<'a> Target<'a> {
 /// pleine (nombre de sites) ou à court de disque, en invitant au ménage.
 /// Polymorphe par type d'environnement — kubernetes : à venir
 /// (resource requests/limits du pod + capacité des nodes).
-async fn ensure_host_capacity(cfg: &Config, env_name: &str, env: &Environment) -> Result<()> {
+async fn ensure_host_capacity(_cfg: &Config, env_name: &str, env: &Environment) -> Result<()> {
     match env.type_.as_str() {
         ENV_VPS => {
             if env.host.is_empty() {
@@ -125,6 +125,7 @@ pub async fn create_site(
                 environment: String::new(),
                 owner: owner.map(str::to_string),
                 created_at: Some(crate::auth::now_epoch()),
+                public: true,
             }
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
@@ -227,6 +228,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             environment: env_name.clone(),
                             owner: site.owner,
                             created_at: site.created_at,
+                            public: site.public,
                         });
                     }
                 }
@@ -263,10 +265,10 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
                     continue;
                 }
                 if crate::vps::site_exists(env, name).await.unwrap_or(false) {
-                    let (owner, created_at) = crate::vps::site_meta(env, name)
-                        .await
-                        .unwrap_or(None)
-                        .unwrap_or((None, None));
+                    let meta = crate::vps::site_meta(env, name).await.unwrap_or(None);
+                    let owner = meta.as_ref().and_then(|m| m.owner.clone());
+                    let created_at = meta.as_ref().and_then(|m| m.created_at);
+                    let public = meta.as_ref().map(|m| m.public).unwrap_or(true);
                     return Ok(SiteStatus {
                         name: name.to_string(),
                         url: env.url_for(name),
@@ -275,6 +277,7 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
                         replicas: 1,
                         owner,
                         created_at,
+                        public,
                     });
                 }
             }
@@ -334,7 +337,7 @@ pub async fn rename_site(
         .environments
         .get(&env_name)
         .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    let (owner, created_at) = match env.type_.as_str() {
+    let (owner, created_at, public) = match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
             if k8s::get_site_html(&client, &cfg.kubernetes, to).await?.is_some() {
@@ -346,17 +349,20 @@ pub async fn rename_site(
             let old = k8s::site_status(&client, &cfg.kubernetes, from).await?;
             k8s::create_site(&client, &cfg.kubernetes, to, old.owner.as_deref(), &html).await?;
             k8s::delete_site(&client, &cfg.kubernetes, from).await?;
-            (old.owner, old.created_at)
+            (old.owner, old.created_at, old.public)
         }
         ENV_VPS => {
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
-            let (owner, created_at) = crate::vps::site_meta(env, from)
-                .await?
-                .unwrap_or((None, None));
+            let meta = crate::vps::site_meta(env, from).await?.unwrap_or(crate::vps::VpsMeta {
+                owner: None,
+                created_at: None,
+                public: true,
+            });
             crate::vps::rename_site(env, from, to).await?;
-            (owner, created_at)
+            invalidate_meta(&env_name, from);
+            (meta.owner, meta.created_at, meta.public)
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
     };
@@ -366,7 +372,97 @@ pub async fn rename_site(
         environment: env_name,
         owner,
         created_at,
+        public,
     })
+}
+
+// ---------- Visibilité & cache méta ----------
+
+/// Cache mémoire des méta de sites (TTL court) : le auth_request nginx
+/// déclenche un appel API par page vue, on ne doit pas SSH à chaque fois.
+static META_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<(String, String), (std::time::Instant, Option<crate::vps::VpsMeta>)>>,
+> = std::sync::Mutex::new(None);
+
+const META_TTL_SECS: u64 = 30;
+
+fn invalidate_meta(env_name: &str, site: &str) {
+    let mut guard = META_CACHE.lock().expect("lock meta cache");
+    if let Some(map) = guard.as_mut() {
+        map.remove(&(env_name.to_string(), site.to_string()));
+    }
+}
+
+async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Option<crate::vps::VpsMeta> {
+    let key = (env_name.to_string(), site.to_string());
+    {
+        let guard = META_CACHE.lock().expect("lock meta cache");
+        if let Some(map) = guard.as_ref() {
+            if let Some((at, meta)) = map.get(&key) {
+                if at.elapsed().as_secs() < META_TTL_SECS {
+                    return meta.clone();
+                }
+            }
+        }
+    }
+    let env = cfg.environments.get(env_name)?;
+    let meta = if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
+        crate::vps::site_meta(env, site).await.unwrap_or(None)
+    } else {
+        None
+    };
+    let mut guard = META_CACHE.lock().expect("lock meta cache");
+    guard
+        .get_or_insert_with(Default::default)
+        .insert(key, (std::time::Instant::now(), meta.clone()));
+    meta
+}
+
+/// Le contenu servi du site peut-il être délivré à cette identité ?
+/// (utilisé par le auth_request nginx ; None = anonyme)
+pub async fn site_access_allowed(
+    cfg: &Config,
+    identity: Option<&crate::auth::Identity>,
+    name: &str,
+) -> Result<bool> {
+    for (env_name, _env) in &cfg.environments {
+        if let Some(meta) = cached_meta(cfg, env_name, name).await {
+            return Ok(meta.public
+                || identity
+                    .map(|i| i.is_admin() || meta.owner.as_deref() == Some(i.name.as_str()))
+                    .unwrap_or(false));
+        }
+    }
+    Ok(false)
+}
+
+/// Change la visibilité d'un site (owner/admin via l'API).
+pub async fn set_site_visibility(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    name: &str,
+    public: bool,
+) -> Result<()> {
+    let env_name = match requested_env {
+        Some(r) => r.to_string(),
+        None => site_status(cfg, name).await?.environment,
+    };
+    let env = cfg
+        .environments
+        .get(&env_name)
+        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+    match env.type_.as_str() {
+        ENV_VPS => {
+            if env.host.is_empty() {
+                return Err(anyhow!("host non configuré pour cet environnement"));
+            }
+            crate::vps::set_public(env, name, public).await?;
+            invalidate_meta(&env_name, name);
+            Ok(())
+        }
+        ENV_KUBERNETES => Err(anyhow!("visibilité non supportée sur kubernetes pour l'instant")),
+        other => Err(anyhow!("type d'environnement inconnu: {other}")),
+    }
 }
 
 /// Vérifie que l'identité peut opérer ce site (admin ou propriétaire)
