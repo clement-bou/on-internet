@@ -265,6 +265,30 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
     })
 }
 
+/// Retourne le HTML courant d'un site (None si absent).
+pub async fn get_site_html(client: &Client, cfg: &KubernetesConfig, name: &str) -> Result<Option<String>> {
+    let cm_name = format!("{name}-html");
+    let cms: Api<ConfigMap> = Api::namespaced(client.clone(), &cfg.namespace);
+    Ok(cms
+        .get_opt(&cm_name)
+        .await?
+        .and_then(|cm| cm.data)
+        .and_then(|d| d.get("index.html").cloned()))
+}
+
+/// Met à jour le HTML d'un site existant (ConfigMap seule, sans recreate).
+pub async fn update_site(client: &Client, cfg: &KubernetesConfig, name: &str, html: &str) -> Result<()> {
+    let cm_name = format!("{name}-html");
+    let cms: Api<ConfigMap> = Api::namespaced(client.clone(), &cfg.namespace);
+    let mut cm = cms
+        .get_opt(&cm_name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    cm.data = Some([("index.html".to_string(), html.to_string())].into());
+    cms.replace(&cm_name, &kube::api::PostParams::default(), &cm).await?;
+    Ok(())
+}
+
 /// Supprime les 3 ressources d'un site. Idempotent.
 pub async fn delete_site(client: &Client, cfg: &KubernetesConfig, name: &str) -> Result<()> {
     let ns = &cfg.namespace;

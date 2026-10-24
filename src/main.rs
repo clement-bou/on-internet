@@ -1,8 +1,10 @@
 mod api;
 mod auth;
+mod cli;
 mod config;
 mod deploy;
 mod k8s;
+mod manifest;
 mod mcp;
 mod vps;
 
@@ -13,6 +15,13 @@ use kube::Client;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Sous-commandes IaC : deployman apply -f sites.yaml [--dry-run] [--prune]
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("apply") {
+        let opts = cli::parse_args(&args[2..])?;
+        return cli::apply(&opts).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

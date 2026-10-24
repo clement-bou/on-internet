@@ -1,0 +1,4 @@
+sites:
+  - name: iac-doc
+    environment: vps-test
+    html: "<h1>Doc v2</h1>"

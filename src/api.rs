@@ -28,6 +28,11 @@ pub struct CreateSiteRequest {
 }
 
 #[derive(Deserialize)]
+pub struct UpdateSiteRequest {
+    pub html: String,
+}
+
+#[derive(Deserialize)]
 pub struct CreateUserRequest {
     pub name: String,
     pub role: Option<String>,
@@ -109,6 +114,23 @@ async fn site_status(
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
         })
+}
+
+async fn update_site(
+    State(state): State<AppState>,
+    _identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateSiteRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    // Le site est cherché dans tous les environnements puis mis à jour sur le bon.
+    deploy::site_status(&cfg, &name)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    deploy::update_site(&cfg, None, &name, &req.html)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn delete_site(
@@ -208,6 +230,6 @@ pub fn router(state: AppState) -> Router {
         .route("/users", get(list_users).post(create_user))
         .route("/users/{name}", axum::routing::delete(delete_user))
         .route("/sites", post(create_site).get(list_sites))
-        .route("/sites/{name}", get(site_status).delete(delete_site))
+        .route("/sites/{name}", get(site_status).put(update_site).delete(delete_site))
         .with_state(state)
 }

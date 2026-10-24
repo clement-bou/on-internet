@@ -87,6 +87,51 @@ pub async fn create_site(
     Ok(info)
 }
 
+/// Met à jour le HTML d'un site existant sur l'environnement indiqué.
+pub async fn update_site(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    name: &str,
+    html: &str,
+) -> Result<()> {
+    let target = Target::resolve(cfg, requested_env)?;
+    k8s::validate_name(name)?;
+    match target.env.type_.as_str() {
+        ENV_KUBERNETES => {
+            let client = kube_client_for(target.env).await?;
+            k8s::update_site(&client, &cfg.kubernetes, name, html).await
+        }
+        ENV_VPS => {
+            if target.env.host.is_empty() {
+                return Err(anyhow!("environnement {} : host non configuré", target.name));
+            }
+            crate::vps::update_site(target.env, name, html).await
+        }
+        other => Err(anyhow!("type d'environnement inconnu: {other}")),
+    }
+}
+
+/// HTML courant d'un site sur un environnement précis (None si absent).
+pub async fn get_site_html(cfg: &Config, env_name: &str, name: &str) -> Result<Option<String>> {
+    let env = cfg
+        .environments
+        .get(env_name)
+        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+    match env.type_.as_str() {
+        ENV_KUBERNETES => {
+            let client = kube_client_for(env).await?;
+            k8s::get_site_html(&client, &cfg.kubernetes, name).await
+        }
+        ENV_VPS => {
+            if env.host.is_empty() {
+                return Ok(None);
+            }
+            crate::vps::get_site_html(env, name).await
+        }
+        other => Err(anyhow!("type d'environnement inconnu: {other}")),
+    }
+}
+
 /// Liste les sites de tous les environnements configurés.
 pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
     let mut sites = Vec::new();

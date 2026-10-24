@@ -74,6 +74,19 @@ pub async fn site_exists(env: &Environment, name: &str) -> Result<bool> {
     }
 }
 
+/// Retourne le HTML courant d'un site (None si absent).
+pub async fn get_site_html(env: &Environment, name: &str) -> Result<Option<String>> {
+    let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
+    let remote = format!("cat '{dir}/index.html' 2>/dev/null");
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(if out.is_empty() { None } else { Some(out) })
+}
+
+/// Met à jour le HTML d'un site (écrase le fichier).
+pub async fn update_site(env: &Environment, name: &str, html: &str) -> Result<()> {
+    create_site(env, name, html).await
+}
+
 /// Supprime un site. Idempotent.
 pub async fn delete_site(env: &Environment, name: &str) -> Result<()> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));

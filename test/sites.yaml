@@ -1,0 +1,8 @@
+# Manifest IaC — état désiré des sites
+sites:
+  - name: iac-landing
+    environment: k3s-local
+    html_file: ./sites/landing.html
+  - name: iac-doc
+    environment: vps-test
+    html: "<h1>Doc v1</h1>"

@@ -94,6 +94,40 @@ environments:
   aucune dépendance côté serveur hors nginx. Provision : `scripts/provision-vps.sh`.
 - Le tool MCP `create_site` accepte un paramètre `environment` optionnel.
 
+## Mode IaC — manifest déclaratif
+
+Pour un usage DevOps, l'état désiré se déclare dans un manifest versionné
+dans Git, et l'outil converge le réel vers le désiré (pattern Terraform) :
+
+```yaml
+# sites.yaml
+sites:
+  - name: landing
+    environment: k3s-local
+    html_file: ./sites/landing.html   # Git-friendly : contenu dans un fichier
+  - name: doc
+    environment: vps-ovh
+    html: "<h1>inline possible aussi</h1>"
+```
+
+```bash
+deployman apply -f sites.yaml --dry-run   # plan : diff affiché, rien d'appliqué
+deployman apply -f sites.yaml              # apply : crée / met à jour (sans recreate)
+deployman apply -f sites.yaml --prune      # + supprime les sites devenus orphelins
+```
+
+Sémantique :
+- **create** : site désiré absent du réel
+- **update** : contenu différent → remplacement (ConfigMap k8s / fichier vps),
+  sans recreation du pod ni changement d'URL
+- **unchanged** : contenu identique, rien à faire (idempotent)
+- **prune (opt-in)** : supprime les sites réels absents du manifest, **uniquement
+  dans les environnements référencés par le manifest** — un manifest vide ne
+  déclare aucun environnement géré et ne supprime donc rien
+
+L'API expose aussi `PUT /sites/{name} {"html": ...}` (update), et le flow
+s'intègre naturellement en CI/CD : `git push` → pipeline → `deployman apply`.
+
 ## Fonctionnement
 
 `POST /sites` crée dans le namespace configuré (défaut : `mssf`) :
