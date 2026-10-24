@@ -59,6 +59,9 @@ pub struct Environment {
     /// VPS : base de l'URL publique (défaut : http://<host>/)
     #[serde(default)]
     pub base_url: Option<String>,
+    /// VPS : si défini, les URLs sont https://<site>.<subdomain_base>/
+    #[serde(default)]
+    pub subdomain_base: Option<String>,
     /// VPS : clé privée SSH à utiliser (optionnel)
     #[serde(default)]
     pub identity_file: Option<String>,
@@ -80,6 +83,9 @@ fn default_webroot() -> String {
 
 impl Environment {
     pub fn url_for(&self, name: &str) -> String {
+        if let Some(base) = &self.subdomain_base {
+            return format!("https://{name}.{}", base.trim_end_matches('/'));
+        }
         let base = self
             .base_url
             .clone()
