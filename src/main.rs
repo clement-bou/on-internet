@@ -1,8 +1,10 @@
 mod api;
 mod auth;
 mod config;
+mod deploy;
 mod k8s;
 mod mcp;
+mod vps;
 
 use std::sync::{Arc, RwLock};
 

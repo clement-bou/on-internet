@@ -19,12 +19,14 @@ pub const SITE_LABEL: &str = "deployman.io/site";
 pub struct SiteInfo {
     pub name: String,
     pub url: String,
+    pub environment: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SiteStatus {
     pub name: String,
     pub url: String,
+    pub environment: String,
     pub ready_replicas: i32,
     pub replicas: i32,
 }
@@ -205,6 +207,7 @@ pub async fn create_site(client: &Client, cfg: &KubernetesConfig, name: &str, ht
     Ok(SiteInfo {
         name: name.to_string(),
         url: format!("http://{}:{}/", cfg.node_ip, node_port),
+        environment: String::new(),
     })
 }
 
@@ -228,6 +231,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
         sites.push(SiteInfo {
             url: format!("http://{}:{}/", cfg.node_ip, node_port),
             name,
+            environment: String::new(),
         });
     }
     Ok(sites)
@@ -255,6 +259,7 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
     Ok(SiteStatus {
         name: name.to_string(),
         url: format!("http://{}:{}/", cfg.node_ip, node_port),
+        environment: String::new(),
         ready_replicas: status.ready_replicas.unwrap_or(0),
         replicas: status.replicas.unwrap_or(0),
     })

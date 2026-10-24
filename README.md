@@ -22,7 +22,7 @@ Git et la CI/CD gérés en background.
 | GET | `/` | non | UI admin (mobile-first, embarquée dans le binaire) |
 | GET | `/healthz` | non | sonde de santé |
 | GET | `/auth/whoami` | Bearer | identité du token (`{name, role}`) |
-| POST | `/sites` | Bearer | crée un site : `{"name": "mon-site", "html": "<h1>...</h1>"}` → `{"name", "url"}` |
+| POST | `/sites` | Bearer | crée un site : `{"name": "mon-site", "html": "<h1>...</h1>", "environment": "vps-ovh"}` (environment optionnel) → `{"name", "url", "environment"}` |
 | GET | `/sites` | Bearer | liste les sites gérés |
 | GET | `/sites/{name}` | Bearer | statut d'un site (répliques prêtes, URL) |
 | DELETE | `/sites/{name}` | Bearer | supprime le site (idempotent) |
@@ -70,6 +70,29 @@ curl -X POST http://localhost:8080/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
        "params":{"name":"create_site","arguments":{"name":"demo","html":"<h1>Hi</h1>"}}}'
 ```
+
+## Environnements (kubernetes / vps)
+
+Les sites sont déployés sur un **environnement** défini dans la config :
+
+```yaml
+default_environment: k3s-local
+environments:
+  k3s-local:
+    type: kubernetes          # ConfigMap + Deployment nginx + Service NodePort
+  vps-ovh:
+    type: vps                # SSH + nginx, un répertoire par site
+    host: "51.x.x.x"
+    user: deploy
+    webroot: /var/www/deployman
+    base_url: "http://mon-domaine.fr"   # défaut : http://<host>/
+    identity_file: ~/.ssh/id_ed25519    # optionnel
+```
+
+- L'API fusionne les sites de tous les environnements (`environment` dans chaque réponse).
+- Adapter `vps` : l'API pousse le HTML par SSH (`ssh … "mkdir -p && cat > index.html"`),
+  aucune dépendance côté serveur hors nginx. Provision : `scripts/provision-vps.sh`.
+- Le tool MCP `create_site` accepte un paramètre `environment` optionnel.
 
 ## Fonctionnement
 

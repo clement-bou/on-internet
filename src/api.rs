@@ -10,7 +10,8 @@ use serde::Deserialize;
 
 use crate::auth::{self, AdminOnly, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
 use crate::config::Config;
-use crate::k8s::{self, SiteInfo, SiteStatus};
+use crate::deploy;
+use crate::k8s::{SiteInfo, SiteStatus};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 
@@ -25,6 +26,7 @@ pub struct AppState {
 pub struct CreateSiteRequest {
     pub name: String,
     pub html: String,
+    pub environment: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +75,7 @@ async fn create_site(
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    match k8s::create_site(&state.kube, &cfg.kubernetes, &req.name, &req.html).await {
+    match deploy::create_site(&state.kube, &cfg, req.environment.as_deref(), &req.name, &req.html).await {
         Ok(info) => Ok(Json(info)),
         Err(e) => match e.to_string().contains("existe déjà") {
             true => Err((StatusCode::CONFLICT, e.to_string())),
@@ -87,7 +89,7 @@ async fn list_sites(
     _identity: Identity,
 ) -> Result<Json<Vec<SiteInfo>>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    k8s::list_sites(&state.kube, &cfg.kubernetes)
+    deploy::list_sites(&state.kube, &cfg)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -99,7 +101,7 @@ async fn site_status(
     Path(name): Path<String>,
 ) -> Result<Json<SiteStatus>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    k8s::site_status(&state.kube, &cfg.kubernetes, &name)
+    deploy::site_status(&state.kube, &cfg, &name)
         .await
         .map(Json)
         .map_err(|e| {
@@ -117,7 +119,7 @@ async fn delete_site(
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    k8s::delete_site(&state.kube, &cfg.kubernetes, &name)
+    deploy::delete_site(&state.kube, &cfg, &name)
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

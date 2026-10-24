@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 
 use crate::api::AppState;
 use crate::auth::Identity;
-use crate::k8s;
 
 const SUPPORTED_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
@@ -42,12 +41,13 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Déploie une page HTML statique sur le cluster Kubernetes et retourne son URL publique. Le site est servi en ligne en quelques secondes.",
+            "description": "Déploie une page HTML statique et retourne son URL publique. Cible par défaut : le cluster Kubernetes local ; passer environment pour déployer ailleurs (ex: vps-ovh).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Nom du site (minuscules, chiffres, tirets)" },
-                    "html": { "type": "string", "description": "Contenu HTML complet de la page (index.html)" }
+                    "html": { "type": "string", "description": "Contenu HTML complet de la page (index.html)" },
+                    "environment": { "type": "string", "description": "Environnement cible (ex: k3s-local, vps-ovh). Par défaut : environnement par défaut de la config." }
                 },
                 "required": ["name", "html"]
             }
@@ -124,7 +124,6 @@ async fn handle_message(state: &AppState, msg: &Value) -> Option<Value> {
 
 async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let kcfg = &cfg.kubernetes;
 
     let arg_str = |k: &str| -> Result<String, String> {
         args.get(k)
@@ -135,25 +134,28 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
 
     let outcome: Result<Value, String> = match tool {
         "create_site" => match (arg_str("name"), arg_str("html")) {
-            (Ok(name), Ok(html)) => k8s::create_site(&state.kube, kcfg, &name, &html)
-                .await
-                .map(|s| serde_json::to_value(s).unwrap())
-                .map_err(|e| e.to_string()),
+            (Ok(name), Ok(html)) => {
+                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
+                crate::deploy::create_site(&state.kube, &cfg, environment.as_deref(), &name, &html)
+                    .await
+                    .map(|s| serde_json::to_value(s).unwrap())
+                    .map_err(|e| e.to_string())
+            }
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
-        "list_sites" => k8s::list_sites(&state.kube, kcfg)
+        "list_sites" => crate::deploy::list_sites(&state.kube, &cfg)
             .await
             .map(|s| serde_json::to_value(s).unwrap())
             .map_err(|e| e.to_string()),
         "get_site_status" => match arg_str("name") {
-            Ok(name) => k8s::site_status(&state.kube, kcfg, &name)
+            Ok(name) => crate::deploy::site_status(&state.kube, &cfg, &name)
                 .await
                 .map(|s| serde_json::to_value(s).unwrap())
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         },
         "delete_site" => match arg_str("name") {
-            Ok(name) => k8s::delete_site(&state.kube, kcfg, &name)
+            Ok(name) => crate::deploy::delete_site(&state.kube, &cfg, &name)
                 .await
                 .map(|_| json!({ "deleted": name }))
                 .map_err(|e| e.to_string()),

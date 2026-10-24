@@ -9,6 +9,16 @@ pub struct Config {
     pub kubernetes: KubernetesConfig,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Environnement utilisé quand la requête n'en précise pas.
+    #[serde(default = "default_environment")]
+    pub default_environment: String,
+    /// Cibles de déploiement : type kubernetes ou vps.
+    #[serde(default)]
+    pub environments: std::collections::BTreeMap<String, Environment>,
+}
+
+fn default_environment() -> String {
+    "kubernetes".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -28,6 +38,49 @@ pub struct KubernetesConfig {
 pub struct AuthConfig {
     #[serde(default)]
     pub users: Vec<AuthUser>,
+}
+
+pub const ENV_KUBERNETES: &str = "kubernetes";
+pub const ENV_VPS: &str = "vps";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Environment {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// VPS : hôte SSH (IP ou domaine)
+    #[serde(default)]
+    pub host: String,
+    /// VPS : utilisateur SSH
+    #[serde(default = "default_vps_user")]
+    pub user: String,
+    /// VPS : racine des sites sur le serveur
+    #[serde(default = "default_webroot")]
+    pub webroot: String,
+    /// VPS : base de l'URL publique (défaut : http://<host>/)
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// VPS : clé privée SSH à utiliser (optionnel)
+    #[serde(default)]
+    pub identity_file: Option<String>,
+}
+
+fn default_vps_user() -> String {
+    "deploy".to_string()
+}
+
+fn default_webroot() -> String {
+    "/var/www/deployman".to_string()
+}
+
+impl Environment {
+    pub fn url_for(&self, name: &str) -> String {
+        let base = self
+            .base_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}/", self.host));
+        let base = base.trim_end_matches('/');
+        format!("{base}/{name}/")
+    }
 }
 
 impl Config {
