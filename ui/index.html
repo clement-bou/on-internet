@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -54,26 +54,30 @@
   .chip button { background:none; border:none; color:var(--bad); padding:0 6px; margin:0; width:auto; font-size:.85rem; }
   .row-actions { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
   .row-actions button { margin:0; }
+  .lang { position:absolute; top:12px; right:16px; width:auto; padding:4px 8px; font-size:.8rem;
+          background:var(--card); border:1px solid var(--line); color:var(--mut); border-radius:8px; }
   .hidden { display:none; }
 </style>
 </head>
 <body>
 
-<!-- ===== Vue : acceptation d'un magic link (invitation / reset) ===== -->
+<select id="lang" class="lang"></select>
+
+<!-- ===== View: magic link acceptance (invite / reset) ===== -->
 <div id="accept" class="hidden">
   <div class="card" id="acc-form">
     <h1>deployman</h1>
-    <p class="mut">Choisis ton mot de passe (8 caractères minimum). Tu seras connecté juste après.</p>
-    <label for="acc-pw">Mot de passe</label>
+    <p class="mut" data-i18n="accept_intro"></p>
+    <label for="acc-pw" data-i18n="password"></label>
     <input id="acc-pw" type="password">
-    <label for="acc-pw2">Confirmation</label>
+    <label for="acc-pw2" data-i18n="confirm_pw"></label>
     <input id="acc-pw2" type="password">
-    <button id="btn-accept">Valider</button>
+    <button id="btn-accept" data-i18n="validate"></button>
     <div class="error" id="acc-err"></div>
   </div>
   <div class="card hidden" id="onboard">
-    <h1>C'est prêt !</h1>
-    <p class="mut">Ton compte est actif. Dernière étape : brancher ton agent sur le MCP deployman. Quel agent utilises-tu ?</p>
+    <h1 data-i18n="onboard_title"></h1>
+    <p class="mut" data-i18n="onboard_intro"></p>
     <div class="agents">
       <button data-agent="vibe">Vibe (CLI)</button>
       <button data-agent="web">Vibe (web)</button>
@@ -85,53 +89,53 @@
   </div>
 </div>
 
-<!-- ===== Vue : login ===== -->
+<!-- ===== View: login ===== -->
 <div id="login" class="card">
   <h1>deployman</h1>
   <div class="tabs">
-    <button id="tab-pw" class="active">Mot de passe</button>
-    <button id="tab-token">Token</button>
+    <button id="tab-pw" class="active" data-i18n="tab_password"></button>
+    <button id="tab-token" data-i18n="tab_token"></button>
   </div>
   <div id="login-pw">
-    <label for="login-id">Email ou nom</label>
+    <label for="login-id" data-i18n="login_id"></label>
     <input id="login-id" autocomplete="username">
-    <label for="login-pw">Mot de passe</label>
+    <label for="login-pw" data-i18n="password"></label>
     <input id="login-pw" type="password" autocomplete="current-password">
-    <button id="btn-login">Se connecter</button>
-    <p class="mut" style="margin-top:10px">Mot de passe oublié ? Demande un lien de reset à ton administrateur.</p>
+    <button id="btn-login" data-i18n="login_btn"></button>
+    <p class="mut" style="margin-top:10px" data-i18n="login_forgot"></p>
   </div>
   <div id="login-token" class="hidden">
-    <label for="token">Token (64 hex)</label>
+    <label for="token" data-i18n="token_label"></label>
     <input id="token" type="password" placeholder="…">
-    <button id="btn-login-token">Se connecter</button>
-    <p class="mut" style="margin-top:10px">Le login par token sert au démarrage et aux agents.</p>
+    <button id="btn-login-token" data-i18n="login_btn"></button>
+    <p class="mut" style="margin-top:10px" data-i18n="token_hint"></p>
   </div>
   <div class="error" id="login-err"></div>
 </div>
 
-<!-- ===== Vue : app ===== -->
+<!-- ===== View: app ===== -->
 <div id="app" class="hidden">
   <header>
     <div>
       <h1>deployman</h1>
       <p class="mut" id="whoami"></p>
     </div>
-    <button class="ghost" id="btn-logout" style="width:auto">Quitter</button>
+    <button class="ghost" id="btn-logout" style="width:auto" data-i18n="logout"></button>
   </header>
 
   <div class="tabs" id="tabs">
-    <button data-tab="sites" class="active">Sites</button>
-    <button data-tab="users">Users</button>
-    <button data-tab="account">Mon compte</button>
+    <button data-tab="sites" class="active" data-i18n="tab_sites"></button>
+    <button data-tab="users" data-i18n="tab_users"></button>
+    <button data-tab="account" data-i18n="tab_account"></button>
   </div>
 
   <div id="tab-sites">
     <div class="card">
-      <label for="new-name">Nom du site</label>
-      <input id="new-name" placeholder="mon-site">
-      <label for="new-html">HTML</label>
+      <label for="new-name" data-i18n="site_name"></label>
+      <input id="new-name" placeholder="my-site">
+      <label for="new-html" data-i18n="site_html"></label>
       <textarea id="new-html" placeholder="<!DOCTYPE html>…"></textarea>
-      <button id="btn-create">Déployer</button>
+      <button id="btn-create" data-i18n="deploy_btn"></button>
       <div class="error" id="create-err"></div>
     </div>
     <div id="sites-list"></div>
@@ -139,18 +143,18 @@
 
   <div id="tab-users" class="hidden">
     <div class="card">
-      <h2>Inviter un utilisateur</h2>
-      <p class="mut">Le lien d'invitation (valide 24 h) s'affiche ici : copie-le et envoie-le à la main.</p>
-      <label for="inv-name">Nom</label>
+      <h2 data-i18n="invite_title"></h2>
+      <p class="mut" data-i18n="invite_hint"></p>
+      <label for="inv-name" data-i18n="name"></label>
       <input id="inv-name" placeholder="clement">
-      <label for="inv-email">Email</label>
+      <label for="inv-email" data-i18n="email"></label>
       <input id="inv-email" placeholder="clement@…">
-      <label for="inv-role">Rôle</label>
+      <label for="inv-role" data-i18n="role"></label>
       <select id="inv-role">
         <option value="user">user</option>
         <option value="admin">admin</option>
       </select>
-      <button id="btn-invite">Générer l'invitation</button>
+      <button id="btn-invite" data-i18n="invite_btn"></button>
       <div id="invite-out"></div>
       <div class="error" id="inv-err"></div>
     </div>
@@ -159,24 +163,24 @@
 
   <div id="tab-account" class="hidden">
     <div class="card">
-      <h2>Mot de passe</h2>
-      <label for="pw-cur">Mot de passe actuel (si tu en as un)</label>
+      <h2 data-i18n="account_pw_title"></h2>
+      <label for="pw-cur" data-i18n="current_pw"></label>
       <input id="pw-cur" type="password">
-      <label for="pw-new">Nouveau mot de passe</label>
+      <label for="pw-new" data-i18n="new_pw"></label>
       <input id="pw-new" type="password">
-      <label for="pw-new2">Confirmation</label>
+      <label for="pw-new2" data-i18n="confirm_pw"></label>
       <input id="pw-new2" type="password">
-      <button id="btn-pw">Enregistrer</button>
+      <button id="btn-pw" data-i18n="save"></button>
       <div class="error" id="pw-err"></div>
       <div class="ok-msg" id="pw-ok"></div>
     </div>
     <div class="card">
-      <h2>Mes tokens d'agents</h2>
-      <p class="mut">Un token par agent ou appareil, révocable individuellement.</p>
+      <h2 data-i18n="my_tokens_title"></h2>
+      <p class="mut" data-i18n="my_tokens_hint"></p>
       <div id="my-tokens"></div>
-      <label for="tok-name">Nom du nouveau token</label>
+      <label for="tok-name" data-i18n="new_token_name"></label>
       <input id="tok-name" placeholder="vibe-cli">
-      <button id="btn-tok">Créer le token</button>
+      <button id="btn-tok" data-i18n="create_token_btn"></button>
       <div id="tok-out"></div>
       <div class="error" id="tok-err"></div>
     </div>
@@ -184,7 +188,118 @@
 </div>
 
 <script>
+// ---------- i18n ----------
 const $ = id => document.getElementById(id);
+const I18N = {
+  en: {
+    tab_password: 'Password', tab_token: 'Token',
+    login_id: 'Email or name', login_btn: 'Sign in',
+    login_forgot: 'Forgot your password? Ask your administrator for a reset link.',
+    token_label: 'Token (64 hex)',
+    token_hint: 'Token sign-in is used for bootstrapping and by agents.',
+    err_credentials: 'Invalid credentials', err_token: 'Invalid token',
+    logout: 'Sign out', tab_sites: 'Sites', tab_users: 'Users', tab_account: 'My account',
+    site_name: 'Site name', site_html: 'HTML', deploy_btn: 'Deploy',
+    loading: 'Loading…', no_sites: 'No sites yet.',
+    running: 'Running', starting: 'Starting…', down: 'Down',
+    edit: 'Edit', rename: 'Rename', delete: 'Delete',
+    editing: 'Editing {0}', save: 'Save', cancel: 'Cancel',
+    confirm_delete_site: 'Delete {0}?', prompt_new_name: 'New name for {0}:',
+    accept_intro: 'Choose your password (8 characters minimum). You will be signed in right after.',
+    password: 'Password', confirm_pw: 'Confirmation', validate: 'Validate',
+    err_pw_mismatch: 'Passwords do not match',
+    onboard_title: "You're all set!",
+    onboard_intro: 'Your account is active. Last step: connect your agent to the deployman MCP. Which agent do you use?',
+    create_agent_token: 'Create my agent token',
+    token_inserted: 'Token created and inserted above — copy the config as-is. It will not be shown again.',
+    invite_title: 'Invite a user',
+    invite_hint: 'The invite link (valid 24 h) is displayed here: copy it and hand it over manually.',
+    name: 'Name', email: 'Email', role: 'Role', invite_btn: 'Generate invitation',
+    invite_link: 'Invite link (valid 24 h) — copy and send it:',
+    pw_badge: 'pwd', not_registered: 'not registered', no_tokens: 'none',
+    add_token: '+ token', reset_pw: 'Reset password', delete_user: 'Delete',
+    reset_link: 'Reset link (valid 1 h, one-shot) — copy and send it:',
+    shown_once: 'Token shown once.',
+    confirm_revoke_token: 'Revoke token {0} of {1}?',
+    confirm_delete_user: 'Delete user {0}?',
+    prompt_token_name: 'Token name for {0}:',
+    account_pw_title: 'Password', current_pw: 'Current password (if you have one)',
+    new_pw: 'New password', pw_saved: 'Password saved.',
+    my_tokens_title: 'My agent tokens',
+    my_tokens_hint: 'One token per agent or device, individually revocable.',
+    new_token_name: 'New token name', create_token_btn: 'Create token',
+    err_required: 'Authentication required'
+  },
+  fr: {
+    tab_password: 'Mot de passe', tab_token: 'Token',
+    login_id: 'Email ou nom', login_btn: 'Se connecter',
+    login_forgot: 'Mot de passe oublié ? Demande un lien de reset à ton administrateur.',
+    token_label: 'Token (64 hex)',
+    token_hint: 'Le login par token sert au démarrage et aux agents.',
+    err_credentials: 'Identifiants invalides', err_token: 'Token invalide',
+    logout: 'Quitter', tab_sites: 'Sites', tab_users: 'Users', tab_account: 'Mon compte',
+    site_name: 'Nom du site', site_html: 'HTML', deploy_btn: 'Déployer',
+    loading: 'Chargement…', no_sites: 'Aucun site.',
+    running: 'Running', starting: 'Démarre…', down: 'Down',
+    edit: 'Éditer', rename: 'Renommer', delete: 'Suppr.',
+    editing: 'Édition de {0}', save: 'Enregistrer', cancel: 'Annuler',
+    confirm_delete_site: 'Supprimer {0} ?', prompt_new_name: 'Nouveau nom pour {0} :',
+    accept_intro: 'Choisis ton mot de passe (8 caractères minimum). Tu seras connecté juste après.',
+    password: 'Mot de passe', confirm_pw: 'Confirmation', validate: 'Valider',
+    err_pw_mismatch: 'Les mots de passe ne correspondent pas',
+    onboard_title: 'C\'est prêt !',
+    onboard_intro: 'Ton compte est actif. Dernière étape : brancher ton agent sur le MCP deployman. Quel agent utilises-tu ?',
+    create_agent_token: 'Créer mon token d\'agent',
+    token_inserted: 'Token créé et inséré ci-dessus — copie la config telle quelle. Il ne sera plus affiché.',
+    invite_title: 'Inviter un utilisateur',
+    invite_hint: 'Le lien d\'invitation (valide 24 h) s\'affiche ici : copie-le et envoie-le à la main.',
+    name: 'Nom', email: 'Email', role: 'Rôle', invite_btn: 'Générer l\'invitation',
+    invite_link: 'Lien d\'invitation (valide 24 h) — copie et envoie-le :',
+    pw_badge: 'mdp', not_registered: 'non inscrit', no_tokens: 'aucun',
+    add_token: '+ token', reset_pw: 'Reset mdp', delete_user: 'Suppr.',
+    reset_link: 'Lien de reset (valide 1 h, usage unique) — copie et envoie-le :',
+    shown_once: 'Token affiché une seule fois.',
+    confirm_revoke_token: 'Révoquer le token {0} de {1} ?',
+    confirm_delete_user: 'Supprimer l\'utilisateur {0} ?',
+    prompt_token_name: 'Nom du token pour {0} :',
+    account_pw_title: 'Mot de passe', current_pw: 'Mot de passe actuel (si tu en as un)',
+    new_pw: 'Nouveau mot de passe', pw_saved: 'Mot de passe enregistré.',
+    my_tokens_title: 'Mes tokens d\'agents',
+    my_tokens_hint: 'Un token par agent ou appareil, révocable individuellement.',
+    new_token_name: 'Nom du nouveau token', create_token_btn: 'Créer le token',
+    err_required: 'Authentification requise'
+  }
+};
+
+function detectLang() {
+  const langs = navigator.languages || [navigator.language || 'en'];
+  for (const l of langs) {
+    const code = String(l).slice(0, 2).toLowerCase();
+    if (I18N[code]) return code;
+  }
+  return 'en';
+}
+let LANG = localStorage.getItem('deployman_lang') || detectLang();
+const t = (k, ...a) => {
+  let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k;
+  a.forEach((v, i) => { s = s.split('{' + i + '}').join(v); });
+  return s;
+};
+function applyI18n() {
+  document.documentElement.lang = LANG;
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  const sel = $('lang');
+  sel.innerHTML = Object.keys(I18N).map(c =>
+    '<option value="' + c + '"' + (c === LANG ? ' selected' : '') + '>' + c.toUpperCase() + '</option>').join('');
+}
+$('lang').onchange = () => {
+  LANG = $('lang').value;
+  localStorage.setItem('deployman_lang', LANG);
+  applyI18n();
+  if (ME) refresh();
+};
+
+// ---------- state ----------
 let TOKEN = localStorage.getItem('deployman_token') || '';
 let ME = null;
 
@@ -193,14 +308,14 @@ async function api(method, path, body) {
   if (TOKEN) opts.headers['Authorization'] = 'Bearer ' + TOKEN;
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);
-  if (res.status === 401) { logoutLocal(); throw new Error('authentification requise'); }
+  if (res.status === 401) { logoutLocal(); throw new Error(t('err_required')); }
   if (!res.ok) throw new Error((await res.text()) || res.status);
   return res.status === 204 ? null : res.json();
 }
 function logoutLocal() { localStorage.removeItem('deployman_token'); }
 
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function fmtDate(ep) { return ep ? new Date(ep * 1000).toLocaleDateString('fr-FR') : ''; }
+function fmtDate(ep) { return ep ? new Date(ep * 1000).toLocaleDateString(LANG + '-' + LANG.toUpperCase()) : ''; }
 
 function show(view) {
   ['accept','login','app'].forEach(v => $(v).classList.add('hidden'));
@@ -219,7 +334,7 @@ async function refresh() {
     loadMyTokens()]);
 }
 
-// ---------- Login ----------
+// ---------- login ----------
 
 $('tab-pw').onclick = () => { $('tab-pw').classList.add('active'); $('tab-token').classList.remove('active');
   $('login-pw').classList.remove('hidden'); $('login-token').classList.add('hidden'); };
@@ -232,7 +347,7 @@ async function loginPw() {
     TOKEN = '';
     ME = await api('POST', '/auth/login', { login: $('login-id').value.trim(), password: $('login-pw').value });
     enterApp();
-  } catch (e) { $('login-err').textContent = 'Identifiants invalides'; }
+  } catch (e) { $('login-err').textContent = t('err_credentials'); }
 }
 async function loginToken() {
   $('login-err').textContent = '';
@@ -241,7 +356,7 @@ async function loginToken() {
     ME = await api('GET', '/auth/whoami');
     localStorage.setItem('deployman_token', TOKEN);
     enterApp();
-  } catch (e) { $('login-err').textContent = 'Token invalide'; TOKEN = ''; }
+  } catch (e) { $('login-err').textContent = t('err_token'); TOKEN = ''; }
 }
 $('btn-login').onclick = loginPw;
 $('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') loginPw(); });
@@ -250,17 +365,17 @@ $('token').addEventListener('keydown', e => { if (e.key === 'Enter') loginToken(
 
 $('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} logoutLocal(); location.href = '/'; };
 
-// ---------- Magic link : acceptation + onboarding ----------
+// ---------- magic link: acceptance + onboarding ----------
 
 const MAGIC = new URLSearchParams(location.search).get('token');
 const MCP_URL = location.origin + '/mcp';
 
 const AGENTS = {
-  vibe:   { tokenName: 'vibe-cli', doc: () => 'Ajoute ce bloc À LA FIN de ~/.vibe/config.toml (jamais au milieu) :\n\n[[mcp_servers]]\nname = "deployman"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
-  web:    { tokenName: 'vibe-web', doc: () => 'Dans Vibe web : Connecteurs ▸ Add custom connector.\nServer : ' + MCP_URL + '\nAuthentication : API Token — valeur de header : Bearer <TOKEN>' },
-  claude: { tokenName: 'claude', doc: () => 'Dans claude_desktop_config.json :\n\n{\n  "mcpServers": {\n    "deployman": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
-  gemini: { tokenName: 'gemini', doc: () => 'Dans ~/.gemini/settings.json :\n\n{\n  "mcpServers": {\n    "deployman": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
-  codex:  { tokenName: 'codex', doc: () => 'Dans ~/.codex/config.toml :\n\n[mcp_servers.deployman]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
+  vibe:   { tokenName: 'vibe-cli', doc: () => 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):\n\n[[mcp_servers]]\nname = "deployman"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
+  web:    { tokenName: 'vibe-web', doc: () => 'In Vibe web: Connectors ▸ Add custom connector.\nServer: ' + MCP_URL + '\nAuthentication: API Token — header value: Bearer <TOKEN>' },
+  claude: { tokenName: 'claude', doc: () => 'In claude_desktop_config.json:\n\n{\n  "mcpServers": {\n    "deployman": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  gemini: { tokenName: 'gemini', doc: () => 'In ~/.gemini/settings.json:\n\n{\n  "mcpServers": {\n    "deployman": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  codex:  { tokenName: 'codex', doc: () => 'In ~/.codex/config.toml:\n\n[mcp_servers.deployman]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
 };
 
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
@@ -268,7 +383,7 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
   $('btn-accept').onclick = async () => {
     $('acc-err').textContent = '';
     const pw = $('acc-pw').value, pw2 = $('acc-pw2').value;
-    if (pw !== pw2) { $('acc-err').textContent = 'Les mots de passe ne correspondent pas'; return; }
+    if (pw !== pw2) { $('acc-err').textContent = t('err_pw_mismatch'); return; }
     try {
       ME = await api('POST', '/auth/accept', { token: MAGIC, password: pw });
       $('acc-form').classList.add('hidden');
@@ -281,35 +396,35 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
 function showAgent(key) {
   const a = AGENTS[key];
   const div = $('agent-info');
-  div.innerHTML = '<p class="mut" style="margin-top:14px">Instructions pour <strong>' + key + '</strong> :</p>'
+  div.innerHTML = '<p class="mut" style="margin-top:14px">Instructions for <strong>' + key + '</strong>:</p>'
     + '<pre id="agent-doc">' + esc(a.doc()) + '</pre>'
-    + '<button id="btn-agent-token">Créer mon token d\'agent</button>'
+    + '<button id="btn-agent-token">' + esc(t('create_agent_token')) + '</button>'
     + '<div class="error" id="agent-err"></div>';
   $('btn-agent-token').onclick = async () => {
     try {
-      const t = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
-      $('agent-doc').textContent = a.doc().replace('<TOKEN>', t.token);
+      const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
+      $('agent-doc').textContent = a.doc().replace('<TOKEN>', tok.token);
       $('btn-agent-token').classList.add('hidden');
       const p = document.createElement('p');
       p.className = 'ok-msg';
-      p.textContent = 'Token créé et inséré ci-dessus — copie la config telle quelle. Il ne sera plus affiché.';
+      p.textContent = t('token_inserted');
       div.appendChild(p);
     } catch (e) { $('agent-err').textContent = e.message; }
   };
 }
 
-// ---------- Sites ----------
+// ---------- sites ----------
 
 function badge(s) {
-  if (s.ready_replicas >= 1) return '<span class="badge ok">Running</span>';
-  return s.replicas >= 1 ? '<span class="badge wait">Démarre…</span>' : '<span class="badge down">Down</span>';
+  if (s.ready_replicas >= 1) return '<span class="badge ok">' + t('running') + '</span>';
+  return s.replicas >= 1 ? '<span class="badge wait">' + t('starting') + '</span>' : '<span class="badge down">' + t('down') + '</span>';
 }
 
 async function loadSites() {
-  const list = $('sites-list'); list.innerHTML = '<p class="mut">Chargement…</p>';
+  const list = $('sites-list'); list.innerHTML = '<p class="mut">' + t('loading') + '</p>';
   try {
     const sites = await api('GET', '/sites');
-    if (!sites.length) { list.innerHTML = '<p class="mut">Aucun site.</p>'; return; }
+    if (!sites.length) { list.innerHTML = '<p class="mut">' + t('no_sites') + '</p>'; return; }
     const statuses = await Promise.all(sites.map(s =>
       api('GET', '/sites/' + encodeURIComponent(s.name)).catch(() => null)));
     list.innerHTML = '';
@@ -321,13 +436,13 @@ async function loadSites() {
         + ' <span class="badge role">' + esc(s.environment) + '</span>'
         + '<br><a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a></div>'
         + '<div class="actions">'
-        + '<button class="ghost" data-edit="' + esc(s.name) + '">Éditer</button>'
-        + '<button class="ghost" data-ren="' + esc(s.name) + '">Renommer</button>'
-        + '<button class="danger" data-del="' + esc(s.name) + '">Suppr.</button></div>';
+        + '<button class="ghost" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
+        + '<button class="ghost" data-ren="' + esc(s.name) + '">' + t('rename') + '</button>'
+        + '<button class="danger" data-del="' + esc(s.name) + '">' + t('delete') + '</button></div>';
       list.appendChild(div);
     });
     list.querySelectorAll('[data-del]').forEach(b =>
-      b.onclick = async () => { if (confirm('Supprimer ' + b.dataset.del + ' ?')) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
+      b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
     list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
     list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
   } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
@@ -335,16 +450,16 @@ async function loadSites() {
 
 async function editSite(name) {
   const list = $('sites-list');
-  list.innerHTML = '<p class="mut">Chargement…</p>';
+  list.innerHTML = '<p class="mut">' + t('loading') + '</p>';
   try {
     const data = await api('GET', '/sites/' + encodeURIComponent(name) + '/html');
     list.innerHTML = '';
     const div = document.createElement('div');
     div.className = 'card';
-    div.innerHTML = '<p class="mut">Édition de <strong>' + esc(name) + '</strong></p>'
+    div.innerHTML = '<p class="mut">' + esc(t('editing', name)) + '</p>'
       + '<textarea id="edit-html" style="min-height:240px"></textarea>'
-      + '<button id="btn-save-edit">Enregistrer</button>'
-      + '<button class="ghost" id="btn-cancel-edit">Annuler</button>'
+      + '<button id="btn-save-edit">' + t('save') + '</button>'
+      + '<button class="ghost" id="btn-cancel-edit">' + t('cancel') + '</button>'
       + '<div class="error" id="edit-err"></div>';
     list.appendChild(div);
     $('edit-html').value = data.html;
@@ -358,7 +473,7 @@ async function editSite(name) {
 }
 
 async function renameSite(name) {
-  const n = prompt('Nouveau nom pour ' + name + ' :', name);
+  const n = prompt(t('prompt_new_name', name), name);
   if (!n || n.trim() === name) return;
   try { await api('POST', '/sites/' + encodeURIComponent(name) + '/rename', { new_name: n.trim() }); loadSites(); }
   catch (e) { alert(e.message); }
@@ -373,14 +488,14 @@ $('btn-create').onclick = async () => {
   } catch (e) { $('create-err').textContent = e.message; }
 };
 
-// ---------- Users (admin) ----------
+// ---------- users (admin) ----------
 
 $('btn-invite').onclick = async () => {
   $('inv-err').textContent = ''; $('invite-out').innerHTML = '';
   try {
     const r = await api('POST', '/auth/invites',
       { name: $('inv-name').value.trim(), email: $('inv-email').value.trim(), role: $('inv-role').value });
-    $('invite-out').innerHTML = '<p class="mut">Lien d\'invitation (valide 24 h) — copie et envoie-le :</p>'
+    $('invite-out').innerHTML = '<p class="mut">' + esc(t('invite_link')) + '</p>'
       + '<div class="token-box">' + esc(r.invite_url) + '</div>';
     $('inv-name').value = ''; $('inv-email').value = '';
     loadUsers();
@@ -388,9 +503,9 @@ $('btn-invite').onclick = async () => {
 };
 
 function tokenChips(user) {
-  return user.tokens.map(t =>
-    '<span class="chip">' + esc(t.name) + ' <button data-revoke="' + esc(user.name) + '|' + esc(t.name) + '" title="Révoquer">×</button></span>').join('')
-    || '<span class="mut">aucun</span>';
+  return user.tokens.map(tok =>
+    '<span class="chip">' + esc(tok.name) + ' <button data-revoke="' + esc(user.name) + '|' + esc(tok.name) + '" title="' + t('delete') + '">×</button></span>').join('')
+    || '<span class="mut">' + t('no_tokens') + '</span>';
 }
 
 async function loadUsers() {
@@ -403,56 +518,56 @@ async function loadUsers() {
       div.className = 'card';
       div.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
         + '<div><strong>' + esc(u.name) + '</strong> <span class="badge role">' + esc(u.role) + '</span>'
-        + (u.password_set ? ' <span class="badge ok">mdp</span>' : ' <span class="badge wait">non inscrit</span>') + '</div>'
+        + (u.password_set ? ' <span class="badge ok">' + t('pw_badge') + '</span>' : ' <span class="badge wait">' + t('not_registered') + '</span>') + '</div>'
         + '<div class="mut" style="font-size:.78rem">' + esc(u.email || '') + '</div></div>'
         + '<div class="chips">' + tokenChips(u) + '</div>'
         + '<div class="row-actions">'
-        + '<button class="ghost" data-utok="' + esc(u.name) + '">+ token</button>'
-        + '<button class="warn" data-ureset="' + esc(u.name) + '">Reset mdp</button>'
-        + (u.name !== ME.name ? '<button class="danger" data-udel="' + esc(u.name) + '">Suppr.</button>' : '')
+        + '<button class="ghost" data-utok="' + esc(u.name) + '">' + t('add_token') + '</button>'
+        + '<button class="warn" data-ureset="' + esc(u.name) + '">' + t('reset_pw') + '</button>'
+        + (u.name !== ME.name ? '<button class="danger" data-udel="' + esc(u.name) + '">' + t('delete_user') + '</button>' : '')
         + '</div><div class="user-out"></div>';
       list.appendChild(div);
     });
     list.querySelectorAll('[data-utok]').forEach(b => b.onclick = async () => {
-      const name = prompt('Nom du token pour ' + b.dataset.utok + ' :', 'agent');
+      const name = prompt(t('prompt_token_name', b.dataset.utok), 'agent');
       if (!name) return;
       try {
-        const t = await api('POST', '/users/' + encodeURIComponent(b.dataset.utok) + '/tokens', { name: name.trim() });
+        const tok = await api('POST', '/users/' + encodeURIComponent(b.dataset.utok) + '/tokens', { name: name.trim() });
         b.closest('.card').querySelector('.user-out').innerHTML =
-          '<div class="token-box">' + esc(t.token) + '</div><p class="mut">Token affiché une seule fois.</p>';
+          '<div class="token-box">' + esc(tok.token) + '</div><p class="mut">' + t('shown_once') + '</p>';
       } catch (e) { alert(e.message); }
     });
     list.querySelectorAll('[data-revoke]').forEach(b => b.onclick = async () => {
-      const [un, tn] = b.dataset.revoke.split('|');
-      if (!confirm('Révoquer le token ' + tn + ' de ' + un + ' ?')) return;
-      try { await api('DELETE', '/users/' + encodeURIComponent(un) + '/tokens/' + encodeURIComponent(tn)); loadUsers(); }
+      const parts = b.dataset.revoke.split('|');
+      if (!confirm(t('confirm_revoke_token', parts[1], parts[0]))) return;
+      try { await api('DELETE', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1])); loadUsers(); }
       catch (e) { alert(e.message); }
     });
     list.querySelectorAll('[data-ureset]').forEach(b => b.onclick = async () => {
       try {
         const r = await api('POST', '/auth/resets', { name: b.dataset.ureset });
         b.closest('.card').querySelector('.user-out').innerHTML =
-          '<p class="mut">Lien de reset (valide 1 h, usage unique) — copie et envoie-le :</p>'
+          '<p class="mut">' + esc(t('reset_link')) + '</p>'
           + '<div class="token-box">' + esc(r.reset_url) + '</div>';
       } catch (e) { alert(e.message); }
     });
     list.querySelectorAll('[data-udel]').forEach(b => b.onclick = async () => {
-      if (!confirm('Supprimer l\'utilisateur ' + b.dataset.udel + ' ?')) return;
+      if (!confirm(t('confirm_delete_user', b.dataset.udel))) return;
       try { await api('DELETE', '/users/' + encodeURIComponent(b.dataset.udel)); loadUsers(); }
       catch (e) { alert(e.message); }
     });
   } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 
-// ---------- Mon compte ----------
+// ---------- my account ----------
 
 $('btn-pw').onclick = async () => {
   $('pw-err').textContent = ''; $('pw-ok').textContent = '';
-  if ($('pw-new').value !== $('pw-new2').value) { $('pw-err').textContent = 'Les mots de passe ne correspondent pas'; return; }
+  if ($('pw-new').value !== $('pw-new2').value) { $('pw-err').textContent = t('err_pw_mismatch'); return; }
   try {
     await api('POST', '/auth/set-password',
       { current_password: $('pw-cur').value || null, new_password: $('pw-new').value });
-    $('pw-ok').textContent = 'Mot de passe enregistré.';
+    $('pw-ok').textContent = t('pw_saved');
     $('pw-cur').value = ''; $('pw-new').value = ''; $('pw-new2').value = '';
   } catch (e) { $('pw-err').textContent = e.message; }
 };
@@ -461,40 +576,41 @@ async function loadMyTokens() {
   const box = $('my-tokens');
   try {
     const tokens = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
-    box.innerHTML = '<div class="chips">' + (tokens.map(t =>
-      '<span class="chip">' + esc(t.name) + ' <span class="mut" style="font-size:.68rem">' + fmtDate(t.last_used_at || t.created_at) + '</span>'
-      + ' <button data-mrevoke="' + esc(t.name) + '" title="Révoquer">×</button></span>').join('') || '<span class="mut">aucun</span>') + '</div>';
+    box.innerHTML = '<div class="chips">' + (tokens.map(tok =>
+      '<span class="chip">' + esc(tok.name) + ' <span class="mut" style="font-size:.68rem">' + fmtDate(tok.last_used_at || tok.created_at) + '</span>'
+      + ' <button data-mrevoke="' + esc(tok.name) + '" title="' + t('delete') + '">×</button></span>').join('') || '<span class="mut">' + t('no_tokens') + '</span>') + '</div>';
     box.querySelectorAll('[data-mrevoke]').forEach(b => b.onclick = async () => {
-      if (!confirm('Révoquer le token ' + b.dataset.mrevoke + ' ?')) return;
+      if (!confirm(t('confirm_revoke_token', b.dataset.mrevoke, ME.name))) return;
       try { await api('DELETE', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(b.dataset.mrevoke)); refresh(); }
       catch (e) { alert(e.message); }
     });
-  } catch (e) { /* silencieux : on réessaiera au refresh */ }
+  } catch (e) { /* retry on next refresh */ }
 }
 
 $('btn-tok').onclick = async () => {
   $('tok-err').textContent = ''; $('tok-out').innerHTML = '';
   try {
-    const t = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: $('tok-name').value.trim() });
-    $('tok-out').innerHTML = '<p class="mut">Token affiché une seule fois :</p><div class="token-box">' + esc(t.token) + '</div>';
+    const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: $('tok-name').value.trim() });
+    $('tok-out').innerHTML = '<p class="mut">' + t('shown_once') + '</p><div class="token-box">' + esc(tok.token) + '</div>';
     $('tok-name').value = '';
     refresh();
   } catch (e) { $('tok-err').textContent = e.message; }
 };
 
-// ---------- Tabs ----------
+// ---------- tabs ----------
 
 $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
   $('tabs').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
-  ['sites','users','account'].forEach(t =>
-    $('tab-' + t).classList.toggle('hidden', b.dataset.tab !== t));
+  ['sites','users','account'].forEach(tabname =>
+    $('tab-' + tabname).classList.toggle('hidden', b.dataset.tab !== tabname));
 });
 
-// ---------- Boot ----------
+// ---------- boot ----------
 
+applyI18n();
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
-  // vue accept déjà affichée
+  // accept view already shown
 } else if (TOKEN) {
   api('GET', '/auth/whoami').then(m => { ME = m; enterApp(); }).catch(() => { TOKEN = ''; logoutLocal(); show('login'); });
 } else {
