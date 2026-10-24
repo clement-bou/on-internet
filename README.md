@@ -1,69 +1,91 @@
 # deployman
 
-API standalone et config-based qui déploie des pages HTML statiques sur un
-cluster Kubernetes ou un serveur VPS (SSH + nginx), de façon host-agnostic.
-V0 du panel admin du projet MSSF (MCP Static Site Framework) :
-l'objectif long terme est de permettre à un agent (via MCP) de soumettre un
-artifact HTML et d'obtenir en retour une URL qui l'héberge, avec le versioning
-Git et la CI/CD gérés en background.
+A standalone, config-driven API that deploys static HTML pages to a Kubernetes
+cluster or a VPS (SSH + nginx), host-agnostic. Admin panel v0 of the MSSF
+project (MCP Static Site Framework): the long-term goal is to let an agent
+(via MCP) submit an HTML artifact and get back a live URL that hosts it, with
+Git versioning and CI/CD handled in the background.
 
-## Principe
+## Principles
 
-- **Config-based** : tout le comportement est piloté par `config.yaml`
-  (namespace, image des sites, IP du node, limites).
-- **Standalone** : un binaire unique, aucune dépendance externe hors du
-  kubeconfig (ou d'un ServiceAccount in-cluster).
-- **API-first** : le serveur MCP embarqué et l'UI React à venir ne sont que
-  des wrappers de cette API.
+- **Config-based**: all behavior is driven by `config.yaml` (namespace, site
+  image, node IP, limits).
+- **Standalone**: a single binary, no external dependency beyond a kubeconfig
+  (or an in-cluster ServiceAccount).
+- **API-first**: the embedded MCP server and the admin UI are thin wrappers
+  over the same REST API.
 
 ## Endpoints
 
-| Méthode | Route | Auth | Description |
+| Method | Route | Auth | Description |
 |---|---|---|---|
-| GET | `/` | non | UI admin (mobile-first, embarquée dans le binaire) |
-| GET | `/healthz` | non | sonde de santé |
-| GET | `/auth/whoami` | Bearer | identité du token (`{name, role}`) |
-| POST | `/sites` | Bearer | crée un site : `{"name": "mon-site", "html": "<h1>...</h1>", "environment": "vps-ovh"}` (environment optionnel) → `{"name", "url", "environment"}` |
-| GET | `/sites` | Bearer | liste les sites gérés |
-| GET | `/sites/{name}` | Bearer | statut d'un site (répliques prêtes, URL) |
-| DELETE | `/sites/{name}` | Bearer | supprime le site (idempotent) |
-| GET | `/users` | admin | liste des utilisateurs |
-| POST | `/users` | admin | crée un utilisateur : `{"name", "role": "user"\|"admin"}` → token affiché une seule fois |
-| DELETE | `/users/{name}` | admin | révoque un utilisateur |
+| GET | `/` | none | Admin UI (mobile-first, embedded in the binary) |
+| GET | `/healthz` | none | Health probe |
+| GET | `/auth/whoami` | session/Bearer | Identity of the caller (`{name, role}`) |
+| POST | `/auth/login` | none | Email-or-name + password → session cookie (httpOnly, 7 days) |
+| POST | `/auth/logout` | session | Clears the session cookie |
+| POST | `/auth/set-password` | session/Bearer | Set or change own password (argon2) |
+| POST | `/auth/invites` | admin | Create a user and a 24 h invite magic link (displayed in the panel — no SMTP) |
+| POST | `/auth/resets` | admin | Generate a 1 h one-shot reset link for a user |
+| POST | `/auth/accept` | none | Accept an invite/reset link, set the password, open a session |
+| POST | `/sites` | Bearer | Create a site: `{"name": "my-site", "html": "<h1>...</h1>", "environment": "vps-ovh"}` (`environment` optional) → `{"name", "url", "environment"}` |
+| GET | `/sites` | Bearer | List managed sites (all environments merged) |
+| GET | `/sites/{name}` | Bearer | Status of a site (ready replicas, URL) |
+| PUT | `/sites/{name}` | Bearer | Update the HTML — targets the environment where the site lives (`environment` optional) |
+| DELETE | `/sites/{name}` | Bearer | Delete a site (targeted, idempotent; `?environment=` optional) |
+| POST | `/sites/{name}/rename` | Bearer | Rename: `{"new_name": ...}` — the new name becomes the new URL |
+| GET | `/sites/{name}/html` | Bearer | Current HTML of a site |
+| GET | `/users` | admin | List users |
+| POST | `/users` | admin | Create a user + principal token (bootstrap path, shown once) |
+| DELETE | `/users/{name}` | admin | Delete a user |
+| GET/POST | `/users/{name}/tokens` | self/admin | List / create agent tokens (named, multiple per user) |
+| DELETE | `/users/{name}/tokens/{token}` | self/admin | Revoke an agent token |
 
-## Authentification
+## Authentication (v2)
 
-- Tokens Bearer (`Authorization: Bearer <token>`), générés par l'API (32 octets aléatoires).
-- Seuls les **hashes SHA-256** sont persistés dans `config.yaml` (section `auth.users`).
-- Deux rôles : `admin` (gestion users + sites) et `user` (sites uniquement).
-- Au premier démarrage, si aucun utilisateur n'existe, un compte `admin` est
-  créé et son token est affiché **une seule fois** dans les logs.
-- Le serveur MCP s'authentifie avec ces mêmes tokens : un token par user/agent.
+Two surfaces, one core:
 
-## Serveur MCP (Streamable HTTP)
+- **Humans (UI)**: login with email or name + password (hashed with argon2),
+  session cookie `HttpOnly` + `SameSite=Lax` (+ `Secure` behind HTTPS) signed
+  with HMAC-SHA256, 7-day expiry. Invitations and password resets use
+  **magic links** generated by an admin in the panel (24 h / 1 h, one-shot)
+  and handed over manually — no SMTP required in v1.
+- **Agents (MCP/API)**: Bearer tokens. Multiple **named tokens per user**
+  (one per agent or device), individually revocable, with creation date and
+  last-used tracking.
+- Roles: `admin` (users + sites) and `user` (sites only).
+- On first boot with no users, an `admin` account is created and its token is
+  printed **once** in the logs.
+- Only **SHA-256 token hashes** and **argon2 password hashes** are persisted
+  in `config.yaml` (section `auth.users`). Plaintext tokens are shown exactly
+  once at creation.
 
-L'API embarque un serveur MCP stateless accessible **par le réseau** (pas de
-stdio, pas de client local) : `POST http://<host>:8180/mcp`.
+## MCP server (Streamable HTTP)
 
-- Transport : Streamable HTTP (spec MCP 2025-03-26 / 2025-06-18), JSON-RPC 2.0.
-- Auth : même token Bearer que le panel (`Authorization: Bearer <token>`).
-- Tools : `create_site {name, html, environment?}`, `list_sites`,
-  `get_site_status {name}`, `delete_site {name}`.
+The API embeds a stateless MCP server reachable **over the network** (no
+stdio, no local client): `POST http://<host>:8180/mcp` — or behind a reverse
+proxy such as `https://api.example.com/mcp`.
 
-Connexion d'un agent (ex. Vibe / Claude) :
+- Transport: Streamable HTTP (MCP spec 2025-03-26 / 2025-06-18), JSON-RPC 2.0.
+- Auth: same Bearer tokens as the panel (`Authorization: Bearer <token>`).
+- Tools: `create_site {name, html, environment?}`, `list_sites`,
+  `get_site_status {name}`, `update_site {name, html, environment?}`,
+  `rename_site {name, new_name}`, `delete_site {name, environment?}`.
+
+Connecting an agent (e.g. Vibe / Claude):
 
 ```json
 {
   "mcpServers": {
     "deployman": {
-      "url": "http://192.168.68.114:8180/mcp",
+      "url": "https://api.example.com/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
 ```
 
-Test manuel :
+Manual test:
 
 ```bash
 curl -X POST http://localhost:8180/mcp \
@@ -72,82 +94,83 @@ curl -X POST http://localhost:8180/mcp \
        "params":{"name":"create_site","arguments":{"name":"demo","html":"<h1>Hi</h1>"}}}'
 ```
 
-## Environnements (kubernetes / vps)
+## Environments (kubernetes / vps)
 
-Les sites sont déployés sur un **environnement** défini dans la config :
+Sites are deployed to an **environment** defined in the config:
 
 ```yaml
 default_environment: k3s-local
 environments:
   k3s-local:
-    type: kubernetes          # ConfigMap + Deployment nginx + Service NodePort
+    type: kubernetes          # ConfigMap + nginx Deployment + NodePort Service
   vps-ovh:
-    type: vps                # SSH + nginx, un répertoire par site
+    type: vps                # SSH + nginx, one directory per site
     host: "51.x.x.x"
     user: deploy
     webroot: /var/www/deployman
-    # URL d'un site : https://<site>.<subdomain_base>/ si subdomain_base est
-    # défini, sinon <base_url>/<site>/ (défaut : http://<host>/<site>/)
-    subdomain_base: "mon-domaine.fr"
-    identity_file: ~/.ssh/id_ed25519    # optionnel
+    # Site URL: https://<site>.<subdomain_base>/ when subdomain_base is set,
+    # otherwise <base_url>/<site>/ (default: http://<host>/<site>/)
+    subdomain_base: "example.com"
+    identity_file: ~/.ssh/id_ed25519    # optional, must be passphrase-less
 ```
 
-- L'API fusionne les sites de tous les environnements (`environment` dans chaque réponse).
-- Adapter `vps` : l'API pousse le HTML par SSH (`ssh … "mkdir -p && cat > index.html"`),
-  aucune dépendance côté serveur hors nginx. Provision : `scripts/provision-vps.sh`.
-- Le tool MCP `create_site` accepte un paramètre `environment` optionnel.
+- The API merges sites from all environments (`environment` in each response).
+- `vps` adapter: the HTML is pushed over SSH
+  (`ssh … "mkdir -p && cat > index.html"`), no server-side dependency beyond
+  nginx. Provisioning: `scripts/provision-vps.sh`.
+- The MCP `create_site` tool takes an optional `environment` argument.
 
-## Mode IaC — manifest déclaratif
+## IaC mode — declarative manifest
 
-Pour un usage DevOps, l'état désiré se déclare dans un manifest versionné
-dans Git, et l'outil converge le réel vers le désiré (pattern Terraform) :
+For DevOps usage, the desired state is declared in a manifest versioned in
+Git, and the tool converges reality toward it (Terraform pattern):
 
 ```yaml
 # sites.yaml
 sites:
   - name: landing
     environment: k3s-local
-    html_file: ./sites/landing.html   # Git-friendly : contenu dans un fichier
-  - name: doc
+    html_file: ./sites/landing.html   # Git-friendly: content in a file
+  - name: docs
     environment: vps-ovh
-    html: "<h1>inline possible aussi</h1>"
+    html: "<h1>inline works too</h1>"
 ```
 
 ```bash
-deployman apply -f sites.yaml --dry-run   # plan : diff affiché, rien d'appliqué
-deployman apply -f sites.yaml              # apply : crée / met à jour (sans recreate)
-deployman apply -f sites.yaml --prune      # + supprime les sites devenus orphelins
+deployman apply -f sites.yaml --dry-run   # plan: diff printed, nothing applied
+deployman apply -f sites.yaml              # apply: create / update (no recreate)
+deployman apply -f sites.yaml --prune      # + delete orphaned sites
 ```
 
-Sémantique :
-- **create** : site désiré absent du réel
-- **update** : contenu différent → remplacement (ConfigMap k8s / fichier vps),
-  sans recreation du pod ni changement d'URL
-- **unchanged** : contenu identique, rien à faire (idempotent)
-- **prune (opt-in)** : supprime les sites réels absents du manifest, **uniquement
-  dans les environnements référencés par le manifest** — un manifest vide ne
-  déclare aucun environnement géré et ne supprime donc rien
+Semantics:
+- **create**: desired site missing from reality
+- **update**: content differs → replacement (k8s ConfigMap / vps file),
+  no pod recreation and no URL change
+- **unchanged**: identical content, nothing to do (idempotent)
+- **prune (opt-in)**: deletes real sites absent from the manifest, **only in
+  the environments referenced by the manifest** — an empty manifest declares
+  no managed environment and therefore deletes nothing
 
-L'API expose aussi `PUT /sites/{name} {"html": ...}` (update), et le flow
-s'intègre naturellement en CI/CD : `git push` → pipeline → `deployman apply`.
+The API also exposes `PUT /sites/{name} {"html": ...}`, and the flow plugs
+naturally into CI/CD: `git push` → pipeline → `deployman apply`.
 
-## Fonctionnement
+## How it works
 
-`POST /sites` crée dans le namespace configuré (défaut : `mssf`) :
+`POST /sites` creates, in the configured namespace (default: `mssf`):
 
-1. une **ConfigMap** `<name>-html` contenant l'`index.html` ;
-2. un **Deployment** `<name>` (nginx:alpine) montant la ConfigMap ;
-3. un **Service** NodePort `<name>` exposant le pod.
+1. a **ConfigMap** `<name>-html` containing the `index.html`;
+2. a **Deployment** `<name>` (nginx:alpine) mounting the ConfigMap;
+3. a NodePort **Service** `<name>` exposing the pod.
 
-L'URL retournée est `http://<node_ip>:<node_port>/`.
+The returned URL is `http://<node_ip>:<node_port>/`.
 
-Toutes les ressources créées portent les labels `deployman.io/managed-by=deployman`
-et `deployman.io/site=<name>`, ce qui permet de les distinguer et de les nettoyer.
+All created resources carry the labels `deployman.io/managed-by=deployman`
+and `deployman.io/site=<name>`, which makes them easy to identify and clean up.
 
-## Lancer en local
+## Run locally
 
 ```bash
-cargo run            # lit ./config.yaml et le kubeconfig par défaut
+cargo run            # reads ./config.yaml and the default kubeconfig
 ```
 
 ```bash
@@ -156,52 +179,54 @@ curl -X POST localhost:8180/sites \
   -d '{"name":"demo","html":"<h1>Hello</h1>"}'
 ```
 
-## Lancer en container (in-cluster)
+## Run in a container (in-cluster)
 
 ```bash
 docker build -t registry.local/deployman:0.1.0 .
-# push vers un registry atteignable par le cluster, puis :
+# push to a registry reachable by the cluster, then:
 kubectl apply -f k8s/deployman.yaml
 ```
 
-Le RBAC est limité : gestion des ConfigMaps/Services/Deployments dans le
-namespace `mssf`, création/lecture de namespaces au niveau cluster.
+The RBAC is minimal: manage ConfigMaps/Services/Deployments in the `mssf`
+namespace, create/read namespaces at cluster scope.
 
 ## Configuration (`config.yaml`)
 
-Le fichier de configuration est chargé depuis `./config.yaml` (ou le chemin
-donné par `DEPLOYMAN_CONFIG`). Template sanitisé : `config.yaml.example`.
-`config.yaml` contient les hashes des tokens : il est dans `.gitignore` et
-n'est jamais commité.
+The configuration file is loaded from `./config.yaml` (or the path given by
+`DEPLOYMAN_CONFIG`). Sanitized template: `config.yaml.example`. `config.yaml`
+contains token and password hashes: it is listed in `.gitignore` and never
+committed.
 
 ```yaml
 server:
   listen: "0.0.0.0:8180"
 kubernetes:
-  namespace: "mssf"        # namespace hébergeant les sites
+  namespace: "mssf"         # namespace hosting the sites
   site_image: "nginx:alpine"
-  node_ip: "192.168.68.114" # base des URLs retournées
+  node_ip: "192.168.68.114" # base of returned URLs
   max_html_bytes: 900000
 ```
 
-## Sécurité
+## Security
 
-- Auth par tokens Bearer : seuls des **hashes SHA-256** sont persistés
-  (`config.yaml`, section `auth.users`) ; les tokens sont affichés une
-  seule fois à leur création.
-- `config.yaml` n'est jamais commité (voir `config.yaml.example`).
-- Pour signaler une vulnérabilité : [SECURITY.md](SECURITY.md).
-- Code sous licence [MIT](LICENSE).
+- Bearer-token auth for agents: only **SHA-256 hashes** are persisted; tokens
+  are displayed exactly once at creation.
+- Human auth: argon2 password hashes, signed httpOnly session cookies,
+  one-shot magic links.
+- `config.yaml` is never committed (see `config.yaml.example`).
+- To report a vulnerability: [SECURITY.md](SECURITY.md).
+- Code under the [MIT](LICENSE) license.
 
 ## Roadmap
 
-- [x] v0 : soumettre un HTML → pod → URL
-- [x] auth tokens + rôles (admin/user) + UI admin embarquée
-- [x] serveur MCP Streamable HTTP (http, stateless, token Bearer)
-- [ ] container in-cluster (en attente d'un builder d'images sur la machine)
-- [ ] Ingress + wildcard DNS (remplacer NodePort par `http://<name>.mssf.local`)
-- [ ] versioning Git automatique + CI/CD (chaîne Gitea/Woodpecker)
-- [ ] wrapper MCP (stdio) pour les agents
-- [ ] environnements on-prem/cloud, quotas, ownership des sites par user
-- [ ] provisioner DB par artifact
-- [ ] UI React (l'UI actuelle consomme la même API REST)
+- [x] v0: submit an HTML → pod → URL
+- [x] Bearer tokens + roles (admin/user) + embedded admin UI
+- [x] Streamable HTTP MCP server (network, stateless, Bearer token)
+- [x] Multi-environment (kubernetes / vps), targeted update/delete, site rename
+- [x] Auth v2: passwords (argon2), sessions, admin invites, per-user agent tokens
+- [ ] in-cluster container (waiting for an image builder on the machine)
+- [ ] Ingress + wildcard DNS (replace NodePort with `http://<name>.mssf.local`)
+- [ ] automatic Git versioning + CI/CD (Gitea/Woodpecker chain)
+- [ ] site ownership per user, quotas, on-prem/cloud environments
+- [ ] per-artifact DB provisioner
+- [ ] React UI (the current UI consumes the same REST API)

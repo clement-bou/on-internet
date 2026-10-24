@@ -1,31 +1,33 @@
-# Politique de sécurité
+# Security Policy
 
-## Signalement responsable
+## Responsible disclosure
 
-Si vous découvrez une vulnérabilité dans deployman, merci de **ne pas ouvrir
-d'issue publique**. Signalez-la de préférence via les
-**GitHub Security Advisories** du repo (onglet `Security` → `Report a
-vulnerability`), ou par email à **clementboulanger@icloud.com**.
+If you discover a vulnerability in deployman, please **do not open a public
+issue**. Prefer reporting via the repo's **GitHub Security Advisories**
+(`Security` tab → `Report a vulnerability`), or by email to
+**clementboulanger@icloud.com**.
 
-Merci d'inclure :
+Please include:
 
-- une description du problème et de son impact potentiel ;
-- les étapes de reproduction ou un proof-of-concept ;
-- la version / le commit concerné.
+- a description of the issue and its potential impact;
+- reproduction steps or a proof-of-concept;
+- the affected version / commit.
 
-Nous nous engageons à accuser réception rapidement et à tenir informé de
-l'avancement de la correction. Les signalements validés seront crédités si
-souhaité.
+We commit to acknowledging reports quickly and keeping you informed of the
+fix's progress. Validated reports will be credited if you wish.
 
-## Modèle de sécurité de deployman
+## deployman security model
 
-Points pertinents pour l'analyse d'une vulnérabilité :
+Relevant points for vulnerability analysis:
 
-- **Authentification par tokens Bearer** (`Authorization: Bearer <token>`)
-  sur toutes les routes sensibles (API REST et serveur MCP), avec deux
-  rôles : `admin` et `user`.
-- **Aucun token n'est stocké en clair** : seuls des **hashes SHA-256** des
-  tokens sont persistés dans la configuration.
-- Le fichier de configuration `config.yaml` (qui contient ces hashes) est
-  **exclu du dépôt Git** (`.gitignore`) et n'est jamais commité ; un
-  template sanitisé est fourni via `config.yaml.example`.
+- **Agent authentication**: Bearer tokens (`Authorization: Bearer <token>`)
+  on all sensitive routes (REST API and MCP server). Tokens are named,
+  scoped per user, individually revocable.
+- **Human authentication**: passwords hashed with **argon2**, signed
+  `HttpOnly` session cookies (HMAC-SHA256, `SameSite=Lax`, `Secure` behind
+  HTTPS), one-shot magic links for invitations and resets.
+- **No secret is stored in plaintext**: only **SHA-256 hashes** of tokens and
+  **argon2 hashes** of passwords are persisted in the configuration.
+- The configuration file `config.yaml` (which holds these hashes) is
+  **excluded from the Git repository** (`.gitignore`) and never committed; a
+  sanitized template is provided as `config.yaml.example`.

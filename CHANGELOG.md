@@ -1,24 +1,54 @@
 # Changelog
 
-Tous les changements notables de deployman sont documentés ici.
-Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versionnement [SemVer](https://semver.org/).
+All notable changes to deployman are documented here.
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+versioning follows [SemVer](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- Auth v2: human sessions (email-or-name + password, argon2), signed
+  httpOnly session cookies, admin-generated magic links for invitations
+  (24 h) and one-shot password resets (1 h) — no SMTP required
+- Agent tokens as first-class objects: multiple named tokens per user,
+  self-service creation/revocation, last-used tracking
+- Onboarding flow after invite acceptance: "which agent do you use?" with
+  per-client MCP instructions (Vibe CLI, Vibe web, Claude, Gemini, Codex)
+- Site rename: `POST /sites/{name}/rename` and MCP tool `rename_site`
+  (new name = new URL)
+- Site content endpoint `GET /sites/{name}/html` and MCP tool `update_site`
+  — edit a page without recreating it
+- Admin UI: edit and rename buttons per site, users panel with invites,
+  reset links and per-user token management
+
+### Fixed
+- `PUT /sites/{name}` now updates the environment where the site actually
+  lives (optional `environment` override) instead of the default environment
+- `DELETE /sites/{name}` is now targeted (optional `?environment=`) instead
+  of deleting across every environment
 
 ## [0.1.0] — 2026-10-24
 
-Première version fonctionnelle de bout en bout : un agent MCP soumet un HTML, la plateforme le déploie et renvoie une URL live.
+First fully working version: an MCP agent submits an HTML artifact, the
+platform deploys it and returns a live URL.
 
-### Ajouté
-- API REST `/sites` : création, liste, statut, mise à jour et suppression de sites statiques
-  - Kubernetes : ConfigMap + Deployment nginx + Service par site
-  - VPS/VM/bare-metal : déploiement par SSH (webroot nginx)
-- Environnements multiples dans `config.yaml` (host-agnostic) : `kubernetes` et `vps`, avec `kubeconfig`/`context` par environnement (multi-cluster) et `subdomain_base` pour les URLs (`https://<site>.<domaine>`)
-- Serveur MCP Streamable HTTP (`POST /mcp`, stateless, JSON-RPC 2.0) : tools `create_site`, `list_sites`, `get_site_status`, `delete_site`
-- CLI IaC : `deployman apply -f manifest.yaml` avec `--dry-run` (plan) et `--prune` (suppression des sites orphelins)
-- Authentification par tokens Bearer (hashs SHA-256 dans `config.yaml`), rôles `admin`/`user`
-- UI admin embarquée (mobile-first) servie sur `GET /`
-- Démarrage sans environnement kubernetes (instance VPS-only)
+### Added
+- REST API `/sites`: create, list, status, update and delete of static sites
+  - Kubernetes: ConfigMap + nginx Deployment + Service per site
+  - VPS/VM/bare-metal: deployment over SSH (nginx webroot)
+- Multiple environments in `config.yaml` (host-agnostic): `kubernetes` and
+  `vps`, with per-environment `kubeconfig`/`context` (multi-cluster) and
+  `subdomain_base` for URLs (`https://<site>.<domain>`)
+- Streamable HTTP MCP server (`POST /mcp`, stateless, JSON-RPC 2.0):
+  tools `create_site`, `list_sites`, `get_site_status`, `delete_site`
+- IaC CLI: `deployman apply -f manifest.yaml` with `--dry-run` (plan) and
+  `--prune` (orphan cleanup)
+- Bearer token authentication (SHA-256 hashes in `config.yaml`),
+  `admin`/`user` roles
+- Embedded mobile-first admin UI served on `GET /`
+- Startup without a kubernetes environment (VPS-only instance)
 
-### Sécurité
-- Durcissement de l'instance publique : ufw, sshd, fail2ban, rate limiting nginx (429), HSTS
-- `config.yaml` (hashs de tokens) exclu du repo et de tout l'historique
-- LICENSE (MIT) et SECURITY.md
+### Security
+- Public instance hardening: ufw, sshd, fail2ban, nginx rate limiting (429), HSTS
+- `config.yaml` (token hashes) excluded from the repo and the whole history
+- MIT LICENSE and SECURITY.md
