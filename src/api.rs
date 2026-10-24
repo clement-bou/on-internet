@@ -204,6 +204,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/healthz", get(healthz))
         .route("/auth/whoami", get(whoami))
+        .route("/mcp", post(crate::mcp::post_mcp))
         .route("/users", get(list_users).post(create_user))
         .route("/users/{name}", axum::routing::delete(delete_user))
         .route("/sites", post(create_site).get(list_sites))

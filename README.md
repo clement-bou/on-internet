@@ -39,6 +39,38 @@ Git et la CI/CD gérés en background.
   créé et son token est affiché **une seule fois** dans les logs.
 - Le MCP à venir s'authentifiera avec ces mêmes tokens : un token par user/agent.
 
+## Serveur MCP (Streamable HTTP)
+
+L'API embarque un serveur MCP stateless accessible **par le réseau** (pas de
+stdio, pas de client local) : `POST http://<host>:8080/mcp`.
+
+- Transport : Streamable HTTP (spec MCP 2025-03-26 / 2025-06-18), JSON-RPC 2.0.
+- Auth : même token Bearer que le panel (`Authorization: Bearer <token>`).
+- Tools : `create_site {name, html}`, `list_sites`, `get_site_status {name}`,
+  `delete_site {name}`.
+
+Connexion d'un agent (ex. Vibe / Claude) :
+
+```json
+{
+  "mcpServers": {
+    "deployman": {
+      "url": "http://192.168.68.114:8080/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+Test manuel :
+
+```bash
+curl -X POST http://localhost:8080/mcp \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"create_site","arguments":{"name":"demo","html":"<h1>Hi</h1>"}}}'
+```
+
 ## Fonctionnement
 
 `POST /sites` crée dans le namespace configuré (défaut : `mssf`) :
@@ -91,6 +123,7 @@ kubernetes:
 
 - [x] v0 : soumettre un HTML → pod → URL
 - [x] auth tokens + rôles (admin/user) + UI admin embarquée
+- [x] serveur MCP Streamable HTTP (http, stateless, token Bearer)
 - [ ] container in-cluster (en attente d'un builder d'images sur la machine)
 - [ ] Ingress + wildcard DNS (remplacer NodePort par `http://<name>.mssf.local`)
 - [ ] versioning Git automatique + CI/CD (chaîne Gitea/Woodpecker)

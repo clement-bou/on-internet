@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod config;
 mod k8s;
+mod mcp;
 
 use std::sync::{Arc, RwLock};
 
