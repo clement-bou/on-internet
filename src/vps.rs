@@ -86,13 +86,14 @@ pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Optio
 pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<VpsMeta>> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "o=$(grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' '{dir}/.on-internet.json' 2>/dev/null || true); echo \"$o|$c|$p\""
+        "if [ ! -f '{dir}/.on-internet.json' ]; then exit 3; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{dir}/.on-internet.json' | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' '{dir}/.on-internet.json' || true); echo \"$o|$c|$p\""
     );
-    let out = run_ssh(env, &remote, None).await?;
-    let line = out.trim();
-    if line.is_empty() {
-        return Ok(None);
-    }
+    let out = match run_ssh(env, &remote, None).await {
+        Ok(out) => out,
+        // exit 3 : pas de méta (site absent ou pré-ownership) -> None.
+        Err(e) if e.to_string().contains("exit status: 3") => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut it = line.splitn(3, '|');
     let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
     let created_at = it.next().and_then(|s| s.parse::<i64>().ok());

@@ -420,6 +420,9 @@ async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Option<crate::
 
 /// Le contenu servi du site peut-il être délivré à cette identité ?
 /// (utilisé par le auth_request nginx ; None = anonyme)
+///
+/// Site sans méta connue -> autorisé : défaut public, et nginx rendra
+/// un 404 naturel si le répertoire n'existe pas.
 pub async fn site_access_allowed(
     cfg: &Config,
     identity: Option<&crate::auth::Identity>,
@@ -433,7 +436,7 @@ pub async fn site_access_allowed(
                     .unwrap_or(false));
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// Change la visibilité d'un site (owner/admin via l'API).
