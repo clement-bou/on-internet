@@ -94,6 +94,10 @@ pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<VpsMeta>>
         Err(e) if e.to_string().contains("exit status: 3") => return Ok(None),
         Err(e) => return Err(e),
     };
+    let line = out.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
     let mut it = line.splitn(3, '|');
     let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
     let created_at = it.next().and_then(|s| s.parse::<i64>().ok());
