@@ -1,7 +1,8 @@
 # deployman
 
-API standalone et config-based qui déploie des pages HTML statiques sur un cluster
-Kubernetes. V0 du panel admin du projet MSSF (MCP Static Site Framework) :
+API standalone et config-based qui déploie des pages HTML statiques sur un
+cluster Kubernetes ou un serveur VPS (SSH + nginx), de façon host-agnostic.
+V0 du panel admin du projet MSSF (MCP Static Site Framework) :
 l'objectif long terme est de permettre à un agent (via MCP) de soumettre un
 artifact HTML et d'obtenir en retour une URL qui l'héberge, avec le versioning
 Git et la CI/CD gérés en background.
@@ -12,8 +13,8 @@ Git et la CI/CD gérés en background.
   (namespace, image des sites, IP du node, limites).
 - **Standalone** : un binaire unique, aucune dépendance externe hors du
   kubeconfig (ou d'un ServiceAccount in-cluster).
-- **API-first** : le MCP et l'UI React à venir ne seront que des wrappers de
-  cette API.
+- **API-first** : le serveur MCP embarqué et l'UI React à venir ne sont que
+  des wrappers de cette API.
 
 ## Endpoints
 
@@ -37,17 +38,17 @@ Git et la CI/CD gérés en background.
 - Deux rôles : `admin` (gestion users + sites) et `user` (sites uniquement).
 - Au premier démarrage, si aucun utilisateur n'existe, un compte `admin` est
   créé et son token est affiché **une seule fois** dans les logs.
-- Le MCP à venir s'authentifiera avec ces mêmes tokens : un token par user/agent.
+- Le serveur MCP s'authentifie avec ces mêmes tokens : un token par user/agent.
 
 ## Serveur MCP (Streamable HTTP)
 
 L'API embarque un serveur MCP stateless accessible **par le réseau** (pas de
-stdio, pas de client local) : `POST http://<host>:8080/mcp`.
+stdio, pas de client local) : `POST http://<host>:8180/mcp`.
 
 - Transport : Streamable HTTP (spec MCP 2025-03-26 / 2025-06-18), JSON-RPC 2.0.
 - Auth : même token Bearer que le panel (`Authorization: Bearer <token>`).
-- Tools : `create_site {name, html}`, `list_sites`, `get_site_status {name}`,
-  `delete_site {name}`.
+- Tools : `create_site {name, html, environment?}`, `list_sites`,
+  `get_site_status {name}`, `delete_site {name}`.
 
 Connexion d'un agent (ex. Vibe / Claude) :
 
@@ -55,7 +56,7 @@ Connexion d'un agent (ex. Vibe / Claude) :
 {
   "mcpServers": {
     "deployman": {
-      "url": "http://192.168.68.114:8080/mcp",
+      "url": "http://192.168.68.114:8180/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
   }
@@ -65,7 +66,7 @@ Connexion d'un agent (ex. Vibe / Claude) :
 Test manuel :
 
 ```bash
-curl -X POST http://localhost:8080/mcp \
+curl -X POST http://localhost:8180/mcp \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
        "params":{"name":"create_site","arguments":{"name":"demo","html":"<h1>Hi</h1>"}}}'
@@ -85,7 +86,9 @@ environments:
     host: "51.x.x.x"
     user: deploy
     webroot: /var/www/deployman
-    base_url: "http://mon-domaine.fr"   # défaut : http://<host>/
+    # URL d'un site : https://<site>.<subdomain_base>/ si subdomain_base est
+    # défini, sinon <base_url>/<site>/ (défaut : http://<host>/<site>/)
+    subdomain_base: "mon-domaine.fr"
     identity_file: ~/.ssh/id_ed25519    # optionnel
 ```
 
@@ -148,7 +151,7 @@ cargo run            # lit ./config.yaml et le kubeconfig par défaut
 ```
 
 ```bash
-curl -X POST localhost:8080/sites \
+curl -X POST localhost:8180/sites \
   -H 'Content-Type: application/json' \
   -d '{"name":"demo","html":"<h1>Hello</h1>"}'
 ```
@@ -166,15 +169,29 @@ namespace `mssf`, création/lecture de namespaces au niveau cluster.
 
 ## Configuration (`config.yaml`)
 
+Le fichier de configuration est chargé depuis `./config.yaml` (ou le chemin
+donné par `DEPLOYMAN_CONFIG`). Template sanitisé : `config.yaml.example`.
+`config.yaml` contient les hashes des tokens : il est dans `.gitignore` et
+n'est jamais commité.
+
 ```yaml
 server:
-  listen: "0.0.0.0:8080"
+  listen: "0.0.0.0:8180"
 kubernetes:
   namespace: "mssf"        # namespace hébergeant les sites
   site_image: "nginx:alpine"
   node_ip: "192.168.68.114" # base des URLs retournées
   max_html_bytes: 900000
 ```
+
+## Sécurité
+
+- Auth par tokens Bearer : seuls des **hashes SHA-256** sont persistés
+  (`config.yaml`, section `auth.users`) ; les tokens sont affichés une
+  seule fois à leur création.
+- `config.yaml` n'est jamais commité (voir `config.yaml.example`).
+- Pour signaler une vulnérabilité : [SECURITY.md](SECURITY.md).
+- Code sous licence [MIT](LICENSE).
 
 ## Roadmap
 
