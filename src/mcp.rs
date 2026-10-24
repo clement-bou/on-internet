@@ -136,26 +136,26 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
         "create_site" => match (arg_str("name"), arg_str("html")) {
             (Ok(name), Ok(html)) => {
                 let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
-                crate::deploy::create_site(&state.kube, &cfg, environment.as_deref(), &name, &html)
+                crate::deploy::create_site(&cfg, environment.as_deref(), &name, &html)
                     .await
                     .map(|s| serde_json::to_value(s).unwrap())
                     .map_err(|e| e.to_string())
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
-        "list_sites" => crate::deploy::list_sites(&state.kube, &cfg)
+        "list_sites" => crate::deploy::list_sites(&cfg)
             .await
             .map(|s| serde_json::to_value(s).unwrap())
             .map_err(|e| e.to_string()),
         "get_site_status" => match arg_str("name") {
-            Ok(name) => crate::deploy::site_status(&state.kube, &cfg, &name)
+            Ok(name) => crate::deploy::site_status(&cfg, &name)
                 .await
                 .map(|s| serde_json::to_value(s).unwrap())
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         },
         "delete_site" => match arg_str("name") {
-            Ok(name) => crate::deploy::delete_site(&state.kube, &cfg, &name)
+            Ok(name) => crate::deploy::delete_site(&cfg, &name)
                 .await
                 .map(|_| json!({ "deleted": name }))
                 .map_err(|e| e.to_string()),

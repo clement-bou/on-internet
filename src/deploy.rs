@@ -1,11 +1,37 @@
 //! Dispatch des opérations de site vers le bon environnement
-//! (kubernetes ou vps), selon la config.
+//! (kubernetes ou vps), selon la config. Chaque environnement kubernetes
+//! peut pointer sur son propre kubeconfig/contexte (host-agnostic).
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use kube::Client;
 
 use crate::config::{Config, Environment, ENV_KUBERNETES, ENV_VPS};
 use crate::k8s::{self, SiteInfo, SiteStatus};
+
+/// Client Kubernetes pour un environnement donné :
+/// kubeconfig/context dédiés si configurés, sinon celui de la machine.
+async fn kube_client_for(env: &Environment) -> Result<Client> {
+    let mut options = kube::config::KubeConfigOptions::default();
+    if let Some(context) = &env.context {
+        options.context = Some(context.clone());
+    }
+    let config = match &env.kubeconfig {
+        Some(path) => {
+            let kubeconfig = kube::config::Kubeconfig::read_from(path)
+                .with_context(|| format!("lecture kubeconfig {path}"))?;
+            kube::Config::from_custom_kubeconfig(kubeconfig, &options)
+                .await
+                .context("kubeconfig invalide")?
+        }
+        None => match &options.context {
+            Some(_) => kube::Config::from_kubeconfig(&options)
+                .await
+                .context("contexte introuvable dans le kubeconfig par défaut")?,
+            None => return Ok(Client::try_default().await?),
+        },
+    };
+    Ok(Client::try_from(config)?)
+}
 
 /// Nom d'environnement résolu, avec ses paramètres.
 pub struct Target<'a> {
@@ -28,7 +54,6 @@ impl<'a> Target<'a> {
 
 /// Crée un site sur l'environnement indiqué.
 pub async fn create_site(
-    client: &Client,
     cfg: &Config,
     requested_env: Option<&str>,
     name: &str,
@@ -42,7 +67,8 @@ pub async fn create_site(
 
     let mut info = match target.env.type_.as_str() {
         ENV_KUBERNETES => {
-            k8s::create_site(client, &cfg.kubernetes, name, html).await?
+            let client = kube_client_for(target.env).await?;
+            k8s::create_site(&client, &cfg.kubernetes, name, html).await?
         }
         ENV_VPS => {
             if target.env.host.is_empty() {
@@ -62,14 +88,18 @@ pub async fn create_site(
 }
 
 /// Liste les sites de tous les environnements configurés.
-pub async fn list_sites(client: &Client, cfg: &Config) -> Result<Vec<SiteInfo>> {
+pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
     let mut sites = Vec::new();
     for (env_name, env) in &cfg.environments {
         match env.type_.as_str() {
             ENV_KUBERNETES => {
-                for mut s in k8s::list_sites(client, &cfg.kubernetes).await? {
-                    s.environment = env_name.clone();
-                    sites.push(s);
+                if let Ok(client) = kube_client_for(env).await {
+                    if let Ok(found) = k8s::list_sites(&client, &cfg.kubernetes).await {
+                        for mut s in found {
+                            s.environment = env_name.clone();
+                            sites.push(s);
+                        }
+                    }
                 }
             }
             ENV_VPS => {
@@ -93,46 +123,54 @@ pub async fn list_sites(client: &Client, cfg: &Config) -> Result<Vec<SiteInfo>> 
 }
 
 /// Statut d'un site, cherché dans tous les environnements.
-pub async fn site_status(client: &Client, cfg: &Config, name: &str) -> Result<SiteStatus> {
-    let mut last_err: Option<anyhow::Error> = None;
+pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
+    let mut last_err: Option<String> = None;
     for (env_name, env) in &cfg.environments {
         match env.type_.as_str() {
-            ENV_KUBERNETES => match k8s::site_status(client, &cfg.kubernetes, name).await {
-                Ok(mut s) => {
-                    s.environment = env_name.clone();
-                    return Ok(s);
+            ENV_KUBERNETES => {
+                let client = match kube_client_for(env).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        continue;
+                    }
+                };
+                match k8s::site_status(&client, &cfg.kubernetes, name).await {
+                    Ok(mut s) => {
+                        s.environment = env_name.clone();
+                        return Ok(s);
+                    }
+                    Err(e) => last_err = Some(e.to_string()),
                 }
-                Err(e) => last_err = Some(e),
-            },
+            }
             ENV_VPS => {
                 if env.host.is_empty() {
                     continue;
                 }
-                match crate::vps::site_exists(env, name).await {
-                    Ok(true) => {
-                        return Ok(SiteStatus {
-                            name: name.to_string(),
-                            url: env.url_for(name),
-                            environment: env_name.clone(),
-                            ready_replicas: 1,
-                            replicas: 1,
-                        })
-                    }
-                    _ => {}
+                if crate::vps::site_exists(env, name).await.unwrap_or(false) {
+                    return Ok(SiteStatus {
+                        name: name.to_string(),
+                        url: env.url_for(name),
+                        environment: env_name.clone(),
+                        ready_replicas: 1,
+                        replicas: 1,
+                    });
                 }
             }
             _ => {}
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("site {name} introuvable")))
+    Err(anyhow!("{}", last_err.unwrap_or_else(|| format!("site {name} introuvable"))))
 }
 
 /// Supprime un site, cherché dans tous les environnements. Idempotent.
-pub async fn delete_site(client: &Client, cfg: &Config, name: &str) -> Result<()> {
+pub async fn delete_site(cfg: &Config, name: &str) -> Result<()> {
     for (_env_name, env) in &cfg.environments {
         match env.type_.as_str() {
             ENV_KUBERNETES => {
-                let _ = k8s::delete_site(client, &cfg.kubernetes, name).await;
+                if let Ok(client) = kube_client_for(env).await {
+                    let _ = k8s::delete_site(&client, &cfg.kubernetes, name).await;
+                }
             }
             ENV_VPS => {
                 if env.host.is_empty() {

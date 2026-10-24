@@ -62,6 +62,12 @@ pub struct Environment {
     /// VPS : clé privée SSH à utiliser (optionnel)
     #[serde(default)]
     pub identity_file: Option<String>,
+    /// Kubernetes : chemin de kubeconfig dédié (défaut : kubeconfig de la machine)
+    #[serde(default)]
+    pub kubeconfig: Option<String>,
+    /// Kubernetes : contexte à utiliser dans le kubeconfig
+    #[serde(default)]
+    pub context: Option<String>,
 }
 
 fn default_vps_user() -> String {

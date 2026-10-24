@@ -5,7 +5,6 @@ use axum::http::StatusCode;
 use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kube::Client;
 use serde::Deserialize;
 
 use crate::auth::{self, AdminOnly, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
@@ -17,7 +16,6 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 
 #[derive(Clone)]
 pub struct AppState {
-    pub kube: Client,
     pub cfg: Arc<RwLock<Config>>,
     pub config_path: String,
 }
@@ -75,7 +73,7 @@ async fn create_site(
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    match deploy::create_site(&state.kube, &cfg, req.environment.as_deref(), &req.name, &req.html).await {
+    match deploy::create_site(&cfg, req.environment.as_deref(), &req.name, &req.html).await {
         Ok(info) => Ok(Json(info)),
         Err(e) => match e.to_string().contains("existe déjà") {
             true => Err((StatusCode::CONFLICT, e.to_string())),
@@ -89,7 +87,7 @@ async fn list_sites(
     _identity: Identity,
 ) -> Result<Json<Vec<SiteInfo>>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::list_sites(&state.kube, &cfg)
+    deploy::list_sites(&cfg)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -101,7 +99,7 @@ async fn site_status(
     Path(name): Path<String>,
 ) -> Result<Json<SiteStatus>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::site_status(&state.kube, &cfg, &name)
+    deploy::site_status(&cfg, &name)
         .await
         .map(Json)
         .map_err(|e| {
@@ -119,7 +117,7 @@ async fn delete_site(
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::delete_site(&state.kube, &cfg, &name)
+    deploy::delete_site(&cfg, &name)
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

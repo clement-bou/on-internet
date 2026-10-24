@@ -48,7 +48,6 @@ async fn main() -> Result<()> {
 
     let listen = cfg.read().expect("lock config").server.listen.clone();
     let state = api::AppState {
-        kube,
         cfg,
         config_path,
     };
