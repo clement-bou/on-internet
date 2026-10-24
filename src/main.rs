@@ -51,9 +51,19 @@ async fn main() -> Result<()> {
         }
     }
 
-    let kube = Client::try_default().await?;
-    let namespace = cfg.read().expect("lock config").kubernetes.namespace.clone();
-    k8s::ensure_namespace(&kube, &namespace).await?;
+    // Client kube et namespace uniquement si un environnement kubernetes est configuré
+    // (une instance VPS-only n'a pas besoin de kubeconfig).
+    let has_kubernetes_env = cfg
+        .read()
+        .expect("lock config")
+        .environments
+        .values()
+        .any(|e| e.type_ == config::ENV_KUBERNETES);
+    if has_kubernetes_env {
+        let kube = Client::try_default().await?;
+        let namespace = cfg.read().expect("lock config").kubernetes.namespace.clone();
+        k8s::ensure_namespace(&kube, &namespace).await?;
+    }
 
     let listen = cfg.read().expect("lock config").server.listen.clone();
     let state = api::AppState {
