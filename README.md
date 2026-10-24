@@ -17,13 +17,27 @@ Git et la CI/CD gérés en background.
 
 ## Endpoints
 
-| Méthode | Route | Description |
-|---|---|---|
-| GET | `/healthz` | sonde de santé |
-| POST | `/sites` | crée un site : `{"name": "mon-site", "html": "<h1>...</h1>"}` → `{"name", "url"}` |
-| GET | `/sites` | liste les sites gérés |
-| GET | `/sites/{name}` | statut d'un site (répliques prêtes, URL) |
-| DELETE | `/sites/{name}` | supprime le site (idempotent) |
+| Méthode | Route | Auth | Description |
+|---|---|---|---|
+| GET | `/` | non | UI admin (mobile-first, embarquée dans le binaire) |
+| GET | `/healthz` | non | sonde de santé |
+| GET | `/auth/whoami` | Bearer | identité du token (`{name, role}`) |
+| POST | `/sites` | Bearer | crée un site : `{"name": "mon-site", "html": "<h1>...</h1>"}` → `{"name", "url"}` |
+| GET | `/sites` | Bearer | liste les sites gérés |
+| GET | `/sites/{name}` | Bearer | statut d'un site (répliques prêtes, URL) |
+| DELETE | `/sites/{name}` | Bearer | supprime le site (idempotent) |
+| GET | `/users` | admin | liste des utilisateurs |
+| POST | `/users` | admin | crée un utilisateur : `{"name", "role": "user"\|"admin"}` → token affiché une seule fois |
+| DELETE | `/users/{name}` | admin | révoque un utilisateur |
+
+## Authentification
+
+- Tokens Bearer (`Authorization: Bearer <token>`), générés par l'API (32 octets aléatoires).
+- Seuls les **hashes SHA-256** sont persistés dans `config.yaml` (section `auth.users`).
+- Deux rôles : `admin` (gestion users + sites) et `user` (sites uniquement).
+- Au premier démarrage, si aucun utilisateur n'existe, un compte `admin` est
+  créé et son token est affiché **une seule fois** dans les logs.
+- Le MCP à venir s'authentifiera avec ces mêmes tokens : un token par user/agent.
 
 ## Fonctionnement
 
@@ -76,9 +90,11 @@ kubernetes:
 ## Roadmap
 
 - [x] v0 : soumettre un HTML → pod → URL
+- [x] auth tokens + rôles (admin/user) + UI admin embarquée
 - [ ] container in-cluster (en attente d'un builder d'images sur la machine)
 - [ ] Ingress + wildcard DNS (remplacer NodePort par `http://<name>.mssf.local`)
 - [ ] versioning Git automatique + CI/CD (chaîne Gitea/Woodpecker)
 - [ ] wrapper MCP (stdio) pour les agents
-- [ ] users, RBAC, quotas, environnements on-prem/cloud (panel complet)
+- [ ] environnements on-prem/cloud, quotas, ownership des sites par user
 - [ ] provisioner DB par artifact
+- [ ] UI React (l'UI actuelle consomme la même API REST)

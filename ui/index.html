@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>deployman — admin</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#262b36; --txt:#e6e9ef; --mut:#8b93a3;
+          --acc:#5b8cff; --ok:#3fbf7f; --bad:#ff5b6a; --warn:#e0a84a; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,sans-serif;
+         min-height:100vh; padding:16px; max-width:760px; margin:0 auto; }
+  h1 { font-size:1.15rem; margin-bottom:4px; }
+  .mut { color:var(--mut); font-size:.85rem; }
+  header { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; gap:8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:12px; }
+  label { display:block; font-size:.8rem; color:var(--mut); margin:10px 0 4px; }
+  input, textarea, select { width:100%; background:#10131a; border:1px solid var(--line); color:var(--txt);
+         border-radius:8px; padding:10px; font-size:.95rem; font-family:inherit; }
+  textarea { min-height:120px; font-family:ui-monospace,monospace; font-size:.8rem; resize:vertical; }
+  button { background:var(--acc); border:none; color:#fff; border-radius:8px; padding:10px 16px;
+           font-size:.9rem; cursor:pointer; margin-top:12px; width:100%; }
+  button.ghost { background:transparent; border:1px solid var(--line); }
+  button.danger { background:var(--bad); }
+  .tabs { display:flex; gap:8px; margin-bottom:14px; }
+  .tabs button { margin:0; width:auto; flex:1; background:transparent; border:1px solid var(--line); }
+  .tabs button.active { background:var(--acc); border-color:var(--acc); }
+  .site { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+  .site .meta { min-width:0; }
+  .site a { color:var(--acc); text-decoration:none; word-break:break-all; font-size:.85rem; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:99px; font-size:.7rem; }
+  .badge.ok { background:rgba(63,191,127,.15); color:var(--ok); }
+  .badge.wait { background:rgba(224,168,74,.15); color:var(--warn); }
+  .badge.down { background:rgba(255,91,106,.15); color:var(--bad); }
+  .site .actions { display:flex; gap:6px; }
+  .site .actions button { margin:0; width:auto; padding:6px 10px; font-size:.8rem; }
+  table { width:100%; border-collapse:collapse; font-size:.9rem; }
+  td, th { text-align:left; padding:8px 4px; border-bottom:1px solid var(--line); }
+  .token-box { background:#10131a; border:1px solid var(--acc); border-radius:8px; padding:10px;
+               margin-top:10px; font-family:ui-monospace,monospace; font-size:.75rem; word-break:break-all; }
+  .error { color:var(--bad); font-size:.85rem; margin-top:8px; min-height:1em; }
+  #login { max-width:380px; margin:18vh auto 0; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+
+<div id="login" class="card">
+  <h1>deployman</h1>
+  <p class="mut">Panel admin — entre ton token</p>
+  <label for="token">Token</label>
+  <input id="token" type="password" placeholder="dm-… (64 hex)">
+  <button id="btn-login">Se connecter</button>
+  <div class="error" id="login-err"></div>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div>
+      <h1>deployman</h1>
+      <p class="mut" id="whoami"></p>
+    </div>
+    <button class="ghost" id="btn-logout" style="width:auto">Quitter</button>
+  </header>
+
+  <div class="tabs" id="tabs">
+    <button data-tab="sites" class="active">Sites</button>
+    <button data-tab="users">Users</button>
+  </div>
+
+  <div id="tab-sites">
+    <div class="card">
+      <label for="new-name">Nom du site</label>
+      <input id="new-name" placeholder="mon-site">
+      <label for="new-html">HTML</label>
+      <textarea id="new-html" placeholder="<!DOCTYPE html>…"></textarea>
+      <button id="btn-create">Déployer</button>
+      <div class="error" id="create-err"></div>
+    </div>
+    <div id="sites-list"></div>
+  </div>
+
+  <div id="tab-users" class="hidden">
+    <div class="card">
+      <label for="user-name">Nom d'utilisateur</label>
+      <input id="user-name" placeholder="clement">
+      <label for="user-role">Rôle</label>
+      <select id="user-role">
+        <option value="user">user</option>
+        <option value="admin">admin</option>
+      </select>
+      <button id="btn-create-user">Créer le token</button>
+      <div id="new-token"></div>
+      <div class="error" id="user-err"></div>
+    </div>
+    <div class="card"><table id="users-table"></table></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let TOKEN = localStorage.getItem('deployman_token') || '';
+let ME = null;
+
+async function api(method, path, body) {
+  const opts = { method, headers: { 'Authorization': 'Bearer ' + TOKEN } };
+  if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const res = await fetch(path, opts);
+  if (res.status === 401) { logout(); throw new Error('token invalide'); }
+  if (!res.ok) throw new Error((await res.text()) || res.status);
+  return res.status === 204 ? null : res.json();
+}
+
+async function login() {
+  TOKEN = $('token').value.trim();
+  try {
+    ME = await api('GET', '/auth/whoami');
+    localStorage.setItem('deployman_token', TOKEN);
+    $('login').classList.add('hidden'); $('app').classList.remove('hidden');
+    $('whoami').textContent = ME.name + ' · ' + ME.role;
+    refresh();
+  } catch (e) { $('login-err').textContent = 'Token invalide'; }
+}
+
+function logout() {
+  localStorage.removeItem('deployman_token');
+  location.reload();
+}
+
+async function refresh() {
+  await Promise.all([loadSites(), ME.role === 'admin' ? loadUsers() : Promise.resolve()]);
+}
+
+function badge(s) {
+  if (s.ready_replicas >= 1) return '<span class="badge ok">Running</span>';
+  return s.replicas >= 1 ? '<span class="badge wait">Démarre…</span>' : '<span class="badge down">Down</span>';
+}
+
+async function loadSites() {
+  const list = $('sites-list'); list.innerHTML = '<p class="mut">Chargement…</p>';
+  try {
+    const sites = await api('GET', '/sites');
+    if (!sites.length) { list.innerHTML = '<p class="mut">Aucun site.</p>'; return; }
+    const statuses = await Promise.all(sites.map(s =>
+      api('GET', '/sites/' + encodeURIComponent(s.name)).catch(() => null)));
+    list.innerHTML = '';
+    sites.forEach((s, i) => {
+      const st = statuses[i];
+      const div = document.createElement('div');
+      div.className = 'card site';
+      div.innerHTML = `<div class="meta"><strong>${s.name}</strong> ${st ? badge(st) : ''}
+        <br><a href="${s.url}" target="_blank">${s.url}</a></div>
+        <div class="actions"><button class="danger" data-del="${s.name}">Suppr.</button></div>`;
+      list.appendChild(div);
+    });
+    list.querySelectorAll('[data-del]').forEach(b =>
+      b.onclick = async () => { if (confirm('Supprimer ' + b.dataset.del + ' ?')) { await api('DELETE', '/sites/' + b.dataset.del); refresh(); } });
+  } catch (e) { list.innerHTML = '<p class="error">' + e.message + '</p>'; }
+}
+
+async function loadUsers() {
+  try {
+    const users = await api('GET', '/users');
+    $('users-table').innerHTML = '<tr><th>Nom</th><th>Rôle</th><th></th></tr>' +
+      users.map(u => `<tr><td>${u.name}</td><td>${u.role}</td>
+        <td style="text-align:right">${u.name !== ME.name ? `<button class="ghost" style="width:auto;padding:4px 8px;font-size:.75rem" data-udel="${u.name}">Révoquer</button>` : ''}</td></tr>`).join('');
+    $('users-table').querySelectorAll('[data-udel]').forEach(b =>
+      b.onclick = async () => { if (confirm('Révoquer ' + b.dataset.udel + ' ?')) { await api('DELETE', '/users/' + b.dataset.udel); loadUsers(); } });
+  } catch (e) { /* role user : ignore */ }
+}
+
+$('btn-login').onclick = login;
+$('token').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+$('btn-logout').onclick = logout;
+
+$('btn-create').onclick = async () => {
+  $('create-err').textContent = '';
+  try {
+    const s = await api('POST', '/sites', { name: $('new-name').value.trim(), html: $('new-html').value });
+    $('new-name').value = ''; $('new-html').value = '';
+    refresh();
+  } catch (e) { $('create-err').textContent = e.message; }
+};
+
+$('btn-create-user').onclick = async () => {
+  $('user-err').textContent = ''; $('new-token').innerHTML = '';
+  try {
+    const u = await api('POST', '/users', { name: $('user-name').value.trim(), role: $('user-role').value });
+    $('new-token').innerHTML = `<p class="mut">Token de ${u.name} (affiché une seule fois) :</p>
+      <div class="token-box">${u.token}</div>`;
+    $('user-name').value = '';
+    loadUsers();
+  } catch (e) { $('user-err').textContent = e.message; }
+};
+
+$('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
+  $('tabs').querySelectorAll('button').forEach(x => x.classList.remove('active'));
+  b.classList.add('active');
+  $('tab-sites').classList.toggle('hidden', b.dataset.tab !== 'sites');
+  $('tab-users').classList.toggle('hidden', b.dataset.tab !== 'users');
+});
+
+if (TOKEN) login();
+</script>
+</body>
+</html>

@@ -1,6 +1,9 @@
 mod api;
+mod auth;
 mod config;
 mod k8s;
+
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use kube::Client;
@@ -14,16 +17,42 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cfg = config::Config::load()?;
+    let (cfg, config_path) = config::Config::load()?;
+    let cfg = Arc::new(RwLock::new(cfg));
+
+    // Bootstrap : si aucun user, on crée un admin avec un token affiché une seule fois.
+    {
+        let mut c = cfg.write().expect("lock config");
+        if c.auth.users.is_empty() {
+            let token = auth::generate_token();
+            c.auth.users.push(auth::AuthUser {
+                name: "admin".to_string(),
+                token_hash: auth::hash_token(&token),
+                role: auth::ROLE_ADMIN.to_string(),
+            });
+            c.save(&config_path)?;
+            eprintln!("\n==========================================");
+            eprintln!("ADMIN BOOTSTRAP");
+            eprintln!("Token admin (affiché une seule fois) :");
+            eprintln!("{token}");
+            eprintln!("==========================================\n");
+        }
+    }
+
     let kube = Client::try_default().await?;
+    let namespace = cfg.read().expect("lock config").kubernetes.namespace.clone();
+    k8s::ensure_namespace(&kube, &namespace).await?;
 
-    k8s::ensure_namespace(&kube, &cfg.kubernetes.namespace).await?;
-
-    let state = api::AppState { kube, cfg: cfg.clone() };
+    let listen = cfg.read().expect("lock config").server.listen.clone();
+    let state = api::AppState {
+        kube,
+        cfg,
+        config_path,
+    };
     let app = api::router(state);
 
-    let listener = tokio::net::TcpListener::bind(&cfg.server.listen).await?;
-    tracing::info!("deployman écoute sur {}", cfg.server.listen);
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    tracing::info!("deployman écoute sur {listen} (UI : http://{listen}/)");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.expect("signal ctrl_c");
