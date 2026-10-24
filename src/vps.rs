@@ -46,22 +46,52 @@ async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Re
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Crée un site : un répertoire webroot/<name>/index.html sur le VPS.
-pub async fn create_site(env: &Environment, name: &str, html: &str) -> Result<()> {
+/// Crée un site : répertoire webroot/<name>/index.html + méta propriétaire.
+pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Option<&str>) -> Result<()> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let remote = format!("mkdir -p '{dir}' && cat > '{dir}/index.html'");
+    let meta = match owner {
+        Some(o) if o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) => {
+            format!("{{\"owner\":\"{o}\"}}")
+        }
+        _ => "{\"owner\":null}".to_string(),
+    };
+    let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.deployman.json' && cat > '{dir}/index.html'");
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
 
-/// Liste les sites (répertoires présents dans le webroot).
-pub async fn list_sites(env: &Environment) -> Result<Vec<String>> {
+/// Propriétaire d'un site (None si la méta est absente).
+pub async fn site_owner(env: &Environment, name: &str) -> Result<Option<String>> {
+    let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "if [ -d '{}' ]; then ls -1 '{}' | grep -v '^\\.' || true; fi",
-        env.webroot, env.webroot
+        "grep -o '\"owner\":\"[^\"]*\"' '{dir}/.deployman.json' 2>/dev/null | head -1 | cut -d'\"' -f4"
     );
     let out = run_ssh(env, &remote, None).await?;
-    Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    let owner = out.trim();
+    Ok(if owner.is_empty() { None } else { Some(owner.to_string()) })
+}
+
+/// Liste les sites du webroot avec leur propriétaire (méta .deployman.json).
+pub async fn list_sites(env: &Environment) -> Result<Vec<(String, Option<String>)>> {
+    let root = env.webroot.trim_end_matches('/');
+    let remote = format!(
+        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.deployman.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); echo \"$n|$o\"; done; fi"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            if l.is_empty() {
+                return None;
+            }
+            let (name, owner) = l.split_once('|')?;
+            Some((
+                name.to_string(),
+                if owner.is_empty() { None } else { Some(owner.to_string()) },
+            ))
+        })
+        .collect())
 }
 
 /// Le site existe-t-il (index.html présent) ?
@@ -82,9 +112,12 @@ pub async fn get_site_html(env: &Environment, name: &str) -> Result<Option<Strin
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
-/// Met à jour le HTML d'un site (écrase le fichier).
+/// Met à jour le HTML d'un site (écrase le fichier, la méta owner est conservée).
 pub async fn update_site(env: &Environment, name: &str, html: &str) -> Result<()> {
-    create_site(env, name, html).await
+    let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
+    let remote = format!("cat > '{dir}/index.html'");
+    run_ssh(env, &remote, Some(html)).await?;
+    Ok(())
 }
 
 /// Supprime un site. Idempotent.

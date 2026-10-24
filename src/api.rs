@@ -90,6 +90,11 @@ pub struct CreateUserRequest {
     pub role: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct MaxSitesRequest {
+    pub max_sites: Option<usize>,
+}
+
 // ---------- Réponses ----------
 
 #[derive(serde::Serialize)]
@@ -112,6 +117,7 @@ pub struct PublicUser {
     pub email: Option<String>,
     pub password_set: bool,
     pub tokens: Vec<PublicToken>,
+    pub max_sites: Option<usize>,
 }
 
 #[derive(serde::Serialize)]
@@ -169,6 +175,18 @@ fn base_url(headers: &HeaderMap) -> String {
         .unwrap_or("localhost");
     let scheme = if secure_request(headers) { "https" } else { "http" };
     format!("{scheme}://{host}")
+}
+
+/// Mappe les erreurs d'accès site (404 introuvable, 403 non-propriétaire).
+fn access_err(e: anyhow::Error) -> (StatusCode, String) {
+    let msg = e.to_string();
+    if msg.contains("introuvable") {
+        (StatusCode::NOT_FOUND, msg)
+    } else if msg.contains("accès refusé") {
+        (StatusCode::FORBIDDEN, msg)
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, msg)
+    }
 }
 
 // ---------- Handlers de base ----------
@@ -326,6 +344,7 @@ async fn create_invite(
         tokens: vec![],
         token_hash: None,
         reset_token_hash: None,
+        max_sites: None,
     });
     let secret = cfg.auth.session_secret.clone().unwrap_or_default();
     let token = auth::sign_token(&secret, "invite", &name, auth::INVITE_TTL_SECS);
@@ -428,11 +447,22 @@ async fn accept_invite(
 
 async fn create_site(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    match deploy::create_site(&cfg, req.environment.as_deref(), &req.name, &req.html).await {
+    if let Err(e) = deploy::check_quota(&cfg, &identity).await {
+        return Err((StatusCode::FORBIDDEN, e.to_string()));
+    }
+    match deploy::create_site(
+        &cfg,
+        req.environment.as_deref(),
+        &req.name,
+        Some(&identity.name),
+        &req.html,
+    )
+    .await
+    {
         Ok(info) => Ok(Json(info)),
         Err(e) => match e.to_string().contains("existe déjà") {
             true => Err((StatusCode::CONFLICT, e.to_string())),
@@ -443,62 +473,66 @@ async fn create_site(
 
 async fn list_sites(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
 ) -> Result<Json<Vec<SiteInfo>>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
     deploy::list_sites(&cfg)
         .await
-        .map(Json)
+        .map(|sites| Json(deploy::visible_sites(&identity, sites)))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn site_status(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     Path(name): Path<String>,
 ) -> Result<Json<SiteStatus>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::site_status(&cfg, &name)
+    deploy::require_site_access(&cfg, &identity, &name)
         .await
         .map(Json)
-        .map_err(|e| {
-            if e.to_string().contains("introuvable") {
-                (StatusCode::NOT_FOUND, e.to_string())
-            } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        })
+        .map_err(access_err)
 }
 
 async fn update_site(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     Path(name): Path<String>,
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    // Sans environment explicite, la mise à jour cible l'env où le site vit.
-    deploy::update_site(&cfg, req.environment.as_deref(), &name, &req.html)
+    let st = deploy::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    if req.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    deploy::update_site(&cfg, Some(&st.environment), &name, &req.html)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| {
-            if e.to_string().contains("introuvable") {
-                (StatusCode::NOT_FOUND, e.to_string())
-            } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn delete_site(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     Path(name): Path<String>,
     Query(query): Query<SiteQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    // Suppression ciblée : l'env du site si non précisé, jamais cross-env.
-    deploy::delete_site(&cfg, query.environment.as_deref(), &name)
+    let st = deploy::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    if query.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    deploy::delete_site(&cfg, Some(&st.environment), &name)
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -506,12 +540,21 @@ async fn delete_site(
 
 async fn rename_site(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     Path(name): Path<String>,
     Json(req): Json<RenameSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::rename_site(&cfg, req.environment.as_deref(), &name, &req.new_name)
+    let st = deploy::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    if req.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    deploy::rename_site(&cfg, Some(&st.environment), &name, &req.new_name)
         .await
         .map(Json)
         .map_err(|e| {
@@ -528,14 +571,18 @@ async fn rename_site(
 
 async fn site_html(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     Path(name): Path<String>,
 ) -> Result<Json<SiteHtml>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::read_site_html(&cfg, &name)
+    let st = deploy::require_site_access(&cfg, &identity, &name)
         .await
+        .map_err(access_err)?;
+    deploy::get_site_html(&cfg, &st.environment, &name)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("contenu introuvable: {name}")))
         .map(|html| Json(SiteHtml { html }))
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
 }
 
 // ---------- Users et tokens d'agents ----------
@@ -560,6 +607,7 @@ async fn list_users(State(state): State<AppState>, _admin: AdminOnly) -> Json<Ve
                         last_used_at: t.last_used_at,
                     })
                     .collect(),
+                max_sites: u.max_sites,
             })
             .collect(),
     )
@@ -592,6 +640,7 @@ async fn create_user(
         }],
         token_hash: None,
         reset_token_hash: None,
+        max_sites: None,
     };
 
     let mut cfg = state.cfg.write().expect("lock config").clone();
@@ -732,6 +781,25 @@ async fn delete_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Fixe le quota de sites d'un utilisateur (None = illimité).
+async fn set_max_sites(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path(name): Path<String>,
+    Json(req): Json<MaxSitesRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    user.max_sites = req.max_sites;
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -753,6 +821,7 @@ pub fn router(state: AppState) -> Router {
             "/users/{name}/tokens/{token_name}",
             axum::routing::delete(delete_token),
         )
+        .route("/users/{name}/max-sites", axum::routing::put(set_max_sites))
         .route("/sites", post(create_site).get(list_sites))
         .route(
             "/sites/{name}",

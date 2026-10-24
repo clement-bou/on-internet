@@ -108,7 +108,7 @@ fn tools_definition() -> Value {
 }
 
 /// Traite un message JSON-RPC. Retourne None pour les notifications.
-async fn handle_message(state: &AppState, msg: &Value) -> Option<Value> {
+async fn handle_message(state: &AppState, msg: &Value, identity: &Identity) -> Option<Value> {
     let method = msg.get("method")?.as_str()?;
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
 
@@ -144,14 +144,14 @@ async fn handle_message(state: &AppState, msg: &Value) -> Option<Value> {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            call_tool(state, &tool, &args).await
+            call_tool(state, &tool, &args, identity).await
         }
         _ => return Some(rpc_error(&id, -32601, &format!("méthode inconnue: {method}"))),
     };
     Some(rpc_response(&id, result))
 }
 
-async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
+async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identity) -> Value {
     let cfg = state.cfg.read().expect("lock config").clone();
 
     let arg_str = |k: &str| -> Result<String, String> {
@@ -161,11 +161,20 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
             .ok_or(format!("argument manquant: {k}"))
     };
 
+    let env_arg = || {
+        args.get("environment")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+
     let outcome: Result<Value, String> = match tool {
         "create_site" => match (arg_str("name"), arg_str("html")) {
             (Ok(name), Ok(html)) => {
-                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
-                crate::deploy::create_site(&cfg, environment.as_deref(), &name, &html)
+                if let Err(e) = crate::deploy::check_quota(&cfg, identity).await {
+                    return tool_error(e.to_string());
+                }
+                let environment = env_arg();
+                crate::deploy::create_site(&cfg, environment.as_deref(), &name, Some(&identity.name), &html)
                     .await
                     .map(|s| serde_json::to_value(s).unwrap())
                     .map_err(|e| e.to_string())
@@ -174,10 +183,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
         },
         "list_sites" => crate::deploy::list_sites(&cfg)
             .await
-            .map(|s| serde_json::to_value(s).unwrap())
+            .map(|sites| serde_json::to_value(crate::deploy::visible_sites(identity, sites)).unwrap())
             .map_err(|e| e.to_string()),
         "get_site_status" => match arg_str("name") {
-            Ok(name) => crate::deploy::site_status(&cfg, &name)
+            Ok(name) => crate::deploy::require_site_access(&cfg, identity, &name)
                 .await
                 .map(|s| serde_json::to_value(s).unwrap())
                 .map_err(|e| e.to_string()),
@@ -185,12 +194,18 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
         },
         "update_site" => match (arg_str("name"), arg_str("html")) {
             (Ok(name), Ok(html)) => {
-                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
-                match crate::deploy::update_site(&cfg, environment.as_deref(), &name, &html).await {
-                    Ok(()) => crate::deploy::site_status(&cfg, &name)
-                        .await
-                        .map(|s| serde_json::to_value(s).unwrap())
-                        .map_err(|e| e.to_string()),
+                let environment = env_arg();
+                match crate::deploy::require_site_access(&cfg, identity, &name).await {
+                    Ok(st) => {
+                        if environment.map_or(false, |e| e != st.environment) {
+                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                        } else {
+                            crate::deploy::update_site(&cfg, Some(&st.environment), &name, &html)
+                                .await
+                                .map(|_| serde_json::to_value(st).unwrap())
+                                .map_err(|e| e.to_string())
+                        }
+                    }
                     Err(e) => Err(e.to_string()),
                 }
             }
@@ -198,21 +213,39 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
         },
         "rename_site" => match (arg_str("name"), arg_str("new_name")) {
             (Ok(name), Ok(new_name)) => {
-                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
-                crate::deploy::rename_site(&cfg, environment.as_deref(), &name, &new_name)
-                    .await
-                    .map(|s| serde_json::to_value(s).unwrap())
-                    .map_err(|e| e.to_string())
+                let environment = env_arg();
+                match crate::deploy::require_site_access(&cfg, identity, &name).await {
+                    Ok(st) => {
+                        if environment.map_or(false, |e| e != st.environment) {
+                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                        } else {
+                            crate::deploy::rename_site(&cfg, Some(&st.environment), &name, &new_name)
+                                .await
+                                .map(|s| serde_json::to_value(s).unwrap())
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "delete_site" => match arg_str("name") {
             Ok(name) => {
-                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
-                crate::deploy::delete_site(&cfg, environment.as_deref(), &name)
-                    .await
-                    .map(|_| json!({ "deleted": name }))
-                    .map_err(|e| e.to_string())
+                let environment = env_arg();
+                match crate::deploy::require_site_access(&cfg, identity, &name).await {
+                    Ok(st) => {
+                        if environment.map_or(false, |e| e != st.environment) {
+                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                        } else {
+                            crate::deploy::delete_site(&cfg, Some(&st.environment), &name)
+                                .await
+                                .map(|_| json!({ "deleted": name }))
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             }
             Err(e) => Err(e),
         },
@@ -228,7 +261,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
 /// POST /mcp — point d'entrée Streamable HTTP (stateless).
 pub async fn post_mcp(
     State(state): State<AppState>,
-    _identity: Identity,
+    identity: Identity,
     body: String,
 ) -> Response {
     let parsed: Result<Value, _> = serde_json::from_str(&body);
@@ -247,7 +280,7 @@ pub async fn post_mcp(
 
     let mut responses = Vec::new();
     for message in &messages {
-        if let Some(r) = handle_message(&state, message).await {
+        if let Some(r) = handle_message(&state, message, &identity).await {
             responses.push(r);
         }
     }

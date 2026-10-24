@@ -202,6 +202,37 @@ function detectLang() {
   }
   return 'en';
 }
+// Clés ajoutées après le gel des 25 locales : fusionnées par-dessus.
+const I18N_EXTRA = {
+  en: { quota_btn: 'Quota', quota_prompt: 'Max sites for {0} (empty = unlimited):' },
+  fr: { quota_btn: 'Quota', quota_prompt: 'Nombre max de sites pour {0} (vide = illimité) :' },
+  de: { quota_btn: 'Kontingent', quota_prompt: 'Maximale Site-Anzahl für {0} (leer = unbegrenzt):' },
+  es: { quota_btn: 'Cuota', quota_prompt: 'Sitios máximos para {0} (vacío = ilimitado):' },
+  it: { quota_btn: 'Quota', quota_prompt: 'Numero massimo di siti per {0} (vuoto = illimitato):' },
+  pt: { quota_btn: 'Quota', quota_prompt: 'Máximo de sites para {0} (vazio = ilimitado):' },
+  nl: { quota_btn: 'Quota', quota_prompt: 'Max sites voor {0} (leeg = onbeperkt):' },
+  pl: { quota_btn: 'Limit', quota_prompt: 'Maks. witryn dla {0} (puste = bez limitu):' },
+  sv: { quota_btn: 'Kvot', quota_prompt: 'Max antal webbplatser för {0} (tomt = obegränsat):' },
+  da: { quota_btn: 'Kvote', quota_prompt: 'Max antal sites for {0} (tomt = ubegrænset):' },
+  fi: { quota_btn: 'Kiintiö', quota_prompt: 'Sitejen enimmäismäärä ({0}) (tyhjä = rajoittamaton):' },
+  nb: { quota_btn: 'Kvote', quota_prompt: 'Maks nettsteder for {0} (tomt = ubegrenset):' },
+  cs: { quota_btn: 'Kvóta', quota_prompt: 'Max. webů pro {0} (prázdné = neomezeno):' },
+  sk: { quota_btn: 'Kvóta', quota_prompt: 'Max. webov pre {0} (prázdne = neobmedzené):' },
+  hu: { quota_btn: 'Kvóta', quota_prompt: 'Max. webhelyek ({0}) (üres = korlátlan):' },
+  ro: { quota_btn: 'Cotă', quota_prompt: 'Site-uri maxime pentru {0} (gol = nelimitat):' },
+  bg: { quota_btn: 'Квота', quota_prompt: 'Макс. сайтове за {0} (празно = неограничено):' },
+  el: { quota_btn: 'Όριο', quota_prompt: 'Μέγιστα sites για {0} (κενό = απεριόριστα):' },
+  hr: { quota_btn: 'Kvota', quota_prompt: 'Maks. web-mjesta za {0} (prazno = neograničeno):' },
+  sl: { quota_btn: 'Kvota', quota_prompt: 'Maks. spletišč za {0} (prazno = neomejeno):' },
+  et: { quota_btn: 'Piirang', quota_prompt: 'Maks. saite kasutajale {0} (tühi = piiramatu):' },
+  lv: { quota_btn: 'Kvota', quota_prompt: 'Maks. vietņu skaits {0} (tukšs = neierobežots):' },
+  lt: { quota_btn: 'Kvota', quota_prompt: 'Maks. svetainių {0} (tuščia = neribota):' },
+  mt: { quota_btn: 'Kwota', quota_prompt: 'Siti massimi għal {0} (vojt = bla limitu):' },
+  ga: { quota_btn: 'Cuóta', quota_prompt: 'Suíomhanna uasta do {0} (folamh = gan teorainn):' }
+};
+for (const [code, dict] of Object.entries(I18N_EXTRA)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
 let LANG = localStorage.getItem('deployman_lang') || detectLang();
 const t = (k, ...a) => {
   let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k;
@@ -357,6 +388,7 @@ async function loadSites() {
       div.className = 'card site';
       div.innerHTML = '<div class="meta"><strong>' + esc(s.name) + '</strong> ' + (st ? badge(st) : '')
         + ' <span class="badge role">' + esc(s.environment) + '</span>'
+        + (s.owner ? ' <span class="badge ok">' + esc(s.owner) + '</span>' : '')
         + '<br><a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a></div>'
         + '<div class="actions">'
         + '<button class="ghost" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
@@ -442,11 +474,12 @@ async function loadUsers() {
       div.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
         + '<div><strong>' + esc(u.name) + '</strong> <span class="badge role">' + esc(u.role) + '</span>'
         + (u.password_set ? ' <span class="badge ok">' + t('pw_badge') + '</span>' : ' <span class="badge wait">' + t('not_registered') + '</span>') + '</div>'
-        + '<div class="mut" style="font-size:.78rem">' + esc(u.email || '') + '</div></div>'
+        + '<div class="mut" style="font-size:.78rem">' + esc(u.email || '') + (u.max_sites != null ? ' · max ' + u.max_sites : '') + '</div></div>'
         + '<div class="chips">' + tokenChips(u) + '</div>'
         + '<div class="row-actions">'
         + '<button class="ghost" data-utok="' + esc(u.name) + '">' + t('add_token') + '</button>'
         + '<button class="warn" data-ureset="' + esc(u.name) + '">' + t('reset_pw') + '</button>'
+        + '<button class="ghost" data-uquota="' + esc(u.name) + '">' + t('quota_btn') + '</button>'
         + (u.name !== ME.name ? '<button class="danger" data-udel="' + esc(u.name) + '">' + t('delete_user') + '</button>' : '')
         + '</div><div class="user-out"></div>';
       list.appendChild(div);
@@ -477,6 +510,18 @@ async function loadUsers() {
     list.querySelectorAll('[data-udel]').forEach(b => b.onclick = async () => {
       if (!confirm(t('confirm_delete_user', b.dataset.udel))) return;
       try { await api('DELETE', '/users/' + encodeURIComponent(b.dataset.udel)); loadUsers(); }
+      catch (e) { alert(e.message); }
+    });
+    list.querySelectorAll('[data-uquota]').forEach(b => b.onclick = async () => {
+      const n = prompt(t('quota_prompt', b.dataset.uquota), '');
+      if (n === null) return;
+      let body = { max_sites: null };
+      if (n.trim() !== '') {
+        const v = parseInt(n.trim(), 10);
+        if (isNaN(v) || v < 0) { alert(t('quota_prompt', b.dataset.uquota)); return; }
+        body.max_sites = v;
+      }
+      try { await api('PUT', '/users/' + encodeURIComponent(b.dataset.uquota) + '/max-sites', body); loadUsers(); }
       catch (e) { alert(e.message); }
     });
   } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }

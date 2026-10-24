@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
                 }],
                 token_hash: None,
                 reset_token_hash: None,
+                max_sites: None,
             });
             changed = true;
             eprintln!("\n==========================================");

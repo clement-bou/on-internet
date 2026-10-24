@@ -46,6 +46,9 @@ pub struct AuthUser {
     /// Hash du magic link de reset en cours (usage unique).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_token_hash: Option<String>,
+    /// Quota : nombre maximum de sites (None = illimité).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sites: Option<usize>,
 }
 
 /// Hash SHA-256 d'un token, préfixé pour distinguer le schéma.

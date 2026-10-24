@@ -52,11 +52,12 @@ impl<'a> Target<'a> {
     }
 }
 
-/// Crée un site sur l'environnement indiqué.
+/// Crée un site sur l'environnement indiqué, appartenant à `owner`.
 pub async fn create_site(
     cfg: &Config,
     requested_env: Option<&str>,
     name: &str,
+    owner: Option<&str>,
     html: &str,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
@@ -68,17 +69,18 @@ pub async fn create_site(
     let mut info = match target.env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(target.env).await?;
-            k8s::create_site(&client, &cfg.kubernetes, name, html).await?
+            k8s::create_site(&client, &cfg.kubernetes, name, owner, html).await?
         }
         ENV_VPS => {
             if target.env.host.is_empty() {
                 return Err(anyhow!("environnement {} : host non configuré", target.name));
             }
-            crate::vps::create_site(target.env, name, html).await?;
+            crate::vps::create_site(target.env, name, html, owner).await?;
             SiteInfo {
                 name: name.to_string(),
                 url: target.env.url_for(name),
                 environment: String::new(),
+                owner: owner.map(str::to_string),
             }
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
@@ -173,12 +175,13 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                 if env.host.is_empty() {
                     continue;
                 }
-                if let Ok(names) = crate::vps::list_sites(env).await {
-                    for name in names {
+                if let Ok(entries) = crate::vps::list_sites(env).await {
+                    for (name, owner) in entries {
                         sites.push(SiteInfo {
                             url: env.url_for(&name),
                             name,
                             environment: env_name.clone(),
+                            owner,
                         });
                     }
                 }
@@ -221,6 +224,7 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
                         environment: env_name.clone(),
                         ready_replicas: 1,
                         replicas: 1,
+                        owner: crate::vps::site_owner(env, name).await.unwrap_or(None),
                     });
                 }
             }
@@ -262,16 +266,8 @@ pub async fn delete_site(
     }
 }
 
-/// HTML courant d'un site, cherché dans tous les environnements.
-pub async fn read_site_html(cfg: &Config, name: &str) -> Result<String> {
-    let status = site_status(cfg, name).await?;
-    get_site_html(cfg, &status.environment, name)
-        .await?
-        .ok_or_else(|| anyhow!("contenu introuvable: {name}"))
-}
-
-/// Renomme un site sur son environnement — le nouveau nom devient l'URL.
-/// Sans environnement explicite : là où le site vit.
+/// Renomme un site sur son environnement — le nouveau nom devient l'URL,
+/// le propriétaire est conservé. Sans environnement explicite : là où le site vit.
 pub async fn rename_site(
     cfg: &Config,
     requested_env: Option<&str>,
@@ -288,7 +284,7 @@ pub async fn rename_site(
         .environments
         .get(&env_name)
         .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    match env.type_.as_str() {
+    let owner = match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
             if k8s::get_site_html(&client, &cfg.kubernetes, to).await?.is_some() {
@@ -297,20 +293,76 @@ pub async fn rename_site(
             let html = k8s::get_site_html(&client, &cfg.kubernetes, from)
                 .await?
                 .ok_or_else(|| anyhow!("site {from} introuvable sur {env_name}"))?;
-            k8s::create_site(&client, &cfg.kubernetes, to, &html).await?;
+            let owner = k8s::site_status(&client, &cfg.kubernetes, from).await?.owner;
+            k8s::create_site(&client, &cfg.kubernetes, to, owner.as_deref(), &html).await?;
             k8s::delete_site(&client, &cfg.kubernetes, from).await?;
+            owner
         }
         ENV_VPS => {
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
+            let owner = crate::vps::site_owner(env, from).await?;
             crate::vps::rename_site(env, from, to).await?;
+            owner
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
-    }
+    };
     Ok(SiteInfo {
         name: to.to_string(),
         url: env.url_for(to),
         environment: env_name,
+        owner,
     })
+}
+
+/// Vérifie que l'identité peut opérer ce site (admin ou propriétaire)
+/// et retourne son statut. Err si introuvable ou accès refusé.
+pub async fn require_site_access(
+    cfg: &Config,
+    identity: &crate::auth::Identity,
+    name: &str,
+) -> Result<SiteStatus> {
+    let status = site_status(cfg, name).await?;
+    if identity.is_admin() || status.owner.as_deref() == Some(identity.name.as_str()) {
+        Ok(status)
+    } else {
+        Err(anyhow!("accès refusé : site {name} appartenant à un autre utilisateur"))
+    }
+}
+
+/// Sites visibles par une identité (admin : tout, sinon les siens).
+pub fn visible_sites(identity: &crate::auth::Identity, sites: Vec<SiteInfo>) -> Vec<SiteInfo> {
+    if identity.is_admin() {
+        sites
+    } else {
+        sites
+            .into_iter()
+            .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
+            .collect()
+    }
+}
+
+/// Quota de création : err si l'utilisateur a atteint son maximum de sites.
+pub async fn check_quota(cfg: &Config, identity: &crate::auth::Identity) -> Result<()> {
+    if identity.is_admin() {
+        return Ok(());
+    }
+    let max = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == identity.name)
+        .and_then(|u| u.max_sites);
+    if let Some(max) = max {
+        let owned = list_sites(cfg)
+            .await?
+            .iter()
+            .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
+            .count();
+        if owned >= max {
+            return Err(anyhow!("quota atteint : {max} sites maximum"));
+        }
+    }
+    Ok(())
 }

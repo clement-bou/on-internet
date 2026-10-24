@@ -26,6 +26,9 @@ pub struct ManifestSite {
     /// Environnement cible (défaut : celui de la config).
     #[serde(default)]
     pub environment: Option<String>,
+    /// Propriétaire du site (défaut : aucun — visible admins uniquement).
+    #[serde(default)]
+    pub owner: Option<String>,
     /// Contenu HTML inline.
     #[serde(default)]
     pub html: Option<String>,
@@ -38,6 +41,7 @@ pub struct ManifestSite {
 pub struct ResolvedSite {
     pub name: String,
     pub environment: String,
+    pub owner: Option<String>,
     pub html: String,
 }
 
@@ -81,6 +85,7 @@ impl Manifest {
             resolved.push(ResolvedSite {
                 name: site.name.clone(),
                 environment,
+                owner: site.owner.clone(),
                 html,
             });
         }

@@ -14,12 +14,15 @@ use crate::config::KubernetesConfig;
 pub const MANAGED_BY_LABEL: &str = "deployman.io/managed-by";
 pub const MANAGED_BY_VALUE: &str = "deployman";
 pub const SITE_LABEL: &str = "deployman.io/site";
+pub const OWNER_LABEL: &str = "deployman.io/owner";
 
 #[derive(Debug, Serialize)]
 pub struct SiteInfo {
     pub name: String,
     pub url: String,
     pub environment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,6 +32,8 @@ pub struct SiteStatus {
     pub environment: String,
     pub ready_replicas: i32,
     pub replicas: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Valide un nom de site (DNS-1123 : minuscules, chiffres, tirets).
@@ -75,12 +80,12 @@ pub async fn ensure_namespace(client: &Client, namespace: &str) -> Result<()> {
     }
 }
 
-fn config_map(cm_name: &str, site_name: &str, html: &str) -> ConfigMap {
+fn config_map(cm_name: &str, site_name: &str, owner: Option<&str>, html: &str) -> ConfigMap {
     ConfigMap {
         metadata: ObjectMeta {
             name: Some(cm_name.to_string()),
             namespace: None,
-            labels: Some(site_labels(site_name)),
+            labels: Some(resource_labels(site_name, owner)),
             ..Default::default()
         },
         data: Some([("index.html".to_string(), html.to_string())].into()),
@@ -88,12 +93,12 @@ fn config_map(cm_name: &str, site_name: &str, html: &str) -> ConfigMap {
     }
 }
 
-fn deployment(cfg: &KubernetesConfig, name: &str) -> Deployment {
+fn deployment(cfg: &KubernetesConfig, name: &str, owner: Option<&str>) -> Deployment {
     let cm_name = format!("{name}-html");
     Deployment {
         metadata: ObjectMeta {
             name: Some(name.to_string()),
-            labels: Some(site_labels(name)),
+            labels: Some(resource_labels(name, owner)),
             ..Default::default()
         },
         spec: Some(DeploymentSpec {
@@ -145,11 +150,11 @@ fn deployment(cfg: &KubernetesConfig, name: &str) -> Deployment {
     }
 }
 
-fn service(name: &str) -> Service {
+fn service(name: &str, owner: Option<&str>) -> Service {
     Service {
         metadata: ObjectMeta {
             name: Some(name.to_string()),
-            labels: Some(site_labels(name)),
+            labels: Some(resource_labels(name, owner)),
             ..Default::default()
         },
         spec: Some(ServiceSpec {
@@ -175,8 +180,24 @@ fn site_labels(name: &str) -> std::collections::BTreeMap<String, String> {
     .into()
 }
 
+/// Labels de métadonnées : ceux du site + le propriétaire.
+/// Jamais dans les sélecteurs (pods/selector restent sur site_labels).
+fn resource_labels(name: &str, owner: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    let mut labels = site_labels(name);
+    if let Some(owner) = owner {
+        labels.insert(OWNER_LABEL.to_string(), owner.to_string());
+    }
+    labels
+}
+
 /// Crée les 3 ressources d'un site et retourne son URL.
-pub async fn create_site(client: &Client, cfg: &KubernetesConfig, name: &str, html: &str) -> Result<SiteInfo> {
+pub async fn create_site(
+    client: &Client,
+    cfg: &KubernetesConfig,
+    name: &str,
+    owner: Option<&str>,
+    html: &str,
+) -> Result<SiteInfo> {
     validate_name(name)?;
     if html.len() > cfg.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.max_html_bytes));
@@ -192,9 +213,9 @@ pub async fn create_site(client: &Client, cfg: &KubernetesConfig, name: &str, ht
         return Err(anyhow!("le site {name} existe déjà"));
     }
 
-    cms.create(&kube::api::PostParams::default(), &config_map(&cm_name, name, html)).await?;
-    deps.create(&kube::api::PostParams::default(), &deployment(cfg, name)).await?;
-    let created = svcs.create(&kube::api::PostParams::default(), &service(name)).await?;
+    cms.create(&kube::api::PostParams::default(), &config_map(&cm_name, name, owner, html)).await?;
+    deps.create(&kube::api::PostParams::default(), &deployment(cfg, name, owner)).await?;
+    let created = svcs.create(&kube::api::PostParams::default(), &service(name, owner)).await?;
 
     let node_port = created
         .spec
@@ -208,6 +229,7 @@ pub async fn create_site(client: &Client, cfg: &KubernetesConfig, name: &str, ht
         name: name.to_string(),
         url: format!("http://{}:{}/", cfg.node_ip, node_port),
         environment: String::new(),
+        owner: owner.map(str::to_string),
     })
 }
 
@@ -228,10 +250,16 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
         if node_port == 0 {
             continue;
         }
+        let owner = svc
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(OWNER_LABEL).cloned());
         sites.push(SiteInfo {
             url: format!("http://{}:{}/", cfg.node_ip, node_port),
             name,
             environment: String::new(),
+            owner,
         });
     }
     Ok(sites)
@@ -256,12 +284,18 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
         .unwrap_or(0);
 
     let status = dep.status.unwrap_or_default();
+    let owner = dep
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(OWNER_LABEL).cloned());
     Ok(SiteStatus {
         name: name.to_string(),
         url: format!("http://{}:{}/", cfg.node_ip, node_port),
         environment: String::new(),
         ready_replicas: status.ready_replicas.unwrap_or(0),
         replicas: status.replicas.unwrap_or(0),
+        owner,
     })
 }
 
