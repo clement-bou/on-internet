@@ -1,0 +1,45 @@
+# deployman — configuration (exemple)
+# Copier vers config.yaml et ajuster. config.yaml contient les hashs de tokens :
+# il est dans .gitignore et ne doit JAMAIS être committe.
+
+server:
+  listen: "0.0.0.0:8180"
+
+kubernetes:
+  # Namespace hébergeant tous les sites gérés
+  namespace: "mssf"
+  # Image servant les fichiers statiques
+  site_image: "nginx:alpine"
+  # IP du node k3s exposant les NodePorts (base des URLs retournées)
+  node_ip: "192.168.68.114"
+  # Taille max du HTML soumis (octets)
+  max_html_bytes: 900000
+
+# Environnement utilisé quand une requête n'en précise pas.
+default_environment: k3s-local
+
+# Cibles de déploiement disponibles (host-agnostic : kubernetes / vps).
+environments:
+  k3s-local:
+    type: kubernetes
+    # kubeconfig: ~/.kube/config   # optionnel, pour un cluster k8s distant
+    # context: ""                  # optionnel, pour cibler un contexte précis
+  vps-ovh:
+    type: vps
+    host: "148.113.150.159"        # VPS/VM/bare-metal cible
+    user: deploy
+    webroot: /var/www/deployman
+    identity_file: "~/.ssh/id_deployman"   # clé SSH dédiée, SANS passphrase (BatchMode)
+    subdomain_base: "on-internet.cloud"    # -> URL finale https://<site>.on-internet.cloud
+
+auth:
+  users:
+  # token_hash = "sha256$" + sha256 hex du token :
+  #   printf '%s' "$TOKEN" | sha256sum
+  # Générer un token : openssl rand -hex 32
+  - name: admin
+    token_hash: "sha256$<sha256-hex-du-token>"
+    role: admin
+  - name: mon-agent
+    token_hash: "sha256$<sha256-hex-du-token>"
+    role: user
