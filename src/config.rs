@@ -81,7 +81,7 @@ fn default_vps_user() -> String {
 }
 
 fn default_webroot() -> String {
-    "/var/www/deployman".to_string()
+    "/var/www/on-internet".to_string()
 }
 
 impl Environment {
@@ -99,11 +99,11 @@ impl Environment {
 }
 
 impl Config {
-    /// Charge la config depuis le chemin donné par DEPLOYMAN_CONFIG,
+    /// Charge la config depuis le chemin donné par ON_INTERNET_CONFIG,
     /// sinon ./config.yaml. Retourne (config, chemin) pour pouvoir
     /// persister les modifications (users) ultérieurement.
     pub fn load() -> Result<(Self, String)> {
-        let path = std::env::var("DEPLOYMAN_CONFIG").unwrap_or_else(|_| "config.yaml".to_string());
+        let path = std::env::var("ON_INTERNET_CONFIG").unwrap_or_else(|_| "config.yaml".to_string());
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("impossible de lire la config {path}"))?;
         let cfg: Config = serde_yaml::from_str(&raw)

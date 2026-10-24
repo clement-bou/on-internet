@@ -1,4 +1,4 @@
-# deployman — configuration (exemple)
+# on-internet — configuration (exemple)
 # Copier vers config.yaml et ajuster. config.yaml contient les hashs de tokens :
 # il est dans .gitignore et ne doit JAMAIS être committe.
 
@@ -28,8 +28,8 @@ environments:
     type: vps
     host: "148.113.150.159"        # VPS/VM/bare-metal cible
     user: deploy
-    webroot: /var/www/deployman
-    identity_file: "~/.ssh/id_deployman"   # clé SSH dédiée, SANS passphrase (BatchMode)
+    webroot: /var/www/on-internet
+    identity_file: "~/.ssh/id_on-internet"   # clé SSH dédiée, SANS passphrase (BatchMode)
     subdomain_base: "on-internet.cloud"    # -> URL finale https://<site>.on-internet.cloud
 
 auth:

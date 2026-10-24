@@ -55,7 +55,7 @@ pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Optio
         }
         _ => "{\"owner\":null}".to_string(),
     };
-    let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.deployman.json' && cat > '{dir}/index.html'");
+    let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.on-internet.json' && cat > '{dir}/index.html'");
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
@@ -64,18 +64,18 @@ pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Optio
 pub async fn site_owner(env: &Environment, name: &str) -> Result<Option<String>> {
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "grep -o '\"owner\":\"[^\"]*\"' '{dir}/.deployman.json' 2>/dev/null | head -1 | cut -d'\"' -f4"
+        "grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' 2>/dev/null | head -1 | cut -d'\"' -f4"
     );
     let out = run_ssh(env, &remote, None).await?;
     let owner = out.trim();
     Ok(if owner.is_empty() { None } else { Some(owner.to_string()) })
 }
 
-/// Liste les sites du webroot avec leur propriétaire (méta .deployman.json).
+/// Liste les sites du webroot avec leur propriétaire (méta .on-internet.json).
 pub async fn list_sites(env: &Environment) -> Result<Vec<(String, Option<String>)>> {
     let root = env.webroot.trim_end_matches('/');
     let remote = format!(
-        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.deployman.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); echo \"$n|$o\"; done; fi"
+        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); echo \"$n|$o\"; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out

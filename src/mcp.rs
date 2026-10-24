@@ -130,7 +130,7 @@ async fn handle_message(state: &AppState, msg: &Value, identity: &Identity) -> O
             json!({
                 "protocolVersion": negotiated,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "deployman", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "on-internet", "version": env!("CARGO_PKG_VERSION") }
             })
         }
         "tools/list" => json!({ "tools": tools_definition() }),

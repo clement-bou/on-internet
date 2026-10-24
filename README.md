@@ -1,4 +1,4 @@
-# deployman
+# on-internet
 
 A standalone, config-driven API that deploys static HTML pages to a Kubernetes
 cluster or a VPS (SSH + nginx), host-agnostic. Admin panel v0 of the MSSF
@@ -77,7 +77,7 @@ Connecting an agent (e.g. Vibe / Claude):
 ```json
 {
   "mcpServers": {
-    "deployman": {
+    "on-internet": {
       "url": "https://api.example.com/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
@@ -107,7 +107,7 @@ environments:
     type: vps                # SSH + nginx, one directory per site
     host: "51.x.x.x"
     user: deploy
-    webroot: /var/www/deployman
+    webroot: /var/www/on-internet
     # Site URL: https://<site>.<subdomain_base>/ when subdomain_base is set,
     # otherwise <base_url>/<site>/ (default: http://<host>/<site>/)
     subdomain_base: "example.com"
@@ -137,9 +137,9 @@ sites:
 ```
 
 ```bash
-deployman apply -f sites.yaml --dry-run   # plan: diff printed, nothing applied
-deployman apply -f sites.yaml              # apply: create / update (no recreate)
-deployman apply -f sites.yaml --prune      # + delete orphaned sites
+on-internet apply -f sites.yaml --dry-run   # plan: diff printed, nothing applied
+on-internet apply -f sites.yaml              # apply: create / update (no recreate)
+on-internet apply -f sites.yaml --prune      # + delete orphaned sites
 ```
 
 Semantics:
@@ -152,7 +152,7 @@ Semantics:
   no managed environment and therefore deletes nothing
 
 The API also exposes `PUT /sites/{name} {"html": ...}`, and the flow plugs
-naturally into CI/CD: `git push` → pipeline → `deployman apply`.
+naturally into CI/CD: `git push` → pipeline → `on-internet apply`.
 
 ## How it works
 
@@ -164,8 +164,8 @@ naturally into CI/CD: `git push` → pipeline → `deployman apply`.
 
 The returned URL is `http://<node_ip>:<node_port>/`.
 
-All created resources carry the labels `deployman.io/managed-by=deployman`
-and `deployman.io/site=<name>`, which makes them easy to identify and clean up.
+All created resources carry the labels `on-internet.cloud/managed-by=on-internet`
+and `on-internet.cloud/site=<name>`, which makes them easy to identify and clean up.
 
 ## Run locally
 
@@ -182,9 +182,9 @@ curl -X POST localhost:8180/sites \
 ## Run in a container (in-cluster)
 
 ```bash
-docker build -t registry.local/deployman:0.1.0 .
+docker build -t registry.local/on-internet:0.1.0 .
 # push to a registry reachable by the cluster, then:
-kubectl apply -f k8s/deployman.yaml
+kubectl apply -f k8s/on-internet.yaml
 ```
 
 The RBAC is minimal: manage ConfigMaps/Services/Deployments in the `mssf`
@@ -193,7 +193,7 @@ namespace, create/read namespaces at cluster scope.
 ## Configuration (`config.yaml`)
 
 The configuration file is loaded from `./config.yaml` (or the path given by
-`DEPLOYMAN_CONFIG`). Sanitized template: `config.yaml.example`. `config.yaml`
+`ON_INTERNET_CONFIG`). Sanitized template: `config.yaml.example`. `config.yaml`
 contains token and password hashes: it is listed in `.gitignore` and never
 committed.
 

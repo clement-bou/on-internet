@@ -15,7 +15,7 @@ use kube::Client;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Sous-commandes IaC : deployman apply -f sites.yaml [--dry-run] [--prune]
+    // Sous-commandes IaC : on-internet apply -f sites.yaml [--dry-run] [--prune]
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("apply") {
         let opts = cli::parse_args(&args[2..])?;
@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "deployman=info,kube=warn".into()),
+                .unwrap_or_else(|_| "on-internet=info,kube=warn".into()),
         )
         .init();
 
@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
     let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!("deployman écoute sur {listen} (UI : http://{listen}/)");
+    tracing::info!("on-internet écoute sur {listen} (UI : http://{listen}/)");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.expect("signal ctrl_c");

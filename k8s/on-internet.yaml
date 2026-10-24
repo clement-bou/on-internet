@@ -1,18 +1,18 @@
-# deployman — déploiement in-cluster
+# on-internet — déploiement in-cluster
 # Prérequis : image construite et disponible dans un registry atteignable
 # par le cluster (adapter `image:` ci-dessous).
 
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: deployman
+  name: on-internet
   namespace: mssf
 ---
 # Création/lecture des namespaces (ensure_namespace au démarrage)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: deployman-namespaces
+  name: on-internet-namespaces
 rules:
   - apiGroups: [""]
     resources: ["namespaces"]
@@ -21,21 +21,21 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: deployman-namespaces
+  name: on-internet-namespaces
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: deployman-namespaces
+  name: on-internet-namespaces
 subjects:
   - kind: ServiceAccount
-    name: deployman
+    name: on-internet
     namespace: mssf
 ---
 # Gestion des sites dans le namespace mssf
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: deployman-sites
+  name: on-internet-sites
   namespace: mssf
 rules:
   - apiGroups: ["", "apps"]
@@ -45,38 +45,38 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: deployman-sites
+  name: on-internet-sites
   namespace: mssf
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: deployman-sites
+  name: on-internet-sites
 subjects:
   - kind: ServiceAccount
-    name: deployman
+    name: on-internet
     namespace: mssf
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: deployman
+  name: on-internet
   namespace: mssf
   labels:
-    app: deployman
+    app: on-internet
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: deployman
+      app: on-internet
   template:
     metadata:
       labels:
-        app: deployman
+        app: on-internet
     spec:
-      serviceAccountName: deployman
+      serviceAccountName: on-internet
       containers:
-        - name: deployman
-          image: registry.local/deployman:0.1.0
+        - name: on-internet
+          image: registry.local/on-internet:0.1.0
           ports:
             - containerPort: 8080
           readinessProbe:
@@ -89,12 +89,12 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: deployman
+  name: on-internet
   namespace: mssf
 spec:
   type: NodePort
   selector:
-    app: deployman
+    app: on-internet
   ports:
     - port: 8080
       targetPort: 8080

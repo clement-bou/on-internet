@@ -2,7 +2,7 @@
 
 ## Responsible disclosure
 
-If you discover a vulnerability in deployman, please **do not open a public
+If you discover a vulnerability in on-internet, please **do not open a public
 issue**. Prefer reporting via the repo's **GitHub Security Advisories**
 (`Security` tab → `Report a vulnerability`), or by email to
 **clementboulanger@icloud.com**.
@@ -16,7 +16,7 @@ Please include:
 We commit to acknowledging reports quickly and keeping you informed of the
 fix's progress. Validated reports will be credited if you wish.
 
-## deployman security model
+## on-internet security model
 
 Relevant points for vulnerability analysis:
 

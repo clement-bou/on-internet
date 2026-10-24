@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to deployman are documented here.
+All notable changes to on-internet are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [SemVer](https://semver.org/).
 
@@ -41,7 +41,7 @@ platform deploys it and returns a live URL.
   `subdomain_base` for URLs (`https://<site>.<domain>`)
 - Streamable HTTP MCP server (`POST /mcp`, stateless, JSON-RPC 2.0):
   tools `create_site`, `list_sites`, `get_site_status`, `delete_site`
-- IaC CLI: `deployman apply -f manifest.yaml` with `--dry-run` (plan) and
+- IaC CLI: `on-internet apply -f manifest.yaml` with `--dry-run` (plan) and
   `--prune` (orphan cleanup)
 - Bearer token authentication (SHA-256 hashes in `config.yaml`),
   `admin`/`user` roles

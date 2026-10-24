@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_USER: &str = "user";
 
-pub const SESSION_COOKIE: &str = "deployman_session";
+pub const SESSION_COOKIE: &str = "on-internet_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 pub const INVITE_TTL_SECS: i64 = 24 * 3600;
 pub const RESET_TTL_SECS: i64 = 3600;

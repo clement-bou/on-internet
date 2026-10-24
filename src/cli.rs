@@ -1,4 +1,4 @@
-//! Sous-commande CLI : `deployman apply -f sites.yaml [--dry-run] [--prune]`
+//! Sous-commande CLI : `on-internet apply -f sites.yaml [--dry-run] [--prune]`
 //! Converge l'état réel vers le manifest (pattern Terraform : plan puis apply).
 
 use anyhow::{anyhow, Context, Result};
@@ -29,7 +29,7 @@ pub fn parse_args(args: &[String]) -> Result<ApplyOptions> {
         }
     }
     Ok(ApplyOptions {
-        file: file.ok_or_else(|| anyhow!("usage: deployman apply -f <sites.yaml> [--dry-run] [--prune]"))?,
+        file: file.ok_or_else(|| anyhow!("usage: on-internet apply -f <sites.yaml> [--dry-run] [--prune]"))?,
         dry_run,
         prune,
     })

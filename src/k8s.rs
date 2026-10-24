@@ -11,10 +11,10 @@ use serde::Serialize;
 
 use crate::config::KubernetesConfig;
 
-pub const MANAGED_BY_LABEL: &str = "deployman.io/managed-by";
-pub const MANAGED_BY_VALUE: &str = "deployman";
-pub const SITE_LABEL: &str = "deployman.io/site";
-pub const OWNER_LABEL: &str = "deployman.io/owner";
+pub const MANAGED_BY_LABEL: &str = "on-internet.cloud/managed-by";
+pub const MANAGED_BY_VALUE: &str = "on-internet";
+pub const SITE_LABEL: &str = "on-internet.cloud/site";
+pub const OWNER_LABEL: &str = "on-internet.cloud/owner";
 
 #[derive(Debug, Serialize)]
 pub struct SiteInfo {

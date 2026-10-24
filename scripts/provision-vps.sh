@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Provision du VPS pour deployman — à lancer en root sur le serveur.
+# Provision du VPS pour on-internet — à lancer en root sur le serveur.
 # Usage: ./provision-vps.sh "<clé publique SSH de la machine qui héberge l'API>"
 
 set -euo pipefail
 
 DEPLOY_PUBKEY="${1:?usage: provision-vps.sh \"<clé publique SSH>\"}"
-WEBROOT="/var/www/deployman"
+WEBROOT="/var/www/on-internet"
 DEPLOY_USER="deploy"
 
 echo "==> Installation de nginx"
@@ -25,20 +25,20 @@ mkdir -p "$WEBROOT"
 chown "$DEPLOY_USER:$DEPLOY_USER" "$WEBROOT"
 
 echo "==> Configuration nginx (path-based : http://<host>/<site>/)"
-cat > /etc/nginx/sites-available/deployman <<'NGINX'
+cat > /etc/nginx/sites-available/on-internet <<'NGINX'
 server {
     listen 80;
     server_name _;
 
-    # Un site par répertoire : /var/www/deployman/<name>/
+    # Un site par répertoire : /var/www/on-internet/<name>/
     location / {
-        root /var/www/deployman;
+        root /var/www/on-internet;
         index index.html;
         try_files $uri $uri/ /$uri/index.html =404;
     }
 }
 NGINX
-ln -sf /etc/nginx/sites-available/deployman /etc/nginx/sites-enabled/deployman
+ln -sf /etc/nginx/sites-available/on-internet /etc/nginx/sites-enabled/on-internet
 rm -f /etc/nginx/sites-enabled/default
 nginx -t
 

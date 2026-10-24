@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>deployman</title>
+<title>on-internet</title>
 <style>
   :root { --bg:#0f1115; --card:#181b22; --line:#262b36; --txt:#e6e9ef; --mut:#8b93a3;
           --acc:#5b8cff; --ok:#3fbf7f; --bad:#ff5b6a; --warn:#e0a84a; }
@@ -66,7 +66,7 @@
 <!-- ===== View: magic link acceptance (invite / reset) ===== -->
 <div id="accept" class="hidden">
   <div class="card" id="acc-form">
-    <h1>deployman</h1>
+    <h1>on-internet</h1>
     <p class="mut" data-i18n="accept_intro"></p>
     <label for="acc-pw" data-i18n="password"></label>
     <input id="acc-pw" type="password">
@@ -91,7 +91,7 @@
 
 <!-- ===== View: login ===== -->
 <div id="login" class="card">
-  <h1>deployman</h1>
+  <h1>on-internet</h1>
   <div class="tabs">
     <button id="tab-pw" class="active" data-i18n="tab_password"></button>
     <button id="tab-token" data-i18n="tab_token"></button>
@@ -117,7 +117,7 @@
 <div id="app" class="hidden">
   <header>
     <div>
-      <h1>deployman</h1>
+      <h1>on-internet</h1>
       <p class="mut" id="whoami"></p>
     </div>
     <button class="ghost" id="btn-logout" style="width:auto" data-i18n="logout"></button>
@@ -233,7 +233,7 @@ const I18N_EXTRA = {
 for (const [code, dict] of Object.entries(I18N_EXTRA)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
-let LANG = localStorage.getItem('deployman_lang') || detectLang();
+let LANG = localStorage.getItem('on-internet_lang') || detectLang();
 const t = (k, ...a) => {
   let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k;
   a.forEach((v, i) => { s = s.split('{' + i + '}').join(v); });
@@ -248,13 +248,13 @@ function applyI18n() {
 }
 $('lang').onchange = () => {
   LANG = $('lang').value;
-  localStorage.setItem('deployman_lang', LANG);
+  localStorage.setItem('on-internet_lang', LANG);
   applyI18n();
   if (ME) refresh();
 };
 
 // ---------- state ----------
-let TOKEN = localStorage.getItem('deployman_token') || '';
+let TOKEN = localStorage.getItem('on-internet_token') || '';
 let ME = null;
 
 async function api(method, path, body) {
@@ -266,7 +266,7 @@ async function api(method, path, body) {
   if (!res.ok) throw new Error((await res.text()) || res.status);
   return res.status === 204 ? null : res.json();
 }
-function logoutLocal() { localStorage.removeItem('deployman_token'); }
+function logoutLocal() { localStorage.removeItem('on-internet_token'); }
 
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtDate(ep) { return ep ? new Date(ep * 1000).toLocaleDateString(LANG + '-' + LANG.toUpperCase()) : ''; }
@@ -308,7 +308,7 @@ async function loginToken() {
   try {
     TOKEN = $('token').value.trim();
     ME = await api('GET', '/auth/whoami');
-    localStorage.setItem('deployman_token', TOKEN);
+    localStorage.setItem('on-internet_token', TOKEN);
     enterApp();
   } catch (e) { $('login-err').textContent = t('err_token'); TOKEN = ''; }
 }
@@ -325,11 +325,11 @@ const MAGIC = new URLSearchParams(location.search).get('token');
 const MCP_URL = location.origin + '/mcp';
 
 const AGENTS = {
-  vibe:   { tokenName: 'vibe-cli', doc: () => 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):\n\n[[mcp_servers]]\nname = "deployman"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
+  vibe:   { tokenName: 'vibe-cli', doc: () => 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):\n\n[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer <TOKEN>"' },
   web:    { tokenName: 'vibe-web', doc: () => 'In Vibe web: Connectors ▸ Add custom connector.\nServer: ' + MCP_URL + '\nAuthentication: API Token — header value: Bearer <TOKEN>' },
-  claude: { tokenName: 'claude', doc: () => 'In claude_desktop_config.json:\n\n{\n  "mcpServers": {\n    "deployman": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
-  gemini: { tokenName: 'gemini', doc: () => 'In ~/.gemini/settings.json:\n\n{\n  "mcpServers": {\n    "deployman": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
-  codex:  { tokenName: 'codex', doc: () => 'In ~/.codex/config.toml:\n\n[mcp_servers.deployman]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
+  claude: { tokenName: 'claude', doc: () => 'In claude_desktop_config.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  gemini: { tokenName: 'gemini', doc: () => 'In ~/.gemini/settings.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "httpUrl": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer <TOKEN>" }\n    }\n  }\n}' },
+  codex:  { tokenName: 'codex', doc: () => 'In ~/.codex/config.toml:\n\n[mcp_servers.on-internet]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer <TOKEN>" }' }
 };
 
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
