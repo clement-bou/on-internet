@@ -187,94 +187,17 @@
   </div>
 </div>
 
+<script src="/i18n-a.js"></script>
+<script src="/i18n-b.js"></script>
 <script>
 // ---------- i18n ----------
 const $ = id => document.getElementById(id);
-const I18N = {
-  en: {
-    tab_password: 'Password', tab_token: 'Token',
-    login_id: 'Email or name', login_btn: 'Sign in',
-    login_forgot: 'Forgot your password? Ask your administrator for a reset link.',
-    token_label: 'Token (64 hex)',
-    token_hint: 'Token sign-in is used for bootstrapping and by agents.',
-    err_credentials: 'Invalid credentials', err_token: 'Invalid token',
-    logout: 'Sign out', tab_sites: 'Sites', tab_users: 'Users', tab_account: 'My account',
-    site_name: 'Site name', site_html: 'HTML', deploy_btn: 'Deploy',
-    loading: 'Loading…', no_sites: 'No sites yet.',
-    running: 'Running', starting: 'Starting…', down: 'Down',
-    edit: 'Edit', rename: 'Rename', delete: 'Delete',
-    editing: 'Editing {0}', save: 'Save', cancel: 'Cancel',
-    confirm_delete_site: 'Delete {0}?', prompt_new_name: 'New name for {0}:',
-    accept_intro: 'Choose your password (8 characters minimum). You will be signed in right after.',
-    password: 'Password', confirm_pw: 'Confirmation', validate: 'Validate',
-    err_pw_mismatch: 'Passwords do not match',
-    onboard_title: "You're all set!",
-    onboard_intro: 'Your account is active. Last step: connect your agent to the deployman MCP. Which agent do you use?',
-    create_agent_token: 'Create my agent token',
-    token_inserted: 'Token created and inserted above — copy the config as-is. It will not be shown again.',
-    invite_title: 'Invite a user',
-    invite_hint: 'The invite link (valid 24 h) is displayed here: copy it and hand it over manually.',
-    name: 'Name', email: 'Email', role: 'Role', invite_btn: 'Generate invitation',
-    invite_link: 'Invite link (valid 24 h) — copy and send it:',
-    pw_badge: 'pwd', not_registered: 'not registered', no_tokens: 'none',
-    add_token: '+ token', reset_pw: 'Reset password', delete_user: 'Delete',
-    reset_link: 'Reset link (valid 1 h, one-shot) — copy and send it:',
-    shown_once: 'Token shown once.',
-    confirm_revoke_token: 'Revoke token {0} of {1}?',
-    confirm_delete_user: 'Delete user {0}?',
-    prompt_token_name: 'Token name for {0}:',
-    account_pw_title: 'Password', current_pw: 'Current password (if you have one)',
-    new_pw: 'New password', pw_saved: 'Password saved.',
-    my_tokens_title: 'My agent tokens',
-    my_tokens_hint: 'One token per agent or device, individually revocable.',
-    new_token_name: 'New token name', create_token_btn: 'Create token',
-    err_required: 'Authentication required'
-  },
-  fr: {
-    tab_password: 'Mot de passe', tab_token: 'Token',
-    login_id: 'Email ou nom', login_btn: 'Se connecter',
-    login_forgot: 'Mot de passe oublié ? Demande un lien de reset à ton administrateur.',
-    token_label: 'Token (64 hex)',
-    token_hint: 'Le login par token sert au démarrage et aux agents.',
-    err_credentials: 'Identifiants invalides', err_token: 'Token invalide',
-    logout: 'Quitter', tab_sites: 'Sites', tab_users: 'Users', tab_account: 'Mon compte',
-    site_name: 'Nom du site', site_html: 'HTML', deploy_btn: 'Déployer',
-    loading: 'Chargement…', no_sites: 'Aucun site.',
-    running: 'Running', starting: 'Démarre…', down: 'Down',
-    edit: 'Éditer', rename: 'Renommer', delete: 'Suppr.',
-    editing: 'Édition de {0}', save: 'Enregistrer', cancel: 'Annuler',
-    confirm_delete_site: 'Supprimer {0} ?', prompt_new_name: 'Nouveau nom pour {0} :',
-    accept_intro: 'Choisis ton mot de passe (8 caractères minimum). Tu seras connecté juste après.',
-    password: 'Mot de passe', confirm_pw: 'Confirmation', validate: 'Valider',
-    err_pw_mismatch: 'Les mots de passe ne correspondent pas',
-    onboard_title: 'C\'est prêt !',
-    onboard_intro: 'Ton compte est actif. Dernière étape : brancher ton agent sur le MCP deployman. Quel agent utilises-tu ?',
-    create_agent_token: 'Créer mon token d\'agent',
-    token_inserted: 'Token créé et inséré ci-dessus — copie la config telle quelle. Il ne sera plus affiché.',
-    invite_title: 'Inviter un utilisateur',
-    invite_hint: 'Le lien d\'invitation (valide 24 h) s\'affiche ici : copie-le et envoie-le à la main.',
-    name: 'Nom', email: 'Email', role: 'Rôle', invite_btn: 'Générer l\'invitation',
-    invite_link: 'Lien d\'invitation (valide 24 h) — copie et envoie-le :',
-    pw_badge: 'mdp', not_registered: 'non inscrit', no_tokens: 'aucun',
-    add_token: '+ token', reset_pw: 'Reset mdp', delete_user: 'Suppr.',
-    reset_link: 'Lien de reset (valide 1 h, usage unique) — copie et envoie-le :',
-    shown_once: 'Token affiché une seule fois.',
-    confirm_revoke_token: 'Révoquer le token {0} de {1} ?',
-    confirm_delete_user: 'Supprimer l\'utilisateur {0} ?',
-    prompt_token_name: 'Nom du token pour {0} :',
-    account_pw_title: 'Mot de passe', current_pw: 'Mot de passe actuel (si tu en as un)',
-    new_pw: 'Nouveau mot de passe', pw_saved: 'Mot de passe enregistré.',
-    my_tokens_title: 'Mes tokens d\'agents',
-    my_tokens_hint: 'Un token par agent ou appareil, révocable individuellement.',
-    new_token_name: 'Nom du nouveau token', create_token_btn: 'Créer le token',
-    err_required: 'Authentification requise'
-  }
-};
-
+const LANG_ALIASES = { no: 'nb', nn: 'nb' };
 function detectLang() {
   const langs = navigator.languages || [navigator.language || 'en'];
   for (const l of langs) {
-    const code = String(l).slice(0, 2).toLowerCase();
+    const raw = String(l).slice(0, 2).toLowerCase();
+    const code = LANG_ALIASES[raw] || raw;
     if (I18N[code]) return code;
   }
   return 'en';

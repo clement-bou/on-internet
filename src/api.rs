@@ -13,6 +13,8 @@ use crate::deploy;
 use crate::k8s::{SiteInfo, SiteStatus};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
+const I18N_JS_A: &str = include_str!("../ui/i18n-a.js");
+const I18N_JS_B: &str = include_str!("../ui/i18n-b.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -177,6 +179,20 @@ async fn healthz() -> &'static str {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+async fn i18n_a() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        I18N_JS_A,
+    )
+}
+
+async fn i18n_b() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        I18N_JS_B,
+    )
 }
 
 async fn whoami(identity: Identity) -> Json<Whoami> {
@@ -719,6 +735,8 @@ async fn delete_token(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/i18n-a.js", get(i18n_a))
+        .route("/i18n-b.js", get(i18n_b))
         .route("/healthz", get(healthz))
         .route("/auth/whoami", get(whoami))
         .route("/mcp", post(crate::mcp::post_mcp))
