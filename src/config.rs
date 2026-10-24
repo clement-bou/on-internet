@@ -62,6 +62,11 @@ pub struct Environment {
     /// VPS : base de l'URL publique (défaut : http://<host>/)
     #[serde(default)]
     pub base_url: Option<String>,
+    /// VPS : si défini, les URLs sont <path_base>/<site>/ — sites servis
+    /// sur une route du domaine principal (un seul certificat requis).
+    /// Prioritaire sur subdomain_base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_base: Option<String>,
     /// VPS : si défini, les URLs sont https://<site>.<subdomain_base>/
     #[serde(default)]
     pub subdomain_base: Option<String>,
@@ -93,6 +98,10 @@ fn default_webroot() -> String {
 
 impl Environment {
     pub fn url_for(&self, name: &str) -> String {
+        // Path-based : une route par site sur le domaine principal.
+        if let Some(base) = &self.path_base {
+            return format!("{}/{name}/", base.trim_end_matches('/'));
+        }
         if let Some(base) = &self.subdomain_base {
             return format!("https://{name}.{}", base.trim_end_matches('/'));
         }
