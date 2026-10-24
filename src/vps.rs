@@ -94,3 +94,18 @@ pub async fn delete_site(env: &Environment, name: &str) -> Result<()> {
     run_ssh(env, &remote, None).await?;
     Ok(())
 }
+
+/// Renomme un site (répertoire webroot). Erreur si la source est absente
+/// ou si la destination existe déjà.
+pub async fn rename_site(env: &Environment, from: &str, to: &str) -> Result<()> {
+    let root = env.webroot.trim_end_matches('/');
+    let from_dir = format!("{root}/{from}");
+    let to_dir = format!("{root}/{to}");
+    let remote = format!(
+        "if [ ! -f '{from_dir}/index.html' ]; then echo \"site {from} introuvable\" >&2; exit 1; fi; \
+         if [ -e '{to_dir}' ]; then echo \"le nom {to} existe déjà\" >&2; exit 1; fi; \
+         mv '{from_dir}' '{to_dir}'"
+    );
+    run_ssh(env, &remote, None).await?;
+    Ok(())
+}

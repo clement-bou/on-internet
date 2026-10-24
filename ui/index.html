@@ -150,12 +150,49 @@ async function loadSites() {
       div.className = 'card site';
       div.innerHTML = `<div class="meta"><strong>${s.name}</strong> ${st ? badge(st) : ''}
         <br><a href="${s.url}" target="_blank">${s.url}</a></div>
-        <div class="actions"><button class="danger" data-del="${s.name}">Suppr.</button></div>`;
+        <div class="actions">
+          <button class="ghost" data-edit="${s.name}">Éditer</button>
+          <button class="ghost" data-ren="${s.name}">Renommer</button>
+          <button class="danger" data-del="${s.name}">Suppr.</button>
+        </div>`;
       list.appendChild(div);
     });
     list.querySelectorAll('[data-del]').forEach(b =>
       b.onclick = async () => { if (confirm('Supprimer ' + b.dataset.del + ' ?')) { await api('DELETE', '/sites/' + b.dataset.del); refresh(); } });
+    list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
+    list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
   } catch (e) { list.innerHTML = '<p class="error">' + e.message + '</p>'; }
+}
+
+async function editSite(name) {
+  const list = $('sites-list');
+  list.innerHTML = '<p class="mut">Chargement…</p>';
+  try {
+    const data = await api('GET', '/sites/' + encodeURIComponent(name) + '/html');
+    list.innerHTML = '';
+    const div = document.createElement('div');
+    div.className = 'card';
+    div.innerHTML = `<p class="mut">Édition de <strong>${name}</strong></p>
+      <textarea id="edit-html" style="min-height:240px"></textarea>
+      <button id="btn-save-edit">Enregistrer</button>
+      <button class="ghost" id="btn-cancel-edit">Annuler</button>
+      <div class="error" id="edit-err"></div>`;
+    list.appendChild(div);
+    $('edit-html').value = data.html;
+    $('btn-save-edit').onclick = async () => {
+      $('edit-err').textContent = '';
+      try { await api('PUT', '/sites/' + encodeURIComponent(name), { html: $('edit-html').value }); loadSites(); }
+      catch (e) { $('edit-err').textContent = e.message; }
+    };
+    $('btn-cancel-edit').onclick = () => loadSites();
+  } catch (e) { list.innerHTML = '<p class="error">' + e.message + '</p>'; }
+}
+
+async function renameSite(name) {
+  const n = prompt('Nouveau nom pour ' + name + ' :', name);
+  if (!n || n.trim() === name) return;
+  try { await api('POST', '/sites/' + encodeURIComponent(name) + '/rename', { new_name: n.trim() }); loadSites(); }
+  catch (e) { alert(e.message); }
 }
 
 async function loadUsers() {

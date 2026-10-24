@@ -30,6 +30,23 @@ pub struct CreateSiteRequest {
 #[derive(Deserialize)]
 pub struct UpdateSiteRequest {
     pub html: String,
+    pub environment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SiteQuery {
+    pub environment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RenameSiteRequest {
+    pub new_name: String,
+    pub environment: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct SiteHtml {
+    pub html: String,
 }
 
 #[derive(Deserialize)]
@@ -123,26 +140,65 @@ async fn update_site(
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    // Le site est cherché dans tous les environnements puis mis à jour sur le bon.
-    deploy::site_status(&cfg, &name)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    deploy::update_site(&cfg, None, &name, &req.html)
+    // Sans environment explicite, la mise à jour cible l'env où le site vit.
+    deploy::update_site(&cfg, req.environment.as_deref(), &name, &req.html)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| {
+            if e.to_string().contains("introuvable") {
+                (StatusCode::NOT_FOUND, e.to_string())
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }
+        })
 }
 
 async fn delete_site(
     State(state): State<AppState>,
     _identity: Identity,
     Path(name): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SiteQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    deploy::delete_site(&cfg, &name)
+    // Suppression ciblée : l'env du site si non précisé, jamais cross-env.
+    deploy::delete_site(&cfg, query.environment.as_deref(), &name)
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn rename_site(
+    State(state): State<AppState>,
+    _identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<RenameSiteRequest>,
+) -> Result<Json<SiteInfo>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    deploy::rename_site(&cfg, req.environment.as_deref(), &name, &req.new_name)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("existe déjà") {
+                (StatusCode::CONFLICT, msg)
+            } else if msg.contains("introuvable") {
+                (StatusCode::NOT_FOUND, msg)
+            } else {
+                (StatusCode::BAD_REQUEST, msg)
+            }
+        })
+}
+
+async fn site_html(
+    State(state): State<AppState>,
+    _identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<SiteHtml>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    deploy::read_site_html(&cfg, &name)
+        .await
+        .map(|html| Json(SiteHtml { html }))
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
 }
 
 async fn list_users(
@@ -231,5 +287,7 @@ pub fn router(state: AppState) -> Router {
         .route("/users/{name}", axum::routing::delete(delete_user))
         .route("/sites", post(create_site).get(list_sites))
         .route("/sites/{name}", get(site_status).put(update_site).delete(delete_site))
+        .route("/sites/{name}/rename", post(rename_site))
+        .route("/sites/{name}/html", get(site_html))
         .with_state(state)
 }

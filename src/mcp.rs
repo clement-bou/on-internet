@@ -67,11 +67,40 @@ fn tools_definition() -> Value {
             }
         },
         {
-            "name": "delete_site",
-            "description": "Supprime définitivement un site déployé (pods, service, contenu).",
+            "name": "update_site",
+            "description": "Met à jour le HTML d'un site existant sans le recréer. Sans environment, cible l'environnement où le site vit.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "name": { "type": "string" } },
+                "properties": {
+                    "name": { "type": "string" },
+                    "html": { "type": "string", "description": "Contenu HTML complet de la page" },
+                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                },
+                "required": ["name", "html"]
+            }
+        },
+        {
+            "name": "rename_site",
+            "description": "Renomme un site — le nouveau nom devient la nouvelle URL. Sans environment, cible l'environnement où le site vit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Nom actuel du site" },
+                    "new_name": { "type": "string", "description": "Nouveau nom (minuscules, chiffres, tirets)" },
+                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                },
+                "required": ["name", "new_name"]
+            }
+        },
+        {
+            "name": "delete_site",
+            "description": "Supprime définitivement un site déployé (pods, service, contenu). Sans environment, supprime uniquement l'environnement où il vit — jamais cross-environnement.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                },
                 "required": ["name"]
             }
         }
@@ -154,11 +183,37 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value) -> Value {
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         },
+        "update_site" => match (arg_str("name"), arg_str("html")) {
+            (Ok(name), Ok(html)) => {
+                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
+                match crate::deploy::update_site(&cfg, environment.as_deref(), &name, &html).await {
+                    Ok(()) => crate::deploy::site_status(&cfg, &name)
+                        .await
+                        .map(|s| serde_json::to_value(s).unwrap())
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "rename_site" => match (arg_str("name"), arg_str("new_name")) {
+            (Ok(name), Ok(new_name)) => {
+                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
+                crate::deploy::rename_site(&cfg, environment.as_deref(), &name, &new_name)
+                    .await
+                    .map(|s| serde_json::to_value(s).unwrap())
+                    .map_err(|e| e.to_string())
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
         "delete_site" => match arg_str("name") {
-            Ok(name) => crate::deploy::delete_site(&cfg, &name)
-                .await
-                .map(|_| json!({ "deleted": name }))
-                .map_err(|e| e.to_string()),
+            Ok(name) => {
+                let environment = args.get("environment").and_then(|v| v.as_str()).map(|s| s.to_string());
+                crate::deploy::delete_site(&cfg, environment.as_deref(), &name)
+                    .await
+                    .map(|_| json!({ "deleted": name }))
+                    .map_err(|e| e.to_string())
+            }
             Err(e) => Err(e),
         },
         unknown => Err(format!("outil inconnu: {unknown}")),

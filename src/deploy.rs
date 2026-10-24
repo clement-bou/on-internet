@@ -87,25 +87,47 @@ pub async fn create_site(
     Ok(info)
 }
 
-/// Met à jour le HTML d'un site existant sur l'environnement indiqué.
+/// Environnement d'un site : explicite si demandé, sinon celui où le site vit.
+/// Sans environnement explicite, erreur si le site est introuvable.
+async fn resolve_site_env<'a>(
+    cfg: &'a Config,
+    requested_env: Option<&'a str>,
+    name: &str,
+) -> Result<&'a Environment> {
+    match requested_env {
+        Some(_) => Ok(Target::resolve(cfg, requested_env)?.env),
+        None => {
+            let status = site_status(cfg, name).await?;
+            cfg.environments
+                .get(&status.environment)
+                .ok_or_else(|| anyhow!("environnement inconnu: {}", status.environment))
+        }
+    }
+}
+
+/// Met à jour le HTML d'un site existant. Sans environnement explicite,
+/// la mise à jour cible l'environnement où le site vit (pas celui par défaut).
 pub async fn update_site(
     cfg: &Config,
     requested_env: Option<&str>,
     name: &str,
     html: &str,
 ) -> Result<()> {
-    let target = Target::resolve(cfg, requested_env)?;
     k8s::validate_name(name)?;
-    match target.env.type_.as_str() {
+    if html.len() > cfg.kubernetes.max_html_bytes {
+        return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
+    }
+    let env = resolve_site_env(cfg, requested_env, name).await?;
+    match env.type_.as_str() {
         ENV_KUBERNETES => {
-            let client = kube_client_for(target.env).await?;
+            let client = kube_client_for(env).await?;
             k8s::update_site(&client, &cfg.kubernetes, name, html).await
         }
         ENV_VPS => {
-            if target.env.host.is_empty() {
-                return Err(anyhow!("environnement {} : host non configuré", target.name));
+            if env.host.is_empty() {
+                return Err(anyhow!("host non configuré pour cet environnement"));
             }
-            crate::vps::update_site(target.env, name, html).await
+            crate::vps::update_site(env, name, html).await
         }
         other => Err(anyhow!("type d'environnement inconnu: {other}")),
     }
@@ -208,23 +230,87 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
     Err(anyhow!("{}", last_err.unwrap_or_else(|| format!("site {name} introuvable"))))
 }
 
-/// Supprime un site, cherché dans tous les environnements. Idempotent.
-pub async fn delete_site(cfg: &Config, name: &str) -> Result<()> {
-    for (_env_name, env) in &cfg.environments {
-        match env.type_.as_str() {
-            ENV_KUBERNETES => {
-                if let Ok(client) = kube_client_for(env).await {
-                    let _ = k8s::delete_site(&client, &cfg.kubernetes, name).await;
-                }
-            }
-            ENV_VPS => {
-                if env.host.is_empty() {
-                    continue;
-                }
-                let _ = crate::vps::delete_site(env, name).await;
-            }
-            _ => {}
+/// Supprime un site, uniquement sur l'environnement où il vit (ou celui
+/// explicitement demandé). Idempotent, jamais cross-environnement.
+pub async fn delete_site(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    name: &str,
+) -> Result<()> {
+    let env = match requested_env {
+        Some(_) => Target::resolve(cfg, requested_env)?.env,
+        None => match site_status(cfg, name).await {
+            Ok(status) => cfg
+                .environments
+                .get(&status.environment)
+                .ok_or_else(|| anyhow!("environnement inconnu: {}", status.environment))?,
+            Err(_) => return Ok(()), // introuvable : idempotent
+        },
+    };
+    match env.type_.as_str() {
+        ENV_KUBERNETES => {
+            let client = kube_client_for(env).await?;
+            k8s::delete_site(&client, &cfg.kubernetes, name).await
         }
+        ENV_VPS => {
+            if env.host.is_empty() {
+                return Err(anyhow!("host non configuré pour cet environnement"));
+            }
+            crate::vps::delete_site(env, name).await
+        }
+        other => Err(anyhow!("type d'environnement inconnu: {other}")),
     }
-    Ok(())
+}
+
+/// HTML courant d'un site, cherché dans tous les environnements.
+pub async fn read_site_html(cfg: &Config, name: &str) -> Result<String> {
+    let status = site_status(cfg, name).await?;
+    get_site_html(cfg, &status.environment, name)
+        .await?
+        .ok_or_else(|| anyhow!("contenu introuvable: {name}"))
+}
+
+/// Renomme un site sur son environnement — le nouveau nom devient l'URL.
+/// Sans environnement explicite : là où le site vit.
+pub async fn rename_site(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Result<SiteInfo> {
+    k8s::validate_name(from)?;
+    k8s::validate_name(to)?;
+    let env_name = match requested_env {
+        Some(r) => r.to_string(),
+        None => site_status(cfg, from).await?.environment,
+    };
+    let env = cfg
+        .environments
+        .get(&env_name)
+        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+    match env.type_.as_str() {
+        ENV_KUBERNETES => {
+            let client = kube_client_for(env).await?;
+            if k8s::get_site_html(&client, &cfg.kubernetes, to).await?.is_some() {
+                return Err(anyhow!("le nom {to} existe déjà sur {env_name}"));
+            }
+            let html = k8s::get_site_html(&client, &cfg.kubernetes, from)
+                .await?
+                .ok_or_else(|| anyhow!("site {from} introuvable sur {env_name}"))?;
+            k8s::create_site(&client, &cfg.kubernetes, to, &html).await?;
+            k8s::delete_site(&client, &cfg.kubernetes, from).await?;
+        }
+        ENV_VPS => {
+            if env.host.is_empty() {
+                return Err(anyhow!("host non configuré pour cet environnement"));
+            }
+            crate::vps::rename_site(env, from, to).await?;
+        }
+        other => return Err(anyhow!("type d'environnement inconnu: {other}")),
+    }
+    Ok(SiteInfo {
+        name: to.to_string(),
+        url: env.url_for(to),
+        environment: env_name,
+    })
 }

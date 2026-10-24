@@ -128,7 +128,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
     }
     if opts.prune {
         for (env, name) in &to_delete {
-            deploy::delete_site(&cfg, name)
+            deploy::delete_site(&cfg, Some(env.as_str()), name)
                 .await
                 .with_context(|| format!("delete {env}/{name}"))?;
             println!("ok - {env}/{name}");
