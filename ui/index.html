@@ -96,7 +96,7 @@
     <button id="tab-pw" class="active" data-i18n="tab_password"></button>
     <button id="tab-token" data-i18n="tab_token"></button>
   </div>
-  <div id="login-pw">
+  <div id="login-pw-view">
     <label for="login-id" data-i18n="login_id"></label>
     <input id="login-id" autocomplete="username">
     <label for="login-pw" data-i18n="password"></label>
@@ -291,9 +291,9 @@ async function refresh() {
 // ---------- login ----------
 
 $('tab-pw').onclick = () => { $('tab-pw').classList.add('active'); $('tab-token').classList.remove('active');
-  $('login-pw').classList.remove('hidden'); $('login-token').classList.add('hidden'); };
+  $('login-pw-view').classList.remove('hidden'); $('login-token').classList.add('hidden'); };
 $('tab-token').onclick = () => { $('tab-token').classList.add('active'); $('tab-pw').classList.remove('active');
-  $('login-token').classList.remove('hidden'); $('login-pw').classList.add('hidden'); };
+  $('login-token').classList.remove('hidden'); $('login-pw-view').classList.add('hidden'); };
 
 async function loginPw() {
   $('login-err').textContent = '';
