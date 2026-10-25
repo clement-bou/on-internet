@@ -210,12 +210,12 @@
     <h2 data-i18n="landing_cta"></h2>
     <div id="acc-identity" class="hidden">
       <label for="acc-login" data-i18n="login_id"></label>
-      <input id="acc-login" autocomplete="username" readonly>
+      <input id="acc-login" name="username" autocomplete="username" autocorrect="off" spellcheck="false">
     </div>
     <label for="acc-pw" data-i18n="password"></label>
-    <input id="acc-pw" type="password" autocomplete="new-password" minlength="8">
+    <input id="acc-pw" name="new-password" type="password" autocomplete="new-password" minlength="8">
     <label for="acc-pw2" data-i18n="confirm_pw"></label>
-    <input id="acc-pw2" type="password" autocomplete="new-password" minlength="8">
+    <input id="acc-pw2" name="new-password-confirm" type="password" autocomplete="new-password" minlength="8">
     <button id="btn-accept" data-i18n="validate"></button>
     <div class="error" id="acc-err"></div>
   </div>

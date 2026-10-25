@@ -234,8 +234,13 @@ pub(crate) async fn create_invite(
     }
     let name = req.name.trim().to_string();
     let email = req.email.trim().to_string();
-    if name.is_empty() || name.len() > 40 || !email.contains('@') {
+    if !email.contains('@') || email.len() > 254 {
         return Err((StatusCode::BAD_REQUEST, "nom ou email invalide".into()));
+    }
+    // Mêmes règles que les noms de sites : sans espace ni accent, sinon
+    // le nom se retrouve dans les tokens et les URLs des magic links.
+    if let Err(e) = crate::domain::validate_name(&name) {
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
     let mut cfg = state.cfg.read().expect("lock config").clone();
     if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
