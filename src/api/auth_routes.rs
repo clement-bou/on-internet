@@ -61,12 +61,13 @@ pub struct Whoami {
 pub struct InviteResponse {
     pub name: String,
     pub role: String,
-    pub invite_url: String,
+    /// Le lien n'est JAMAIS retourné : il vit uniquement dans l'email.
+    pub emailed_to: String,
 }
 
 #[derive(serde::Serialize)]
 pub struct ResetResponse {
-    pub reset_url: String,
+    pub emailed_to: String,
 }
 
 // ---------- Auth : sessions humaines + magic links ----------
@@ -229,6 +230,12 @@ pub(crate) async fn create_invite(
         return Err((StatusCode::BAD_REQUEST, "nom ou email invalide".into()));
     }
     let mut cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
+        ));
+    }
     if cfg.auth.users.iter().any(|u| u.name == name) {
         return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
     }
@@ -264,21 +271,20 @@ pub(crate) async fn create_invite(
         .and_then(|u| u.email.clone());
     persist(&state, cfg)?;
     let invite_url = format!("{}/auth/accept?token={token}", base_url(&headers));
-    // Livraison email best-effort : jamais bloquant, le lien reste
-    // affiché à l'admin en secours.
-    if let Some(to) = email {
-        let cfg2 = state.cfg.read().expect("lock config").clone();
-        let url = invite_url.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::mail::send_invite(&cfg2, &to, &url).await {
-                tracing::warn!("invite email: {e}");
-            }
-        });
-    }
+    // Magic link par email UNIQUEMENT : le lien n'est jamais retourné au
+    // panel. L'envoi reste en tâche de fond, l'admin voit la confirmation.
+    let to = email.clone().unwrap_or_default();
+    let emailed_to = to.clone();
+    let cfg2 = state.cfg.read().expect("lock config").clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::mail::send_invite(&cfg2, &to, &invite_url).await {
+            tracing::warn!("invite email: {e}");
+        }
+    });
     Ok((StatusCode::CREATED, Json(InviteResponse {
         name,
         role,
-        invite_url,
+        emailed_to,
     })))
 }
 
@@ -290,6 +296,12 @@ pub(crate) async fn create_reset(
     Json(req): Json<ResetRequest>,
 ) -> Result<Json<ResetResponse>, (StatusCode, String)> {
     let mut cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
+        ));
+    }
     let secret = cfg.auth.session_secret.clone().unwrap_or_default();
     let user = cfg
         .auth
@@ -297,21 +309,22 @@ pub(crate) async fn create_reset(
         .iter_mut()
         .find(|u| u.name == req.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let to = user
+        .email
+        .clone()
+        .ok_or_else(|| (StatusCode::CONFLICT, "cet utilisateur n'a pas d'email".to_string()))?;
     let token = authx::sign_token(&secret, "reset", &req.name, authx::RESET_TTL_SECS);
     user.reset_token_hash = Some(authx::hash_token(&token));
-    let email = user.email.clone();
     persist(&state, cfg)?;
     let reset_url = format!("{}/auth/accept?token={token}", base_url(&headers));
-    if let Some(to) = email {
-        let cfg2 = state.cfg.read().expect("lock config").clone();
-        let url = reset_url.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::mail::send_reset(&cfg2, &to, &url).await {
-                tracing::warn!("reset email: {e}");
-            }
-        });
-    }
-    Ok(Json(ResetResponse { reset_url }))
+    let emailed_to = to.clone();
+    let cfg2 = state.cfg.read().expect("lock config").clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::mail::send_reset(&cfg2, &to, &reset_url).await {
+            tracing::warn!("reset email: {e}");
+        }
+    });
+    Ok(Json(ResetResponse { emailed_to }))
 }
 
 /// Acceptation d'un magic link (invitation ou reset) : fixe le mot de

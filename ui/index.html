@@ -839,8 +839,7 @@ $('btn-invite').onclick = async () => {
   try {
     const r = await api('POST', '/auth/invites',
       { name: $('inv-name').value.trim(), email: $('inv-email').value.trim(), role: $('inv-role').value });
-    $('invite-out').innerHTML = '<p class="mut">' + esc(t('invite_link')) + '</p>'
-      + '<div class="token-row"><code>' + esc(r.invite_url) + '</code>' + copyBtn(r.invite_url) + '</div>';
+    $('invite-out').innerHTML = '<p class="ok-msg">' + t('invite_sent', r.emailed_to) + '</p>';
     $('inv-name').value = ''; $('inv-email').value = '';
     loadUsers();
   } catch (e) { $('inv-err').textContent = e.message; }
@@ -922,8 +921,7 @@ async function loadUsers() {
       try {
         const r = await api('POST', '/auth/resets', { name: b.dataset.ureset });
         b.closest('.card').querySelector('.user-out').innerHTML =
-          '<p class="mut small">' + esc(t('reset_link')) + '</p>'
-          + '<div class="token-row"><code>' + esc(r.reset_url) + '</code>' + copyBtn(r.reset_url) + '</div>';
+          '<p class="ok-msg small">' + t('reset_sent', r.emailed_to) + '</p>';
       } catch (e) { toast(e.message, 'err'); }
     });
     list.querySelectorAll('[data-u2fa]').forEach(b => b.onclick = async () => {
