@@ -458,6 +458,10 @@ function applyI18n() {
       refreshLangBtn();
       menu.classList.add('hidden');
       applyI18n();
+      // re-rendu des vues dynamiques dans la nouvelle langue
+      if (!$('app').classList.contains('hidden') && ME) { refresh(); return; }
+      if (ONBOARD.view === 'setup' && ONBOARD.key) renderSetup(ONBOARD.key, ONBOARD.token);
+      if (ONBOARD.view === 'usage') renderUsage();
     });
   }
   $('lang-btn').onclick = e => {
@@ -685,6 +689,7 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
 }
 function renderUsage() {
   const box = $('agent-usage');
+  ONBOARD.view = 'usage';
   obStep(2);
   $('agent-setup').classList.add('hidden');
   $('agent-grid').classList.add('hidden');
@@ -709,6 +714,7 @@ function renderUsage() {
 }
 
 function renderAgentGrid() {
+  ONBOARD.view = 'grid';
   $('agent-setup').innerHTML = '';
   $('agent-grid').classList.remove('hidden');
   $('agent-grid').innerHTML = Object.entries(AGENTS).map(([key, a]) =>
@@ -716,6 +722,9 @@ function renderAgentGrid() {
     + '<div><div class="aname">' + a.label + '</div><div class="mut small">' + t(a.sub) + '</div></div></div>').join('');
   $('agent-grid').querySelectorAll('[data-agent]').forEach(c => c.onclick = () => showAgentSetup(c.dataset.agent));
 }
+// état courant de l'onboarding pour re-rendre à la langue active
+let ONBOARD = { view: 'grid', key: null, token: null };
+
 async function showAgentSetup(key) {
   const a = AGENTS[key];
   const box = $('agent-setup');
@@ -725,10 +734,16 @@ async function showAgentSetup(key) {
   try {
     tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
   } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; return; }
+  ONBOARD = { view: 'setup', key: key, token: tok.token };
+  renderSetup(key, tok.token);
+}
+
+function renderSetup(key, token) {
+  const box = $('agent-setup');
   let html = '<div class="row-actions" style="margin:0 0 10px"><button class="ghost mini" id="btn-back-agent">' + t('back') + '</button></div>'
     + '<label>' + t('your_token') + '</label>'
-    + '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>';
-  a.docs(tok.token).forEach(sec => {
+    + '<div class="token-row"><code>' + esc(token) + '</code>' + copyBtn(token) + '</div>';
+  AGENTS[key].docs(token).forEach(sec => {
     html += '<label style="margin-top:18px">' + esc(sec.title) + '</label>';
     if (sec.intro) html += '<p class="mut" style="margin-bottom:9px">' + esc(sec.intro) + '</p>';
     if (sec.code) html += '<pre>' + esc(sec.code) + '</pre>'
