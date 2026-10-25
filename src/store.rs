@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
 
-use crate::auth::AuthUser;
+use crate::authx::AuthUser;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -36,11 +37,22 @@ pub struct KubernetesConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthConfig {
+    /// Méthode d'authentification. Seule implémentation actuelle : "local"
+    /// (argon2 + sessions signées + tokens Bearer, dans `authx`).
+    /// Seam pour les backends à venir : "oidc" (Google/Microsoft/Apple ou
+    /// tout IdP), "ldap". Le boot refuse explicitement une méthode non
+    /// implémentée (main.rs) plutôt que de l'ignorer en silence.
+    #[serde(default = "default_auth_method")]
+    pub method: String,
     #[serde(default)]
     pub users: Vec<AuthUser>,
     /// Secret HMAC des sessions et magic links (auto-généré au boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+}
+
+fn default_auth_method() -> String {
+    "local".to_string()
 }
 
 pub const ENV_KUBERNETES: &str = "kubernetes";
@@ -133,4 +145,23 @@ impl Config {
         std::fs::write(path, raw).with_context(|| format!("écriture config {path}"))?;
         Ok(())
     }
+}
+
+// ---------- État applicatif partagé ----------
+
+/// État partagé par les handlers : config en mémoire ( RwLock ) + chemin de
+/// persistance. Vit dans `store` (et pas dans `api`) pour que authx et les
+/// futurs backends d'auth puissent y accéder sans dépendre de la couche HTTP.
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<RwLock<Config>>,
+    pub config_path: String,
+}
+
+/// Sauvegarde la config sur disque puis remplace l'état en mémoire.
+pub fn persist(state: &AppState, cfg: Config) -> Result<(), String> {
+    cfg.save(&state.config_path)
+        .map_err(|e| e.to_string())?;
+    *state.cfg.write().expect("lock config") = cfg;
+    Ok(())
 }

@@ -168,12 +168,12 @@ impl Identity {
     }
 }
 
-impl FromRequestParts<crate::api::AppState> for Identity {
+impl FromRequestParts<crate::store::AppState> for Identity {
     type Rejection = (StatusCode, String);
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &crate::api::AppState,
+        state: &crate::store::AppState,
     ) -> Result<Self, Self::Rejection> {
         let err = |msg: &str| (StatusCode::UNAUTHORIZED, msg.to_string());
 
@@ -240,12 +240,12 @@ impl FromRequestParts<crate::api::AppState> for Identity {
 /// Identité avec privilèges admin exigés.
 pub struct AdminOnly(pub Identity);
 
-impl FromRequestParts<crate::api::AppState> for AdminOnly {
+impl FromRequestParts<crate::store::AppState> for AdminOnly {
     type Rejection = (StatusCode, String);
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &crate::api::AppState,
+        state: &crate::store::AppState,
     ) -> Result<Self, Self::Rejection> {
         let id = Identity::from_request_parts(parts, state).await?;
         if id.is_admin() {
@@ -260,12 +260,12 @@ impl FromRequestParts<crate::api::AppState> for AdminOnly {
 /// Utilisé pour les checks de visibilité des sites (auth_request nginx).
 pub struct OptionalIdentity(pub Option<Identity>);
 
-impl FromRequestParts<crate::api::AppState> for OptionalIdentity {
+impl FromRequestParts<crate::store::AppState> for OptionalIdentity {
     type Rejection = (StatusCode, String);
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &crate::api::AppState,
+        state: &crate::store::AppState,
     ) -> Result<Self, Self::Rejection> {
         match Identity::from_request_parts(parts, state).await {
             Ok(id) => Ok(OptionalIdentity(Some(id))),

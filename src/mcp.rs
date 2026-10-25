@@ -7,8 +7,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
-use crate::api::AppState;
-use crate::auth::Identity;
+use crate::store::AppState;
+use crate::authx::Identity;
 
 const SUPPORTED_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
@@ -183,7 +183,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
     let outcome: Result<Value, String> = match tool {
         "create_site" => match (arg_str("name"), arg_str("html")) {
             (Ok(name), Ok(html)) => {
-                if let Err(e) = crate::deploy::check_quota(&cfg, identity).await {
+                if let Err(e) = crate::access::check_quota(&cfg, identity).await {
                     return tool_error(e.to_string());
                 }
                 let environment = env_arg();
@@ -196,10 +196,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "list_sites" => crate::deploy::list_sites(&cfg)
             .await
-            .map(|sites| serde_json::to_value(crate::deploy::visible_sites(identity, sites)).unwrap())
+            .map(|sites| serde_json::to_value(crate::access::visible_sites(identity, sites)).unwrap())
             .map_err(|e| e.to_string()),
         "get_site_status" => match arg_str("name") {
-            Ok(name) => crate::deploy::require_site_access(&cfg, identity, &name)
+            Ok(name) => crate::access::require_site_access(&cfg, identity, &name)
                 .await
                 .map(|s| serde_json::to_value(s).unwrap())
                 .map_err(|e| e.to_string()),
@@ -208,7 +208,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "update_site" => match (arg_str("name"), arg_str("html")) {
             (Ok(name), Ok(html)) => {
                 let environment = env_arg();
-                match crate::deploy::require_site_access(&cfg, identity, &name).await {
+                match crate::access::require_site_access(&cfg, identity, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("environnement invalide : le site vit sur {}", st.environment))
@@ -227,7 +227,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "rename_site" => match (arg_str("name"), arg_str("new_name")) {
             (Ok(name), Ok(new_name)) => {
                 let environment = env_arg();
-                match crate::deploy::require_site_access(&cfg, identity, &name).await {
+                match crate::access::require_site_access(&cfg, identity, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("environnement invalide : le site vit sur {}", st.environment))
@@ -246,7 +246,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "delete_site" => match arg_str("name") {
             Ok(name) => {
                 let environment = env_arg();
-                match crate::deploy::require_site_access(&cfg, identity, &name).await {
+                match crate::access::require_site_access(&cfg, identity, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("environnement invalide : le site vit sur {}", st.environment))
@@ -268,7 +268,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .get("public")
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| "argument manquant: public".to_string());
-                match (public, crate::deploy::require_site_access(&cfg, identity, &name).await) {
+                match (public, crate::access::require_site_access(&cfg, identity, &name).await) {
                     (Ok(public), Ok(st)) => {
                         let environment = env_arg();
                         if environment.map_or(false, |e| e != st.environment) {

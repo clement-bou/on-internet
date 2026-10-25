@@ -1,0 +1,150 @@
+//! Couche HTTP : routage et handlers fins par ressource. Les règles métier
+//! vivent dans access/deploy/providers, la persistance dans store — les
+//! handlers ne font que parser, déléguer et sérialiser.
+
+pub mod auth_routes;
+pub mod metrics;
+pub mod sites;
+pub mod users;
+
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use crate::authx::Identity;
+use crate::store::{persist as persist_cfg, AppState, Config};
+
+use crate::api::auth_routes::Whoami;
+
+const INDEX_HTML: &str = include_str!("../../ui/index.html");
+const I18N_JS_A: &str = include_str!("../../ui/i18n-a.js");
+const I18N_JS_B: &str = include_str!("../../ui/i18n-b.js");
+const I18N_JS_C: &str = include_str!("../../ui/i18n-c.js");
+
+// ---------- Helpers ----------
+
+/// Sauvegarde la config sur disque puis remplace l'état en mémoire.
+pub(crate) fn persist(state: &AppState, cfg: Config) -> Result<(), (StatusCode, String)> {
+    persist_cfg(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+pub(crate) fn secure_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+/// Domaine du cookie de session : partagé avec les sous-domaines des sites
+/// pour que le auth_request nginx voie l'identité du visiteur.
+pub(crate) fn cookie_domain(cfg: &Config) -> Option<String> {
+    cfg.environments.values().find_map(|e| {
+        e.subdomain_base
+            .as_ref()
+            .map(|b| b.trim_start_matches('.').to_string())
+    })
+}
+
+pub(crate) fn base_url(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let scheme = if secure_request(headers) { "https" } else { "http" };
+    format!("{scheme}://{host}")
+}
+
+/// Mappe les erreurs d'accès site (404 introuvable, 403 non-propriétaire).
+pub(crate) fn access_err(e: anyhow::Error) -> (StatusCode, String) {
+    let msg = e.to_string();
+    if msg.contains("introuvable") {
+        (StatusCode::NOT_FOUND, msg)
+    } else if msg.contains("accès refusé") {
+        (StatusCode::FORBIDDEN, msg)
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, msg)
+    }
+}
+
+// ---------- Handlers de base ----------
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn i18n_a() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        I18N_JS_A,
+    )
+}
+
+async fn i18n_b() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        I18N_JS_B,
+    )
+}
+
+async fn i18n_c() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        I18N_JS_C,
+    )
+}
+
+async fn whoami(identity: Identity) -> Json<Whoami> {
+    Json(Whoami {
+        name: identity.name,
+        role: identity.role,
+    })
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/i18n-a.js", get(i18n_a))
+        .route("/i18n-b.js", get(i18n_b))
+        .route("/i18n-c.js", get(i18n_c))
+        .route("/healthz", get(healthz))
+        .route("/auth/whoami", get(whoami))
+        .route("/mcp", post(crate::mcp::post_mcp))
+        .route("/auth/login", post(auth_routes::login))
+        .route("/auth/logout", post(auth_routes::logout))
+        .route("/auth/set-password", post(auth_routes::set_password))
+        .route("/auth/invites", post(auth_routes::create_invite))
+        .route("/auth/resets", post(auth_routes::create_reset))
+        .route("/auth/accept", post(auth_routes::accept_invite).get(index))
+        .route("/auth/site-access", get(sites::site_access))
+        .route("/users", get(users::list_users).post(users::create_user))
+        .route("/users/{name}", axum::routing::delete(users::delete_user))
+        .route("/users/{name}/tokens", get(users::list_tokens).post(users::create_token))
+        .route(
+            "/users/{name}/tokens/{token_name}",
+            axum::routing::delete(users::delete_token),
+        )
+        .route(
+            "/users/{name}/tokens/{token_name}/rotate",
+            post(users::rotate_token),
+        )
+        .route("/users/{name}/max-sites", axum::routing::put(users::set_max_sites))
+        .route("/metrics/host", get(metrics::metrics_host))
+        .route("/metrics/sites", get(metrics::metrics_sites))
+        .route("/sites", post(sites::create_site).get(sites::list_sites))
+        .route(
+            "/sites/{name}",
+            get(sites::site_status).put(sites::update_site).delete(sites::delete_site),
+        )
+        .route("/sites/{name}/rename", post(sites::rename_site))
+        .route(
+            "/sites/{name}/visibility",
+            axum::routing::put(sites::set_site_visibility),
+        )
+        .route("/sites/{name}/html", get(sites::site_html))
+        .with_state(state)
+}

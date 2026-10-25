@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use std::process::Stdio;
 use tokio::process::Command;
 
-use crate::config::Environment;
+use crate::store::Environment;
 
 /// Exécute une commande SSH distante. `stdin` alimente le shell distant.
 async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Result<String> {
@@ -75,7 +75,7 @@ pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Optio
     };
     let meta = format!(
         "{{\"owner\":{owner},\"created_at\":{},\"public\":true}}",
-        crate::auth::now_epoch()
+        crate::authx::now_epoch()
     );
     let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.on-internet.json' && cat > '{dir}/index.html'");
     run_ssh(env, &remote, Some(html)).await?;

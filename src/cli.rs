@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::config::Config;
+use crate::store::Config;
 use crate::deploy;
 use crate::manifest::{Manifest, ResolvedSite};
 

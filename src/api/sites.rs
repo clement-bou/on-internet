@@ -1,0 +1,224 @@
+//! Cycle de vie des sites : création, mise à jour, renommage, suppression,
+//! contenu, visibilité — délégués à deploy, filtrés par access.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+
+use crate::authx::{Identity, OptionalIdentity};
+use crate::store::AppState;
+use crate::{access, deploy};
+use crate::domain::{SiteInfo, SiteStatus};
+
+use super::access_err;
+
+#[derive(Deserialize)]
+pub struct CreateSiteRequest {
+    pub name: String,
+    pub html: String,
+    pub environment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateSiteRequest {
+    pub html: String,
+    pub environment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SiteQuery {
+    pub environment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RenameSiteRequest {
+    pub new_name: String,
+    pub environment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SiteAccessQuery {
+    pub site: String,
+}
+
+#[derive(Deserialize)]
+pub struct VisibilityRequest {
+    pub public: bool,
+}
+#[derive(serde::Serialize)]
+pub struct SiteHtml {
+    pub html: String,
+}
+
+// ---------- Sites ----------
+
+pub(crate) async fn create_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<CreateSiteRequest>,
+) -> Result<Json<SiteInfo>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if let Err(e) = access::check_quota(&cfg, &identity).await {
+        return Err((StatusCode::FORBIDDEN, e.to_string()));
+    }
+    match deploy::create_site(
+        &cfg,
+        req.environment.as_deref(),
+        &req.name,
+        Some(&identity.name),
+        &req.html,
+    )
+    .await
+    {
+        Ok(info) => Ok(Json(info)),
+        Err(e) => match e.to_string().contains("existe déjà") {
+            true => Err((StatusCode::CONFLICT, e.to_string())),
+            false => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        },
+    }
+}
+
+pub(crate) async fn list_sites(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Vec<SiteInfo>>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    deploy::list_sites(&cfg)
+        .await
+        .map(|sites| Json(access::visible_sites(&identity, sites)))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+pub(crate) async fn site_status(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<SiteStatus>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map(Json)
+        .map_err(access_err)
+}
+
+pub(crate) async fn update_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateSiteRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let st = access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    if req.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    deploy::update_site(&cfg, Some(&st.environment), &name, &req.html)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+pub(crate) async fn delete_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(query): Query<SiteQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let st = access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    if query.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    deploy::delete_site(&cfg, Some(&st.environment), &name)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+pub(crate) async fn rename_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<RenameSiteRequest>,
+) -> Result<Json<SiteInfo>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let st = access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    if req.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    deploy::rename_site(&cfg, Some(&st.environment), &name, &req.new_name)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("existe déjà") {
+                (StatusCode::CONFLICT, msg)
+            } else if msg.contains("introuvable") {
+                (StatusCode::NOT_FOUND, msg)
+            } else {
+                (StatusCode::BAD_REQUEST, msg)
+            }
+        })
+}
+
+pub(crate) async fn site_html(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<SiteHtml>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let st = access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::get_site_html(&cfg, &st.environment, &name)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("contenu introuvable: {name}")))
+        .map(|html| Json(SiteHtml { html }))
+}
+
+pub(crate) async fn site_access(
+    State(state): State<AppState>,
+    OptionalIdentity(identity): OptionalIdentity,
+    Query(q): Query<SiteAccessQuery>,
+) -> StatusCode {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    match access::site_access_allowed(&cfg, identity.as_ref(), &q.site).await {
+        Ok(true) => StatusCode::OK,
+        Ok(false) => StatusCode::FORBIDDEN,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Change la visibilité d'un site (owner ou admin).
+pub(crate) async fn set_site_visibility(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<VisibilityRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let st = access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::set_site_visibility(&cfg, Some(&st.environment), &name, req.public)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}

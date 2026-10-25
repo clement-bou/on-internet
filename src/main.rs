@@ -1,12 +1,13 @@
+mod access;
 mod api;
-mod auth;
+mod authx;
 mod cli;
-mod config;
 mod deploy;
-mod k8s;
+mod domain;
 mod manifest;
 mod mcp;
-mod vps;
+mod providers;
+mod store;
 
 use std::sync::{Arc, RwLock};
 
@@ -29,8 +30,17 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let (cfg, config_path) = config::Config::load()?;
+    let (cfg, config_path) = store::Config::load()?;
     let cfg = Arc::new(RwLock::new(cfg));
+
+    // Seam d'auth : seule la méthode "local" est implémentée. Refuser
+    // explicitement les autres plutôt que les ignorer en silence.
+    match cfg.read().expect("lock config").auth.method.as_str() {
+        "local" => {}
+        other => anyhow::bail!(
+            "auth.method = {other:?} : backend non implémenté (actuellement : local ; à venir : oidc, ldap)"
+        ),
+    }
 
     // Bootstrap : admin initial si aucun user, migration des tokens legacy
     // (token_hash -> tokens[]), et secret de session auto-généré.
@@ -38,16 +48,16 @@ async fn main() -> Result<()> {
         let mut c = cfg.write().expect("lock config");
         let mut changed = false;
         if c.auth.users.is_empty() {
-            let token = auth::generate_token();
-            c.auth.users.push(auth::AuthUser {
+            let token = authx::generate_token();
+            c.auth.users.push(authx::AuthUser {
                 name: "admin".to_string(),
                 email: None,
-                role: auth::ROLE_ADMIN.to_string(),
+                role: authx::ROLE_ADMIN.to_string(),
                 password_hash: None,
-                tokens: vec![auth::AuthToken {
+                tokens: vec![authx::AuthToken {
                     name: "principal".to_string(),
-                    token_hash: auth::hash_token(&token),
-                    created_at: Some(auth::now_epoch()),
+                    token_hash: authx::hash_token(&token),
+                    created_at: Some(authx::now_epoch()),
                     last_used_at: None,
                 }],
                 token_hash: None,
@@ -63,7 +73,7 @@ async fn main() -> Result<()> {
         }
         for user in &mut c.auth.users {
             if let Some(hash) = user.token_hash.take() {
-                user.tokens.push(auth::AuthToken {
+                user.tokens.push(authx::AuthToken {
                     name: "principal".to_string(),
                     token_hash: hash,
                     created_at: None,
@@ -73,7 +83,7 @@ async fn main() -> Result<()> {
             }
         }
         if c.auth.session_secret.is_none() {
-            c.auth.session_secret = Some(auth::generate_token());
+            c.auth.session_secret = Some(authx::generate_token());
             changed = true;
         }
         if changed {
@@ -88,15 +98,15 @@ async fn main() -> Result<()> {
         .expect("lock config")
         .environments
         .values()
-        .any(|e| e.type_ == config::ENV_KUBERNETES);
+        .any(|e| e.type_ == store::ENV_KUBERNETES);
     if has_kubernetes_env {
         let kube = Client::try_default().await?;
         let namespace = cfg.read().expect("lock config").kubernetes.namespace.clone();
-        k8s::ensure_namespace(&kube, &namespace).await?;
+        providers::k8s::ensure_namespace(&kube, &namespace).await?;
     }
 
     let listen = cfg.read().expect("lock config").server.listen.clone();
-    let state = api::AppState {
+    let state = store::AppState {
         cfg,
         config_path,
     };

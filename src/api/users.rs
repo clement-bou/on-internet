@@ -1,0 +1,306 @@
+//! Users, rôles, tokens d'agents et quotas.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+
+use crate::authx::{self, AdminOnly, AuthToken, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
+use crate::store::AppState;
+
+use super::persist;
+
+#[derive(Deserialize)]
+pub struct CreateTokenRequest {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct CreateUserRequest {
+    pub name: String,
+    pub role: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MaxSitesRequest {
+    pub max_sites: Option<usize>,
+}
+#[derive(serde::Serialize)]
+pub struct PublicToken {
+    pub name: String,
+    pub created_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct PublicUser {
+    pub name: String,
+    pub role: String,
+    pub email: Option<String>,
+    pub password_set: bool,
+    pub tokens: Vec<PublicToken>,
+    pub max_sites: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+pub struct CreatedUser {
+    pub name: String,
+    pub role: String,
+    pub token: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct TokenCreated {
+    pub name: String,
+    pub token: String,
+}
+
+// ---------- Users et tokens d'agents ----------
+
+pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly) -> Json<Vec<PublicUser>> {
+    let cfg = state.cfg.read().expect("lock config");
+    Json(
+        cfg.auth
+            .users
+            .iter()
+            .map(|u| PublicUser {
+                name: u.name.clone(),
+                role: u.role.clone(),
+                email: u.email.clone(),
+                password_set: u.password_hash.is_some(),
+                tokens: u
+                    .tokens
+                    .iter()
+                    .map(|t| PublicToken {
+                        name: t.name.clone(),
+                        created_at: t.created_at,
+                        last_used_at: t.last_used_at,
+                    })
+                    .collect(),
+                max_sites: u.max_sites,
+            })
+            .collect(),
+    )
+}
+
+pub(crate) async fn create_user(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Json(req): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<CreatedUser>), (StatusCode, String)> {
+    let role = req.role.unwrap_or_else(|| ROLE_USER.to_string());
+    if role != ROLE_ADMIN && role != ROLE_USER {
+        return Err((StatusCode::BAD_REQUEST, format!("rôle inconnu: {role}")));
+    }
+    if req.name.trim().is_empty() || req.name.len() > 40 {
+        return Err((StatusCode::BAD_REQUEST, "nom d'utilisateur invalide".into()));
+    }
+
+    let token = authx::generate_token();
+    let user = AuthUser {
+        name: req.name.trim().to_string(),
+        email: None,
+        role: role.clone(),
+        password_hash: None,
+        tokens: vec![AuthToken {
+            name: "principal".to_string(),
+            token_hash: authx::hash_token(&token),
+            created_at: Some(authx::now_epoch()),
+            last_used_at: None,
+        }],
+        token_hash: None,
+        reset_token_hash: None,
+        max_sites: None,
+    };
+
+    let mut cfg = state.cfg.write().expect("lock config").clone();
+    if cfg.auth.users.iter().any(|u| u.name == user.name) {
+        return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
+    }
+    cfg.auth.users.push(user.clone());
+    persist(&state, cfg)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedUser {
+            name: user.name,
+            role: user.role,
+            token,
+        }),
+    ))
+}
+
+pub(crate) async fn delete_user(
+    State(state): State<AppState>,
+    admin: AdminOnly,
+    Path(name): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if name == admin.0.name {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "impossible de se supprimer soi-même".into(),
+        ));
+    }
+    let mut cfg = state.cfg.write().expect("lock config").clone();
+    let before = cfg.auth.users.len();
+    cfg.auth.users.retain(|u| u.name != name);
+    if cfg.auth.users.len() == before {
+        return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
+    }
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Liste les tokens d'un user (soi-même, ou admin pour autrui).
+pub(crate) async fn list_tokens(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<PublicToken>>, (StatusCode, String)> {
+    if identity.name != name && !identity.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "privilèges admin requis pour lister les tokens d'un autre utilisateur".into(),
+        ));
+    }
+    let cfg = state.cfg.read().expect("lock config");
+    let user = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    Ok(Json(
+        user.tokens
+            .iter()
+            .map(|t| PublicToken {
+                name: t.name.clone(),
+                created_at: t.created_at,
+                last_used_at: t.last_used_at,
+            })
+            .collect(),
+    ))
+}
+
+/// Crée un token d'agent pour un user (soi-même, ou admin pour autrui).
+pub(crate) async fn create_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<CreateTokenRequest>,
+) -> Result<(StatusCode, Json<TokenCreated>), (StatusCode, String)> {
+    if identity.name != name && !identity.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+        ));
+    }
+    let token_name = req.name.trim().to_string();
+    if token_name.is_empty() || token_name.len() > 40 {
+        return Err((StatusCode::BAD_REQUEST, "nom de token invalide".into()));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    if user.tokens.iter().any(|t| t.name == token_name) {
+        return Err((StatusCode::CONFLICT, "ce nom de token existe déjà".into()));
+    }
+    let token = authx::generate_token();
+    user.tokens.push(AuthToken {
+        name: token_name.clone(),
+        token_hash: authx::hash_token(&token),
+        created_at: Some(authx::now_epoch()),
+        last_used_at: None,
+    });
+    persist(&state, cfg)?;
+    Ok((StatusCode::CREATED, Json(TokenCreated {
+        name: token_name,
+        token,
+    })))
+}
+
+/// Révoque un token d'agent (soi-même, ou admin pour autrui).
+pub(crate) async fn delete_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((name, token_name)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if identity.name != name && !identity.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+        ));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let before = user.tokens.len();
+    user.tokens.retain(|t| t.name != token_name);
+    if user.tokens.len() == before {
+        return Err((StatusCode::NOT_FOUND, "token introuvable".into()));
+    }
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remplace un token par une nouvelle valeur (l'ancien meurt immédiatement).
+pub(crate) async fn rotate_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((name, token_name)): Path<(String, String)>,
+) -> Result<Json<TokenCreated>, (StatusCode, String)> {
+    if identity.name != name && !identity.is_admin() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+        ));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let token = authx::generate_token();
+    let tok = user
+        .tokens
+        .iter_mut()
+        .find(|t| t.name == token_name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token introuvable".into()))?;
+    tok.token_hash = authx::hash_token(&token);
+    tok.created_at = Some(authx::now_epoch());
+    tok.last_used_at = None;
+    persist(&state, cfg)?;
+    Ok(Json(TokenCreated {
+        name: token_name,
+        token,
+    }))
+}
+
+/// Fixe le quota de sites d'un utilisateur (None = illimité).
+pub(crate) async fn set_max_sites(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path(name): Path<String>,
+    Json(req): Json<MaxSitesRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    user.max_sites = req.max_sites;
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
+}

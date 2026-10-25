@@ -7,66 +7,14 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{api::Api, api::ListParams, api::ObjectMeta, Client};
-use serde::Serialize;
 
-use crate::config::KubernetesConfig;
+use crate::domain::{SiteInfo, SiteStatus, validate_name};
+use crate::store::KubernetesConfig;
 
 pub const MANAGED_BY_LABEL: &str = "on-internet.cloud/managed-by";
 pub const MANAGED_BY_VALUE: &str = "on-internet";
 pub const SITE_LABEL: &str = "on-internet.cloud/site";
 pub const OWNER_LABEL: &str = "on-internet.cloud/owner";
-
-#[derive(Debug, Serialize)]
-pub struct SiteInfo {
-    pub name: String,
-    pub url: String,
-    pub environment: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<i64>,
-    /// Visibilité : false = réservé au owner/admin (non appliqué sur k8s).
-    pub public: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SiteStatus {
-    pub name: String,
-    pub url: String,
-    pub environment: String,
-    pub ready_replicas: i32,
-    pub replicas: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<i64>,
-    pub public: bool,
-}
-
-/// Valide un nom de site (DNS-1123 : minuscules, chiffres, tirets).
-pub fn validate_name(name: &str) -> Result<()> {
-    let ok_len = (1..=40).contains(&name.len());
-    let ok_chars = name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    let ok_edges = name
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphanumeric())
-        .unwrap_or(false)
-        && name
-            .chars()
-            .last()
-            .map(|c| c.is_ascii_alphanumeric())
-            .unwrap_or(false);
-    if ok_len && ok_chars && ok_edges {
-        Ok(())
-    } else {
-        Err(anyhow!(
-            "nom invalide : minuscules/chiffres/tirets, 1-40 caractères, bornes alphanumériques"
-        ))
-    }
-}
 
 /// Crée le namespace géré s'il n'existe pas.
 pub async fn ensure_namespace(client: &Client, namespace: &str) -> Result<()> {
