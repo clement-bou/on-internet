@@ -2,6 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-10-25
+- Product note: the full business reasoning (audiences, open-core model,
+  monetization) lives in on-internet-doc (2026-10-25-product-positioning.md);
+  this ADR records only the architecture-side decision and its rules.
 
 ## Context
 
