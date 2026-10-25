@@ -16,6 +16,12 @@ pub struct LoginRequest {
     /// Email ou nom d'utilisateur.
     pub login: String,
     pub password: String,
+    /// Code TOTP (2FA activée).
+    #[serde(default)]
+    pub totp_code: Option<String>,
+    /// Code de récupération (alternative au TOTP).
+    #[serde(default)]
+    pub recovery_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +51,10 @@ pub struct AcceptRequest {
 pub struct Whoami {
     pub name: String,
     pub role: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub totp_enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub totp_required: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -83,9 +93,37 @@ pub(crate) async fn login(
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
+    // Copie de ce dont on a besoin ensuite, avant d'emprunter cfg en mutable.
+    let (user_name, user_role) = (user.name.clone(), user.role.clone());
+    let totp_secret = user.totp_secret.clone();
+    // 2FA : TOTP ou code de récupération (consommé à l'usage).
+    let totp_enabled = totp_secret.is_some();
+    if let Some(secret) = &totp_secret {
+        let totp_ok = req
+            .totp_code
+            .as_deref()
+            .map(|c| authx::verify_totp(&secret, c))
+            .unwrap_or(false);
+        let recovery_hash = req.recovery_code.as_deref().map(|c| authx::hash_token(c.trim()));
+        let recovery_ok = !totp_ok
+            && recovery_hash
+                .as_deref()
+                .map(|h| cfg.auth.users.iter().any(|u| u.totp_recovery.iter().any(|r| r == h)))
+                .unwrap_or(false);
+        if !totp_ok && !recovery_ok {
+            return Err((StatusCode::UNAUTHORIZED, "totp_required".to_string()));
+        }
+        if let Some(hash) = recovery_hash.filter(|_| recovery_ok) {
+            let mut cfg2 = cfg.clone();
+            if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == user_name) {
+                u.totp_recovery.retain(|r| r != &hash);
+            }
+            persist(&state, cfg2)?;
+        }
+    }
     let session = crate::sessions::create(
         &state,
-        &user.name,
+        &user_name,
         headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
@@ -100,8 +138,10 @@ pub(crate) async fn login(
             authx::session_cookie(&session.id, secure, domain.as_deref()),
         )],
         Json(Whoami {
-            name: user.name.clone(),
-            role: user.role.clone(),
+            name: user_name,
+            role: user_role,
+            totp_enabled,
+            totp_required: false,
         }),
     ))
 }
@@ -209,6 +249,10 @@ pub(crate) async fn create_invite(
         token_hash: None,
         reset_token_hash: None,
         max_sites: None,
+        totp_secret: None,
+        totp_pending_secret: None,
+        totp_recovery: vec![],
+        required_totp: false,
     });
     let secret = cfg.auth.session_secret.clone().unwrap_or_default();
     let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
@@ -311,6 +355,8 @@ pub(crate) async fn accept_invite(
         Json(Whoami {
             name: user_name,
             role,
+            totp_enabled: false,
+            totp_required: false,
         }),
     ))
 }
@@ -374,4 +420,98 @@ pub(crate) async fn logout_everywhere(
         [(header::SET_COOKIE, authx::clear_session_cookie(secure, None))],
         Json(serde_json::json!({ "revoked": revoked })),
     )
+}
+
+// ---------- TOTP : setup, activation, désactivation (B1b) ----------
+
+#[derive(Deserialize)]
+pub struct TotpEnableRequest {
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct TotpDisableRequest {
+    pub password: String,
+}
+
+/// Démarre le setup : secret en attente, retourné avec l'URI otpauth.
+pub(crate) async fn totp_setup(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == identity.name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    if user.totp_secret.is_some() {
+        return Err((StatusCode::CONFLICT, "la 2FA est déjà activée".to_string()));
+    }
+    let secret = authx::generate_totp_secret();
+    user.totp_pending_secret = Some(secret.clone());
+    let uri = authx::otpauth_uri(&identity.name, &secret);
+    persist(&state, cfg)?;
+    Ok(Json(serde_json::json!({ "secret": secret, "otpauth_uri": uri })))
+}
+
+/// Confirme le setup avec un code valide : active la 2FA et retourne les
+/// codes de récupération (affichés une seule fois).
+pub(crate) async fn totp_enable(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<TotpEnableRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == identity.name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let pending = user
+        .totp_pending_secret
+        .clone()
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "aucun setup en cours".to_string()))?;
+    if !authx::verify_totp(&pending, &req.code) {
+        return Err((StatusCode::UNAUTHORIZED, "code invalide".to_string()));
+    }
+    user.totp_secret = Some(pending);
+    user.totp_pending_secret = None;
+    let codes = authx::generate_recovery_codes();
+    user.totp_recovery = codes.iter().map(|(_, h)| h.clone()).collect();
+    persist(&state, cfg)?;
+    Ok(Json(serde_json::json!({
+        "enabled": true,
+        "recovery_codes": codes.iter().map(|(d, _)| d).collect::<Vec<_>>(),
+    })))
+}
+
+/// Désactive la 2FA (mot de passe exigé).
+pub(crate) async fn totp_disable(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<TotpDisableRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == identity.name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let ok = user
+        .password_hash
+        .as_deref()
+        .map(|h| authx::verify_password(h, &req.password))
+        .unwrap_or(false);
+    if !ok {
+        return Err((StatusCode::FORBIDDEN, "mot de passe incorrect".to_string()));
+    }
+    user.totp_secret = None;
+    user.totp_pending_secret = None;
+    user.totp_recovery = vec![];
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
 }

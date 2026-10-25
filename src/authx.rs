@@ -49,6 +49,18 @@ pub struct AuthUser {
     /// Quota : nombre maximum de sites (None = illimité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sites: Option<usize>,
+    /// Secret TOTP activé (base32) — None = 2FA désactivée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    /// Secret TOTP en attente de confirmation (setup démarré, non validé).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_pending_secret: Option<String>,
+    /// Hashes des codes de récupération non consommés.
+    #[serde(default)]
+    pub totp_recovery: Vec<String>,
+    /// L'admin exige la 2FA pour ce user (bannière UI tant que non activée).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required_totp: bool,
 }
 
 /// Hash SHA-256 d'un token, préfixé pour distinguer le schéma.
@@ -284,4 +296,112 @@ impl FromRequestParts<crate::store::AppState> for OptionalIdentity {
             Err(_) => Ok(OptionalIdentity(None)),
         }
     }
+}
+
+// ---------- TOTP (RFC 6238) — 2FA optionnelle, chantier B1b ----------
+
+const TOTP_STEP_SECS: i64 = 30;
+const TOTP_DIGITS: u32 = 6;
+/// Tolérance ±1 fenêtre (horloge légèrement décalée).
+const TOTP_WINDOW: i64 = 1;
+const RECOVERY_CODE_COUNT: usize = 10;
+
+/// Encodage Base32 (RFC 4648, sans padding) pour les secrets TOTP.
+pub fn base32_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in data {
+        buffer = (buffer << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+/// Décode le Base32 d'un secret TOTP (tolérant : ignore espaces et casse).
+fn base32_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for c in s.chars().filter(|c| !c.is_whitespace()) {
+        let Some(v) = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+            .find(c.to_ascii_uppercase())
+            .map(|i| i as u32)
+        else {
+            continue;
+        };
+        buffer = (buffer << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+/// Code TOTP pour un compteur donné (dynamic truncation du RFC 4226).
+fn hotp(secret: &[u8], counter: u64) -> u32 {
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    type HmacSha1 = Hmac<Sha1>;
+    let mut msg = [0u8; 8];
+    msg.copy_from_slice(&counter.to_be_bytes());
+    let mut mac = HmacSha1::new_from_slice(secret).expect("clé hmac");
+    mac.update(&msg);
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[19] & 0x0f) as usize;
+    let code = ((digest[offset] as u32 & 0x7f) << 24)
+        | ((digest[offset + 1] as u32) << 16)
+        | ((digest[offset + 2] as u32) << 8)
+        | digest[offset + 3] as u32;
+    code % 10_u32.pow(TOTP_DIGITS)
+}
+
+/// Génère un secret TOTP (20 octets, base32).
+pub fn generate_totp_secret() -> String {
+    let secret = generate_token(); // 32 octets hex : source d'aléa
+    let bytes: Vec<u8> = secret
+        .as_bytes()
+        .chunks(2)
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+        .take(20)
+        .collect();
+    base32_encode(&bytes)
+}
+
+/// URI otpauth:// pour les apps (QR code côté UI).
+pub fn otpauth_uri(user: &str, secret: &str) -> String {
+    format!("otpauth://totp/on-internet:{user}?secret={secret}&issuer=on-internet&digits={TOTP_DIGITS}&period={TOTP_STEP_SECS}")
+}
+
+/// Vérifie un code TOTP (fenêtre ±1).
+pub fn verify_totp(secret: &str, code: &str) -> bool {
+    let bytes = base32_decode(secret);
+    let now = now_epoch();
+    let counter = now / TOTP_STEP_SECS;
+    let Ok(code) = code.trim().parse::<u32>() else {
+        return false;
+    };
+    (-TOTP_WINDOW..=TOTP_WINDOW).any(|w| hotp(&bytes, (counter + w) as u64) == code)
+}
+
+/// Génère les codes de récupération (format xxxx-xxxx, hashés au stockage).
+pub fn generate_recovery_codes() -> Vec<(String, String)> {
+    (0..RECOVERY_CODE_COUNT)
+        .map(|_| {
+            let raw = generate_token();
+            let display = format!("{}-{}", &raw[..4], &raw[4..8]);
+            let hash = hash_token(&display);
+            (display, hash)
+        })
+        .collect()
 }

@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod sites;
 pub mod users;
 
+use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -99,10 +100,23 @@ async fn i18n_c() -> impl IntoResponse {
     )
 }
 
-async fn whoami(identity: Identity) -> Json<Whoami> {
+async fn whoami(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Json<Whoami> {
+    let cfg = state.cfg.read().expect("lock config");
+    let (enabled, required) = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == identity.name)
+        .map(|u| (u.totp_secret.is_some(), u.required_totp))
+        .unwrap_or((false, false));
     Json(Whoami {
         name: identity.name,
         role: identity.role,
+        totp_enabled: enabled,
+        totp_required: required,
     })
 }
 
@@ -128,6 +142,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/auth/sessions/{id}",
             axum::routing::delete(auth_routes::revoke_session),
+        )
+        .route("/auth/totp/setup", post(auth_routes::totp_setup))
+        .route("/auth/totp/enable", post(auth_routes::totp_enable))
+        .route("/auth/totp/disable", post(auth_routes::totp_disable))
+        .route(
+            "/users/{name}/require-totp",
+            axum::routing::put(users::set_required_totp),
         )
         .route("/auth/set-password", post(auth_routes::set_password))
         .route("/auth/invites", post(auth_routes::create_invite))

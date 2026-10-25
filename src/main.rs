@@ -65,6 +65,10 @@ async fn main() -> Result<()> {
                 token_hash: None,
                 reset_token_hash: None,
                 max_sites: None,
+                totp_secret: None,
+                totp_pending_secret: None,
+                totp_recovery: vec![],
+                required_totp: false,
             });
             changed = true;
             eprintln!("\n==========================================");

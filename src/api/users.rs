@@ -40,6 +40,10 @@ pub struct PublicUser {
     pub password_set: bool,
     pub tokens: Vec<PublicToken>,
     pub max_sites: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub totp_enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required_totp: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -78,6 +82,8 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                     })
                     .collect(),
                 max_sites: u.max_sites,
+                totp_enabled: u.totp_secret.is_some(),
+                required_totp: u.required_totp,
             })
             .collect(),
     )
@@ -111,6 +117,10 @@ pub(crate) async fn create_user(
         token_hash: None,
         reset_token_hash: None,
         max_sites: None,
+        totp_secret: None,
+        totp_pending_secret: None,
+        totp_recovery: vec![],
+        required_totp: false,
     };
 
     let mut cfg = state.cfg.write().expect("lock config").clone();
@@ -301,6 +311,32 @@ pub(crate) async fn set_max_sites(
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
     user.max_sites = req.max_sites;
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct RequireTotpRequest {
+    pub required: bool,
+}
+
+/// L'admin exige (ou non) la 2FA pour un user. N'active rien de force :
+/// le user voit une bannière l'invitant à activer sa 2FA (jamais de
+/// deadlock : il peut toujours se connecter pour la configurer).
+pub(crate) async fn set_required_totp(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path(name): Path<String>,
+    Json(req): Json<RequireTotpRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    user.required_totp = req.required;
     persist(&state, cfg)?;
     Ok(StatusCode::NO_CONTENT)
 }
