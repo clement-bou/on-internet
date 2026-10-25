@@ -490,6 +490,15 @@ async function api(method, path, body) {
   return res.status === 204 ? null : res.json();
 }
 function logoutLocal() { localStorage.removeItem('on-internet_token'); }
+async function adoptRotatedLoginToken(newToken) {
+  if (!TOKEN) return;
+  try {
+    const r = await fetch('/auth/whoami', { headers: { Authorization: 'Bearer ' + TOKEN } });
+    if (r.ok) return;
+  } catch (e) { return; }
+  TOKEN = newToken;
+  localStorage.setItem('on-internet_token', TOKEN);
+}
 function updateThemeBtn() {
   const b = $('theme-btn');
   if (!b) return;
@@ -1018,6 +1027,7 @@ async function loadUsers() {
       if (!confirm(t('confirm_rotate_token', parts[1], parts[0]))) return;
       try {
         const tok = await api('POST', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1]) + '/rotate');
+        await adoptRotatedLoginToken(tok.token);
         b.closest('.card').querySelector('.user-out').innerHTML =
           '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>'
           + '<p class="mut small">' + t('shown_once') + '</p>';
@@ -1329,6 +1339,7 @@ async function loadMyTokens() {
       if (!confirm(t('confirm_rotate_token', b.dataset.mrotate, ME.name))) return;
       try {
         const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(b.dataset.mrotate) + '/rotate');
+        await adoptRotatedLoginToken(tok.token);
         $('tok-out').innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
         refresh();
       } catch (e) { toast(e.message, 'err'); }
