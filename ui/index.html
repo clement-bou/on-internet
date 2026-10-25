@@ -194,10 +194,14 @@
   </div>
   <div class="card" id="acc-form">
     <h2 data-i18n="landing_cta"></h2>
+    <div id="acc-identity" class="hidden">
+      <label for="acc-login" data-i18n="login_id"></label>
+      <input id="acc-login" autocomplete="username" readonly>
+    </div>
     <label for="acc-pw" data-i18n="password"></label>
-    <input id="acc-pw" type="password">
+    <input id="acc-pw" type="password" autocomplete="new-password" minlength="8">
     <label for="acc-pw2" data-i18n="confirm_pw"></label>
-    <input id="acc-pw2" type="password">
+    <input id="acc-pw2" type="password" autocomplete="new-password" minlength="8">
     <button id="btn-accept" data-i18n="validate"></button>
     <div class="error" id="acc-err"></div>
   </div>
@@ -353,11 +357,11 @@
     <div class="card">
       <h2 data-i18n="account_pw_title"></h2>
       <label for="pw-cur" data-i18n="current_pw"></label>
-      <input id="pw-cur" type="password">
+      <input id="pw-cur" type="password" autocomplete="current-password">
       <label for="pw-new" data-i18n="new_pw"></label>
-      <input id="pw-new" type="password">
+      <input id="pw-new" type="password" autocomplete="new-password">
       <label for="pw-new2" data-i18n="confirm_pw"></label>
-      <input id="pw-new2" type="password">
+      <input id="pw-new2" type="password" autocomplete="new-password">
       <button id="btn-pw" data-i18n="save"></button>
       <div class="error" id="pw-err"></div>
       <div class="ok-msg" id="pw-ok"></div>
@@ -604,6 +608,10 @@ function obStep(n) {
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
   show('landing');
   obStep(0);
+  api('GET', '/auth/accept-info?token=' + encodeURIComponent(MAGIC)).then(info => {
+    $('acc-login').value = info.email || info.name;
+    $('acc-identity').classList.remove('hidden');
+  }).catch(() => {});
   $('btn-accept').onclick = () => busy('btn-accept', doAccept);
   async function doAccept() {
     $('acc-err').textContent = '';

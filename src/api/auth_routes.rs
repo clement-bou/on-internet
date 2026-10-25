@@ -1,6 +1,6 @@
 //! Sessions humaines, mots de passe et magic links (invites, resets).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -660,5 +660,36 @@ pub(crate) async fn update_auth_settings(
     persist(&state, cfg.clone())?;
     Ok(Json(serde_json::json!({
         "open_signup": cfg.auth.open_signup && cfg.smtp.enabled,
+    })))
+}
+
+/// Information publique portée par un magic link (affichée sur la page
+/// d'acceptation). Le token EST le secret : rien de sensible n'est exposé,
+/// et ce renseigner l'identifiant permet aux gestionnaires de mot de passe
+/// d'associer le couple identifiant/mot de passe (best practice).
+#[derive(Deserialize)]
+pub struct AcceptInfoQuery {
+    pub token: String,
+}
+
+pub(crate) async fn accept_info(
+    State(state): State<AppState>,
+    Query(q): Query<AcceptInfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config");
+    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+    let Some((purpose, name)) = authx::verify_token(&secret, &q.token) else {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".to_string()));
+    };
+    let user = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "purpose": purpose,
+        "name": user.name,
+        "email": user.email,
     })))
 }

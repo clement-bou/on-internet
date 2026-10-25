@@ -141,6 +141,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/auth/features", get(auth_routes::auth_features))
         .route("/auth/signup-request", post(auth_routes::signup_request))
+        .route("/auth/accept-info", get(auth_routes::accept_info))
         .route("/admin/auth-settings", post(auth_routes::update_auth_settings))
         .route(
             "/auth/sessions/{id}",
