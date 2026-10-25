@@ -4,23 +4,42 @@
 
 use anyhow::{anyhow, Context, Result};
 use lettre::message::header::ContentType;
+use lettre::message::MultiPart;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::store::Config;
 
-/// Envoie un email texte via le relais configuré.
+/// Envoie un email texte + HTML (le lien HTML est cliquable et ne peut pas
+/// être coupé par le client mail ; la version texte reste le fallback).
 pub async fn send(cfg: &Config, to: &str, subject: &str, body: &str) -> Result<()> {
+    send_multipart(cfg, to, subject, body, None).await
+}
+
+pub async fn send_multipart(
+    cfg: &Config,
+    to: &str,
+    subject: &str,
+    text_body: &str,
+    html_body: Option<String>,
+) -> Result<()> {
     let smtp = &cfg.smtp;
     if !smtp.enabled || smtp.host.is_empty() {
         return Err(anyhow!("SMTP désactivé"));
     }
-    let email = Message::builder()
+    let builder = Message::builder()
         .from(smtp.from.parse().with_context(|| format!("adresse from invalide: {}", smtp.from))?)
         .to(to.parse().with_context(|| format!("adresse destinataire invalide: {to}"))?)
-        .subject(subject)
-        .header(ContentType::TEXT_PLAIN)
-        .body(body.to_string())?;
+        .subject(subject);
+    let email = match html_body {
+        Some(html) => builder.multipart(MultiPart::alternative_plain_html(
+            text_body.to_string(),
+            html,
+        ))?,
+        None => builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(text_body.to_string())?,
+    };
     let creds = Credentials::new(smtp.username.clone(), smtp.password.clone());
     let transport = if smtp.encryption == "tls" {
         AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)
@@ -36,28 +55,49 @@ pub async fn send(cfg: &Config, to: &str, subject: &str, body: &str) -> Result<(
     Ok(())
 }
 
+/// Gabarit HTML commun : carte blanche, bouton, lien de secours en dur.
+fn email_html(title: &str, intro: &str, button_label: &str, url: &str, outro: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><html><body style="margin:0;background:#f2f2f7;font-family:-apple-system,'Segoe UI',sans-serif;color:#1c1c1e;">
+<table role="presentation" width="100%%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="440" cellpadding="0" cellspacing="0" style="max-width:440px;background:#ffffff;border-radius:16px;padding:32px;">
+<tr><td style="padding-bottom:8px;font-size:22px;font-weight:700;">{title}</td></tr>
+<tr><td style="padding-bottom:20px;font-size:15px;line-height:1.6;color:#555;">{intro}</td></tr>
+<tr><td align="center" style="padding-bottom:24px;">
+<a href="{url}" style="display:inline-block;background:#007aff;color:#ffffff;text-decoration:none;border-radius:12px;padding:13px 28px;font-size:15px;font-weight:600;">{button_label}</a>
+</td></tr>
+<tr><td style="padding-bottom:20px;font-size:12px;color:#8e8e93;word-break:break-all;">{url}</td></tr>
+<tr><td style="font-size:13px;line-height:1.6;color:#555;">{outro}</td></tr>
+</table></td></tr></table></body></html>"#
+    )
+}
+
 /// Email d'invitation : présente le produit et porte le magic link.
 pub async fn send_invite(cfg: &Config, to: &str, url: &str) -> Result<()> {
-    send(
-        cfg,
-        to,
+    let text = format!(
+        "Welcome to on-internet!\n\nYou have been invited to deploy static sites with your AI agent.\n\nOpen this link to create your account (valid for 24 hours, single use):\n\n<{url}>\n\nIf you did not expect this invitation, ignore this email.\n"
+    );
+    let html = email_html(
         "Your on-internet invitation",
-        &format!(
-            "Welcome to on-internet!\n\nYou have been invited to deploy static sites with your AI agent.\n\nOpen this link to create your account (valid for 24 hours, single use):\n\n{url}\n\nIf you did not expect this invitation, ignore this email.\n"
-        ),
-    )
-    .await
+        "You have been invited to deploy static sites with your AI agent.",
+        "Create my account",
+        url,
+        "This link is valid for 24 hours and can be used once. If you did not expect this invitation, ignore this email.",
+    );
+    send_multipart(cfg, to, "Your on-internet invitation", &text, Some(html)).await
 }
 
 /// Email de réinitialisation de mot de passe.
 pub async fn send_reset(cfg: &Config, to: &str, url: &str) -> Result<()> {
-    send(
-        cfg,
-        to,
+    let text = format!(
+        "A password reset was requested for your on-internet account.\n\nOpen this link to set a new password (valid for 1 hour, single use):\n\n<{url}>\n\nIf you did not request this, ignore this email.\n"
+    );
+    let html = email_html(
         "Reset your on-internet password",
-        &format!(
-            "A password reset was requested for your on-internet account.\n\nOpen this link to set a new password (valid for 1 hour, single use):\n\n{url}\n\nIf you did not request this, ignore this email.\n"
-        ),
-    )
-    .await
+        "A password reset was requested for your on-internet account.",
+        "Set a new password",
+        url,
+        "This link is valid for 1 hour and can be used once. If you did not request this, ignore this email.",
+    );
+    send_multipart(cfg, to, "Reset your on-internet password", &text, Some(html)).await
 }
