@@ -268,7 +268,7 @@ pub(crate) async fn create_invite(
         tokens: vec![],
         token_hash: None,
         reset_token_hash: None,
-        max_sites: None,
+        max_sites: Some(cfg.auth.default_max_sites),
         totp_secret: None,
         totp_pending_secret: None,
         totp_recovery: vec![],

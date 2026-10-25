@@ -305,15 +305,6 @@
   <div id="tab-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
-    <div class="card">
-      <h2 data-i18n="deploy_btn"></h2>
-      <label for="new-name" data-i18n="site_name"></label>
-      <input id="new-name" placeholder="my-site">
-      <label for="new-html" data-i18n="site_html"></label>
-      <textarea id="new-html" placeholder="<!DOCTYPE html>…"></textarea>
-      <button id="btn-create" data-i18n="deploy_btn"></button>
-      <div class="error" id="create-err"></div>
-    </div>
     <div id="sites-list"></div>
     <div class="card hidden" id="archive-card">
       <h2 data-i18n="archive_title"></h2>
@@ -947,15 +938,6 @@ async function renameSite(name) {
   try { await api('POST', '/sites/' + encodeURIComponent(name) + '/rename', { new_name: n.trim() }); loadSites(); }
   catch (e) { toast(e.message, 'err'); }
 }
-$('btn-create').onclick = () => busy('btn-create', async () => {
-  $('create-err').textContent = '';
-  try {
-    const site = await api('POST', '/sites', { name: $('new-name').value.trim(), html: $('new-html').value });
-    $('new-name').value = ''; $('new-html').value = '';
-    toast(t('deployed_toast', site.url), 'ok');
-    refresh();
-  } catch (e) { $('create-err').textContent = e.message; }
-});
 
 // ---------- users (admin) ----------
 $('btn-invite').onclick = async () => {

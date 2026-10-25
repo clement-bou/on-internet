@@ -102,6 +102,12 @@ pub(crate) async fn create_user(
         return Err((StatusCode::BAD_REQUEST, "nom d'utilisateur invalide".into()));
     }
 
+    let default_quota = state
+        .cfg
+        .read()
+        .expect("lock config")
+        .auth
+        .default_max_sites;
     let token = authx::generate_token();
     let user = AuthUser {
         name: req.name.trim().to_string(),
@@ -116,7 +122,7 @@ pub(crate) async fn create_user(
         }],
         token_hash: None,
         reset_token_hash: None,
-        max_sites: None,
+        max_sites: Some(default_quota),
         totp_secret: None,
         totp_pending_secret: None,
         totp_recovery: vec![],
