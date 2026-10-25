@@ -14,12 +14,47 @@ pub struct Config {
     /// le repo est un miroir + manifest d'état désiré, jamais un moteur.
     #[serde(default)]
     pub git: GitConfig,
+    /// Envoi des magic links par email (invites, resets — puis grants).
+    /// Désactivé par défaut : sans SMTP, les liens restent affichés à l'admin.
+    #[serde(default)]
+    pub smtp: SmtpConfig,
     /// Environnement utilisé quand la requête n'en précise pas.
     #[serde(default = "default_environment")]
     pub default_environment: String,
     /// Cibles de déploiement : type kubernetes ou vps.
     #[serde(default)]
     pub environments: std::collections::BTreeMap<String, Environment>,
+}
+
+/// Relais SMTP pour la livraison des magic links (OVH, SendGrid, SMTP perso).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SmtpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hôte du relais (ex: ssl0.ovh.net).
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    /// "starttls" (défaut) ou "tls" (SMTPS implicite, port 465).
+    #[serde(default = "default_smtp_encryption")]
+    pub encryption: String,
+    #[serde(default)]
+    pub username: String,
+    /// Mot de passe du relais — secret au repos (voir SECURITY.md).
+    #[serde(default)]
+    pub password: String,
+    /// Expéditeur affiché (doit être accepté par le relais).
+    #[serde(default)]
+    pub from: String,
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+
+fn default_smtp_encryption() -> String {
+    "starttls".to_string()
 }
 
 /// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
@@ -220,6 +255,12 @@ impl Config {
         }
         if cfg.git.author_email.is_empty() {
             cfg.git.author_email = default_git_author_email();
+        }
+        if cfg.smtp.encryption.is_empty() {
+            cfg.smtp.encryption = default_smtp_encryption();
+        }
+        if cfg.smtp.port == 0 {
+            cfg.smtp.port = default_smtp_port();
         }
         Ok((cfg, path))
     }

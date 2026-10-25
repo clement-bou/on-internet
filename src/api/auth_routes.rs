@@ -256,8 +256,25 @@ pub(crate) async fn create_invite(
     });
     let secret = cfg.auth.session_secret.clone().unwrap_or_default();
     let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
+    let email = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == name)
+        .and_then(|u| u.email.clone());
     persist(&state, cfg)?;
     let invite_url = format!("{}/auth/accept?token={token}", base_url(&headers));
+    // Livraison email best-effort : jamais bloquant, le lien reste
+    // affiché à l'admin en secours.
+    if let Some(to) = email {
+        let cfg2 = state.cfg.read().expect("lock config").clone();
+        let url = invite_url.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::mail::send_invite(&cfg2, &to, &url).await {
+                tracing::warn!("invite email: {e}");
+            }
+        });
+    }
     Ok((StatusCode::CREATED, Json(InviteResponse {
         name,
         role,
@@ -282,10 +299,19 @@ pub(crate) async fn create_reset(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
     let token = authx::sign_token(&secret, "reset", &req.name, authx::RESET_TTL_SECS);
     user.reset_token_hash = Some(authx::hash_token(&token));
+    let email = user.email.clone();
     persist(&state, cfg)?;
-    Ok(Json(ResetResponse {
-        reset_url: format!("{}/auth/accept?token={token}", base_url(&headers)),
-    }))
+    let reset_url = format!("{}/auth/accept?token={token}", base_url(&headers));
+    if let Some(to) = email {
+        let cfg2 = state.cfg.read().expect("lock config").clone();
+        let url = reset_url.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::mail::send_reset(&cfg2, &to, &url).await {
+                tracing::warn!("reset email: {e}");
+            }
+        });
+    }
+    Ok(Json(ResetResponse { reset_url }))
 }
 
 /// Acceptation d'un magic link (invitation ou reset) : fixe le mot de

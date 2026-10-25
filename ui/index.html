@@ -243,6 +243,7 @@
     <div class="brand"><span class="dot"></span> on-internet</div>
     <div style="display:flex; align-items:center; gap:10px">
       <span class="mut small" id="whoami"></span>
+      <button class="ghost mini" id="btn-refresh" title="Rafraîchir" aria-label="Refresh">&#x21bb;</button>
       <button class="ghost mini" id="btn-logout" data-i18n="logout"></button>
     </div>
   </header>
@@ -502,6 +503,7 @@ $('btn-login').onclick = loginPw;
 $('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') loginPw(); });
 $('btn-login-token').onclick = loginToken;
 $('token').addEventListener('keydown', e => { if (e.key === 'Enter') loginToken(); });
+$('btn-refresh').onclick = () => busy('btn-refresh', refresh);
 $('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} logoutLocal(); location.href = '/'; };
 
 // ---------- logos & icônes (SVG inline, pas d'assets externes) ----------
@@ -1124,7 +1126,9 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
 } else if (TOKEN) {
   api('GET', '/auth/whoami').then(m => { ME = m; enterApp(); }).catch(() => { TOKEN = ''; logoutLocal(); show('login'); });
 } else {
-  show('login');
+  // pas de token en stock : tenter la reprise de la session cookie
+  // (login par mot de passe) avant de retomber sur l'écran de login.
+  api('GET', '/auth/whoami').then(m => { ME = m; enterApp(); }).catch(() => show('login'));
 }
 </script>
 </body>

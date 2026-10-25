@@ -5,6 +5,7 @@ mod cli;
 mod deploy;
 mod domain;
 mod git;
+mod mail;
 mod manifest;
 mod mcp;
 mod providers;

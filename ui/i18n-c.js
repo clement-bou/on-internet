@@ -1,5 +1,13 @@
 // on-internet UI translations — part C (dashboard, users detail, admin, landing)
-Object.assign(I18N, {
+// Fusion (et non remplacement) : ce fichier enrichit les locales définies
+// dans i18n-a/b. Object.assign(I18N, { en: {...} }) écraserait tout le bloc
+// existant — d'où les libellés bruts sur les boutons.
+function i18nMerge(entries) {
+  for (const [code, dict] of Object.entries(entries)) {
+    I18N[code] = Object.assign({}, I18N[code], dict);
+  }
+}
+i18nMerge({
   en: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Host capacity',
     cpu: 'CPU', ram: 'RAM', disk: 'Disk', load: 'Load', cores: 'vCPU',
@@ -18,6 +26,7 @@ Object.assign(I18N, {
     totp_secret: 'Secret (base32)', totp_uri: 'otpauth URI', totp_confirm: 'Current code', totp_confirm_btn: 'Confirm and enable',
     totp_recovery_warn: 'Recovery codes — shown only once. Store them somewhere safe; each works a single time.',
     totp_code_label: '2FA code', err_totp_required: 'Enter your 2FA code', copy_all: 'Copy all',
+    totp_disable_confirm: 'Enter your password to disable 2FA.',
     totp_require: 'Require 2FA', totp_unrequire: 'Unrequire 2FA', totp_req_badge: '2FA required',
     step_account: '1 \u00b7 Account', step_agent: '2 \u00b7 Agent', welcome_toast: 'Welcome aboard! Now plug in your agent.',
     no_users: 'No user yet \u2014 invite someone from the invite form above.', deployed_toast: 'Deployed: {0}',
@@ -54,6 +63,7 @@ Object.assign(I18N, {
     totp_secret: 'Secret (base32)', totp_uri: 'URI otpauth', totp_confirm: 'Code actuel', totp_confirm_btn: 'Confirmer et activer',
     totp_recovery_warn: 'Codes de récupération — affichés une seule fois. Gardez-les en lieu sûr ; chacun fonctionne une seule fois.',
     totp_code_label: 'Code 2FA', err_totp_required: 'Saisissez votre code 2FA', copy_all: 'Tout copier',
+    totp_disable_confirm: 'Saisissez votre mot de passe pour désactiver la 2FA.',
     totp_require: 'Exiger la 2FA', totp_unrequire: 'Ne plus exiger la 2FA', totp_req_badge: '2FA exigée',
     step_account: '1 \u00b7 Compte', step_agent: '2 \u00b7 Agent', welcome_toast: 'Bienvenue \u00e0 bord ! Branchez maintenant votre agent.',
     no_users: 'Aucun utilisateur \u2014 invitez quelqu\'un via le formulaire ci-dessus.', deployed_toast: 'D\u00e9ploy\u00e9 : {0}',
