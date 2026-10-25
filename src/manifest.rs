@@ -35,6 +35,9 @@ pub struct ManifestSite {
     /// Chemin vers un fichier HTML (relatif au manifest).
     #[serde(default)]
     pub html_file: Option<String>,
+    /// Visibilité : false = privé (owner/admin). Défaut : public.
+    #[serde(default)]
+    pub public: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +45,7 @@ pub struct ResolvedSite {
     pub name: String,
     pub environment: String,
     pub owner: Option<String>,
+    pub public: Option<bool>,
     pub html: String,
 }
 
@@ -86,6 +90,7 @@ impl Manifest {
                 name: site.name.clone(),
                 environment,
                 owner: site.owner.clone(),
+                public: site.public,
                 html,
             });
         }

@@ -10,12 +10,54 @@ pub struct Config {
     pub kubernetes: KubernetesConfig,
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Sauvegarde / versioning Git des pages publiées (ADR-0005) :
+    /// le repo est un miroir + manifest d'état désiré, jamais un moteur.
+    #[serde(default)]
+    pub git: GitConfig,
     /// Environnement utilisé quand la requête n'en précise pas.
     #[serde(default = "default_environment")]
     pub default_environment: String,
     /// Cibles de déploiement : type kubernetes ou vps.
     #[serde(default)]
     pub environments: std::collections::BTreeMap<String, Environment>,
+}
+
+/// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Remote du repo de backup (SSH ou https).
+    #[serde(default)]
+    pub remote: String,
+    #[serde(default = "default_git_branch")]
+    pub branch: String,
+    /// Clone local de travail (créé au premier sync).
+    #[serde(default = "default_git_workdir")]
+    pub workdir: String,
+    /// Clé SSH dédiée pour le push (optionnelle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    #[serde(default = "default_git_author_name")]
+    pub author_name: String,
+    #[serde(default = "default_git_author_email")]
+    pub author_email: String,
+}
+
+fn default_git_branch() -> String {
+    "main".to_string()
+}
+
+fn default_git_workdir() -> String {
+    "/var/lib/on-internet/repo".to_string()
+}
+
+fn default_git_author_name() -> String {
+    "on-internet".to_string()
+}
+
+fn default_git_author_email() -> String {
+    "bot@on-internet.cloud".to_string()
 }
 
 fn default_environment() -> String {

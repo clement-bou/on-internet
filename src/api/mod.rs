@@ -2,6 +2,7 @@
 //! vivent dans access/deploy/providers, la persistance dans store — les
 //! handlers ne font que parser, déléguer et sérialiser.
 
+pub mod admin;
 pub mod auth_routes;
 pub mod metrics;
 pub mod sites;
@@ -133,6 +134,8 @@ pub fn router(state: AppState) -> Router {
             post(users::rotate_token),
         )
         .route("/users/{name}/max-sites", axum::routing::put(users::set_max_sites))
+        .route("/admin/git", get(admin::get_git).put(admin::update_git))
+        .route("/admin/git/sync", post(admin::sync_git))
         .route("/metrics/host", get(metrics::metrics_host))
         .route("/metrics/sites", get(metrics::metrics_sites))
         .route("/sites", post(sites::create_site).get(sites::list_sites))

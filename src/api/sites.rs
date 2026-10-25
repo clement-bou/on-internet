@@ -71,7 +71,10 @@ pub(crate) async fn create_site(
     )
     .await
     {
-        Ok(info) => Ok(Json(info)),
+        Ok(info) => {
+            crate::git::schedule_sync(&state);
+            Ok(Json(info))
+        }
         Err(e) => match e.to_string().contains("existe déjà") {
             true => Err((StatusCode::CONFLICT, e.to_string())),
             false => Err((StatusCode::BAD_REQUEST, e.to_string())),
@@ -120,7 +123,10 @@ pub(crate) async fn update_site(
     }
     deploy::update_site(&cfg, Some(&st.environment), &name, &req.html)
         .await
-        .map(|_| StatusCode::NO_CONTENT)
+        .map(|_| {
+            crate::git::schedule_sync(&state);
+            StatusCode::NO_CONTENT
+        })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -142,7 +148,10 @@ pub(crate) async fn delete_site(
     }
     deploy::delete_site(&cfg, Some(&st.environment), &name)
         .await
-        .map(|_| StatusCode::NO_CONTENT)
+        .map(|_| {
+            crate::git::schedule_sync(&state);
+            StatusCode::NO_CONTENT
+        })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -164,7 +173,10 @@ pub(crate) async fn rename_site(
     }
     deploy::rename_site(&cfg, Some(&st.environment), &name, &req.new_name)
         .await
-        .map(Json)
+        .map(|info| {
+            crate::git::schedule_sync(&state);
+            Json(info)
+        })
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("existe déjà") {
@@ -219,6 +231,9 @@ pub(crate) async fn set_site_visibility(
         .map_err(access_err)?;
     deploy::set_site_visibility(&cfg, Some(&st.environment), &name, req.public)
         .await
-        .map(|_| StatusCode::NO_CONTENT)
+        .map(|_| {
+            crate::git::schedule_sync(&state);
+            StatusCode::NO_CONTENT
+        })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }

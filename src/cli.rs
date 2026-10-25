@@ -118,6 +118,11 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
         deploy::create_site(&cfg, Some(&site.environment), &site.name, site.owner.as_deref(), &site.html)
             .await
             .with_context(|| format!("create {}/{}", site.environment, site.name))?;
+        if site.public == Some(false) {
+            deploy::set_site_visibility(&cfg, Some(&site.environment), &site.name, false)
+                .await
+                .with_context(|| format!("visibility {}/{}", site.environment, site.name))?;
+        }
         println!("ok + {}/{}", site.environment, site.name);
     }
     for site in &to_update {

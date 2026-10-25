@@ -189,7 +189,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 let environment = env_arg();
                 crate::deploy::create_site(&cfg, environment.as_deref(), &name, Some(&identity.name), &html)
                     .await
-                    .map(|s| serde_json::to_value(s).unwrap())
+                    .map(|s| {
+                        crate::git::schedule_sync(state);
+                        serde_json::to_value(s).unwrap()
+                    })
                     .map_err(|e| e.to_string())
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -215,7 +218,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         } else {
                             crate::deploy::update_site(&cfg, Some(&st.environment), &name, &html)
                                 .await
-                                .map(|_| serde_json::to_value(st).unwrap())
+                                .map(|_| {
+                                    crate::git::schedule_sync(state);
+                                    serde_json::to_value(st).unwrap()
+                                })
                                 .map_err(|e| e.to_string())
                         }
                     }
@@ -234,7 +240,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         } else {
                             crate::deploy::rename_site(&cfg, Some(&st.environment), &name, &new_name)
                                 .await
-                                .map(|s| serde_json::to_value(s).unwrap())
+                                .map(|s| {
+                                    crate::git::schedule_sync(state);
+                                    serde_json::to_value(s).unwrap()
+                                })
                                 .map_err(|e| e.to_string())
                         }
                     }
@@ -253,7 +262,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         } else {
                             crate::deploy::delete_site(&cfg, Some(&st.environment), &name)
                                 .await
-                                .map(|_| json!({ "deleted": name }))
+                                .map(|_| {
+                                    crate::git::schedule_sync(state);
+                                    json!({ "deleted": name })
+                                })
                                 .map_err(|e| e.to_string())
                         }
                     }
@@ -276,7 +288,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         } else {
                             crate::deploy::set_site_visibility(&cfg, Some(&st.environment), &name, public)
                                 .await
-                                .map(|_| json!({ "name": name, "public": public }))
+                                .map(|_| {
+                                    crate::git::schedule_sync(state);
+                                    json!({ "name": name, "public": public })
+                                })
                                 .map_err(|e| e.to_string())
                         }
                     }

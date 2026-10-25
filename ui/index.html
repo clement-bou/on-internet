@@ -23,6 +23,7 @@
           box-shadow:0 1px 0 rgba(255,255,255,.03) inset, 0 8px 24px rgba(0,0,0,.25); }
   .card.hoverable { transition:border-color .15s, transform .15s; }
   .card.hoverable:hover { border-color:var(--line2); transform:translateY(-1px); }
+  .chk { display:flex; gap:8px; align-items:center; margin-top:12px; font-size:.82rem; }
   label { display:block; font-size:.78rem; color:var(--mut); margin:12px 0 5px;
           text-transform:uppercase; letter-spacing:.06em; }
   input, textarea, select { width:100%; background:var(--bg2); border:1px solid var(--line); color:var(--txt);
@@ -235,7 +236,20 @@
     <div id="hosts"></div>
     <div class="card">
       <h2 data-i18n="git_sync"></h2>
-      <p class="mut" data-i18n="git_soon"></p>
+      <p class="mut" data-i18n="git_help"></p>
+      <label for="git-remote" data-i18n="git_remote"></label>
+      <input id="git-remote" type="text" placeholder="git@github.com:user/on-internet-sites.git">
+      <label for="git-branch" data-i18n="git_branch"></label>
+      <input id="git-branch" type="text" placeholder="main">
+      <label for="git-key" data-i18n="git_key"></label>
+      <input id="git-key" type="text" placeholder="/opt/on-internet/id_git">
+      <label class="chk"><input id="git-enabled" type="checkbox"><span data-i18n="git_enabled"></span></label>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="btn-git-save" data-i18n="git_save"></button>
+        <button id="btn-git-sync" data-i18n="git_sync_now"></button>
+      </div>
+      <p class="mut" id="git-status"></p>
+      <div class="error" id="git-err"></div>
     </div>
   </div>
 
@@ -337,6 +351,7 @@ async function refresh() {
   await Promise.all([loadSites(),
     ME.role === 'admin' ? loadUsers() : Promise.resolve(),
     ME.role === 'admin' ? loadHosts() : Promise.resolve(),
+    ME.role === 'admin' ? loadGit() : Promise.resolve(),
     loadMyTokens()]);
 }
 
@@ -729,6 +744,41 @@ function renderUserDetail() {
 }
 
 // ---------- admin : hôtes ----------
+async function loadGit() {
+  try {
+    const g = await api('GET', '/admin/git');
+    $('git-remote').value = g.remote || '';
+    $('git-branch').value = g.branch || 'main';
+    $('git-key').value = g.identity_file || '';
+    $('git-enabled').checked = !!g.enabled;
+    renderGitStatus(g);
+  } catch (e) { $('git-err').textContent = e.message; }
+}
+function renderGitStatus(g) {
+  const st = g.sync || {};
+  let txt = t('git_last_sync') + ': ' + (st.last_sync_at ? fmtDateTime(st.last_sync_at) : t('never'));
+  if (st.last_commit) txt += ' \u00b7 ' + st.last_commit;
+  if (st.last_result === 'error' && st.last_error) txt += ' \u00b7 ' + st.last_error;
+  $('git-status').textContent = txt;
+}
+$('btn-git-save').onclick = async () => {
+  $('git-err').textContent = '';
+  try {
+    const g = await api('PUT', '/admin/git', {
+      enabled: $('git-enabled').checked,
+      remote: $('git-remote').value.trim(),
+      branch: $('git-branch').value.trim() || 'main',
+      identity_file: $('git-key').value.trim()
+    });
+    renderGitStatus(g);
+  } catch (e) { $('git-err').textContent = e.message; }
+};
+$('btn-git-sync').onclick = async () => {
+  $('git-err').textContent = '';
+  try { renderGitStatus(await api('POST', '/admin/git/sync')); }
+  catch (e) { $('git-err').textContent = e.message; }
+};
+
 async function loadHosts() {
   const box = $('hosts');
   try {

@@ -4,6 +4,7 @@ mod authx;
 mod cli;
 mod deploy;
 mod domain;
+mod git;
 mod manifest;
 mod mcp;
 mod providers;
