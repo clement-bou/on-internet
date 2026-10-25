@@ -570,17 +570,18 @@ const MCP_URL = location.origin + '/mcp';
 const AGENTS = {
   mistral: { tokenName: 'mistral', logo: 'vibe', label: 'Mistral Vibe', sub: 'agent_sub_mistral',
     docs: (tok) => [
-      { title: t('agent_cli_title'), body: 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):\n\n[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer ' + tok + '"' },
-      { title: t('agent_web_title'), body: 'In Vibe web: Connectors \u25b8 Add custom connector.\nServer: ' + MCP_URL + '\nAuthentication: API Token \u2014 header value:\nBearer ' + tok }
+      { title: t('agent_cli_title'), body: t('mistral_cli_instr') + '\n\n[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer ' + tok + '"' },
+      { title: t('agent_web_title'), body: t('mistral_web_instr', MCP_URL, tok) }
     ] },
   claude: { tokenName: 'claude', logo: 'claude', label: 'Claude', sub: 'agent_sub_claude',
     docs: (tok) => [
-      { title: t('config_for', 'Claude Desktop'), body: 'In claude_desktop_config.json:\n\n{\n  "mcpServers": {\n    "on-internet": {\n      "type": "http",\n      "url": "' + MCP_URL + '",\n      "headers": { "Authorization": "Bearer ' + tok + '" }\n    }\n  }\n}' },
-      { title: t('config_for', 'claude.ai'), body: 'Settings \u25b8 Connectors \u25b8 Add custom connector.\nName: on-internet\nMCP server URL: ' + MCP_URL + '\nHeaders: Authorization: Bearer ' + tok }
+      { title: t('claude_web_title'), body: t('claude_web_instr', MCP_URL, tok) },
+      { title: t('claude_code_title'), body: t('claude_code_instr') + '\n\nclaude mcp add --transport http on-internet ' + MCP_URL + ' --header "Authorization: Bearer ' + tok + '"' }
     ] },
   chatgpt: { tokenName: 'chatgpt', logo: 'chatgpt', label: 'ChatGPT', sub: 'agent_sub_chatgpt',
     docs: (tok) => [
-      { title: t('config_for', 'ChatGPT'), body: 'chatgpt.com \u25b8 Settings \u25b8 Connectors \u25b8 Advanced (Developer mode on).\nCreate a new connector:\n\nName: on-internet\nMCP server URL: ' + MCP_URL + '\nAuthentication: API key \u2014 header name: Authorization\nValue: Bearer ' + tok }
+      { title: t('chatgpt_web_title'), body: t('chatgpt_instr', MCP_URL, tok) },
+      { title: t('codex_title'), body: t('codex_instr') + '\n\n[mcp_servers.on-internet]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer ' + tok + '" }' }
     ] }
 };
 function obStep(n) {
