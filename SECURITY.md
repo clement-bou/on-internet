@@ -23,11 +23,22 @@ Relevant points for vulnerability analysis:
 - **Agent authentication**: Bearer tokens (`Authorization: Bearer <token>`)
   on all sensitive routes (REST API and MCP server). Tokens are named,
   scoped per user, individually revocable.
-- **Human authentication**: passwords hashed with **argon2**, signed
-  `HttpOnly` session cookies (HMAC-SHA256, `SameSite=Lax`, `Secure` behind
-  HTTPS), one-shot magic links for invitations and resets.
-- **No secret is stored in plaintext**: only **SHA-256 hashes** of tokens and
-  **argon2 hashes** of passwords are persisted in the configuration.
-- The configuration file `config.yaml` (which holds these hashes) is
-  **excluded from the Git repository** (`.gitignore`) and never committed; a
-  sanitized template is provided as `config.yaml.example`.
+- **Human authentication**: passwords hashed with **argon2**; optional
+  **TOTP two-factor authentication** (RFC 6238) with one-time recovery codes
+  stored hashed; an administrator can require 2FA per user; one-shot magic
+  links for invitations and resets.
+- **Sessions are server-side and revocable**: the cookie carries only an
+  opaque random identifier (`HttpOnly`, `SameSite=Lax`, `Secure` behind
+  HTTPS); session state lives on the server (`<config>.sessions.json`,
+  created with `0600` permissions), so any session can be revoked
+  individually ("log out everywhere"). A legacy signed-cookie format is
+  accepted only until natural expiry, for migration.
+- **Secret storage**: tokens are persisted as **SHA-256 hashes**, passwords
+  and recovery codes as **argon2 / SHA-256 hashes**. Two at-rest exceptions
+  exist and must be treated as sensitive files: TOTP secrets (base32, needed
+  to verify codes) and live session identifiers in
+  `<config>.sessions.json` (equivalent to bearer credentials). Keep the
+  config directory accessible only to the service user.
+- The configuration file `config.yaml` (which holds these hashes and
+  secrets) is **excluded from the Git repository** (`.gitignore`) and never
+  committed; a sanitized template is provided as `config.yaml.example`.

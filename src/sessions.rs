@@ -43,10 +43,19 @@ fn store(state: &AppState) -> &Arc<RwLock<SessionFile>> {
 }
 
 fn persist(state: &AppState, file: &SessionFile) {
-    if let Err(e) = serde_json::to_string_pretty(file)
-        .with_context(|| "sérialisation sessions")
-        .and_then(|raw| std::fs::write(path_for(state), raw).with_context(|| "écriture sessions"))
-    {
+    let path = path_for(state);
+    let write = || -> anyhow::Result<()> {
+        std::fs::write(&path, serde_json::to_string_pretty(file)?)?;
+        // Identifiants de session au repos : fichier lisible par son
+        // propriétaire uniquement (voir SECURITY.md).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
         tracing::warn!("sessions: {e}");
     }
 }
