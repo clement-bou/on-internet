@@ -7,7 +7,6 @@
 //! leur expiration naturelle pour ne pas déconnecter les sessions ouvertes ;
 //! les nouvelles sessions sont toutes côté serveur.
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 
