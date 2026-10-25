@@ -105,6 +105,23 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "list_archive",
+            "description": "Liste les sites supprimés et archivés (restaurables) visibles par l'appelant.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "restore_site",
+            "description": "Restaure un site archivé : le re-déploie depuis l'archive Git (quota et capacité vérifiés). Sans environment, cherche dans tous les environnements.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "set_site_visibility",
             "description": "Définit si un site est servi à tout le monde (public: true) ou réservé à son propriétaire et aux admins (public: false).",
             "inputSchema": {
@@ -298,6 +315,34 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     (Err(e), _) => Err(e),
                     (_, Err(e)) => Err(e.to_string()),
                 }
+            }
+            Err(e) => Err(e),
+        },
+        "list_archive" => {
+            let cfg = state.cfg.read().expect("lock config").clone();
+            let mut out = crate::git::list_archive(&cfg);
+            if !identity.is_admin() {
+                out.retain(|a| a.owner.as_deref() == Some(identity.name.as_str()));
+            }
+            serde_json::to_value(out).map_err(|e| e.to_string())
+        }
+        "restore_site" => match arg_str("name") {
+            Ok(name) => {
+                let env = env_arg();
+                let env = match env {
+                    Some(e) => e,
+                    None => {
+                        let cfg = state.cfg.read().expect("lock config").clone();
+                        match crate::git::find_archived(&cfg, &name) {
+                            Some(a) => a.environment,
+                            None => return tool_error(format!("site {name} introuvable dans l'archive")),
+                        }
+                    }
+                };
+                crate::git::restore_archived(state, identity, &env, &name)
+                    .await
+                    .map(|s| serde_json::to_value(s).unwrap())
+                    .map_err(|e| e.to_string())
             }
             Err(e) => Err(e),
         },

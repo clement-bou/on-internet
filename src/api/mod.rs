@@ -183,5 +183,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(sites::set_site_visibility),
         )
         .route("/sites/{name}/html", get(sites::site_html))
+        .route("/archive", get(sites::list_archive))
+        .route("/archive/{name}/restore", post(sites::restore_site))
+        .route("/archive/{name}", axum::routing::delete(sites::purge_archive))
         .with_state(state)
 }

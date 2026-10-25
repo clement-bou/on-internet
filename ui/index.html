@@ -267,6 +267,10 @@
       <div class="error" id="create-err"></div>
     </div>
     <div id="sites-list"></div>
+    <div class="card hidden" id="archive-card">
+      <h2 data-i18n="archive_title"></h2>
+      <div id="archive-list"></div>
+    </div>
   </div>
 
   <div id="tab-users" class="hidden">
@@ -611,6 +615,41 @@ function badge(s) {
 }
 function act(s) { return ACTIVITY[s.name + '|' + s.environment] || {}; }
 
+async function loadArchive() {
+  const box = $('archive-list');
+  const card = $('archive-card');
+  try {
+    const arch = await api('GET', '/archive');
+    card.classList.toggle('hidden', !arch.length);
+    if (!arch.length) return;
+    box.innerHTML = arch.map(a =>
+      '<div class="urow"><div><strong>' + esc(a.name) + '</strong>'
+      + ' <span class="badge dim">' + esc(a.environment) + '</span>'
+      + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '')
+      + '<div class="mut small">' + esc(t('archived_on')) + ' ' + (a.archived_at ? fmtDateTime(a.archived_at) : '—') + '</div></div>'
+      + '<div style="display:flex;gap:6px">'
+      + '<button class="mini" data-arch="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '">' + t('restore_btn') + '</button>'
+      + '<button class="danger mini" data-archdel="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '">' + t('delete') + '</button>'
+      + '</div></div>').join('');
+    box.querySelectorAll('[data-arch]').forEach(b => b.onclick = () =>
+      busy(b, async () => {
+        try {
+          const site = await api('POST', '/archive/' + encodeURIComponent(b.dataset.arch) + '/restore', { environment: b.dataset.archenv });
+          toast(t('deployed_toast', site.url), 'ok');
+          refresh();
+        } catch (e) { toast(e.message, 'err'); }
+      }));
+    box.querySelectorAll('[data-archdel]').forEach(b => b.onclick = async () => {
+      if (!confirm(t('confirm_purge_archive', b.dataset.archdel))) return;
+      try {
+        await api('DELETE', '/archive/' + encodeURIComponent(b.dataset.archdel) + '?environment=' + encodeURIComponent(b.dataset.archenv));
+        toast(t('purged_toast'), 'ok');
+        loadArchive();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  } catch (e) { card.classList.add('hidden'); }
+}
+
 async function loadSites() {
   const list = $('sites-list');
   try {
@@ -631,6 +670,7 @@ async function loadSites() {
       renderStats([]);
     }
     renderSites();
+    loadArchive();
   } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 

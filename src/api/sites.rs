@@ -237,3 +237,92 @@ pub(crate) async fn set_site_visibility(
         })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
+
+// ---------- Archive (miroir Git : sites supprimés restaurables) ----------
+
+#[derive(Deserialize)]
+pub struct RestoreRequest {
+    pub environment: Option<String>,
+}
+
+/// Sites archivés : les siens, ou tout pour un admin.
+pub(crate) async fn list_archive(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Json<Vec<crate::git::ArchivedSite>> {
+    let cfg = state.cfg.read().expect("lock config");
+    let mut out = crate::git::list_archive(&cfg);
+    if !identity.is_admin() {
+        out.retain(|a| a.owner.as_deref() == Some(identity.name.as_str()));
+    }
+    Json(out)
+}
+
+/// Restaure un site archivé (owner/admin, quota et admission appliqués).
+pub(crate) async fn restore_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<RestoreRequest>,
+) -> Result<Json<SiteInfo>, (StatusCode, String)> {
+    let env = match req.environment {
+        Some(e) => e,
+        None => {
+            let cfg = state.cfg.read().expect("lock config");
+            match crate::git::find_archived(&cfg, &name) {
+                Some(a) => a.environment,
+                None => {
+                    return Err((StatusCode::NOT_FOUND, "site {name} introuvable dans l'archive".to_string()))
+                }
+            }
+        }
+    };
+    match crate::git::restore_archived(&state, &identity, &env, &name).await {
+        Ok(info) => Ok(Json(info)),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("accès refusé") {
+                Err((StatusCode::FORBIDDEN, msg))
+            } else if msg.contains("introuvable") {
+                Err((StatusCode::NOT_FOUND, msg))
+            } else if msg.contains("quota") {
+                Err((StatusCode::FORBIDDEN, msg))
+            } else if msg.contains("existe déjà") {
+                Err((StatusCode::CONFLICT, msg))
+            } else {
+                Err((StatusCode::BAD_REQUEST, msg))
+            }
+        }
+    }
+}
+
+/// Purge définitive d'une entrée d'archive.
+pub(crate) async fn purge_archive(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let env = match q.environment {
+        Some(e) => e,
+        None => match crate::git::find_archived(&cfg, &name) {
+            Some(a) => a.environment,
+            None => {
+                return Err((StatusCode::NOT_FOUND, "site {name} introuvable dans l'archive".to_string()))
+            }
+        },
+    };
+    match crate::git::purge_archived(&cfg, &identity, &env, &name) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err((StatusCode::NOT_FOUND, "site {name} introuvable dans l'archive".to_string())),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("accès refusé") {
+                Err((StatusCode::FORBIDDEN, msg))
+            } else {
+                Err((StatusCode::NOT_FOUND, msg))
+            }
+        }
+    }
+}

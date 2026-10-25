@@ -113,14 +113,95 @@ async fn ensure_clone(cfg: &Config) -> Result<()> {
 }
 
 /// Écrit le snapshot complet dans le workdir et retourne le manifest.
+/// Archivage : avant de réécrire le snapshot, chaque site qui vit dans le
+/// répertoire sites/ mais plus dans l'état réel est déplacé vers
+/// archive/<env>/<name>/ (page + méta owner/date). Le manifest ne liste
+/// QUE le vivant ; l'archive est consultable et restaurable.
+fn archive_disappeared(dir: &str, live: &[(String, String)]) {
+    let sites_dir = format!("{dir}/sites");
+    let Ok(entries) = std::fs::read_dir(&sites_dir) else {
+        return;
+    };
+    for env_entry in entries.flatten() {
+        let env_path = env_entry.path();
+        let Some(env) = env_path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let Ok(sub) = std::fs::read_dir(&env_path) else {
+            continue;
+        };
+        for site_entry in sub.flatten() {
+            let Some(name) = site_entry
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if live.contains(&(env.clone(), name.clone())) {
+                continue;
+            }
+            let src = site_entry.path().join("index.html");
+            if !src.exists() {
+                continue;
+            }
+            let dst = format!("{dir}/archive/{env}/{name}");
+            if std::fs::create_dir_all(&dst).is_err() {
+                continue;
+            }
+            if std::fs::rename(&src, format!("{dst}/index.html")).is_err() {
+                continue;
+            }
+            let meta = format!(
+                "{{\"owner\":\"{}\",\"archived_at\":{}}}",
+                read_owner_from_manifest(dir, &env, &name).unwrap_or_default(),
+                crate::authx::now_epoch()
+            );
+            let _ = std::fs::write(format!("{dst}/meta.json"), meta);
+            let _ = std::fs::remove_dir_all(&src.parent().unwrap());
+            tracing::info!("archive: {env}/{name}");
+        }
+    }
+}
+
+/// Owner d'un site dans le manifest précédent (pour la méta d'archive).
+fn read_owner_from_manifest(dir: &str, env: &str, name: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct MirrorSite {
+        name: String,
+        environment: String,
+        #[serde(default)]
+        owner: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MirrorManifest {
+        #[serde(default)]
+        sites: Vec<MirrorSite>,
+    }
+    let raw = std::fs::read_to_string(format!("{dir}/sites.yaml")).ok()?;
+    let manifest: MirrorManifest = serde_yaml::from_str(&raw).ok()?;
+    manifest
+        .sites
+        .into_iter()
+        .find(|s| s.name == name && s.environment == env)
+        .and_then(|s| s.owner)
+}
+
 async fn write_snapshot(cfg: &Config) -> Result<usize> {
     let dir = cfg.git.resolved_workdir();
     let sites_dir = format!("{dir}/sites");
+
+    let sites = crate::deploy::list_sites(cfg).await?;
+    // archivage des sites disparus depuis le précédent snapshot
+    let live: Vec<(String, String)> = sites
+        .iter()
+        .map(|s| (s.environment.clone(), s.name.clone()))
+        .collect();
+    archive_disappeared(dir, &live);
     // reset du répertoire sites : le snapshot fait foi (auto-réparation)
     let _ = std::fs::remove_dir_all(&sites_dir);
     std::fs::create_dir_all(&sites_dir)?;
-
-    let sites = crate::deploy::list_sites(cfg).await?;
     let mut manifest = String::from("# Managed by on-internet — desired state of published sites.\n# Restore with: on-internet apply -f sites.yaml\nsites:\n");
     for site in &sites {
         let Some(html) = crate::deploy::get_site_html(cfg, &site.environment, &site.name).await?
@@ -254,4 +335,106 @@ pub async fn sync_now(state: &AppState) -> SyncStatus {
     let res = run_sync(&cfg).await;
     record(res);
     status()
+}
+
+// ---------- Archive : consultation, restauration, purge ----------
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ArchivedSite {
+    pub name: String,
+    pub environment: String,
+    pub owner: Option<String>,
+    pub archived_at: Option<i64>,
+}
+
+/// Site archivé (page + méta), lu depuis le workdir du miroir.
+fn read_archived(cfg: &Config, env: &str, name: &str) -> Result<(String, ArchivedSite)> {
+    let dir = cfg.git.resolved_workdir();
+    let path = format!("{dir}/archive/{env}/{name}");
+    let html = std::fs::read_to_string(format!("{path}/index.html"))
+        .with_context(|| format!("site {name} introuvable dans l'archive"))?;
+    let meta: Option<serde_json::Value> = std::fs::read_to_string(format!("{path}/meta.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let archived = ArchivedSite {
+        name: name.to_string(),
+        environment: env.to_string(),
+        owner: meta.as_ref().and_then(|m| m["owner"].as_str()).map(str::to_string),
+        archived_at: meta.as_ref().and_then(|m| m["archived_at"].as_i64()),
+    };
+    Ok((html, archived))
+}
+
+/// Tous les sites archivés, tous environnements.
+pub fn list_archive(cfg: &Config) -> Vec<ArchivedSite> {
+    let dir = cfg.git.resolved_workdir();
+    let mut out = Vec::new();
+    let Ok(envs) = std::fs::read_dir(format!("{dir}/archive")) else {
+        return out;
+    };
+    for env_entry in envs.flatten() {
+        let Some(env) = env_entry.path().file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let Ok(names) = std::fs::read_dir(env_entry.path()) else {
+            continue;
+        };
+        for site_entry in names.flatten() {
+            let Some(name) = site_entry.path().file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if site_entry.path().join("index.html").exists() {
+                if let Ok((_, archived)) = read_archived(cfg, &env, &name) {
+                    out.push(archived);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Entrée d'archive par nom, tous environnements confondus.
+pub fn find_archived(cfg: &Config, name: &str) -> Option<ArchivedSite> {
+    list_archive(cfg).into_iter().find(|a| a.name == name)
+}
+
+/// Restaure un site archivé : owner/admin uniquement, passe le quota et
+/// l'admission comme une création. Retire l'entrée d'archive si le déploiement réussit.
+pub async fn restore_archived(
+    state: &crate::store::AppState,
+    identity: &crate::authx::Identity,
+    env: &str,
+    name: &str,
+) -> Result<crate::domain::SiteInfo> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let (html, archived) = read_archived(&cfg, env, name)?;
+    if !identity.is_admin() && archived.owner.as_deref() != Some(identity.name.as_str()) {
+        return Err(anyhow!("accès refusé : archive appartenant à un autre utilisateur"));
+    }
+    crate::domain::validate_name(name)?;
+    crate::access::check_quota(&cfg, identity).await?;
+    let owner = archived.owner.as_deref().or(Some(identity.name.as_str()));
+    let info = crate::deploy::create_site(&cfg, Some(env), name, owner, &html).await?;
+    // déploiement réussi : l'entrée d'archive est consommée
+    let _ = std::fs::remove_dir_all(format!(
+        "{}/archive/{env}/{name}",
+        cfg.git.resolved_workdir()
+    ));
+    schedule_sync(state);
+    Ok(info)
+}
+
+/// Purge définitive d'une entrée d'archive (owner/admin).
+pub fn purge_archived(
+    cfg: &Config,
+    identity: &crate::authx::Identity,
+    env: &str,
+    name: &str,
+) -> Result<bool> {
+    let (_, archived) = read_archived(cfg, env, name)?;
+    if !identity.is_admin() && archived.owner.as_deref() != Some(identity.name.as_str()) {
+        return Err(anyhow!("accès refusé : archive appartenant à un autre utilisateur"));
+    }
+    let path = format!("{}/archive/{env}/{name}", cfg.git.resolved_workdir());
+    Ok(std::fs::remove_dir_all(path).is_ok())
 }
