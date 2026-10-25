@@ -145,6 +145,15 @@
     .row-actions button { padding:7px 9px; font-size:.75rem; }
     #lang-menu { right:10px; min-width:170px; }
   }
+  .agent-steps { margin:8px 0 4px; padding:0; list-style:none; }
+  .agent-steps li { display:flex; gap:9px; align-items:center; flex-wrap:wrap; padding:6px 0;
+           font-size:.88rem; color:var(--txt); }
+  .agent-steps .stepn { flex:none; width:21px; height:21px; border-radius:99px;
+           background:rgba(0,122,255,.12); color:var(--acc); font-size:.72rem; font-weight:700;
+           display:inline-flex; align-items:center; justify-content:center; }
+  .agent-steps .stepv { display:inline-flex; align-items:center; gap:6px; margin:0; }
+  .agent-steps .stepv code { background:rgba(118,118,128,.1); padding:3px 8px; border-radius:7px;
+           font-size:.76rem; word-break:break-all; }
   .hidden { display:none; }
   #login, #landing .card { max-width:440px; margin:0 auto; }
   .hero { text-align:center; padding:42px 16px 18px; max-width:560px; margin:0 auto; }
@@ -618,18 +627,35 @@ const MCP_URL = location.origin + '/mcp';
 const AGENTS = {
   mistral: { tokenName: 'mistral', logo: 'vibe', label: 'Mistral Vibe', sub: 'agent_sub_mistral',
     docs: (tok) => [
-      { title: t('agent_cli_title'), body: t('mistral_cli_instr') + '\n\n[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer ' + tok + '"' },
-      { title: t('agent_web_title'), body: t('mistral_web_instr', MCP_URL, tok) }
+      { title: t('agent_cli_title'), intro: t('mistral_cli_instr'),
+        code: '[[mcp_servers]]\nname = "on-internet"\ntransport = "streamable-http"\nurl = "' + MCP_URL + '"\ntool_timeout_sec = 120\n\n[mcp_servers.auth]\ntype = "static"\n\n[mcp_servers.auth.headers]\nAuthorization = "Bearer ' + tok + '"' },
+      { title: t('agent_web_title'), steps: [
+        { text: t('mw1') },
+        { text: t('mw2'), value: MCP_URL },
+        { text: t('mw3'), value: 'Bearer ' + tok }
+      ] }
     ] },
   claude: { tokenName: 'claude', logo: 'claude', label: 'Claude', sub: 'agent_sub_claude',
     docs: (tok) => [
-      { title: t('claude_web_title'), body: t('claude_web_instr', MCP_URL, tok) },
-      { title: t('claude_code_title'), body: t('claude_code_instr') + '\n\nclaude mcp add --transport http on-internet ' + MCP_URL + ' --header "Authorization: Bearer ' + tok + '"' }
+      { title: t('claude_web_title'), steps: [
+        { text: t('cw1') },
+        { text: t('cw2'), value: 'on-internet' },
+        { text: t('cw3'), value: MCP_URL },
+        { text: t('cw4'), value: 'Bearer ' + tok }
+      ] },
+      { title: t('claude_code_title'), intro: t('claude_code_instr'),
+        code: 'claude mcp add --transport http on-internet ' + MCP_URL + ' --header "Authorization: Bearer ' + tok + '"' }
     ] },
   chatgpt: { tokenName: 'chatgpt', logo: 'chatgpt', label: 'ChatGPT', sub: 'agent_sub_chatgpt',
     docs: (tok) => [
-      { title: t('chatgpt_web_title'), body: t('chatgpt_instr', MCP_URL, tok) },
-      { title: t('codex_title'), body: t('codex_instr') + '\n\n[mcp_servers.on-internet]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer ' + tok + '" }' }
+      { title: t('chatgpt_web_title'), steps: [
+        { text: t('cg1') },
+        { text: t('cg2'), value: 'on-internet' },
+        { text: t('cg3'), value: MCP_URL },
+        { text: t('cg4'), value: 'Bearer ' + tok }
+      ] },
+      { title: t('codex_title'), intro: t('codex_instr'),
+        code: '[mcp_servers.on-internet]\nurl = "' + MCP_URL + '"\nhttp_headers = { "Authorization" = "Bearer ' + tok + '" }' }
     ] }
 };
 function obStep(n) {
@@ -703,9 +729,14 @@ async function showAgentSetup(key) {
     + '<label>' + t('your_token') + '</label>'
     + '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>';
   a.docs(tok.token).forEach(sec => {
-    html += '<label style="margin-top:16px">' + esc(sec.title) + '</label>'
-      + '<pre>' + esc(sec.body) + '</pre>'
-      + '<div style="margin-top:8px">' + copyBtn(sec.body) + '</div>';
+    html += '<label style="margin-top:18px">' + esc(sec.title) + '</label>';
+    if (sec.intro) html += '<p class="mut" style="margin-bottom:9px">' + esc(sec.intro) + '</p>';
+    if (sec.code) html += '<pre>' + esc(sec.code) + '</pre>'
+      + '<div style="margin-top:8px">' + copyBtn(sec.code) + '</div>';
+    if (sec.steps) html += '<ol class="agent-steps">' + sec.steps.map((st, n) =>
+      '<li><span class="stepn">' + (n + 1) + '</span><span>' + esc(st.text) + '</span>'
+      + (st.value ? '<span class="stepv"><code>' + esc(st.value) + '</code>' + copyBtn(st.value) + '</span>' : '')
+      + '</li>').join('') + '</ol>';
   });
   html += '<button id="btn-see-usage" style="margin-top:18px">' + t('see_usage') + '</button>';
   box.innerHTML = html;
