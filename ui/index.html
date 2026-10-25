@@ -131,6 +131,20 @@
            border-radius:9px; cursor:pointer; font-size:.88rem; }
   #lang-menu .lopt:hover { background:rgba(118,118,128,.12); }
   #lang-menu .lopt.on { background:rgba(0,122,255,.12); color:var(--acc); font-weight:600; }
+  @media (max-width:600px) {
+    body { padding:12px 12px 84px; font-size:14px; }
+    header.top { padding:10px 10px; margin:0 -12px 6px; }
+    .tabs { top:56px; margin:12px 0; }
+    .tabs button { padding:7px 6px; font-size:.8rem; }
+    .card { padding:14px; border-radius:14px; }
+    .hero { padding:28px 10px 14px; }
+    .hero h1 { font-size:1.55rem; }
+    .stats { gap:8px; }
+    .stat { padding:12px 13px; border-radius:13px; }
+    .stat .v { font-size:1.35rem; }
+    .row-actions button { padding:7px 9px; font-size:.75rem; }
+    #lang-menu { right:10px; min-width:170px; }
+  }
   .hidden { display:none; }
   #login, #landing .card { max-width:440px; margin:0 auto; }
   .hero { text-align:center; padding:42px 16px 18px; max-width:560px; margin:0 auto; }
@@ -419,7 +433,7 @@ const t = (k, ...a) => {
 function applyI18n() {
   document.documentElement.lang = LANG;
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
-  const FLAGS = { en: '\u{1F3E9}\u{FE0F}', fr: '\u{1F1EB}\u{1F1F7}', de: '\u{1F1E9}\u{1F1EA}', es: '\u{1F1EA}\u{1F1F8}', it: '\u{1F1EE}\u{1F1F9}', pt: '\u{1F1E5}\u{1F1F9}', nl: '\u{1F1F3}\u{1F1F1}', pl: '\u{1F1F5}\u{1F1F1}', sv: '\u{1F1F8}\u{1F1EA}', da: '\u{1F1E9}\u{1F1B0}', fi: '\u{1F1EB}\u{1F1EE}', nb: '\u{1F1F3}\u{1F1F4}', cs: '\u{1F1E8}\u{1F1FF}', sk: '\u{1F1F8}\u{1F1F0}', hu: '\u{1F1ED}\u{1F1FA}', ro: '\u{1F1F7}\u{1F1F4}', bg: '\u{1F1E7}\u{1F1EC}', el: '\u{1F1EC}\u{1F1F7}', hr: '\u{1F1ED}\u{1F1F7}', sl: '\u{1F1F8}\u{1F1EE}', et: '\u{1F1EA}\u{1F1EA}', lv: '\u{1F1F1}\u{1F1FB}', lt: '\u{1F1F1}\u{1F1F9}', mt: '\u{1F1F2}\u{1F1F9}', ga: '\u{1F1EE}\u{1F1EA}' };
+  const FLAGS = { en: '\u{1F1EC}\u{1F1E7}', fr: '\u{1F1EB}\u{1F1F7}', de: '\u{1F1E9}\u{1F1EA}', es: '\u{1F1EA}\u{1F1F8}', it: '\u{1F1EE}\u{1F1F9}', pt: '\u{1F1E5}\u{1F1F9}', nl: '\u{1F1F3}\u{1F1F1}', pl: '\u{1F1F5}\u{1F1F1}', sv: '\u{1F1F8}\u{1F1EA}', da: '\u{1F1E9}\u{1F1B0}', fi: '\u{1F1EB}\u{1F1EE}', nb: '\u{1F1F3}\u{1F1F4}', cs: '\u{1F1E8}\u{1F1FF}', sk: '\u{1F1F8}\u{1F1F0}', hu: '\u{1F1ED}\u{1F1FA}', ro: '\u{1F1F7}\u{1F1F4}', bg: '\u{1F1E7}\u{1F1EC}', el: '\u{1F1EC}\u{1F1F7}', hr: '\u{1F1ED}\u{1F1F7}', sl: '\u{1F1F8}\u{1F1EE}', et: '\u{1F1EA}\u{1F1EA}', lv: '\u{1F1F1}\u{1F1FB}', lt: '\u{1F1F1}\u{1F1F9}', mt: '\u{1F1F2}\u{1F1F9}', ga: '\u{1F1EE}\u{1F1EA}' };
   const NAMES = { en: 'English', fr: 'Fran\u00e7ais', de: 'Deutsch', es: 'Espa\u00f1ol', it: 'Italiano', pt: 'Portugu\u00eas', nl: 'Nederlands', pl: 'Polski', sv: 'Svenska', da: 'Dansk', fi: 'Suomi', nb: 'Norsk', cs: '\u010ce\u0161tina', sk: 'Sloven\u010dina', hu: 'Magyar', ro: 'Rom\u00e2n\u0103', bg: '\u0411\u044a\u043b\u0433\u0430\u0440\u0441\u043a\u0438', el: '\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac', hr: 'Hrvatski', sl: 'Sloven\u0161\u010dina', et: 'Eesti', lv: 'Latvie\u0161u', lt: 'Lietuvi\u0173', mt: 'Malti', ga: 'Gaeilge' };
   function refreshLangBtn() {
     $('lang-btn').textContent = (FLAGS[LANG] || LANG.toUpperCase()) + ' \u25be';
