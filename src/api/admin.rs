@@ -65,6 +65,17 @@ pub(crate) async fn update_git(
     Ok(Json(admin_status(&cfg)))
 }
 
+pub(crate) async fn test_git(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    match crate::git::test_connection(&cfg).await {
+        Ok(msg) => Ok(Json(serde_json::json!({ "ok": true, "message": msg }))),
+        Err(e) => Err((StatusCode::BAD_GATEWAY, e)),
+    }
+}
+
 pub(crate) async fn sync_git(
     _admin: AdminOnly,
     State(state): State<AppState>,

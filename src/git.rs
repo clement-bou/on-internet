@@ -199,6 +199,22 @@ fn record(res: Result<Option<String>>) {
     }
 }
 
+/// Test de connexion : ls-remote du remote avec la clé configurée.
+/// Repo vide autorisé (premier push créera la branche).
+pub async fn test_connection(cfg: &Config) -> Result<String, String> {
+    if cfg.git.remote.is_empty() {
+        return Err("remote Git vide".to_string());
+    }
+    match git(None, &["ls-remote", "--heads", &cfg.git.remote], cfg).await {
+        Ok(out) => Ok(if out.is_empty() {
+            "repo joignable, vide (le premier sync créera la branche)".to_string()
+        } else {
+            format!("repo joignable — {} branche(s)", out.lines().count())
+        }),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Déclenche une sync en tâche de fond (après chaque mutation de site).
 /// Non bloquant : le déploiement n'attend jamais le Git.
 pub fn schedule_sync(state: &AppState) {

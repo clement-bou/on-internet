@@ -247,6 +247,7 @@
       <div style="display:flex;gap:8px;margin-top:12px">
         <button id="btn-git-save" data-i18n="git_save"></button>
         <button id="btn-git-sync" data-i18n="git_sync_now"></button>
+        <button id="btn-git-test" data-i18n="git_test"></button>
       </div>
       <p class="mut" id="git-status"></p>
       <div class="error" id="git-err"></div>
@@ -771,6 +772,13 @@ $('btn-git-save').onclick = async () => {
       identity_file: $('git-key').value.trim()
     });
     renderGitStatus(g);
+  } catch (e) { $('git-err').textContent = e.message; }
+};
+$('btn-git-test').onclick = async () => {
+  $('git-err').textContent = '';
+  try {
+    const r = await api('POST', '/admin/git/test');
+    $('git-status').textContent = r.message;
   } catch (e) { $('git-err').textContent = e.message; }
 };
 $('btn-git-sync').onclick = async () => {
