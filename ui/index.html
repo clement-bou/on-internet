@@ -154,6 +154,11 @@
   .agent-steps .stepv { display:inline-flex; align-items:center; gap:6px; margin:0; }
   .agent-steps .stepv code { background:rgba(118,118,128,.1); padding:3px 8px; border-radius:7px;
            font-size:.76rem; word-break:break-all; }
+  .skel { border-radius:12px; height:68px; margin-bottom:10px;
+          background:linear-gradient(90deg, rgba(118,118,128,.12) 25%, rgba(118,118,128,.22) 50%, rgba(118,118,128,.12) 75%);
+          background-size:200% 100%; animation:shimmer 1.3s infinite; }
+  .skel.small { height:20px; width:60%; margin:6px 0; }
+  @keyframes shimmer { to { background-position:-200% 0; } }
   .hidden { display:none; }
   #login, #landing .card { max-width:440px; margin:0 auto; }
   .hero { text-align:center; padding:42px 16px 18px; max-width:560px; margin:0 auto; }
@@ -341,6 +346,7 @@
   <div id="tab-admin" class="hidden">
     <h2 data-i18n="host_setup"></h2>
     <div id="hosts"></div>
+    <div id="env-setup"></div>
     <div class="card">
       <h2 data-i18n="git_sync"></h2>
       <p class="mut" data-i18n="git_help"></p>
@@ -542,6 +548,7 @@ async function refresh() {
     ME.role === 'admin' ? loadHosts() : Promise.resolve(),
     ME.role === 'admin' ? loadGit() : Promise.resolve(),
     ME.role === 'admin' ? loadSmtp() : Promise.resolve(),
+    ME.role === 'admin' ? loadEnvironments() : Promise.resolve(),
     loadMyTokens(),
     ME ? loadSessions() : Promise.resolve(),
     ME ? loadTotp() : Promise.resolve()]);
@@ -803,6 +810,7 @@ async function loadArchive() {
 
 async function loadSites() {
   const list = $('sites-list');
+  list.innerHTML = '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
   try {
     if (ME.role === 'admin') {
       const [sites, activity, hostm] = await Promise.all([
@@ -861,43 +869,54 @@ function renderSites() {
   const list = $('sites-list');
   const sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
   if (!sites.length) { list.innerHTML = '<p class="mut">' + t('no_sites') + '</p>'; return; }
-  Promise.all(sites.map(s => api('GET', '/sites/' + encodeURIComponent(s.name)).catch(() => null)))
-    .then(statuses => {
-      list.innerHTML = '';
-      sites.forEach((s, i) => {
-        const st = statuses[i];
-        const a = act(s);
-        const div = document.createElement('div');
-        div.className = 'card hoverable site';
-        div.innerHTML = '<div class="meta">'
-          + '<div class="title"><strong>' + esc(s.name) + '</strong> ' + (st ? badge(st) : '')
-          + ' <span class="badge role">' + esc(s.environment) + '</span>'
-          + (s.owner ? ' <span class="badge dim">' + esc(s.owner) + '</span>' : '') + '</div>'
-          + '<a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a>'
-          + '<div class="mut small" style="margin-top:5px">'
-          + (s.created_at ? esc(t('created')) + ' ' + fmtDate(s.created_at) : '')
-          + (ME.role === 'admin' && a.last_access ? ' · ' + esc(t('last_visit')) + ' ' + fmtDateTime(a.last_access) + ' · ' + (a.hits_today || 0) + ' ' + esc(t('visits_today')) : '')
-          + '</div></div>'
-          + '<div class="actions">'
-          + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
-          + '<button class="ghost mini" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
-          + '<button class="ghost mini" data-ren="' + esc(s.name) + '">' + t('rename') + '</button>'
-          + '<button class="danger mini" data-del="' + esc(s.name) + '">' + t('delete') + '</button></div>';
-        list.appendChild(div);
-      });
-      list.querySelectorAll('[data-del]').forEach(b =>
-        b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
-      list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
-      list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
-      list.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
-        try {
-          await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility',
-            { public: b.dataset.pub !== '1' });
-          toast(t(b.dataset.pub === '1' ? 'now_private' : 'now_public', b.dataset.vis), 'ok');
-          loadSites();
-        } catch (e) { toast(e.message, 'err'); }
-      });
+
+  // Rendu immédiat : les cartes s'affichent tout de suite, les badges de
+  // statut (un appel par site, lent sur vps) sont patchés après résolution.
+  list.innerHTML = '';
+  sites.forEach(s => {
+    const a = act(s);
+    const div = document.createElement('div');
+    div.className = 'card hoverable site';
+    div.innerHTML = '<div class="meta">'
+      + '<div class="title"><strong>' + esc(s.name) + '</strong> <span data-stbadge="' + esc(s.name) + '" class="badge dim">\u2026</span>'
+      + ' <span class="badge role">' + esc(s.environment) + '</span>'
+      + (s.owner ? ' <span class="badge dim">' + esc(s.owner) + '</span>' : '') + '</div>'
+      + '<a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a>'
+      + '<div class="mut small" style="margin-top:5px">'
+      + (s.created_at ? esc(t('created')) + ' ' + fmtDate(s.created_at) : '')
+      + (ME.role === 'admin' && a.last_access ? ' \u00b7 ' + esc(t('last_visit')) + ' ' + fmtDateTime(a.last_access) + ' \u00b7 ' + (a.hits_today || 0) + ' ' + esc(t('visits_today')) : '')
+      + '</div></div>'
+      + '<div class="actions">'
+      + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
+      + '<button class="ghost mini" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
+      + '<button class="ghost mini" data-ren="' + esc(s.name) + '">' + t('rename') + '</button>'
+      + '<button class="danger mini" data-del="' + esc(s.name) + '">' + t('delete') + '</button></div>';
+    list.appendChild(div);
+  });
+
+  list.querySelectorAll('[data-del]').forEach(b =>
+    b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
+  list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
+  list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
+  list.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
+    try {
+      await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility',
+        { public: b.dataset.pub !== '1' });
+      toast(t(b.dataset.pub === '1' ? 'now_private' : 'now_public', b.dataset.vis), 'ok');
+      loadSites();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  // Badges de statut : patch après résolution, sans bloquer l'affichage.
+  sites.forEach(s => {
+    api('GET', '/sites/' + encodeURIComponent(s.name)).then(st => {
+      const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
+      if (el) el.outerHTML = badge(st);
+    }).catch(() => {
+      const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
+      if (el) el.remove();
     });
+  });
 }
 
 async function editSite(name) {
@@ -1228,6 +1247,53 @@ $('btn-smtp-test').onclick = async () => {
     catch (e) { $('smtp-err').textContent = e.message; }
   });
 };
+
+async function loadEnvironments() {
+  const box = $('env-setup');
+  try {
+    const envs = await api('GET', '/admin/environments');
+    if (!envs.length) { box.innerHTML = ''; return; }
+    box.innerHTML = envs.map(e => {
+      let f = '<div class="card" data-envcard="' + esc(e.name) + '">'
+        + '<div class="urow"><div><strong>' + esc(e.name) + '</strong> <span class="badge role">' + esc(e.type) + '</span></div></div>'
+        + '<label>' + t('env_name') + '</label><input data-f="host" value="' + esc(e.host) + '" placeholder="148.113.150.159">'
+        + '<label>' + t('env_user') + '</label><input data-f="user" value="' + esc(e.user) + '" placeholder="deploy">';
+      if (e.type === 'vps') {
+        f += '<label>' + t('env_webroot') + '</label><input data-f="webroot" value="' + esc(e.webroot) + '">'
+          + '<label>' + t('env_key') + '</label><input data-f="identity_file" value="' + esc(e.identity_file || '') + '">'
+          + '<label>' + t('env_path_base') + '</label><input data-f="path_base" value="' + esc(e.path_base || '') + '" placeholder="https://on-internet.cloud">'
+          + '<label>' + t('env_subdomain_base') + '</label><input data-f="subdomain_base" value="' + esc(e.subdomain_base || '') + '">';
+      } else {
+        f += '<label>' + t('env_kubeconfig') + '</label><input data-f="kubeconfig" value="' + esc(e.kubeconfig || '') + '">'
+          + '<label>' + t('env_context') + '</label><input data-f="context" value="' + esc(e.context || '') + '">';
+      }
+      f += '<label>' + t('env_max_sites') + '</label><input data-f="max_sites_per_host" inputmode="numeric" value="' + (e.max_sites_per_host != null ? e.max_sites_per_host : '') + '">'
+        + '<label>' + t('env_min_disk') + '</label><input data-f="min_free_disk_mb" inputmode="numeric" value="' + (e.min_free_disk_mb != null ? e.min_free_disk_mb : '') + '">'
+        + '<button class="ghost mini" data-envsave="' + esc(e.name) + '" style="margin-top:12px">' + t('git_save') + '</button>'
+        + '</div>';
+      return f;
+    }).join('');
+    box.querySelectorAll('[data-envsave]').forEach(b => b.onclick = () => busy(b, async () => {
+      const card = b.closest('[data-envcard]');
+      const val = f => card.querySelector('[data-f="' + f + '"]').value.trim();
+      const num = f => {
+        const v = val(f);
+        return v === '' ? null : parseInt(v, 10);
+      };
+      const body = {};
+      ['host', 'user', 'webroot', 'identity_file', 'path_base', 'subdomain_base', 'kubeconfig', 'context'].forEach(f => {
+        const el = card.querySelector('[data-f="' + f + '"]');
+        if (el) body[f] = el.value.trim();
+      });
+      if (body.max_sites_per_host !== undefined) body.max_sites_per_host = num('max_sites_per_host');
+      if (body.min_free_disk_mb !== undefined) body.min_free_disk_mb = num('min_free_disk_mb');
+      try {
+        await api('PUT', '/admin/environments/' + encodeURIComponent(b.dataset.envsave), body);
+        toast(t('saved_toast'), 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }));
+  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+}
 
 async function loadHosts() {
   const box = $('hosts');

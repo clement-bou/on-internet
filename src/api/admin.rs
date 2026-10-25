@@ -1,6 +1,6 @@
 //! Panel admin : configuration du miroir Git (ADR-0005) et statut de sync.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -175,4 +175,113 @@ pub(crate) async fn test_smtp(
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true, "sent_to": req.to }))),
         Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
     }
+}
+
+// ---------- Environnements (setup des hôtes) ----------
+
+#[derive(Serialize)]
+pub struct EnvAdmin {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub host: String,
+    pub user: String,
+    pub webroot: String,
+    pub identity_file: Option<String>,
+    pub path_base: Option<String>,
+    pub subdomain_base: Option<String>,
+    pub kubeconfig: Option<String>,
+    pub context: Option<String>,
+    pub max_sites_per_host: Option<usize>,
+    pub min_free_disk_mb: Option<u64>,
+}
+
+fn env_admin(name: &str, e: &crate::store::Environment) -> EnvAdmin {
+    EnvAdmin {
+        name: name.to_string(),
+        type_: e.type_.clone(),
+        host: e.host.clone(),
+        user: e.user.clone(),
+        webroot: e.webroot.clone(),
+        identity_file: e.identity_file.clone(),
+        path_base: e.path_base.clone(),
+        subdomain_base: e.subdomain_base.clone(),
+        kubeconfig: e.kubeconfig.clone(),
+        context: e.context.clone(),
+        max_sites_per_host: e.max_sites_per_host,
+        min_free_disk_mb: e.min_free_disk_mb,
+    }
+}
+
+pub(crate) async fn get_environments(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<Vec<EnvAdmin>> {
+    let cfg = state.cfg.read().expect("lock config");
+    Json(
+        cfg.environments
+            .iter()
+            .map(|(n, e)| env_admin(n, e))
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct EnvAdminUpdate {
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub webroot: Option<String>,
+    /// Some("") = effacer le champ, None = conserver.
+    pub identity_file: Option<String>,
+    pub path_base: Option<String>,
+    pub subdomain_base: Option<String>,
+    pub kubeconfig: Option<String>,
+    pub context: Option<String>,
+    pub max_sites_per_host: Option<usize>,
+    pub min_free_disk_mb: Option<u64>,
+}
+
+fn upd_opt_field(field: &mut Option<String>, value: Option<String>) {
+    match value {
+        Some(v) if v.is_empty() => *field = None,
+        Some(v) => *field = Some(v),
+        None => {}
+    }
+}
+
+pub(crate) async fn update_environment(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<EnvAdminUpdate>,
+) -> Result<Json<EnvAdmin>, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let env = cfg
+        .environments
+        .get_mut(&name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "environnement introuvable".to_string()))?;
+    // Le type ne change pas depuis l'UI : il définit la nature de l'env.
+    if let Some(host) = &req.host {
+        env.host = host.clone();
+    }
+    if let Some(user) = &req.user {
+        env.user = user.clone();
+    }
+    if let Some(webroot) = &req.webroot {
+        env.webroot = webroot.clone();
+    }
+    upd_opt_field(&mut env.identity_file, req.identity_file.clone());
+    upd_opt_field(&mut env.path_base, req.path_base.clone());
+    upd_opt_field(&mut env.subdomain_base, req.subdomain_base.clone());
+    upd_opt_field(&mut env.kubeconfig, req.kubeconfig.clone());
+    upd_opt_field(&mut env.context, req.context.clone());
+    if req.max_sites_per_host.is_some() {
+        env.max_sites_per_host = req.max_sites_per_host;
+    }
+    if req.min_free_disk_mb.is_some() {
+        env.min_free_disk_mb = req.min_free_disk_mb;
+    }
+    let out = env_admin(&name, env);
+    persist(&state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(out))
 }
