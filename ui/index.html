@@ -239,14 +239,6 @@
     <p class="mut" style="margin-top:12px" data-i18n="token_hint"></p>
   </div>
   <div class="error" id="login-err"></div>
-  <div id="signup-box" class="hidden">
-    <label for="signup-email" data-i18n="signup_email"></label>
-    <input id="signup-email" type="email" placeholder="you@example.com">
-    <button id="btn-signup" data-i18n="signup_btn"></button>
-  </div>
-  <p class="mut hidden" id="signup-hint" style="text-align:center;margin-top:14px">
-    <a href="#" id="link-signup" data-i18n="request_access"></a>
-  </p>
 </div>
 
 <!-- ===== App ===== -->
@@ -301,7 +293,6 @@
       </select>
       <button id="btn-invite" data-i18n="invite_btn"></button>
       <div id="invite-out"></div>
-      <label class="chk"><input id="chk-open-signup" type="checkbox"><span data-i18n="open_signup_label"></span></label>
       <div class="error" id="inv-err"></div>
     </div>
     <p class="mut" id="users-hint" data-i18n="select_user"></p>
@@ -490,7 +481,6 @@ async function refresh() {
     ME.role === 'admin' ? loadHosts() : Promise.resolve(),
     ME.role === 'admin' ? loadGit() : Promise.resolve(),
     ME.role === 'admin' ? loadSmtp() : Promise.resolve(),
-    ME.role === 'admin' ? loadOpenSignup() : Promise.resolve(),
     loadMyTokens(),
     ME ? loadSessions() : Promise.resolve(),
     ME ? loadTotp() : Promise.resolve()]);
@@ -540,19 +530,6 @@ $('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') loginPw(
 $('btn-login-token').onclick = loginToken;
 $('token').addEventListener('keydown', e => { if (e.key === 'Enter') loginToken(); });
 $('btn-refresh').onclick = () => busy('btn-refresh', refresh);
-$('chk-open-signup').onchange = async () => {
-  try {
-    const r = await api('POST', '/admin/auth-settings', { open_signup: $('chk-open-signup').checked });
-    toast(t('saved_toast'), 'ok');
-    if (!r.open_signup) $('chk-open-signup').checked = false;
-  } catch (e) { toast(e.message, 'err'); }
-};
-async function loadOpenSignup() {
-  try {
-    const f = await api('GET', '/auth/features');
-    $('chk-open-signup').checked = !!f.open_signup;
-  } catch (e) {}
-}
 $('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} logoutLocal(); location.href = '/'; };
 
 // ---------- logos & icônes (SVG inline, pas d'assets externes) ----------
@@ -1207,28 +1184,6 @@ $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
   ['sites','users','admin','account'].forEach(tabname =>
     $('tab-' + tabname).classList.toggle('hidden', b.dataset.tab !== tabname));
   if (b.dataset.tab === 'admin') loadHosts();
-});
-
-// ---------- self-signup ----------
-let FEATURES = { open_signup: false };
-fetch('/auth/features').then(r => r.json()).then(f => {
-  FEATURES = f;
-  if (f.open_signup) $('signup-hint').classList.remove('hidden');
-}).catch(() => {});
-$('link-signup').onclick = e => {
-  e.preventDefault();
-  $('signup-box').classList.toggle('hidden');
-  $('signup-email').focus();
-};
-$('btn-signup').onclick = () => busy('btn-signup', async () => {
-  const email = $('signup-email').value.trim();
-  if (!email.includes('@')) { toast(t('err_email'), 'err'); return; }
-  try {
-    await api('POST', '/auth/signup-request', { email: email });
-    $('signup-email').value = '';
-    $('signup-box').classList.add('hidden');
-    toast(t('signup_sent'), 'ok');
-  } catch (e) { toast(e.message, 'err'); }
 });
 
 // ---------- boot ----------

@@ -143,10 +143,6 @@ pub struct AuthConfig {
     /// Secret HMAC des sessions et magic links (auto-généré au boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
-    /// Self-signup : quiconque entre un email reçoit un lien d'invitation.
-    /// Désactivé par défaut — l'instance reste sur invitation admin.
-    #[serde(default)]
-    pub open_signup: bool,
 }
 
 fn default_auth_method() -> String {
