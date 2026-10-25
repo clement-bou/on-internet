@@ -55,6 +55,12 @@ pub struct Whoami {
     pub totp_enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub totp_required: bool,
+    /// Sites de l'utilisateur (admin : total de l'instance).
+    #[serde(default)]
+    pub sites_count: usize,
+    /// Quota de sites (None = illimité).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sites: Option<usize>,
 }
 
 #[derive(serde::Serialize)]
@@ -143,6 +149,8 @@ pub(crate) async fn login(
             role: user_role,
             totp_enabled,
             totp_required: false,
+            sites_count: 0,
+            max_sites: None,
         }),
     ))
 }
@@ -396,6 +404,8 @@ pub(crate) async fn accept_invite(
             role,
             totp_enabled: false,
             totp_required: false,
+            sites_count: 0,
+            max_sites: None,
         }),
     ))
 }

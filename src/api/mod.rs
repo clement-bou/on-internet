@@ -104,19 +104,30 @@ async fn whoami(
     State(state): State<AppState>,
     identity: Identity,
 ) -> Json<Whoami> {
-    let cfg = state.cfg.read().expect("lock config");
-    let (enabled, required) = cfg
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let (enabled, required, max_sites) = cfg
         .auth
         .users
         .iter()
         .find(|u| u.name == identity.name)
-        .map(|u| (u.totp_secret.is_some(), u.required_totp))
-        .unwrap_or((false, false));
+        .map(|u| (u.totp_secret.is_some(), u.required_totp, u.max_sites))
+        .unwrap_or((false, false, None));
+    let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
+    let sites_count = if identity.is_admin() {
+        sites.len()
+    } else {
+        sites
+            .iter()
+            .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
+            .count()
+    };
     Json(Whoami {
         name: identity.name,
         role: identity.role,
         totp_enabled: enabled,
         totp_required: required,
+        sites_count,
+        max_sites,
     })
 }
 

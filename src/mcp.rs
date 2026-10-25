@@ -105,6 +105,11 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "account_info",
+            "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots. Use this to answer 'how many sites do I have' or 'how much quota is left'.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "list_archive",
             "description": "Liste les sites supprimés et archivés (restaurables) visibles par l'appelant.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -318,6 +323,27 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             Err(e) => Err(e),
         },
+        "account_info" => {
+            let cfg = state.cfg.read().expect("lock config").clone();
+            let max = cfg
+                .auth
+                .users
+                .iter()
+                .find(|u| u.name == identity.name)
+                .and_then(|u| u.max_sites);
+            let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
+            let owned = sites
+                .iter()
+                .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
+                .count();
+            Ok(serde_json::json!({
+                "user": identity.name,
+                "role": identity.role,
+                "sites": owned,
+                "max_sites": max,
+                "remaining": max.map(|m| m.saturating_sub(owned)),
+            }))
+        }
         "list_archive" => {
             let cfg = state.cfg.read().expect("lock config").clone();
             let mut out = crate::git::list_archive(&cfg);
