@@ -205,8 +205,22 @@ impl Config {
         let path = std::env::var("ON_INTERNET_CONFIG").unwrap_or_else(|_| "config.yaml".to_string());
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("impossible de lire la config {path}"))?;
-        let cfg: Config = serde_yaml::from_str(&raw)
+        let mut cfg: Config = serde_yaml::from_str(&raw)
             .with_context(|| format!("config invalide: {path}"))?;
+        // Normalise la section git : une config persistée avant le Default
+        // explicite peut contenir des valeurs vides (workdir, auteur, branche).
+        if cfg.git.branch.is_empty() {
+            cfg.git.branch = default_git_branch();
+        }
+        if cfg.git.workdir.is_empty() {
+            cfg.git.workdir = default_git_workdir();
+        }
+        if cfg.git.author_name.is_empty() {
+            cfg.git.author_name = default_git_author_name();
+        }
+        if cfg.git.author_email.is_empty() {
+            cfg.git.author_email = default_git_author_email();
+        }
         Ok((cfg, path))
     }
 
