@@ -105,6 +105,78 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "invite_user",
+            "description": "Admin only: invite a new user by email. Creates the pending account and sends them a one-time magic link (24h) by email. The user sets their own password and connects their own agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Username (lowercase, digits, hyphens)" },
+                    "email": { "type": "string", "description": "Recipient of the invitation email" },
+                    "role": { "type": "string", "enum": ["user", "admin"], "description": "Optional, default: user" }
+                },
+                "required": ["name", "email"]
+            }
+        },
+        {
+            "name": "delete_user",
+            "description": "Admin only: permanently revoke a user (account and access).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "set_user_quota",
+            "description": "Admin only: set a user's maximum number of sites. null = unlimited.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "max_sites": { "type": ["integer", "null"], "description": "Maximum sites, or null for unlimited" }
+                },
+                "required": ["name", "max_sites"]
+            }
+        },
+        {
+            "name": "list_users",
+            "description": "Admin only: list users with role, email, quota and site count.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reset_user_password",
+            "description": "Admin only: email a user a one-time password reset link (valid 1 h). The user must have an email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "rotate_user_token",
+            "description": "Admin only: rotate one of a user's agent tokens — the old value stops working immediately and a new one is returned (shown once).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "User name" },
+                    "token_name": { "type": "string", "description": "Name of the token to rotate" }
+                },
+                "required": ["name", "token_name"]
+            }
+        },
+        {
+            "name": "revoke_user_token",
+            "description": "Admin only: permanently revoke one of a user's agent tokens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "User name" },
+                    "token_name": { "type": "string", "description": "Name of the token to revoke" }
+                },
+                "required": ["name", "token_name"]
+            }
+        },
+        {
             "name": "account_info",
             "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots. Use this to answer 'how many sites do I have' or 'how much quota is left'.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -322,6 +394,226 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 }
             }
             Err(e) => Err(e),
+        },
+        "invite_user" => match (arg_str("name"), arg_str("email")) {
+            (Ok(name), Ok(email)) => {
+                if !identity.is_admin() {
+                    return tool_error("admin requis pour inviter un utilisateur".to_string());
+                }
+                let mut cfg = state.cfg.read().expect("lock config").clone();
+                if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+                    return tool_error("livraison email désactivée — configurez le SMTP dans le panel admin".to_string());
+                }
+                let email = email.trim().to_lowercase();
+                if !email.contains('@') || email.len() > 254 {
+                    return tool_error("email invalide".to_string());
+                }
+                if let Err(e) = crate::domain::validate_name(&name) {
+                    return tool_error(e.to_string());
+                }
+                if cfg.auth.users.iter().any(|u| u.name == name) {
+                    return tool_error("cet utilisateur existe déjà".to_string());
+                }
+                if cfg.auth.users.iter().any(|u| u.email.as_deref() == Some(email.as_str())) {
+                    return tool_error("cet email est déjà utilisé".to_string());
+                }
+                let role = args
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user")
+                    .to_string();
+                if role != "user" && role != "admin" {
+                    return tool_error(format!("rôle inconnu: {role}"));
+                }
+                cfg.auth.users.push(crate::authx::AuthUser {
+                    name: name.clone(),
+                    email: Some(email.clone()),
+                    role: role.clone(),
+                    password_hash: None,
+                    tokens: vec![],
+                    token_hash: None,
+                    reset_token_hash: None,
+                    max_sites: Some(cfg.auth.default_max_sites),
+                    totp_secret: None,
+                    totp_pending_secret: None,
+                    totp_recovery: vec![],
+                    required_totp: false,
+                });
+                let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+                let token = crate::authx::sign_token(&secret, "invite", &name, crate::authx::INVITE_TTL_SECS);
+                if let Err(e) = crate::store::persist(state, cfg.clone()) {
+                    return tool_error(e);
+                }
+                let invite_url = format!("https://api.on-internet.cloud/auth/accept?token={token}");
+                let to = email.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::mail::send_invite(&cfg, &to, &invite_url).await {
+                        tracing::warn!("invite email: {e}");
+                    }
+                });
+                Ok(serde_json::json!({
+                    "invited": name,
+                    "role": role,
+                    "emailed_to": email,
+                    "note": "magic link sent by email (24h, single use)"
+                }))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+        "delete_user" => match arg_str("name") {
+            Ok(name) => {
+                if !identity.is_admin() {
+                    return tool_error("admin requis pour supprimer un utilisateur".to_string());
+                }
+                if name == identity.name {
+                    return tool_error("impossible de se supprimer soi-même".to_string());
+                }
+                let mut cfg = state.cfg.read().expect("lock config").clone();
+                let before = cfg.auth.users.len();
+                cfg.auth.users.retain(|u| u.name != name);
+                if cfg.auth.users.len() == before {
+                    return tool_error("utilisateur introuvable".to_string());
+                }
+                if let Err(e) = crate::store::persist(state, cfg) {
+                    return tool_error(e);
+                }
+                Ok(serde_json::json!({ "deleted": name }))
+            }
+            Err(e) => Err(e),
+        },
+        "set_user_quota" => match (arg_str("name"), args.get("max_sites").cloned()) {
+            (Ok(name), Some(v)) => {
+                if !identity.is_admin() {
+                    return tool_error("admin requis pour changer un quota".to_string());
+                }
+                let max = match v {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Number(n) => match n.as_u64() {
+                        Some(x) => Some(x as usize),
+                        None => return tool_error("max_sites doit être un entier positif".to_string()),
+                    },
+                    _ => return tool_error("max_sites doit être un entier ou null".to_string()),
+                };
+                let mut cfg = state.cfg.read().expect("lock config").clone();
+                let user = match cfg
+                    .auth
+                    .users
+                    .iter_mut()
+                    .find(|u| u.name == name)
+                {
+                    Some(u) => u,
+                    None => return tool_error("utilisateur introuvable".to_string()),
+                };
+                user.max_sites = max;
+                if let Err(e) = crate::store::persist(state, cfg) {
+                    return tool_error(e);
+                }
+                Ok(serde_json::json!({ "user": name, "max_sites": max }))
+            }
+            (Err(e), _) => Err(e),
+            (_, None) => Err("argument manquant: max_sites".to_string()),
+        },
+        "list_users" => {
+            if !identity.is_admin() {
+                return tool_error("admin requis pour lister les utilisateurs".to_string());
+            }
+            let cfg = state.cfg.read().expect("lock config").clone();
+            let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
+            Ok(serde_json::json!(cfg.auth.users.iter().map(|u| {
+                serde_json::json!({
+                    "name": u.name,
+                    "role": u.role,
+                    "email": u.email,
+                    "max_sites": u.max_sites,
+                    "sites": sites.iter().filter(|s| s.owner.as_deref() == Some(u.name.as_str())).count(),
+                })
+            }).collect::<Vec<_>>()))
+        }
+        "reset_user_password" => match arg_str("name") {
+            Ok(name) => {
+                if !identity.is_admin() {
+                    return tool_error("admin requis pour envoyer un reset".to_string());
+                }
+                let mut cfg = state.cfg.read().expect("lock config").clone();
+                if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+                    return tool_error("livraison email désactivée — configurez le SMTP dans le panel admin".to_string());
+                }
+                let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
+                    Some(u) => u,
+                    None => return tool_error("utilisateur introuvable".to_string()),
+                };
+                let to = match user.email.clone() {
+                    Some(e) => e,
+                    None => return tool_error("cet utilisateur n'a pas d'email".to_string()),
+                };
+                let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+                let token = crate::authx::sign_token(&secret, "reset", &name, crate::authx::RESET_TTL_SECS);
+                user.reset_token_hash = Some(crate::authx::hash_token(&token));
+                if let Err(e) = crate::store::persist(state, cfg.clone()) {
+                    return tool_error(e);
+                }
+                let reset_url = format!("https://api.on-internet.cloud/auth/accept?token={token}");
+                let sent_to = to.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::mail::send_reset(&cfg, &to, &reset_url).await {
+                        tracing::warn!("reset email: {e}");
+                    }
+                });
+                Ok(serde_json::json!({ "reset_email_sent_to": sent_to, "valid_for_sec": crate::authx::RESET_TTL_SECS }))
+            }
+            Err(e) => Err(e),
+        },
+        "rotate_user_token" => match (arg_str("name"), arg_str("token_name")) {
+            (Ok(name), Ok(token_name)) => {
+                if !identity.is_admin() {
+                    return tool_error("admin requis pour gérer les tokens d'un utilisateur".to_string());
+                }
+                let mut cfg = state.cfg.read().expect("lock config").clone();
+                let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
+                    Some(u) => u,
+                    None => return tool_error("utilisateur introuvable".to_string()),
+                };
+                let tok = match user.tokens.iter_mut().find(|t| t.name == token_name) {
+                    Some(t) => t,
+                    None => return tool_error("token introuvable".to_string()),
+                };
+                let new_token = crate::authx::generate_token();
+                tok.token_hash = crate::authx::hash_token(&new_token);
+                tok.created_at = Some(crate::authx::now_epoch());
+                tok.last_used_at = None;
+                if let Err(e) = crate::store::persist(state, cfg) {
+                    return tool_error(e);
+                }
+                Ok(serde_json::json!({
+                    "user": name,
+                    "token_name": token_name,
+                    "new_token": new_token,
+                    "note": "old value revoked; shown once"
+                }))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "revoke_user_token" => match (arg_str("name"), arg_str("token_name")) {
+            (Ok(name), Ok(token_name)) => {
+                if !identity.is_admin() {
+                    return tool_error("admin requis pour gérer les tokens d'un utilisateur".to_string());
+                }
+                let mut cfg = state.cfg.read().expect("lock config").clone();
+                let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
+                    Some(u) => u,
+                    None => return tool_error("utilisateur introuvable".to_string()),
+                };
+                let before = user.tokens.len();
+                user.tokens.retain(|t| t.name != token_name);
+                if user.tokens.len() == before {
+                    return tool_error("token introuvable".to_string());
+                }
+                if let Err(e) = crate::store::persist(state, cfg) {
+                    return tool_error(e);
+                }
+                Ok(serde_json::json!({ "revoked": token_name, "user": name }))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "account_info" => {
             let cfg = state.cfg.read().expect("lock config").clone();
