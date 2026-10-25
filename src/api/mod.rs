@@ -169,6 +169,8 @@ pub fn router(state: AppState) -> Router {
         .route("/users/{name}/max-sites", axum::routing::put(users::set_max_sites))
         .route("/admin/git", get(admin::get_git).put(admin::update_git))
         .route("/admin/git/sync", post(admin::sync_git))
+        .route("/admin/smtp", get(admin::get_smtp).put(admin::update_smtp))
+        .route("/admin/smtp/test", post(admin::test_smtp))
         .route("/admin/git/test", post(admin::test_git))
         .route("/metrics/host", get(metrics::metrics_host))
         .route("/metrics/sites", get(metrics::metrics_sites))

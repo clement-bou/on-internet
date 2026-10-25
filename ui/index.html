@@ -317,6 +317,27 @@
       <p class="mut" id="git-status"></p>
       <div class="error" id="git-err"></div>
     </div>
+    <div class="card">
+      <h2 data-i18n="smtp_title"></h2>
+      <p class="mut" data-i18n="smtp_help"></p>
+      <label for="smtp-host" data-i18n="smtp_host"></label>
+      <input id="smtp-host" placeholder="ssl0.ovh.net">
+      <label for="smtp-port" data-i18n="smtp_port"></label>
+      <input id="smtp-port" inputmode="numeric" placeholder="587">
+      <label for="smtp-user" data-i18n="smtp_user"></label>
+      <input id="smtp-user" placeholder="no-reply@on-internet.cloud">
+      <label for="smtp-pass" data-i18n="smtp_pass"></label>
+      <input id="smtp-pass" type="password" placeholder="">
+      <label for="smtp-from" data-i18n="smtp_from"></label>
+      <input id="smtp-from" placeholder="on-internet <no-reply@on-internet.cloud>">
+      <label class="chk"><input id="smtp-enabled" type="checkbox"><span data-i18n="smtp_enabled"></span></label>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="btn-smtp-save" data-i18n="git_save"></button>
+        <button id="btn-smtp-test" data-i18n="smtp_test"></button>
+      </div>
+      <p class="mut" id="smtp-status"></p>
+      <div class="error" id="smtp-err"></div>
+    </div>
   </div>
 
   <div id="tab-account" class="hidden">
@@ -455,6 +476,7 @@ async function refresh() {
     ME.role === 'admin' ? loadUsers() : Promise.resolve(),
     ME.role === 'admin' ? loadHosts() : Promise.resolve(),
     ME.role === 'admin' ? loadGit() : Promise.resolve(),
+    ME.role === 'admin' ? loadSmtp() : Promise.resolve(),
     loadMyTokens(),
     ME ? loadSessions() : Promise.resolve(),
     ME ? loadTotp() : Promise.resolve()]);
@@ -1041,6 +1063,45 @@ async function startTotpSetup() {
     };
   } catch (e) { toast(e.message, 'err'); }
 }
+
+// ---------- SMTP (admin) ----------
+async function loadSmtp() {
+  try {
+    const c = await api('GET', '/admin/smtp');
+    $('smtp-host').value = c.host || '';
+    $('smtp-port').value = c.port || 587;
+    $('smtp-user').value = c.username || '';
+    $('smtp-from').value = c.from || '';
+    $('smtp-enabled').checked = !!c.enabled;
+    $('smtp-pass').value = '';
+    $('smtp-pass').placeholder = c.password_set ? '(unchanged)' : '';
+  } catch (e) { $('smtp-err').textContent = e.message; }
+}
+$('btn-smtp-save').onclick = () => busy('btn-smtp-save', async () => {
+  $('smtp-err').textContent = '';
+  try {
+    const body = {
+      enabled: $('smtp-enabled').checked,
+      host: $('smtp-host').value.trim(),
+      port: parseInt($('smtp-port').value.trim(), 10) || 587,
+      username: $('smtp-user').value.trim(),
+      from: $('smtp-from').value.trim()
+    };
+    if ($('smtp-pass').value) body.password = $('smtp-pass').value;
+    await api('PUT', '/admin/smtp', body);
+    toast(t('saved_toast'), 'ok');
+    loadSmtp();
+  } catch (e) { $('smtp-err').textContent = e.message; }
+});
+$('btn-smtp-test').onclick = async () => {
+  $('smtp-err').textContent = '';
+  const to = prompt(t('smtp_test_prompt'), ME.email || 'clementboulanger@icloud.com');
+  if (!to) return;
+  await busy('btn-smtp-test', async () => {
+    try { await api('POST', '/admin/smtp/test', { to: to.trim() }); toast(t('smtp_test_sent', to), 'ok'); }
+    catch (e) { $('smtp-err').textContent = e.message; }
+  });
+};
 
 async function loadHosts() {
   const box = $('hosts');
