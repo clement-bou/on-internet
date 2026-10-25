@@ -32,7 +32,7 @@ fn admin_status(cfg: &Config) -> GitAdminStatus {
         enabled: cfg.git.enabled,
         remote: cfg.git.remote.clone(),
         branch: cfg.git.branch.clone(),
-        workdir: cfg.git.workdir.clone(),
+        workdir: cfg.git.resolved_workdir().to_string(),
         identity_file: cfg.git.identity_file.clone(),
         sync: crate::git::status(),
     }

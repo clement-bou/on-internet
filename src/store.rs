@@ -23,7 +23,7 @@ pub struct Config {
 }
 
 /// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -42,6 +42,23 @@ pub struct GitConfig {
     pub author_name: String,
     #[serde(default = "default_git_author_email")]
     pub author_email: String,
+}
+
+/// Default explicite : `#[serde(default)]` sur le champ `git` de Config
+/// appelle Default::default() SANS les defaults serde des sous-champs —
+/// sans ça, workdir arriverait vide sur une config sans section git.
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            remote: String::new(),
+            branch: default_git_branch(),
+            workdir: default_git_workdir(),
+            identity_file: None,
+            author_name: default_git_author_name(),
+            author_email: default_git_author_email(),
+        }
+    }
 }
 
 fn default_git_branch() -> String {
@@ -165,6 +182,18 @@ impl Environment {
             .unwrap_or_else(|| format!("http://{}/", self.host));
         let base = base.trim_end_matches('/');
         format!("{base}/{name}/")
+    }
+}
+
+impl GitConfig {
+    /// Workdir effectif : la valeur de la config, ou le défaut si vide
+    /// (sanitise une config persistée avant le fix Default).
+    pub fn resolved_workdir(&self) -> &str {
+        if self.workdir.is_empty() {
+            "/var/lib/on-internet/repo"
+        } else {
+            &self.workdir
+        }
     }
 }
 

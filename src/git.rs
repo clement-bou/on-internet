@@ -82,7 +82,7 @@ async fn git(workdir: Option<&str>, args: &[&str], cfg: &Config) -> Result<Strin
 /// Repo vide (aucun commit) : init local + remote add, le push initial
 /// créera la branche.
 async fn ensure_clone(cfg: &Config) -> Result<()> {
-    let dir = &cfg.git.workdir;
+    let dir = cfg.git.resolved_workdir();
     if Path::new(&format!("{dir}/.git")).exists() {
         git(Some(dir), &["fetch", "origin"], cfg).await?;
         // fast-forward si la branche existe côté remote
@@ -114,7 +114,7 @@ async fn ensure_clone(cfg: &Config) -> Result<()> {
 
 /// Écrit le snapshot complet dans le workdir et retourne le manifest.
 async fn write_snapshot(cfg: &Config) -> Result<usize> {
-    let dir = &cfg.git.workdir;
+    let dir = cfg.git.resolved_workdir();
     let sites_dir = format!("{dir}/sites");
     // reset du répertoire sites : le snapshot fait foi (auto-réparation)
     let _ = std::fs::remove_dir_all(&sites_dir);
@@ -151,7 +151,7 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
 async fn run_sync(cfg: &Config) -> Result<Option<String>> {
     ensure_clone(cfg).await?;
     let count = write_snapshot(cfg).await?;
-    let dir = &cfg.git.workdir;
+    let dir = cfg.git.resolved_workdir();
     git(Some(dir), &["add", "-A"], cfg).await?;
     let dirty = git(Some(dir), &["status", "--porcelain"], cfg).await?;
     if dirty.is_empty() {
