@@ -41,25 +41,25 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Déploie une page HTML statique et retourne son URL publique. Cible par défaut : le cluster Kubernetes local ; passer environment pour déployer ailleurs (ex: vps-ovh).",
+            "description": "Deploys a static HTML page and returns its public URL. Default target: the configured default environment; pass environment to deploy elsewhere (e.g. vps-ovh).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Nom du site (minuscules, chiffres, tirets)" },
-                    "html": { "type": "string", "description": "Contenu HTML complet de la page (index.html)" },
-                    "environment": { "type": "string", "description": "Environnement cible (ex: k3s-local, vps-ovh). Par défaut : environnement par défaut de la config." }
+                    "name": { "type": "string", "description": "Site name (lowercase, digits, hyphens)" },
+                    "html": { "type": "string", "description": "Full HTML content of the page (index.html)" },
+                    "environment": { "type": "string", "description": "Target environment (e.g. k3s-local, vps-ovh). Default: the configured default environment." }
                 },
                 "required": ["name", "html"]
             }
         },
         {
             "name": "list_sites",
-            "description": "Liste tous les sites déployés avec leurs URL.",
+            "description": "Lists all deployed sites with their URLs.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "get_site_status",
-            "description": "Retourne le statut d'un site (répliques prêtes, URL).",
+            "description": "Returns a site's status (readiness, URL).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "name": { "type": "string" } },
@@ -68,38 +68,38 @@ fn tools_definition() -> Value {
         },
         {
             "name": "update_site",
-            "description": "Met à jour le HTML d'un site existant sans le recréer. Sans environment, cible l'environnement où le site vit.",
+            "description": "Updates the HTML of an existing site in place. Without environment, targets the environment where the site lives.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "html": { "type": "string", "description": "Contenu HTML complet de la page" },
-                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                    "html": { "type": "string", "description": "Full HTML content of the page" },
+                    "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name", "html"]
             }
         },
         {
             "name": "rename_site",
-            "description": "Renomme un site — le nouveau nom devient la nouvelle URL. Sans environment, cible l'environnement où le site vit.",
+            "description": "Renames a site — the new name becomes the new URL. Without environment, targets the environment where the site lives.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Nom actuel du site" },
-                    "new_name": { "type": "string", "description": "Nouveau nom (minuscules, chiffres, tirets)" },
-                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                    "name": { "type": "string", "description": "Current site name" },
+                    "new_name": { "type": "string", "description": "New name (lowercase, digits, hyphens)" },
+                    "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name", "new_name"]
             }
         },
         {
             "name": "delete_site",
-            "description": "Supprime définitivement un site déployé (pods, service, contenu). Sans environment, supprime uniquement l'environnement où il vit — jamais cross-environnement.",
+            "description": "Permanently deletes a deployed site (pods, service, content). Without environment, deletes only the environment where it lives — never cross-environment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                    "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name"]
             }
@@ -183,30 +183,30 @@ fn tools_definition() -> Value {
         },
         {
             "name": "list_archive",
-            "description": "Liste les sites supprimés et archivés (restaurables) visibles par l'appelant.",
+            "description": "Lists deleted and archived (restorable) sites visible to the caller.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "restore_site",
-            "description": "Restaure un site archivé : le re-déploie depuis l'archive Git (quota et capacité vérifiés). Sans environment, cherche dans tous les environnements.",
+            "description": "Restores an archived site: re-deploys it from the Git archive (quota and capacity checked). Without environment, searches all environments.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                    "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name"]
             }
         },
         {
             "name": "set_site_visibility",
-            "description": "Définit si un site est servi à tout le monde (public: true) ou réservé à son propriétaire et aux admins (public: false).",
+            "description": "Sets whether a site is served to everyone (public: true) or restricted to its owner and admins (public: false).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
                     "public": { "type": "boolean" },
-                    "environment": { "type": "string", "description": "Environnement cible (optionnel)" }
+                    "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name", "public"]
             }
@@ -253,7 +253,7 @@ async fn handle_message(state: &AppState, msg: &Value, identity: &Identity) -> O
                 .unwrap_or_else(|| json!({}));
             call_tool(state, &tool, &args, identity).await
         }
-        _ => return Some(rpc_error(&id, -32601, &format!("méthode inconnue: {method}"))),
+        _ => return Some(rpc_error(&id, -32601, &format!("unknown method: {method}"))),
     };
     Some(rpc_response(&id, result))
 }
@@ -265,7 +265,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         args.get(k)
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .ok_or(format!("argument manquant: {k}"))
+            .ok_or(format!("missing argument: {k}"))
     };
 
     let env_arg = || {
@@ -308,7 +308,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 match crate::access::require_site_access(&cfg, identity, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
-                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                            Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
                             crate::deploy::update_site(&cfg, Some(&st.environment), &name, &html)
                                 .await
@@ -330,7 +330,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 match crate::access::require_site_access(&cfg, identity, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
-                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                            Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
                             crate::deploy::rename_site(&cfg, Some(&st.environment), &name, &new_name)
                                 .await
@@ -352,7 +352,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 match crate::access::require_site_access(&cfg, identity, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
-                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                            Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
                             crate::deploy::delete_site(&cfg, Some(&st.environment), &name)
                                 .await
@@ -373,12 +373,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 let public = args
                     .get("public")
                     .and_then(|v| v.as_bool())
-                    .ok_or_else(|| "argument manquant: public".to_string());
+                    .ok_or_else(|| "missing argument: public".to_string());
                 match (public, crate::access::require_site_access(&cfg, identity, &name).await) {
                     (Ok(public), Ok(st)) => {
                         let environment = env_arg();
                         if environment.map_or(false, |e| e != st.environment) {
-                            Err(format!("environnement invalide : le site vit sur {}", st.environment))
+                            Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
                             crate::deploy::set_site_visibility(&cfg, Some(&st.environment), &name, public)
                                 .await
@@ -398,24 +398,24 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "invite_user" => match (arg_str("name"), arg_str("email")) {
             (Ok(name), Ok(email)) => {
                 if !identity.is_admin() {
-                    return tool_error("admin requis pour inviter un utilisateur".to_string());
+                    return tool_error("admin role required to invite a user".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();
                 if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
-                    return tool_error("livraison email désactivée — configurez le SMTP dans le panel admin".to_string());
+                    return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
                 let email = email.trim().to_lowercase();
                 if !email.contains('@') || email.len() > 254 {
-                    return tool_error("email invalide".to_string());
+                    return tool_error("invalid email".to_string());
                 }
                 if let Err(e) = crate::domain::validate_name(&name) {
                     return tool_error(e.to_string());
                 }
                 if cfg.auth.users.iter().any(|u| u.name == name) {
-                    return tool_error("cet utilisateur existe déjà".to_string());
+                    return tool_error("user already exists".to_string());
                 }
                 if cfg.auth.users.iter().any(|u| u.email.as_deref() == Some(email.as_str())) {
-                    return tool_error("cet email est déjà utilisé".to_string());
+                    return tool_error("email already in use".to_string());
                 }
                 let role = args
                     .get("role")
@@ -423,7 +423,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .unwrap_or("user")
                     .to_string();
                 if role != "user" && role != "admin" {
-                    return tool_error(format!("rôle inconnu: {role}"));
+                    return tool_error(format!("unknown role: {role}"));
                 }
                 cfg.auth.users.push(crate::authx::AuthUser {
                     name: name.clone(),
@@ -463,16 +463,16 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "delete_user" => match arg_str("name") {
             Ok(name) => {
                 if !identity.is_admin() {
-                    return tool_error("admin requis pour supprimer un utilisateur".to_string());
+                    return tool_error("admin role required to delete a user".to_string());
                 }
                 if name == identity.name {
-                    return tool_error("impossible de se supprimer soi-même".to_string());
+                    return tool_error("you cannot delete your own account".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();
                 let before = cfg.auth.users.len();
                 cfg.auth.users.retain(|u| u.name != name);
                 if cfg.auth.users.len() == before {
-                    return tool_error("utilisateur introuvable".to_string());
+                    return tool_error("user not found".to_string());
                 }
                 if let Err(e) = crate::store::persist(state, cfg) {
                     return tool_error(e);
@@ -484,15 +484,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "set_user_quota" => match (arg_str("name"), args.get("max_sites").cloned()) {
             (Ok(name), Some(v)) => {
                 if !identity.is_admin() {
-                    return tool_error("admin requis pour changer un quota".to_string());
+                    return tool_error("admin role required to change a quota".to_string());
                 }
                 let max = match v {
                     serde_json::Value::Null => None,
                     serde_json::Value::Number(n) => match n.as_u64() {
                         Some(x) => Some(x as usize),
-                        None => return tool_error("max_sites doit être un entier positif".to_string()),
+                        None => return tool_error("max_sites must be a positive integer".to_string()),
                     },
-                    _ => return tool_error("max_sites doit être un entier ou null".to_string()),
+                    _ => return tool_error("max_sites must be an integer or null".to_string()),
                 };
                 let mut cfg = state.cfg.read().expect("lock config").clone();
                 let user = match cfg
@@ -502,7 +502,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .find(|u| u.name == name)
                 {
                     Some(u) => u,
-                    None => return tool_error("utilisateur introuvable".to_string()),
+                    None => return tool_error("user not found".to_string()),
                 };
                 user.max_sites = max;
                 if let Err(e) = crate::store::persist(state, cfg) {
@@ -511,11 +511,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Ok(serde_json::json!({ "user": name, "max_sites": max }))
             }
             (Err(e), _) => Err(e),
-            (_, None) => Err("argument manquant: max_sites".to_string()),
+            (_, None) => Err("missing argument: max_sites".to_string()),
         },
         "list_users" => {
             if !identity.is_admin() {
-                return tool_error("admin requis pour lister les utilisateurs".to_string());
+                return tool_error("admin role required to list users".to_string());
             }
             let cfg = state.cfg.read().expect("lock config").clone();
             let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
@@ -532,19 +532,19 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "reset_user_password" => match arg_str("name") {
             Ok(name) => {
                 if !identity.is_admin() {
-                    return tool_error("admin requis pour envoyer un reset".to_string());
+                    return tool_error("admin role required to send a password reset".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();
                 if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
-                    return tool_error("livraison email désactivée — configurez le SMTP dans le panel admin".to_string());
+                    return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
                 let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
                     Some(u) => u,
-                    None => return tool_error("utilisateur introuvable".to_string()),
+                    None => return tool_error("user not found".to_string()),
                 };
                 let to = match user.email.clone() {
                     Some(e) => e,
-                    None => return tool_error("cet utilisateur n'a pas d'email".to_string()),
+                    None => return tool_error("this user has no email on file".to_string()),
                 };
                 let secret = cfg.auth.session_secret.clone().unwrap_or_default();
                 let token = crate::authx::sign_token(&secret, "reset", &name, crate::authx::RESET_TTL_SECS);
@@ -566,16 +566,16 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "rotate_user_token" => match (arg_str("name"), arg_str("token_name")) {
             (Ok(name), Ok(token_name)) => {
                 if !identity.is_admin() {
-                    return tool_error("admin requis pour gérer les tokens d'un utilisateur".to_string());
+                    return tool_error("admin role required to manage a user's tokens".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();
                 let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
                     Some(u) => u,
-                    None => return tool_error("utilisateur introuvable".to_string()),
+                    None => return tool_error("user not found".to_string()),
                 };
                 let tok = match user.tokens.iter_mut().find(|t| t.name == token_name) {
                     Some(t) => t,
-                    None => return tool_error("token introuvable".to_string()),
+                    None => return tool_error("token not found".to_string()),
                 };
                 let new_token = crate::authx::generate_token();
                 tok.token_hash = crate::authx::hash_token(&new_token);
@@ -596,17 +596,17 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "revoke_user_token" => match (arg_str("name"), arg_str("token_name")) {
             (Ok(name), Ok(token_name)) => {
                 if !identity.is_admin() {
-                    return tool_error("admin requis pour gérer les tokens d'un utilisateur".to_string());
+                    return tool_error("admin role required to manage a user's tokens".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();
                 let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
                     Some(u) => u,
-                    None => return tool_error("utilisateur introuvable".to_string()),
+                    None => return tool_error("user not found".to_string()),
                 };
                 let before = user.tokens.len();
                 user.tokens.retain(|t| t.name != token_name);
                 if user.tokens.len() == before {
-                    return tool_error("token introuvable".to_string());
+                    return tool_error("token not found".to_string());
                 }
                 if let Err(e) = crate::store::persist(state, cfg) {
                     return tool_error(e);
@@ -653,7 +653,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         let cfg = state.cfg.read().expect("lock config").clone();
                         match crate::git::find_archived(&cfg, &name) {
                             Some(a) => a.environment,
-                            None => return tool_error(format!("site {name} introuvable dans l'archive")),
+                            None => return tool_error(format!("site {name} not found in the archive")),
                         }
                     }
                 };
@@ -664,7 +664,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             Err(e) => Err(e),
         },
-        unknown => Err(format!("outil inconnu: {unknown}")),
+        unknown => Err(format!("unknown tool: {unknown}")),
     };
 
     match outcome {
@@ -683,7 +683,7 @@ pub async fn post_mcp(
     let msg = match parsed {
         Ok(m) => m,
         Err(e) => {
-            return json_response(rpc_error(&Value::Null, -32700, &format!("JSON invalide: {e}")))
+            return json_response(rpc_error(&Value::Null, -32700, &format!("invalid JSON: {e}")))
         }
     };
 
