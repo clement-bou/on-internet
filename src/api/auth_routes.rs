@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::authx::{self, AdminOnly, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
-use crate::store::AppState;
+use crate::store::{AppState, Config};
 
 use super::{base_url, cookie_domain, persist, secure_request};
 
@@ -540,4 +540,112 @@ pub(crate) async fn totp_disable(
     user.totp_recovery = vec![];
     persist(&state, cfg)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Self-signup : email -> magic link d'invitation ----------
+
+/// Capacités publiques de l'instance (login screen adapte son UI).
+pub(crate) async fn auth_features(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let cfg = state.cfg.read().expect("lock config");
+    Json(serde_json::json!({
+        "open_signup": cfg.auth.open_signup && cfg.smtp.enabled,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SignupRequest {
+    pub email: String,
+}
+
+/// Nom d'utilisateur dérivé de la partie locale de l'email, dédupliqué.
+fn derive_name(cfg: &mut Config, email_local: &str) -> String {
+    let base: String = email_local
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' })
+        .collect();
+    let base = base.trim_matches('-').chars().take(30).collect::<String>();
+    let base = if base.is_empty() {
+        authx::generate_token()[..8].to_string()
+    } else {
+        base
+    };
+    let mut name = base.clone();
+    let mut i = 1;
+    while cfg.auth.users.iter().any(|u| u.name == name) {
+        i += 1;
+        name = format!("{base}-{i}");
+        if i > 50 {
+            return format!("{base}-{}", &authx::generate_token()[..6]);
+        }
+    }
+    name
+}
+
+/// Demande d'accès : crée un user en attente (sans mot de passe) et lui
+/// envoie le magic link. Réponse générique — ne révèle pas si l'email a
+/// déjà un compte (anti-énumération), et n'envoie rien aux comptes
+/// existants (anti-spam).
+pub(crate) async fn signup_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SignupRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.auth.open_signup || !cfg.smtp.enabled {
+        return Err((StatusCode::FORBIDDEN, "inscription libre désactivée".to_string()));
+    }
+    let email = req.email.trim().to_lowercase();
+    if !email.contains('@') || email.len() > 254 {
+        return Err((StatusCode::BAD_REQUEST, "email invalide".to_string()));
+    }
+    if cfg.auth.users.iter().any(|u| u.email.as_deref() == Some(email.as_str())) {
+        // Compte existant : réponse identique, aucun envoi (anti-spam).
+        return Ok(StatusCode::ACCEPTED);
+    }
+    let name = derive_name(&mut cfg, email.split('@').next().unwrap_or(""));
+    cfg.auth.users.push(AuthUser {
+        name: name.clone(),
+        email: Some(email.clone()),
+        role: authx::ROLE_USER.to_string(),
+        password_hash: None,
+        tokens: vec![],
+        token_hash: None,
+        reset_token_hash: None,
+        max_sites: None,
+        totp_secret: None,
+        totp_pending_secret: None,
+        totp_recovery: vec![],
+        required_totp: false,
+    });
+    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+    let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
+    persist(&state, cfg)?;
+    let invite_url = format!("{}/auth/accept?token={token}", base_url(&headers));
+    let cfg2 = state.cfg.read().expect("lock config").clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::mail::send_invite(&cfg2, &email, &invite_url).await {
+            tracing::warn!("signup email: {e}");
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+pub struct AuthSettingsRequest {
+    pub open_signup: bool,
+}
+
+/// L'admin active/désactive le self-signup.
+pub(crate) async fn update_auth_settings(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Json(req): Json<AuthSettingsRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    cfg.auth.open_signup = req.open_signup;
+    persist(&state, cfg.clone())?;
+    Ok(Json(serde_json::json!({
+        "open_signup": cfg.auth.open_signup && cfg.smtp.enabled,
+    })))
 }
