@@ -198,6 +198,8 @@ impl Config {
 pub struct AppState {
     pub cfg: Arc<RwLock<Config>>,
     pub config_path: String,
+    /// Sessions révocables (chantier B1a) — store persisté à côté de la config.
+    pub sessions: Arc<RwLock<crate::sessions::SessionFile>>,
 }
 
 /// Sauvegarde la config sur disque puis remplace l'état en mémoire.

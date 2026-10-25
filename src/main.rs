@@ -8,6 +8,7 @@ mod git;
 mod manifest;
 mod mcp;
 mod providers;
+mod sessions;
 mod store;
 
 use std::sync::{Arc, RwLock};
@@ -107,8 +108,10 @@ async fn main() -> Result<()> {
     }
 
     let listen = cfg.read().expect("lock config").server.listen.clone();
+    let sessions_path = format!("{config_path}.sessions.json");
     let state = store::AppState {
         cfg,
+        sessions: Arc::new(RwLock::new(sessions::load(&sessions_path))),
         config_path,
     };
     let app = api::router(state);

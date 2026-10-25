@@ -1,10 +1,10 @@
 //! Sessions humaines, mots de passe et magic links (invites, resets).
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::authx::{self, AdminOnly, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
 use crate::store::AppState;
@@ -83,15 +83,21 @@ pub(crate) async fn login(
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
-    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
-    let session = authx::sign_token(&secret, "session", &user.name, authx::SESSION_TTL_SECS);
+    let session = crate::sessions::create(
+        &state,
+        &user.name,
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    );
     let secure = secure_request(&headers);
     let domain = cookie_domain(&cfg);
     Ok((
         StatusCode::OK,
         [(
             header::SET_COOKIE,
-            authx::session_cookie(&session, secure, domain.as_deref()),
+            authx::session_cookie(&session.id, secure, domain.as_deref()),
         )],
         Json(Whoami {
             name: user.name.clone(),
@@ -100,12 +106,30 @@ pub(crate) async fn login(
     ))
 }
 
-pub(crate) async fn logout(headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // Révoque la session serveur portée par ce cookie.
+    if let Some(id) = current_session_id(&headers) {
+        crate::sessions::revoke_by_id(&state, &id);
+    }
     let secure = secure_request(&headers);
     (
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, authx::clear_session_cookie(secure, None))],
     )
+}
+
+/// Identifiant de session porté par le cookie de la requête, s'il existe.
+fn current_session_id(headers: &HeaderMap) -> Option<String> {
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    let prefix = format!("{}=", authx::SESSION_COOKIE);
+    cookies
+        .split(';')
+        .map(|c| c.trim())
+        .find_map(|c| c.strip_prefix(&prefix))
+        .map(str::to_string)
 }
 
 pub(crate) async fn set_password(
@@ -269,17 +293,85 @@ pub(crate) async fn accept_invite(
     };
     let domain = cookie_domain(&cfg);
     persist(&state, cfg)?;
-    let session = authx::sign_token(&secret, "session", &user_name, authx::SESSION_TTL_SECS);
+    let session = crate::sessions::create(
+        &state,
+        &user_name,
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    );
     let secure = secure_request(&headers);
     Ok((
         StatusCode::OK,
         [(
             header::SET_COOKIE,
-            authx::session_cookie(&session, secure, domain.as_deref()),
+            authx::session_cookie(&session.id, secure, domain.as_deref()),
         )],
         Json(Whoami {
             name: user_name,
             role,
         }),
     ))
+}
+
+// ---------- Sessions actives (révocables, B1a) ----------
+
+#[derive(Serialize)]
+pub struct PublicSession {
+    pub id: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    pub current: bool,
+}
+
+/// Sessions actives de l'utilisateur courant.
+pub(crate) async fn list_sessions(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+) -> Json<Vec<PublicSession>> {
+    let current = current_session_id(&headers);
+    Json(
+        crate::sessions::list_for(&state, &identity.name)
+            .into_iter()
+            .map(|s| PublicSession {
+                current: current.as_deref() == Some(s.id.as_str()),
+                id: s.id,
+                created_at: s.created_at,
+                last_seen_at: s.last_seen_at,
+                user_agent: s.user_agent,
+            })
+            .collect(),
+    )
+}
+
+/// Révoque une session par id (les siennes uniquement).
+pub(crate) async fn revoke_session(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if crate::sessions::revoke(&state, &identity.name, &id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "session introuvable".to_string()))
+    }
+}
+
+/// « Me déconnecter partout » : révoque toutes les sessions du user.
+pub(crate) async fn logout_everywhere(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let revoked = crate::sessions::revoke_all(&state, &identity.name);
+    let secure = secure_request(&headers);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, authx::clear_session_cookie(secure, None))],
+        Json(serde_json::json!({ "revoked": revoked })),
+    )
 }

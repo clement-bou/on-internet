@@ -277,6 +277,11 @@
       <div id="tok-out"></div>
       <div class="error" id="tok-err"></div>
     </div>
+    <div class="card">
+      <h2 data-i18n="sessions_title"></h2>
+      <div id="sessions-list"></div>
+      <button id="btn-logout-all" data-i18n="logout_everywhere"></button>
+    </div>
   </div>
 </div>
 
@@ -353,7 +358,8 @@ async function refresh() {
     ME.role === 'admin' ? loadUsers() : Promise.resolve(),
     ME.role === 'admin' ? loadHosts() : Promise.resolve(),
     ME.role === 'admin' ? loadGit() : Promise.resolve(),
-    loadMyTokens()]);
+    loadMyTokens(),
+    ME ? loadSessions() : Promise.resolve()]);
 }
 
 // ---------- login ----------
@@ -785,6 +791,32 @@ $('btn-git-sync').onclick = async () => {
   $('git-err').textContent = '';
   try { renderGitStatus(await api('POST', '/admin/git/sync')); }
   catch (e) { $('git-err').textContent = e.message; }
+};
+
+
+// ---------- sessions actives (B1a) ----------
+async function loadSessions() {
+  const box = $('sessions-list');
+  try {
+    const ss = await api('GET', '/auth/sessions');
+    box.innerHTML = ss.map(sess =>
+      '<div class="urow"><div><code>' + esc(sess.id.slice(0, 12)) + '</code>'
+      + (sess.current ? ' <span class="badge role">' + esc(t('current_session')) + '</span>' : '')
+      + '<div class="mut small">' + esc(sess.user_agent || '—') + ' · ' + esc(fmtDateTime(sess.last_seen_at)) + '</div></div>'
+      + (sess.current ? '' : '<button data-revsess="' + esc(sess.id) + '" title="' + t('delete') + '">×</button>')
+      + '</div>').join('')
+      || '<p class="mut">' + t('no_sessions') + '</p>';
+  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+}
+document.addEventListener('click', async e => {
+  const id = e.target.dataset && e.target.dataset.revsess;
+  if (id) { await api('DELETE', '/auth/sessions/' + encodeURIComponent(id)); loadSessions(); }
+});
+$('btn-logout-all').onclick = async () => {
+  if (!confirm(t('confirm_logout_everywhere'))) return;
+  try { await api('POST', '/auth/sessions/logout-all'); } catch (e) {}
+  logoutLocal();
+  location.href = '/';
 };
 
 async function loadHosts() {

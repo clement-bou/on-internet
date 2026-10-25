@@ -209,7 +209,8 @@ impl FromRequestParts<crate::store::AppState> for Identity {
             return Err(err("token invalide"));
         }
 
-        // 2) Cookie de session : humains.
+        // 2) Cookie de session : humains. Sessions révocables côté serveur ;
+        //    les anciens cookies HMAC restent acceptés jusqu'à expiration.
         if let Some(value) = parts.headers.get(axum::http::header::COOKIE) {
             let cookies = value.to_str().map_err(|_| err("cookie invalide"))?;
             let prefix = format!("{SESSION_COOKIE}=");
@@ -218,6 +219,17 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                 .map(|c| c.trim())
                 .find_map(|c| c.strip_prefix(&prefix));
             if let Some(token) = token {
+                // a) Session serveur (B1a) : identifiant opaque dans le store.
+                if let Some(session) = crate::sessions::lookup(state, token) {
+                    let cfg = state.cfg.read().expect("lock config");
+                    if let Some(user) = cfg.auth.users.iter().find(|u| u.name == session.user) {
+                        return Ok(Identity {
+                            name: user.name.clone(),
+                            role: user.role.clone(),
+                        });
+                    }
+                }
+                // b) Legacy HMAC : accepté jusqu'à expiration naturelle (≤ TTL).
                 let cfg = state.cfg.read().expect("lock config");
                 let secret = cfg.auth.session_secret.clone().unwrap_or_default();
                 if let Some((purpose, user_name)) = verify_token(&secret, token) {
