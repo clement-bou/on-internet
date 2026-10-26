@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>on-internet \u2014 aper\u00e7u redesign</title>
+<title>on-internet — aperçu redesign</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
@@ -244,19 +244,19 @@
 <script>
 document.documentElement.dataset.theme = 'dark';
 function toggleTheme(){ const c = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  document.documentElement.dataset.theme = c; document.getElementById('th').textContent = c === 'dark' ? '\u2600 light' : '\u263e dark'; }
+  document.documentElement.dataset.theme = c; document.getElementById('th').textContent = c === 'dark' ? '☀ light' : '☾ dark'; }
 </script>
 </head>
 <body>
-<button class="lang" style="right:14px; cursor:pointer" onclick="toggleTheme()" id="th">\u2600 light</button>
+<button class="lang" style="right:14px; cursor:pointer" onclick="toggleTheme()" id="th">☀ light</button>
 <div class="wrap" id="app">
 
   <header class="top">
     <div class="brand"><span class="dot"></span> on-internet</div>
     <div style="display:flex; align-items:center; gap:10px">
-      <span class="mut small">clement \u00b7 admin</span>
-      <button class="ghost mini">\u21bb</button>
-      <button class="ghost mini">D\u00e9connexion</button>
+      <span class="mut small">clement · admin</span>
+      <button class="ghost mini">↻</button>
+      <button class="ghost mini">Déconnexion</button>
     </div>
   </header>
 
@@ -271,10 +271,10 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
     <div class="stats">
       <div class="stat"><div class="v">7</div><div class="l">sites</div><div class="sub">7 / 10</div></div>
       <div class="stat"><div class="v">7</div><div class="l">en ligne</div></div>
-      <div class="stat"><div class="v">4 <span class="small">cores</span></div><div class="l">capacit\u00e9 h\u00f4te \u00b7 prod</div>
+      <div class="stat"><div class="v">4 <span class="small">cores</span></div><div class="l">capacité hôte · prod</div>
         <div class="sub">RAM 61%<div class="bar"><i style="width:61%"></i></div></div>
         <div class="sub">disque 34%<div class="bar"><i style="width:34%"></i></div></div></div>
-      <div class="stat"><div class="v">2 <span class="small">cores</span></div><div class="l">capacit\u00e9 h\u00f4te \u00b7 staging</div>
+      <div class="stat"><div class="v">2 <span class="small">cores</span></div><div class="l">capacité hôte · staging</div>
         <div class="sub">RAM 22%<div class="bar"><i style="width:22%"></i></div></div></div>
     </div>
 
@@ -284,7 +284,7 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
       <div class="meta">
         <div class="title"><strong>portfolio-clement</strong> <span class="badge ok">en ligne</span> <span class="badge role">prod</span> <span class="badge dim">clement</span></div>
         <a href="#">https://portfolio-clement.on-internet.cloud</a>
-        <div class="mut small" style="margin-top:5px">cr\u00e9\u00e9 le 12 sept. \u00b7 derni\u00e8re visite 14 oct. \u00b7 312 visites aujourd'hui</div>
+        <div class="mut small" style="margin-top:5px">créé le 12 sept. · dernière visite 14 oct. · 312 visites aujourd'hui</div>
       </div>
       <div class="actions">
         <button class="ghost mini">public</button><button class="ghost mini">modifier</button>
@@ -295,12 +295,12 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
 
     <div class="card hoverable site">
       <div class="meta">
-        <div class="title"><strong>docs-api</strong> <span class="badge wait">d\u00e9marrage</span> <span class="badge role">staging</span> <span class="badge dim">marie</span></div>
+        <div class="title"><strong>docs-api</strong> <span class="badge wait">démarrage</span> <span class="badge role">staging</span> <span class="badge dim">marie</span></div>
         <a href="#">https://staging.on-internet.cloud/docs-api</a>
-        <div class="mut small" style="margin-top:5px">cr\u00e9\u00e9 le 3 oct. \u00b7 derni\u00e8re visite 13 oct. \u00b7 27 visites aujourd'hui</div>
+        <div class="mut small" style="margin-top:5px">créé le 3 oct. · dernière visite 13 oct. · 27 visites aujourd'hui</div>
       </div>
       <div class="actions">
-        <button class="ghost mini">priv\u00e9</button><button class="ghost mini">modifier</button>
+        <button class="ghost mini">privé</button><button class="ghost mini">modifier</button>
         <button class="ghost mini">renommer</button><button class="ghost mini">partager</button>
         <button class="danger mini">supprimer</button>
       </div>
@@ -310,7 +310,7 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
       <div class="meta">
         <div class="title"><strong>landing-saas</strong> <span class="badge down">hors ligne</span> <span class="badge role">prod</span> <span class="badge dim">clement</span></div>
         <a href="#">https://landing-saas.on-internet.cloud</a>
-        <div class="mut small" style="margin-top:5px">cr\u00e9\u00e9 le 28 ao\u00fbt. \u00b7 jamais visit\u00e9</div>
+        <div class="mut small" style="margin-top:5px">créé le 28 août. · jamais visité</div>
       </div>
       <div class="actions">
         <button class="ghost mini">public</button><button class="ghost mini">modifier</button>
@@ -322,7 +322,7 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
     <div class="card">
       <h2>Archive</h2>
       <div class="urow"><div><strong>old-landing</strong> <span class="badge dim">prod</span> <span class="badge dim">clement</span>
-        <div class="mut small">archiv\u00e9 le 2 oct. \u00e0 14:32</div></div>
+        <div class="mut small">archivé le 2 oct. à 14:32</div></div>
         <div style="display:flex;gap:6px"><button class="mini">restaurer</button><button class="danger mini">supprimer</button></div></div>
     </div>
   </div>
@@ -330,10 +330,10 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
   <div style="height:24px"></div>
   <div class="card">
     <h2>Sync Git</h2>
-    <p class="mut">Versionner les pages d\u00e9ploy\u00e9es dans un d\u00e9p\u00f4t distant.</p>
+    <p class="mut">Versionner les pages déployées dans un dépôt distant.</p>
     <label for="g1">remote</label><input id="g1" value="git@github.com:clement-bou/on-internet-sites.git">
     <label for="g2">branche</label><input id="g2" value="main">
-    <div class="chk"><input type="checkbox" checked><span>sync activ\u00e9e</span></div>
+    <div class="chk"><input type="checkbox" checked><span>sync activée</span></div>
     <div style="display:flex;gap:8px;margin-top:12px"><button style="width:auto">Enregistrer</button>
       <button class="ghost" style="width:auto">Sync maintenant</button><button class="ghost" style="width:auto">Tester</button></div>
   </div>
@@ -341,12 +341,12 @@ function toggleTheme(){ const c = document.documentElement.dataset.theme === 'da
   <div class="card">
     <h2>Mes jetons</h2>
     <div class="tokens-chips">
-      <span class="chip">vibe-cli<button>\u00d7</button></span>
-      <span class="chip">claude<button>\u00d7</button></span>
-      <span class="chip">mistral<button>\u00d7</button></span>
+      <span class="chip">vibe-cli<button>×</button></span>
+      <span class="chip">claude<button>×</button></span>
+      <span class="chip">mistral<button>×</button></span>
     </div>
     <label for="t1">nom du nouveau jeton</label><input id="t1" value="codex">
-    <button>Cr\u00e9er un jeton</button>
+    <button>Créer un jeton</button>
   </div>
 
   <div class="card">
@@ -364,15 +364,15 @@ url = "https://api.on-internet.cloud/mcp"
 type = "static"
 
 [mcp_servers.auth.headers]
-Authorization = "Bearer oi_live_9f2Kx\u2026"</pre>
+Authorization = "Bearer oi_live_9f2Kx…"</pre>
   </div>
 
   <div class="card">
-    <h2>Onglet Compte \u2014 totp</h2>
+    <h2>Onglet Compte — totp</h2>
     <p class="mut">2FA actif via application d'authentification.</p>
     <table class="mini">
       <tr><td class="k"><code>deploy</code></td><td>publie un site depuis un dossier</td></tr>
-      <tr><td class="k"><code>update</code></td><td>met \u00e0 jour une page existante</td></tr>
+      <tr><td class="k"><code>update</code></td><td>met à jour une page existante</td></tr>
       <tr><td class="k"><code>archive</code></td><td>archive puis retire le site</td></tr>
     </table>
   </div>
