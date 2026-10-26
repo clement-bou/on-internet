@@ -40,7 +40,6 @@ pub async fn send_multipart(
             .header(ContentType::TEXT_PLAIN)
             .body(text_body.to_string())?,
     };
-    let creds = Credentials::new(smtp.username.clone(), smtp.password.clone());
     let transport = if smtp.encryption == "tls" {
         AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)
             .with_context(|| format!("hôte SMTP invalide: {}", smtp.host))?
@@ -52,9 +51,17 @@ pub async fn send_multipart(
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)
             .with_context(|| format!("hôte SMTP invalide: {}", smtp.host))?
     }
-    .port(smtp.port)
-    .credentials(creds)
-    .build();
+    .port(smtp.port);
+    // Sans identifiants : jamais d'AUTH (relais local de confiance) —
+    // lettre échouerait sinon avec « no compatible authentication
+    // mechanism » face à un serveur qui n'annonce pas AUTH.
+    let transport = if smtp.username.is_empty() {
+        transport.build()
+    } else {
+        transport
+            .credentials(Credentials::new(smtp.username.clone(), smtp.password.clone()))
+            .build()
+    };
     transport.send(email).await.map_err(|e| anyhow!("envoi SMTP: {e}"))?;
     Ok(())
 }

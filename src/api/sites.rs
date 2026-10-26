@@ -21,9 +21,6 @@ pub struct CreateSiteRequest {
     /// Visibilité du site. Absent = défaut de l'owner (privé, ADR-0008).
     #[serde(default)]
     pub public: Option<bool>,
-    /// Style d'URL canonique : "subdomain" ou "path". Absent = défaut owner.
-    #[serde(default)]
-    pub url_style: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +32,24 @@ pub struct UpdateSiteRequest {
 #[derive(Deserialize)]
 pub struct SiteQuery {
     pub environment: Option<String>,
+    /// Namespace visé (défaut : celui de l'appelant ; admin seulement).
+    pub user: Option<String>,
+}
+
+/// Namespace résolu pour une opération : par défaut celui de l'appelant
+/// (ADR-0009) ; seul un admin peut viser le namespace d'un autre.
+pub(crate) fn target_user(
+    identity: &crate::authx::Identity,
+    requested: Option<&str>,
+) -> Result<String, (StatusCode, String)> {
+    match requested {
+        None => Ok(identity.name.clone()),
+        Some(u) if identity.is_admin() => Ok(u.to_string()),
+        Some(_) => Err((
+            StatusCode::FORBIDDEN,
+            "accès refusé : namespace d'un autre utilisateur".into(),
+        )),
+    }
 }
 
 #[derive(Deserialize)]
@@ -46,6 +61,7 @@ pub struct RenameSiteRequest {
 #[derive(Deserialize)]
 pub struct SiteAccessQuery {
     pub site: String,
+    pub user: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,14 +84,15 @@ pub(crate) async fn create_site(
     if let Err(e) = access::check_quota(&cfg, &identity).await {
         return Err((StatusCode::FORBIDDEN, e.to_string()));
     }
+    // v3 : le site naît dans le NAMESPACE de son créateur (ADR-0009).
     match deploy::create_site(
         &cfg,
         req.environment.as_deref(),
+        &identity.name,
         &req.name,
         Some(&identity.name),
         &req.html,
         req.public,
-        req.url_style.as_deref(),
     )
     .await
     {
@@ -114,9 +131,11 @@ pub(crate) async fn site_status(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
 ) -> Result<Json<SiteStatus>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref())?;
+    access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map(Json)
         .map_err(access_err)
@@ -126,10 +145,12 @@ pub(crate) async fn update_site(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let st = access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
     if req.environment.map_or(false, |e| e != st.environment) {
@@ -138,7 +159,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &name, &req.html)
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, &req.html)
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
@@ -154,7 +175,8 @@ pub(crate) async fn delete_site(
     Query(query): Query<SiteQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let st = access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, query.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
     if query.environment.map_or(false, |e| e != st.environment) {
@@ -163,7 +185,7 @@ pub(crate) async fn delete_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::delete_site(&cfg, Some(&st.environment), &name)
+    deploy::delete_site(&cfg, Some(&st.environment), &user, &name)
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
@@ -176,10 +198,12 @@ pub(crate) async fn rename_site(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
     Json(req): Json<RenameSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let st = access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
     if req.environment.map_or(false, |e| e != st.environment) {
@@ -188,7 +212,7 @@ pub(crate) async fn rename_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::rename_site(&cfg, Some(&st.environment), &name, &req.new_name)
+    deploy::rename_site(&cfg, Some(&st.environment), &user, &name, &req.new_name)
         .await
         .map(|info| {
             crate::git::schedule_sync(&state);
@@ -212,12 +236,14 @@ pub(crate) async fn site_html(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
 ) -> Result<Json<SiteHtml>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let st = access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
-    deploy::get_site_html(&cfg, &st.environment, &name)
+    deploy::get_site_html(&cfg, &st.environment, &user, &name)
         .await
         .map_err(|e| super::internal_err("get_site_html", e))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("contenu introuvable: {name}")))
@@ -255,7 +281,7 @@ pub(crate) async fn site_access(
             }
         }
     }
-    match access::site_access_allowed(&cfg, identity.as_ref(), &q.site).await {
+    match access::site_access_allowed(&cfg, identity.as_ref(), q.user.as_deref().unwrap_or(""), &q.site).await {
         Ok(true) => StatusCode::OK,
         Ok(false) => StatusCode::FORBIDDEN,
         Err(e) => {
@@ -270,13 +296,15 @@ pub(crate) async fn set_site_visibility(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
     Json(req): Json<VisibilityRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let st = access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
-    deploy::set_site_visibility(&cfg, Some(&st.environment), &name, req.public)
+    deploy::set_site_visibility(&cfg, Some(&st.environment), &user, &name, req.public)
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
@@ -290,6 +318,8 @@ pub(crate) async fn set_site_visibility(
 #[derive(Deserialize)]
 pub struct RestoreRequest {
     pub environment: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 /// Sites archivés : les siens, ou tout pour un admin.
@@ -312,19 +342,20 @@ pub(crate) async fn restore_site(
     Path(name): Path<String>,
     Json(req): Json<RestoreRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
+    let user = target_user(&identity, req.user.as_deref())?;
     let env = match req.environment {
         Some(e) => e,
         None => {
             let cfg = state.cfg.read().expect("lock config");
-            match crate::git::find_archived(&cfg, &name) {
+            match crate::git::find_archived(&cfg, &user, &name) {
                 Some(a) => a.environment,
                 None => {
-                    return Err((StatusCode::NOT_FOUND, "site {name} introuvable dans l'archive".to_string()))
+                    return Err((StatusCode::NOT_FOUND, "site introuvable dans l'archive".to_string()))
                 }
             }
         }
     };
-    match crate::git::restore_archived(&state, &identity, &env, &name).await {
+    match crate::git::restore_archived(&state, &identity, &env, &user, &name).await {
         Ok(info) => Ok(Json(info)),
         Err(e) => {
             let msg = e.to_string();
@@ -351,16 +382,17 @@ pub(crate) async fn purge_archive(
     Query(q): Query<SiteQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
     let env = match q.environment {
         Some(e) => e,
-        None => match crate::git::find_archived(&cfg, &name) {
+        None => match crate::git::find_archived(&cfg, &user, &name) {
             Some(a) => a.environment,
             None => {
-                return Err((StatusCode::NOT_FOUND, "site {name} introuvable dans l'archive".to_string()))
+                return Err((StatusCode::NOT_FOUND, "site introuvable dans l'archive".to_string()))
             }
         },
     };
-    match crate::git::purge_archived(&cfg, &identity, &env, &name) {
+    match crate::git::purge_archived(&cfg, &identity, &env, &user, &name) {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err((StatusCode::NOT_FOUND, "site {name} introuvable dans l'archive".to_string())),
         Err(e) => {
@@ -381,6 +413,9 @@ pub struct ShareRequest {
     pub email: String,
     #[serde(default)]
     pub environment: Option<String>,
+    /// Namespace visé (défaut : l'appelant ; admin seulement).
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -401,12 +436,14 @@ pub(crate) async fn list_shares(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
 ) -> Result<Json<SharesResponse>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref())?;
+    access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
-    deploy::site_shares(&cfg, None, &name)
+    deploy::site_shares(&cfg, None, &user, &name)
         .await
         .map(|(shares, pending)| Json(SharesResponse { shares, pending }))
         .map_err(|e| super::access_err(e))
@@ -418,6 +455,7 @@ pub(crate) async fn create_share(
     identity: Identity,
     Path(name): Path<String>,
     headers: HeaderMap,
+    Query(q): Query<SiteQuery>,
     Json(req): Json<ShareRequest>,
 ) -> Result<(StatusCode, Json<ShareSentResponse>), (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
@@ -427,11 +465,12 @@ pub(crate) async fn create_share(
             "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
         ));
     }
-    access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref().or(req.user.as_deref()))?;
+    access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
     let base = super::base_url(&headers, &cfg);
-    deploy::share_site(&cfg, req.environment.as_deref(), &name, &req.email, &base)
+    deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base)
         .await
         .map_err(|e| super::access_err(e))
         .map(|emailed_to| (StatusCode::OK, Json(ShareSentResponse { emailed_to })))
@@ -442,13 +481,15 @@ pub(crate) async fn delete_share(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
     Json(req): Json<ShareRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    access::require_site_access(&cfg, &identity, &name)
+    let user = target_user(&identity, q.user.as_deref().or(req.user.as_deref()))?;
+    access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
-    deploy::unshare_site(&cfg, req.environment.as_deref(), &name, &req.email)
+    deploy::unshare_site(&cfg, req.environment.as_deref(), &user, &name, &req.email)
         .await
         .map_err(|e| super::access_err(e))?;
     crate::git::schedule_sync(&state);

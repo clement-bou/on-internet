@@ -95,38 +95,34 @@ async fn ensure_host_capacity(_cfg: &Config, env_name: &str, env: &Environment) 
     }
 }
 
-/// Crée un site sur l'environnement indiqué, appartenant à `owner`.
-/// Visibilité et style d'URL : explicites si fournis, sinon les défauts de
-/// l'owner — privé + "path" (ADR-0008 : safe default, l'agent propose les
-/// variantes et le user tranche, ses défauts vivent dans ses settings).
+/// Crée un site dans le NAMESPACE de son owner (ADR-0009) :
+/// webroot/<user>/<name>. Visibilité : explicite ou défaut de l'owner
+/// (privé — safe default).
 pub async fn create_site(
     cfg: &Config,
     requested_env: Option<&str>,
+    ns_user: &str,
     name: &str,
     owner: Option<&str>,
     html: &str,
     public: Option<bool>,
-    url_style: Option<&str>,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
+    crate::domain::validate_name(ns_user)?;
     validate_name(name)?;
     if html.len() > cfg.kubernetes.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
     }
     ensure_host_capacity(cfg, target.name, target.env).await?;
 
-    // Défauts de l'owner (privé + path si inconnu).
-    let (def_public, def_style) = owner
-        .and_then(|o| cfg.auth.users.iter().find(|u| u.name == o))
-        .map(|u| (u.default_public, u.default_url_style.clone()))
-        .unwrap_or((false, crate::authx::URL_STYLE_PATH.to_string()));
+    // Défaut de visibilité de l'owner (privé si inconnu).
+    let def_public = ns_user
+        .split('/')
+        .next()
+        .and_then(|u| cfg.auth.users.iter().find(|x| x.name == u))
+        .map(|u| u.default_public)
+        .unwrap_or(false);
     let public = public.unwrap_or(def_public);
-    let style = match url_style.filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => def_style,
-    };
-    let style_opt = (style == crate::authx::URL_STYLE_SUBDOMAIN)
-        .then(|| crate::authx::URL_STYLE_SUBDOMAIN.to_string());
 
     let mut info = match target.env.type_.as_str() {
         ENV_KUBERNETES => {
@@ -137,18 +133,12 @@ pub async fn create_site(
             if target.env.host.is_empty() {
                 return Err(anyhow!("environnement {} : host non configuré", target.name));
             }
-            crate::providers::vps::create_site(
-                target.env,
-                name,
-                html,
-                owner,
-                public,
-                style_opt.as_deref(),
-            )
-            .await?;
+            crate::providers::vps::create_site(target.env, ns_user, name, html, owner, public)
+                .await?;
             SiteInfo {
                 name: name.to_string(),
-                url: target.env.url_for_style(name, style_opt.as_deref()),
+                user: ns_user.to_string(),
+                url: target.env.url_for_user(ns_user, name),
                 environment: String::new(),
                 owner: owner.map(str::to_string),
                 created_at: Some(crate::authx::now_epoch()),
@@ -166,12 +156,13 @@ pub async fn create_site(
 async fn resolve_site_env<'a>(
     cfg: &'a Config,
     requested_env: Option<&'a str>,
+    user: &str,
     name: &str,
 ) -> Result<&'a Environment> {
     match requested_env {
         Some(_) => Ok(Target::resolve(cfg, requested_env)?.env),
         None => {
-            let status = site_status(cfg, name).await?;
+            let status = site_status(cfg, user, name).await?;
             cfg.environments
                 .get(&status.environment)
                 .ok_or_else(|| anyhow!("environnement inconnu: {}", status.environment))
@@ -184,14 +175,16 @@ async fn resolve_site_env<'a>(
 pub async fn update_site(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
     html: &str,
 ) -> Result<()> {
     validate_name(name)?;
+    crate::domain::validate_name(user)?;
     if html.len() > cfg.kubernetes.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
     }
-    let env = resolve_site_env(cfg, requested_env, name).await?;
+    let env = resolve_site_env(cfg, requested_env, user, name).await?;
     match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
@@ -201,15 +194,16 @@ pub async fn update_site(
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
-            crate::providers::vps::update_site(env, name, html).await
+            crate::providers::vps::update_site(env, user, name, html).await
         }
         other => Err(anyhow!("type d'environnement inconnu: {other}")),
     }
 }
 
 /// HTML courant d'un site sur un environnement précis (None si absent).
-pub async fn get_site_html(cfg: &Config, env_name: &str, name: &str) -> Result<Option<String>> {
+pub async fn get_site_html(cfg: &Config, env_name: &str, user: &str, name: &str) -> Result<Option<String>> {
     validate_name(name)?;
+    crate::domain::validate_name(user)?;
     let env = cfg
         .environments
         .get(env_name)
@@ -223,13 +217,14 @@ pub async fn get_site_html(cfg: &Config, env_name: &str, name: &str) -> Result<O
             if env.host.is_empty() {
                 return Ok(None);
             }
-            crate::providers::vps::get_site_html(env, name).await
+            crate::providers::vps::get_site_html(env, user, name).await
         }
         other => Err(anyhow!("type d'environnement inconnu: {other}")),
     }
 }
 
-/// Liste les sites de tous les environnements configurés.
+/// Liste les sites de tous les environnements configurés, avec leur
+/// namespace (vps : webroot/<user>/<page> ; k8s : owner en label).
 pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
     let mut sites = Vec::new();
     for (env_name, env) in &cfg.environments {
@@ -251,8 +246,9 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                 if let Ok(entries) = crate::providers::vps::list_sites(env).await {
                     for site in entries {
                         sites.push(SiteInfo {
-                            url: env.url_for_style(&site.name, site.url_style.as_deref()),
+                            url: env.url_for_user(&site.user, &site.name),
                             name: site.name,
+                            user: site.user,
                             environment: env_name.clone(),
                             owner: site.owner,
                             created_at: site.created_at,
@@ -267,9 +263,10 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
     Ok(sites)
 }
 
-/// Statut d'un site, cherché dans tous les environnements.
-pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
+/// Statut d'un site, cherché par (user, name) dans tous les environnements.
+pub async fn site_status(cfg: &Config, user: &str, name: &str) -> Result<SiteStatus> {
     validate_name(name)?;
+    crate::domain::validate_name(user)?;
     let mut last_err: Option<String> = None;
     for (env_name, env) in &cfg.environments {
         match env.type_.as_str() {
@@ -284,6 +281,7 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
                 match k8s::site_status(&client, &cfg.kubernetes, name).await {
                     Ok(mut s) => {
                         s.environment = env_name.clone();
+                        s.user = user.to_string();
                         return Ok(s);
                     }
                     Err(e) => last_err = Some(e.to_string()),
@@ -293,15 +291,15 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
                 if env.host.is_empty() {
                     continue;
                 }
-                if crate::providers::vps::site_exists(env, name).await.unwrap_or(false) {
-                    let meta = crate::providers::vps::site_meta(env, name).await.unwrap_or(None);
+                if crate::providers::vps::site_exists(env, user, name).await.unwrap_or(false) {
+                    let meta = crate::providers::vps::site_meta(env, user, name).await.unwrap_or(None);
                     let owner = meta.as_ref().and_then(|m| m.owner.clone());
                     let created_at = meta.as_ref().and_then(|m| m.created_at);
                     let public = meta.as_ref().map(|m| m.public).unwrap_or(true);
-                    let url_style = meta.as_ref().and_then(|m| m.url_style.clone());
                     return Ok(SiteStatus {
                         name: name.to_string(),
-                        url: env.url_for_style(name, url_style.as_deref()),
+                        user: user.to_string(),
+                        url: env.url_for_user(user, name),
                         environment: env_name.clone(),
                         ready_replicas: 1,
                         replicas: 1,
@@ -314,7 +312,7 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
             _ => {}
         }
     }
-    Err(anyhow!("{}", last_err.unwrap_or_else(|| format!("site {name} introuvable"))))
+    Err(anyhow!("{}", last_err.unwrap_or_else(|| format!("site {user}/{name} introuvable"))))
 }
 
 /// Supprime un site, uniquement sur l'environnement où il vit (ou celui
@@ -322,12 +320,14 @@ pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
 pub async fn delete_site(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
 ) -> Result<()> {
     validate_name(name)?;
+    crate::domain::validate_name(user)?;
     let env = match requested_env {
         Some(_) => Target::resolve(cfg, requested_env)?.env,
-        None => match site_status(cfg, name).await {
+        None => match site_status(cfg, user, name).await {
             Ok(status) => cfg
                 .environments
                 .get(&status.environment)
@@ -344,31 +344,33 @@ pub async fn delete_site(
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
-            crate::providers::vps::delete_site(env, name).await
+            crate::providers::vps::delete_site(env, user, name).await
         }
         other => Err(anyhow!("type d'environnement inconnu: {other}")),
     }
 }
 
-/// Renomme un site sur son environnement — le nouveau nom devient l'URL,
-/// le propriétaire est conservé. Sans environnement explicite : là où le site vit.
+/// Renomme une page dans le namespace de son owner — le nouveau nom
+/// devient l'URL (deuxième segment), le propriétaire est conservé.
 pub async fn rename_site(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     from: &str,
     to: &str,
 ) -> Result<SiteInfo> {
     validate_name(from)?;
     validate_name(to)?;
+    crate::domain::validate_name(user)?;
     let env_name = match requested_env {
         Some(r) => r.to_string(),
-        None => site_status(cfg, from).await?.environment,
+        None => site_status(cfg, user, from).await?.environment,
     };
     let env = cfg
         .environments
         .get(&env_name)
         .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    let (owner, created_at, public, url_style) = match env.type_.as_str() {
+    let (owner, created_at, public) = match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
             if k8s::get_site_html(&client, &cfg.kubernetes, to).await?.is_some() {
@@ -380,24 +382,25 @@ pub async fn rename_site(
             let old = k8s::site_status(&client, &cfg.kubernetes, from).await?;
             k8s::create_site(&client, &cfg.kubernetes, to, old.owner.as_deref(), &html).await?;
             k8s::delete_site(&client, &cfg.kubernetes, from).await?;
-            (old.owner, old.created_at, old.public, None)
+            (old.owner, old.created_at, old.public)
         }
         ENV_VPS => {
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
-            let meta = crate::providers::vps::site_meta(env, from)
+            let meta = crate::providers::vps::site_meta(env, user, from)
                 .await?
                 .unwrap_or_default();
-            crate::providers::vps::rename_site(env, from, to).await?;
-            crate::access::invalidate_meta(&env_name, from);
-            (meta.owner, meta.created_at, meta.public, meta.url_style.clone())
+            crate::providers::vps::rename_site(env, user, from, to).await?;
+            crate::access::invalidate_meta(&env_name, user, from);
+            (meta.owner, meta.created_at, meta.public)
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
     };
     Ok(SiteInfo {
         name: to.to_string(),
-        url: env.url_for_style(to, url_style.as_deref()),
+        user: user.to_string(),
+        url: env.url_for_user(user, to),
         environment: env_name,
         owner,
         created_at,
@@ -409,13 +412,15 @@ pub async fn rename_site(
 pub async fn set_site_visibility(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
     public: bool,
 ) -> Result<()> {
     validate_name(name)?;
+    crate::domain::validate_name(user)?;
     let env_name = match requested_env {
         Some(r) => r.to_string(),
-        None => site_status(cfg, name).await?.environment,
+        None => site_status(cfg, user, name).await?.environment,
     };
     let env = cfg
         .environments
@@ -426,8 +431,8 @@ pub async fn set_site_visibility(
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
-            crate::providers::vps::set_public(env, name, public).await?;
-            crate::access::invalidate_meta(&env_name, name);
+            crate::providers::vps::set_public(env, user, name, public).await?;
+            crate::access::invalidate_meta(&env_name, user, name);
             Ok(())
         }
         ENV_KUBERNETES => Err(anyhow!("visibilité non supportée sur kubernetes pour l'instant")),
@@ -441,15 +446,16 @@ pub async fn set_site_visibility(
 // consommation du lien one-shot (preuve de la boîte email), jamais au
 // partage lui-même. Environnement : celui demandé, sinon là où le site vit.
 
-/// Environnement + méta d'un site, résolus comme set_site_visibility.
+/// Environnement + méta d'un site, résolus pour (user, name).
 async fn share_target<'a>(
     cfg: &'a Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
 ) -> Result<(String, &'a crate::store::Environment, crate::providers::vps::VpsMeta)> {
     let env_name = match requested_env {
         Some(r) => r.to_string(),
-        None => site_status(cfg, name).await?.environment,
+        None => site_status(cfg, user, name).await?.environment,
     };
     let env = cfg
         .environments
@@ -458,9 +464,9 @@ async fn share_target<'a>(
     if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
         return Err(anyhow!("partage non supporté sur cet environnement"));
     }
-    let meta = crate::providers::vps::site_meta(env, name)
+    let meta = crate::providers::vps::site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {user}/{name} introuvable"))?;
     Ok((env_name, env, meta))
 }
 
@@ -468,9 +474,10 @@ async fn share_target<'a>(
 pub async fn site_shares(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let (_, _, meta) = share_target(cfg, requested_env, name).await?;
+    let (_, _, meta) = share_target(cfg, requested_env, user, name).await?;
     let mut pending = meta.pending_shares.keys().cloned().collect::<Vec<_>>();
     pending.sort();
     Ok((meta.shares.clone(), pending))
@@ -482,6 +489,7 @@ pub async fn site_shares(
 pub async fn share_site(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
     email: &str,
     public_base: &str,
@@ -490,16 +498,16 @@ pub async fn share_site(
     if !crate::authx::validate_email(&email) {
         return Err(anyhow!("email invalide"));
     }
-    let (env_name, env, mut meta) = share_target(cfg, requested_env, name).await?;
+    let (env_name, env, mut meta) = share_target(cfg, requested_env, user, name).await?;
     let nonce = crate::authx::generate_token();
     meta.pending_shares.insert(email.clone(), nonce.clone());
-    crate::providers::vps::write_meta(env, name, &meta).await?;
-    crate::access::invalidate_meta(&env_name, name);
+    crate::providers::vps::write_meta(env, user, name, &meta).await?;
+    crate::access::invalidate_meta(&env_name, user, name);
     let secret = crate::authx::session_secret(cfg)
         .ok_or_else(|| anyhow!("secret de session absent"))?;
-    let token = crate::authx::sign_share(&secret, name, &email, &nonce);
-    // Le token contient des `#` (séparateur site/email/nonce) : dans une URL,
-    // un # ouvre le fragment — non envoyé par le navigateur. Encodage % obligatoire.
+    let token = crate::authx::sign_share(&secret, user, name, &email, &nonce);
+    // Le token contient des `#` (séparateurs) : dans une URL, un # ouvre
+    // le fragment — non envoyé par le navigateur. Encodage % obligatoire.
     let encoded: String = token
         .bytes()
         .map(|b| match b {
@@ -517,44 +525,20 @@ pub async fn share_site(
 pub async fn unshare_site(
     cfg: &Config,
     requested_env: Option<&str>,
+    user: &str,
     name: &str,
     email: &str,
 ) -> Result<()> {
     let email = email.trim().to_lowercase();
-    let (env_name, env, mut meta) = share_target(cfg, requested_env, name).await?;
+    let (env_name, env, mut meta) = share_target(cfg, requested_env, user, name).await?;
     let before = meta.shares.len();
     meta.shares.retain(|s| !s.eq_ignore_ascii_case(&email));
     meta.pending_shares.remove(&email);
     if meta.shares.len() == before && !meta.pending_shares.contains_key(&email) {
-        // idempotent : rien à faire si l'email n'était ni granté ni en attente
-        return Ok(());
+        return Ok(()); // idempotent
     }
-    crate::providers::vps::write_meta(env, name, &meta).await?;
-    crate::access::invalidate_meta(&env_name, name);
-    Ok(())
-}
-
-/// Applique un ensemble de grants (restauration d'archive, miroir git).
-/// Read-modify-write : owner/visibilité/url_style conservés.
-pub async fn set_site_shares(
-    cfg: &Config,
-    env_name: &str,
-    name: &str,
-    shares: Vec<String>,
-) -> Result<()> {
-    let env = cfg
-        .environments
-        .get(env_name)
-        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
-        return Err(anyhow!("partage non supporté sur cet environnement"));
-    }
-    let mut meta = crate::providers::vps::site_meta(env, name)
-        .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
-    meta.shares = shares;
-    crate::providers::vps::write_meta(env, name, &meta).await?;
-    crate::access::invalidate_meta(env_name, name);
+    crate::providers::vps::write_meta(env, user, name, &meta).await?;
+    crate::access::invalidate_meta(&env_name, user, name);
     Ok(())
 }
 
@@ -562,20 +546,21 @@ pub async fn set_site_shares(
 /// grant, consomme le nonce. Retourne (environnement, url du site).
 pub async fn accept_share(
     cfg: &Config,
+    user: &str,
     name: &str,
     email: &str,
     nonce: &str,
 ) -> Result<(String, String)> {
     let email = email.to_lowercase();
-    let status = site_status(cfg, name).await?;
+    let status = site_status(cfg, user, name).await?;
     let env_name = status.environment.clone();
     let env = cfg
         .environments
         .get(&env_name)
         .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    let mut meta = crate::providers::vps::site_meta(env, name)
+    let mut meta = crate::providers::vps::site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {user}/{name} introuvable"))?;
     // One-shot : le nonce doit correspondre à celui stocké au partage.
     let expected = meta
         .pending_shares
@@ -588,10 +573,50 @@ pub async fn accept_share(
     if !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email)) {
         meta.shares.push(email);
     }
-    crate::providers::vps::write_meta(env, name, &meta).await?;
-    crate::access::invalidate_meta(&env_name, name);
-    let url = env.url_for_style(name, meta.url_style.as_deref());
+    crate::providers::vps::write_meta(env, user, name, &meta).await?;
+    crate::access::invalidate_meta(&env_name, user, name);
+    let url = env.url_for_user(user, name);
     Ok((env_name, url))
+}
+
+/// Applique un ensemble de grants (restauration d'archive, miroir git).
+/// Read-modify-write : owner/visibilité conservés.
+pub async fn set_site_shares(
+    cfg: &Config,
+    env_name: &str,
+    user: &str,
+    name: &str,
+    shares: Vec<String>,
+) -> Result<()> {
+    let env = cfg
+        .environments
+        .get(env_name)
+        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+    if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
+        return Err(anyhow!("partage non supporté sur cet environnement"));
+    }
+    let mut meta = crate::providers::vps::site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {user}/{name} introuvable"))?;
+    meta.shares = shares;
+    crate::providers::vps::write_meta(env, user, name, &meta).await?;
+    crate::access::invalidate_meta(env_name, user, name);
+    Ok(())
+}
+
+/// Renomme le NAMESPACE d'un user (username éditable, ADR-0009) sur tous
+/// les environnements vps : webroot/<old> -> webroot/<new>, métas owner
+/// mises à jour, toutes les URLs du user changent.
+pub async fn rename_namespace(cfg: &Config, old: &str, new: &str) -> Result<()> {
+    crate::providers::vps::validate_ns_legacy(old)?;
+    crate::domain::validate_name(new)?;
+    for (_env_name, env) in &cfg.environments {
+        if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
+            crate::providers::vps::rename_namespace(env, old, new).await?;
+        }
+    }
+    crate::access::invalidate_all();
+    Ok(())
 }
 
 // ---------- Métriques ----------
@@ -649,9 +674,16 @@ pub async fn sites_activity(cfg: &Config) -> Result<Vec<SiteActivity>> {
             continue;
         }
         if let Ok(entries) = crate::providers::vps::site_activity(env).await {
-            for (name, last, hits) in entries {
+            for (composite, last, hits) in entries {
+                // Logs v3 : <user>.<page>.access.log — le "." n'existe ni
+                // dans les usernames ni dans les noms de pages.
+                let (user, page) = match composite.split_once('.') {
+                    Some((u, p)) => (u.to_string(), p.to_string()),
+                    None => (String::new(), composite),
+                };
                 out.push(SiteActivity {
-                    name,
+                    name: page,
+                    user,
                     environment: env_name.clone(),
                     last_access: last,
                     hits_today: hits,

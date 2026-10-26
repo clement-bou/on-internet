@@ -220,30 +220,23 @@ fn default_webroot() -> String {
 }
 
 impl Environment {
-    /// URL d'un site selon son style ("path" = route sur le domaine principal,
-    /// "subdomain" = <site>.<base>). Sans style (anciens sites) : le
-    /// comportement historique (path_base prioritaire sur subdomain_base).
-    pub fn url_for_style(&self, name: &str, style: Option<&str>) -> String {
-        match style {
-            Some(crate::authx::URL_STYLE_SUBDOMAIN) if self.subdomain_base.is_some() => {
-                let base = self.subdomain_base.as_deref().unwrap().trim_end_matches('/');
-                return format!("https://{name}.{base}/");
-            }
-            _ => {}
-        }
-        // Style "path" ou subdomain_base absent : routage par chemin.
-        if let Some(base) = &self.path_base {
-            return format!("{}/{name}/", base.trim_end_matches('/'));
-        }
+    /// URL canonique d'un site (ADR-0009) : le sous-domaine est le NAMESPACE
+    /// (username du propriétaire), le premier segment du chemin est la page.
+    /// https://<user>.<base>/<name>/
+    pub fn url_for_user(&self, user: &str, name: &str) -> String {
+        let page = name.trim_matches('/');
+        let user = user.trim_matches('/');
         if let Some(base) = &self.subdomain_base {
-            return format!("https://{name}.{}", base.trim_end_matches('/'));
+            return format!("https://{user}.{}/{page}/", base.trim_end_matches('.'));
+        }
+        if let Some(base) = &self.path_base {
+            return format!("{}/{user}/{page}/", base.trim_end_matches('/'));
         }
         let base = self
             .base_url
             .clone()
             .unwrap_or_else(|| format!("http://{}/", self.host));
-        let base = base.trim_end_matches('/');
-        format!("{base}/{name}/")
+        format!("{}/{user}/{page}/", base.trim_end_matches('/'))
     }
 }
 

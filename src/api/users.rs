@@ -353,3 +353,70 @@ pub(crate) async fn set_required_totp(
     persist(&state, cfg)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+// ---------- Username éditable (ADR-0009) ----------
+
+#[derive(Deserialize)]
+pub struct RenameUsernameRequest {
+    pub new_name: String,
+}
+
+/// Logique commune du renommage : validations, namespace disque + métas,
+/// config, sessions conservées. Toutes les URLs du user changent
+/// (https://<new>.on-internet.cloud/<page>/).
+pub(crate) async fn apply_username_rename(
+    state: &AppState,
+    old: &str,
+    new: &str,
+) -> Result<(), (StatusCode, String)> {
+    if old == new {
+        return Ok(());
+    }
+    crate::domain::validate_name(new).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if cfg.auth.users.iter().any(|u| u.name == new) {
+        return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
+    }
+    if !cfg.auth.users.iter().any(|u| u.name == old) {
+        return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()));
+    }
+    // Namespace disque (webroot/<old> -> webroot/<new>) + métas owner.
+    crate::deploy::rename_namespace(&cfg, old, new)
+        .await
+        .map_err(|e| super::internal_err("rename_namespace", e))?;
+    // Config : le compte lui-même (login + namespace).
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == old)
+        .expect("vérifié ci-dessus");
+    user.name = new.to_string();
+    persist(state, cfg)?;
+    // Sessions actives : le titulaire change, les sessions restent valides.
+    crate::sessions::rename_user(state, old, new);
+    Ok(())
+}
+
+/// Renommage de son PROPRE username (self-service).
+pub(crate) async fn rename_self_username(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<RenameUsernameRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    apply_username_rename(&state, &identity.name, req.new_name.trim()).await?;
+    crate::git::schedule_sync(&state);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Renommage par un admin (n'importe quel user).
+pub(crate) async fn rename_user_username(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path(name): Path<String>,
+    Json(req): Json<RenameUsernameRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    apply_username_rename(&state, &name, req.new_name.trim()).await?;
+    crate::git::schedule_sync(&state);
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -54,15 +54,15 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
     }
 
     let actual = deploy::list_sites(&cfg).await?;
-    let actual_in_envs: Vec<(String, String)> = actual
+    let actual_in_envs: Vec<(String, String, String)> = actual
         .iter()
         .filter(|s| touched_envs.contains(&s.environment))
-        .map(|s| (s.environment.clone(), s.name.clone()))
+        .map(|s| (s.environment.clone(), s.user.clone(), s.name.clone()))
         .collect();
 
-    let desired_keys: Vec<(String, String)> = desired
+    let desired_keys: Vec<(String, String, String)> = desired
         .iter()
-        .map(|s| (s.environment.clone(), s.name.clone()))
+        .map(|s| (s.environment.clone(), s.user.clone(), s.name.clone()))
         .collect();
 
     // ---- Plan ----
@@ -70,12 +70,12 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
     let mut to_update: Vec<&ResolvedSite> = Vec::new();
     let mut unchanged = 0usize;
     for site in &desired {
-        let key = (site.environment.clone(), site.name.clone());
+        let key = (site.environment.clone(), site.user.clone(), site.name.clone());
         if !actual_in_envs.contains(&key) {
             to_create.push(site);
             continue;
         }
-        let current = deploy::get_site_html(&cfg, &site.environment, &site.name)
+        let current = deploy::get_site_html(&cfg, &site.environment, &site.user, &site.name)
             .await
             .with_context(|| format!("lecture du site {}/{}", site.environment, site.name))?;
         if current.as_deref() == Some(site.html.as_str()) {
@@ -84,7 +84,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
             to_update.push(site);
         }
     }
-    let to_delete: Vec<(String, String)> = actual_in_envs
+    let to_delete: Vec<(String, String, String)> = actual_in_envs
         .iter()
         .filter(|k| !desired_keys.contains(k))
         .cloned()
@@ -92,16 +92,16 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
 
     println!("Manifest: {} site(s) désiré(s) sur {} environnement(s)", desired.len(), touched_envs.len());
     for site in &to_create {
-        println!("  + create  {}/{}", site.environment, site.name);
+        println!("  + create  {}/{}/{}", site.environment, site.user, site.name);
     }
     for site in &to_update {
-        println!("  ~ update  {}/{}", site.environment, site.name);
+        println!("  ~ update  {}/{}/{}", site.environment, site.user, site.name);
     }
     println!("  = unchanged: {unchanged}");
     if !to_delete.is_empty() {
         if opts.prune {
-            for (env, name) in &to_delete {
-                println!("  - delete  {env}/{name} (prune)");
+            for (env, user, name) in &to_delete {
+                println!("  - delete  {env}/{user}/{name} (prune)");
             }
         } else {
             println!("  ! {} site(s) orphelin(s) — ignoré(s) (--prune pour supprimer)", to_delete.len());
@@ -115,28 +115,28 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
 
     // ---- Apply ----
     for site in &to_create {
-        deploy::create_site(&cfg, Some(&site.environment), &site.name, site.owner.as_deref(), &site.html, site.public, None)
+        deploy::create_site(&cfg, Some(&site.environment), &site.user, &site.name, Some(&site.user), &site.html, site.public)
             .await
             .with_context(|| format!("create {}/{}", site.environment, site.name))?;
         if site.public == Some(false) {
-            deploy::set_site_visibility(&cfg, Some(&site.environment), &site.name, false)
+            deploy::set_site_visibility(&cfg, Some(&site.environment), &site.user, &site.name, false)
                 .await
                 .with_context(|| format!("visibility {}/{}", site.environment, site.name))?;
         }
         println!("ok + {}/{}", site.environment, site.name);
     }
     for site in &to_update {
-        deploy::update_site(&cfg, Some(&site.environment), &site.name, &site.html)
+        deploy::update_site(&cfg, Some(&site.environment), &site.user, &site.name, &site.html)
             .await
             .with_context(|| format!("update {}/{}", site.environment, site.name))?;
         println!("ok ~ {}/{}", site.environment, site.name);
     }
     if opts.prune {
-        for (env, name) in &to_delete {
-            deploy::delete_site(&cfg, Some(env.as_str()), name)
+        for (env, user, name) in &to_delete {
+            deploy::delete_site(&cfg, Some(env.as_str()), user, name)
                 .await
-                .with_context(|| format!("delete {env}/{name}"))?;
-            println!("ok - {env}/{name}");
+                .with_context(|| format!("delete {env}/{user}/{name}"))?;
+            println!("ok - {env}/{user}/{name}");
         }
     }
 

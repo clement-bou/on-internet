@@ -9,6 +9,9 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct SiteInfo {
     pub name: String,
+    /// Namespace du site (username du propriétaire, ADR-0009) —
+    /// https://<user>.<domain>/<name>/.
+    pub user: String,
     pub url: String,
     pub environment: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,6 +26,8 @@ pub struct SiteInfo {
 #[derive(Debug, Serialize)]
 pub struct SiteStatus {
     pub name: String,
+    /// Namespace du site (username du propriétaire).
+    pub user: String,
     pub url: String,
     pub environment: String,
     pub ready_replicas: i32,
@@ -48,6 +53,8 @@ pub struct HostMetrics {
 #[derive(Debug, Serialize)]
 pub struct SiteActivity {
     pub name: String,
+    /// Namespace du site (username du propriétaire).
+    pub user: String,
     pub environment: String,
     pub last_access: Option<i64>,
     pub hits_today: i64,

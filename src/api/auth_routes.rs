@@ -745,7 +745,7 @@ pub(crate) async fn share_info(
     let cfg = state.cfg.read().expect("lock config");
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
-    let Some((_site, email, _nonce)) = authx::verify_share(&secret, &q.token) else {
+    let Some((user, _site, email, _nonce)) = authx::verify_share(&secret, &q.token) else {
         return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
     };
     let existing = cfg.auth.users.iter().any(|u| {
@@ -756,6 +756,7 @@ pub(crate) async fn share_info(
     });
     Ok(Json(serde_json::json!({
         "site": _site,
+        "user": user,
         "email": email,
         "existing_account": existing,
         "suggested_name": suggested_name(&cfg, &email),
@@ -775,11 +776,11 @@ pub(crate) async fn share_accept(
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
-    let Some((site, email, nonce)) = authx::verify_share(&secret, &req.token) else {
+    let Some((user, site, email, nonce)) = authx::verify_share(&secret, &req.token) else {
         return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
     };
     // Fail-fast : le lien est-il encore en attente ? (avant de créer un compte)
-    let (_, pending) = crate::deploy::site_shares(&cfg, None, &site)
+    let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
         .await
         .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
     if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
@@ -834,7 +835,7 @@ pub(crate) async fn share_accept(
     // Consomme le lien (nonce one-shot) et applique le grant.
     // NB : cloner la config — jamais de garde RwLock à travers un await.
     let cfg2 = state.cfg.read().expect("lock config").clone();
-    let (_env, url) = crate::deploy::accept_share(&cfg2, &site, &email, &nonce)
+    let (_env, url) = crate::deploy::accept_share(&cfg2, &user, &site, &email, &nonce)
         .await
         .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
     crate::git::schedule_sync(&state);
@@ -875,7 +876,11 @@ pub(crate) async fn private_landing(
         .map(|a| a.to_ascii_lowercase().starts_with("fr"))
         .unwrap_or(false);
     let site = q.site.trim().to_string();
-    let site_url = crate::deploy::site_status(&cfg, &site).await.ok().map(|s| s.url);
+    let owner_ns = q.user.clone().unwrap_or_default();
+    let site_url = crate::deploy::site_status(&cfg, &owner_ns, &site)
+        .await
+        .ok()
+        .map(|s| s.url);
     let esc = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")

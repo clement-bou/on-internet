@@ -387,13 +387,12 @@
         <input type="checkbox" id="def-public">
         <span data-i18n="def_vis"></span>
       </label>
-      <label for="def-style" data-i18n="def_style"></label>
-      <select id="def-style">
-        <option value="path" data-i18n="def_style_path"></option>
-        <option value="subdomain" data-i18n="def_style_sub"></option>
-      </select>
-      <button id="btn-def-save" data-i18n="save"></button>
+      <label for="def-username" data-i18n="username_label"></label>
+      <input id="def-username" autocorrect="off" spellcheck="false" style="text-transform:lowercase">
+      <p class="mut small" data-i18n="username_hint"></p>
+      <button id="btn-username-save" data-i18n="save"></button>
       <div class="ok-msg small" id="def-ok"></div>
+      <div class="error" id="def-err"></div>
     </div>
     <div class="card">
       <h2 data-i18n="account_pw_title"></h2>
@@ -956,22 +955,23 @@ function renderSites() {
       + (ME.role === 'admin' && a.last_access ? ' \u00b7 ' + esc(t('last_visit')) + ' ' + fmtDateTime(a.last_access) + ' \u00b7 ' + (a.hits_today || 0) + ' ' + esc(t('visits_today')) : '')
       + '</div></div>'
       + '<div class="actions">'
-      + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
-      + '<button class="ghost mini" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
-      + '<button class="ghost mini" data-ren="' + esc(s.name) + '">' + t('rename') + '</button>'
-      + '<button class="ghost mini" data-share="' + esc(s.name) + '">' + t('share') + '</button>'
-      + '<button class="danger mini" data-del="' + esc(s.name) + '">' + t('delete') + '</button></div>';
+      + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
+      + '<button class="ghost mini" data-edit="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('edit') + '</button>'
+      + '<button class="ghost mini" data-ren="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('rename') + '</button>'
+      + '<button class="ghost mini" data-share="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('share') + '</button>'
+      + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>';
     list.appendChild(div);
   });
 
+  const uq = n => n ? '?user=' + encodeURIComponent(n) : '';
   list.querySelectorAll('[data-del]').forEach(b =>
-    b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
-  list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
-  list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
-  list.querySelectorAll('[data-share]').forEach(b => b.onclick = () => shareSite(b.dataset.share));
+    b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
+  list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit, b.dataset.user));
+  list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren, b.dataset.user));
+  list.querySelectorAll('[data-share]').forEach(b => b.onclick = () => shareSite(b.dataset.share, b.dataset.user));
   list.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
     try {
-      await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility',
+      await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility' + uq(b.dataset.user),
         { public: b.dataset.pub !== '1' });
       toast(t(b.dataset.pub === '1' ? 'now_private' : 'now_public', b.dataset.vis), 'ok');
       loadSites();
@@ -980,7 +980,7 @@ function renderSites() {
 
   // Badges de statut : patch après résolution, sans bloquer l'affichage.
   sites.forEach(s => {
-    api('GET', '/sites/' + encodeURIComponent(s.name)).then(st => {
+    api('GET', '/sites/' + encodeURIComponent(s.name) + (s.user && s.user !== ME.name ? '?user=' + encodeURIComponent(s.user) : '')).then(st => {
       const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
       if (el) el.outerHTML = badge(st);
     }).catch(() => {
@@ -990,7 +990,7 @@ function renderSites() {
   });
 }
 
-async function shareSite(name) {
+async function shareSite(name, user) {
   const list = $('sites-list');
   list.innerHTML = '';
   const div = document.createElement('div');
@@ -1015,12 +1015,12 @@ async function shareSite(name) {
       loadShares(name);
     } catch (e) { $('share-err').textContent = e.message; }
   };
-  loadShares(name);
+  loadShares(name, user);
 }
 
-async function loadShares(name) {
+async function loadShares(name, user) {
   try {
-    const r = await api('GET', '/sites/' + encodeURIComponent(name) + '/shares');
+    const r = await api('GET', '/sites/' + encodeURIComponent(name) + '/shares' + (user && user !== ME.name ? '?user=' + encodeURIComponent(user) : ''));
     const box = $('shares-list'); if (!box) return;
     let html = '';
     if (r.pending.length) {
@@ -1044,10 +1044,11 @@ async function loadShares(name) {
   } catch (e) { toast(e.message, 'err'); }
 }
 
-async function editSite(name) {
+async function editSite(name, user) {
   const list = $('sites-list');
+  const uq = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
   try {
-    const data = await api('GET', '/sites/' + encodeURIComponent(name) + '/html');
+    const data = await api('GET', '/sites/' + encodeURIComponent(name) + '/html' + uq);
     list.innerHTML = '';
     const div = document.createElement('div');
     div.className = 'card';
@@ -1060,16 +1061,16 @@ async function editSite(name) {
     $('edit-html').value = data.html;
     $('btn-save-edit').onclick = async () => {
       $('edit-err').textContent = '';
-      try { await api('PUT', '/sites/' + encodeURIComponent(name), { html: $('edit-html').value }); loadSites(); }
+      try { await api('PUT', '/sites/' + encodeURIComponent(name) + uq, { html: $('edit-html').value }); loadSites(); }
       catch (e) { $('edit-err').textContent = e.message; }
     };
     $('btn-cancel-edit').onclick = () => renderSites();
   } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
-async function renameSite(name) {
+async function renameSite(name, user) {
   const n = prompt(t('prompt_new_name', name), name);
   if (!n || n.trim() === name) return;
-  try { await api('POST', '/sites/' + encodeURIComponent(name) + '/rename', { new_name: n.trim() }); loadSites(); }
+  try { await api('POST', '/sites/' + encodeURIComponent(name) + '/rename' + (user && user !== ME.name ? '?user=' + encodeURIComponent(user) : ''), { new_name: n.trim() }); loadSites(); }
   catch (e) { toast(e.message, 'err'); }
 }
 
@@ -1256,17 +1257,16 @@ $('btn-git-sync').onclick = () => busy('btn-git-sync', async () => {
 function initDefaults() {
   if (!$('def-public')) return;
   $('def-public').checked = !!ME.default_public;
-  $('def-style').value = ME.default_url_style || 'path';
+  if ($('def-username')) $('def-username').value = ME.name;
 }
-$('btn-def-save').onclick = async () => {
+$('btn-username-save').onclick = async () => {
+  $('def-ok').textContent = ''; $('def-err').textContent = '';
   try {
-    ME = await api('PUT', '/auth/preferences', {
-      default_public: $('def-public').checked,
-      default_url_style: $('def-style').value
-    });
+    await api('PUT', '/auth/rename-username', { new_name: $('def-username').value.trim() });
     $('def-ok').textContent = t('saved');
-    setTimeout(() => { $('def-ok').textContent = ''; }, 2000);
-  } catch (e) { toast(e.message, 'err'); }
+    setTimeout(() => { $('def-ok').textContent = ''; }, 2500);
+    refresh();
+  } catch (e) { $('def-err').textContent = e.message; }
 };
 
 // ---------- sessions actives (B1a) ----------

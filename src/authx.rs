@@ -18,29 +18,31 @@ pub const RESET_TTL_SECS: i64 = 3600;
 /// Lien de partage (grants, ADR-0008) : même TTL que les invitations.
 pub const SHARE_TTL_SECS: i64 = 24 * 3600;
 
-/// Token de partage : purpose "share", payload "<site>#<email>#<nonce>".
-/// Le séparateur `#` n'existe ni dans les noms de sites ([a-z0-9-]) ni dans
-/// les emails validés par validate_email — le découpage est non ambigu.
-/// Le nonce est comparé à `pending_shares[email]` dans la méta du site :
-/// consommé au premier usage, remplacé au re-partage (lien one-shot).
-pub fn sign_share(secret: &str, site: &str, email: &str, nonce: &str) -> String {
-    sign_token(secret, "share", &format!("{site}#{email}#{nonce}"), SHARE_TTL_SECS)
+/// Token de partage (ADR-0008/0009) : purpose "share", payload
+/// "<user>#<site>#<email>#<nonce>". Le séparateur `#` n'existe ni dans les
+/// usernames/noms de pages ([a-z0-9-]) ni dans les emails validés par
+/// validate_email — le découpage est non ambigu. Le nonce est comparé à
+/// `pending_shares[email]` dans la méta du site : consommé au premier
+/// usage, remplacé au re-partage (lien one-shot).
+pub fn sign_share(secret: &str, user: &str, site: &str, email: &str, nonce: &str) -> String {
+    sign_token(secret, "share", &format!("{user}#{site}#{email}#{nonce}"), SHARE_TTL_SECS)
 }
 
-/// Décode un token de partage -> (site, email, nonce).
-pub fn verify_share(secret: &str, value: &str) -> Option<(String, String, String)> {
+/// Décode un token de partage -> (user, site, email, nonce).
+pub fn verify_share(secret: &str, value: &str) -> Option<(String, String, String, String)> {
     let (purpose, payload) = verify_token(secret, value)?;
     if purpose != "share" {
         return None;
     }
-    let mut it = payload.splitn(3, '#');
+    let mut it = payload.splitn(4, '#');
+    let user = it.next()?.to_string();
     let site = it.next()?.to_string();
     let email = it.next()?.to_string();
     let nonce = it.next()?.to_string();
-    if site.is_empty() || email.is_empty() || nonce.is_empty() {
+    if user.is_empty() || site.is_empty() || email.is_empty() || nonce.is_empty() {
         return None;
     }
-    Some((site, email, nonce))
+    Some((user, site, email, nonce))
 }
 
 /// Token d'agent rattaché à un user (un par agent/appareil).

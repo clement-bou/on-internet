@@ -216,6 +216,7 @@ pub async fn create_site(
 
     Ok(SiteInfo {
         name: name.to_string(),
+        user: owner.unwrap_or_default().to_lowercase(),
         url: format!("http://{}:{}/", cfg.node_ip, node_port),
         environment: String::new(),
         owner: owner.map(str::to_string),
@@ -254,6 +255,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
         sites.push(SiteInfo {
             url: format!("http://{}:{}/", cfg.node_ip, node_port),
             name,
+            user: owner.clone().unwrap_or_default().to_lowercase(),
             environment: String::new(),
             owner,
             created_at,
@@ -294,6 +296,7 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
         .map(|t| t.0.as_second());
     Ok(SiteStatus {
         name: name.to_string(),
+        user: owner.clone().unwrap_or_default().to_lowercase(),
         url: format!("http://{}:{}/", cfg.node_ip, node_port),
         environment: String::new(),
         ready_replicas: status.ready_replicas.unwrap_or(0),

@@ -23,6 +23,9 @@ pub struct Manifest {
 #[derive(Debug, Deserialize)]
 pub struct ManifestSite {
     pub name: String,
+    /// Namespace du site (username du propriétaire, ADR-0009). Défaut : owner.
+    #[serde(default)]
+    pub user: Option<String>,
     /// Environnement cible (défaut : celui de la config).
     #[serde(default)]
     pub environment: Option<String>,
@@ -43,8 +46,8 @@ pub struct ManifestSite {
 #[derive(Debug, Clone)]
 pub struct ResolvedSite {
     pub name: String,
+    pub user: String,
     pub environment: String,
-    pub owner: Option<String>,
     pub public: Option<bool>,
     pub html: String,
 }
@@ -86,10 +89,15 @@ impl Manifest {
             if !seen.insert(key) {
                 return Err(anyhow!("site {} déclaré plusieurs fois", site.name));
             }
+            let user = site
+                .user
+                .clone()
+                .or_else(|| site.owner.clone())
+                .unwrap_or_default();
             resolved.push(ResolvedSite {
                 name: site.name.clone(),
+                user,
                 environment,
-                owner: site.owner.clone(),
                 public: site.public,
                 html,
             });

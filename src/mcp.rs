@@ -319,11 +319,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 }
                 let environment = env_arg();
                 let public = args.get("public").and_then(|v| v.as_bool());
-                let url_style = args
-                    .get("url_style")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                crate::deploy::create_site(&cfg, environment.as_deref(), &name, Some(&identity.name), &html, public, url_style.as_deref())
+                // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
+                crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), &html, public)
                     .await
                     .map(|s| {
                         crate::git::schedule_sync(state);
@@ -338,7 +335,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             .map(|sites| serde_json::to_value(crate::access::visible_sites(identity, sites)).unwrap())
             .map_err(|e| e.to_string()),
         "get_site_status" => match arg_str("name") {
-            Ok(name) => crate::access::require_site_access(&cfg, identity, &name)
+            Ok(name) => crate::access::require_site_access(&cfg, identity, &identity.name, &name)
                 .await
                 .map(|s| serde_json::to_value(s).unwrap())
                 .map_err(|e| e.to_string()),
@@ -347,12 +344,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "update_site" => match (arg_str("name"), arg_str("html")) {
             (Ok(name), Ok(html)) => {
                 let environment = env_arg();
-                match crate::access::require_site_access(&cfg, identity, &name).await {
+                match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            crate::deploy::update_site(&cfg, Some(&st.environment), &name, &html)
+                            crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, &html)
                                 .await
                                 .map(|_| {
                                     crate::git::schedule_sync(state);
@@ -369,12 +366,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "rename_site" => match (arg_str("name"), arg_str("new_name")) {
             (Ok(name), Ok(new_name)) => {
                 let environment = env_arg();
-                match crate::access::require_site_access(&cfg, identity, &name).await {
+                match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            crate::deploy::rename_site(&cfg, Some(&st.environment), &name, &new_name)
+                            crate::deploy::rename_site(&cfg, Some(&st.environment), &identity.name, &name, &new_name)
                                 .await
                                 .map(|s| {
                                     crate::git::schedule_sync(state);
@@ -391,12 +388,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "delete_site" => match arg_str("name") {
             Ok(name) => {
                 let environment = env_arg();
-                match crate::access::require_site_access(&cfg, identity, &name).await {
+                match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                     Ok(st) => {
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            crate::deploy::delete_site(&cfg, Some(&st.environment), &name)
+                            crate::deploy::delete_site(&cfg, Some(&st.environment), &identity.name, &name)
                                 .await
                                 .map(|_| {
                                     crate::git::schedule_sync(state);
@@ -415,7 +412,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
                     return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
-                if let Err(e) = crate::access::require_site_access(&cfg, identity, &name).await {
+                if let Err(e) = crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                     return tool_error(e.to_string());
                 }
                 let base = cfg
@@ -423,7 +420,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .public_url
                     .clone()
                     .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
-                crate::deploy::share_site(&cfg, None, &name, &email, &base)
+                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base)
                     .await
                     .map(|emailed_to| {
                         crate::git::schedule_sync(state);
@@ -435,10 +432,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "unshare_site" => match (arg_str("name"), arg_str("email")) {
             (Ok(name), Ok(email)) => {
-                if let Err(e) = crate::access::require_site_access(&cfg, identity, &name).await {
+                if let Err(e) = crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                     return tool_error(e.to_string());
                 }
-                crate::deploy::unshare_site(&cfg, None, &name, &email)
+                crate::deploy::unshare_site(&cfg, None, &identity.name, &name, &email)
                     .await
                     .map(|_| {
                         crate::git::schedule_sync(state);
@@ -470,13 +467,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .get("public")
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| "missing argument: public".to_string());
-                match (public, crate::access::require_site_access(&cfg, identity, &name).await) {
+                match (public, crate::access::require_site_access(&cfg, identity, &identity.name, &name).await) {
                     (Ok(public), Ok(st)) => {
                         let environment = env_arg();
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            crate::deploy::set_site_visibility(&cfg, Some(&st.environment), &name, public)
+                            crate::deploy::set_site_visibility(&cfg, Some(&st.environment), &identity.name, &name, public)
                                 .await
                                 .map(|_| {
                                     crate::git::schedule_sync(state);
@@ -760,13 +757,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     Some(e) => e,
                     None => {
                         let cfg = state.cfg.read().expect("lock config").clone();
-                        match crate::git::find_archived(&cfg, &name) {
+                        match crate::git::find_archived(&cfg, &identity.name, &name) {
                             Some(a) => a.environment,
                             None => return tool_error(format!("site {name} not found in the archive")),
                         }
                     }
                 };
-                crate::git::restore_archived(state, identity, &env, &name)
+                crate::git::restore_archived(state, identity, &env, &identity.name, &name)
                     .await
                     .map(|s| serde_json::to_value(s).unwrap())
                     .map_err(|e| e.to_string())

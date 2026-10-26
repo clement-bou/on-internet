@@ -18,20 +18,27 @@ use crate::store::{Config, ENV_VPS};
 /// Cache mémoire des méta de sites (TTL court) : le auth_request nginx
 /// déclenche un appel API par page vue, on ne doit pas SSH à chaque fois.
 static META_CACHE: std::sync::Mutex<
-    Option<std::collections::HashMap<(String, String), (std::time::Instant, Option<crate::providers::vps::VpsMeta>)>>,
+    Option<std::collections::HashMap<(String, String, String), (std::time::Instant, Option<crate::providers::vps::VpsMeta>)>>,
 > = std::sync::Mutex::new(None);
 
 const META_TTL_SECS: u64 = 30;
 
-pub(crate) fn invalidate_meta(env_name: &str, site: &str) {
+pub(crate) fn invalidate_meta(env_name: &str, user: &str, site: &str) {
     let mut guard = META_CACHE.lock().expect("lock meta cache");
     if let Some(map) = guard.as_mut() {
-        map.remove(&(env_name.to_string(), site.to_string()));
+        map.remove(&(env_name.to_string(), user.to_string(), site.to_string()));
     }
 }
 
-async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Result<Option<crate::providers::vps::VpsMeta>, String> {
-    let key = (env_name.to_string(), site.to_string());
+/// Invalide tout le cache (renommage de namespace : toutes les pages du
+/// user changent d'identifiant).
+pub(crate) fn invalidate_all() {
+    let mut guard = META_CACHE.lock().expect("lock meta cache");
+    *guard = None;
+}
+
+async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: &str) -> Result<Option<crate::providers::vps::VpsMeta>, String> {
+    let key = (env_name.to_string(), user.to_string(), site.to_string());
     {
         let guard = META_CACHE.lock().expect("lock meta cache");
         if let Some(map) = guard.as_ref() {
@@ -50,7 +57,7 @@ async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Result<Option<
     // JAMAIS être traitée comme "pas de méta = public". Seuls les Ok sont
     // mis en cache (pas de cache négatif des erreurs).
     let meta = if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
-        match crate::providers::vps::site_meta(env, site).await {
+        match crate::providers::vps::site_meta(env, user, site).await {
             Ok(m) => m,
             Err(e) => return Err(e.to_string()),
         }
@@ -77,13 +84,14 @@ async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Result<Option<
 pub async fn site_access_allowed(
     cfg: &Config,
     identity: Option<&Identity>,
+    user: &str,
     name: &str,
 ) -> Result<bool> {
-    if crate::domain::validate_name(name).is_err() {
+    if crate::domain::validate_name(user).is_err() || crate::domain::validate_name(name).is_err() {
         return Ok(false);
     }
     for (env_name, _env) in &cfg.environments {
-        match cached_meta(cfg, env_name, name).await {
+        match cached_meta(cfg, env_name, user, name).await {
             Ok(Some(meta)) => {
                 if meta.public {
                     return Ok(true);
@@ -110,7 +118,7 @@ pub async fn site_access_allowed(
                 return Ok(false);
             }
             Ok(None) => continue,
-            Err(e) => return Err(anyhow!("méta illisible pour {name}: {e}")),
+            Err(e) => return Err(anyhow!("méta illisible pour {user}/{name}: {e}")),
         }
     }
     Ok(true)
@@ -118,17 +126,28 @@ pub async fn site_access_allowed(
 
 /// Vérifie que l'identité peut opérer ce site (admin ou propriétaire)
 /// et retourne son statut. Err si introuvable ou accès refusé.
+/// Vérifie que l'identité peut opérer ce site. Le namespace `user` est
+/// celui du PROPRIÉTAIRE : un non-admin ne peut viser que son propre
+/// namespace (son username) ; un admin peut opérer n'importe lequel.
 pub async fn require_site_access(
     cfg: &Config,
     identity: &Identity,
+    user: &str,
     name: &str,
 ) -> Result<SiteStatus> {
+    crate::domain::validate_name(user)?;
     crate::domain::validate_name(name)?;
-    let status = crate::deploy::site_status(cfg, name).await?;
-    if identity.is_admin() || status.owner.as_deref() == Some(identity.name.as_str()) {
+    if !identity.is_admin() && user != identity.name {
+        return Err(anyhow!("accès refusé : site {user}/{name} appartenant à un autre utilisateur"));
+    }
+    let status = crate::deploy::site_status(cfg, user, name).await?;
+    if identity.is_admin()
+        || status.owner.as_deref() == Some(identity.name.as_str())
+        || user == identity.name
+    {
         Ok(status)
     } else {
-        Err(anyhow!("accès refusé : site {name} appartenant à un autre utilisateur"))
+        Err(anyhow!("accès refusé : site {user}/{name} appartenant à un autre utilisateur"))
     }
 }
 
@@ -139,7 +158,7 @@ pub fn visible_sites(identity: &Identity, sites: Vec<SiteInfo>) -> Vec<SiteInfo>
     } else {
         sites
             .into_iter()
-            .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
+            .filter(|s| s.user == identity.name || s.owner.as_deref() == Some(identity.name.as_str()))
             .collect()
     }
 }
@@ -159,7 +178,7 @@ pub async fn check_quota(cfg: &Config, identity: &Identity) -> Result<()> {
         let owned = crate::deploy::list_sites(cfg)
             .await?
             .iter()
-            .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
+            .filter(|s| s.user == identity.name || s.owner.as_deref() == Some(identity.name.as_str()))
             .count();
         if owned >= max {
             return Err(anyhow!("quota atteint : {max} sites maximum"));

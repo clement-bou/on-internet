@@ -131,7 +131,9 @@ i18nMerge({
     share_username: 'Nom d\'utilisateur',
     open_page: 'Ouvrir la page',
     err_share_link_title: 'Ce lien n\'est plus valide',
-    err_share_link: 'Il a déjà été utilisé ou a expiré. Demande au propriétaire de repartager la page.'
+    err_share_link: 'Il a déjà été utilisé ou a expiré. Demande au propriétaire de repartager la page.',
+    username_label: 'Nom d\'utilisateur (ton namespace d\'URL : <username>.on-internet.cloud/page/)',
+    username_hint: 'Minuscules, chiffres, tirets. Doit être inutilisé. Le renommage déplace toutes tes pages vers la nouvelle URL.'
   },
   de: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Host-Kapazität',

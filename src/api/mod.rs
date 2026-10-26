@@ -214,6 +214,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/auth/whoami", get(whoami))
         .route("/auth/preferences", axum::routing::put(set_preferences))
+        .route("/auth/rename-username", axum::routing::put(users::rename_self_username))
         .route("/mcp", post(crate::mcp::post_mcp))
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
@@ -259,6 +260,7 @@ pub fn router(state: AppState) -> Router {
             post(users::rotate_token),
         )
         .route("/users/{name}/max-sites", axum::routing::put(users::set_max_sites))
+        .route("/users/{name}/username", axum::routing::put(users::rename_user_username))
         .route("/admin/git", get(admin::get_git).put(admin::update_git))
         .route(
             "/admin/environments",

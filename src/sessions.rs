@@ -135,6 +135,22 @@ pub fn revoke_all(state: &AppState, user: &str) -> usize {
     removed
 }
 
+/// Renomme le titulaire des sessions actives (username éditable, ADR-0009) :
+/// l'utilisateur garde ses sessions ouvertes, pas de re-login imposé.
+pub fn rename_user(state: &AppState, old: &str, new: &str) {
+    let mut file = store(state).write().expect("lock sessions");
+    let mut changed = false;
+    for sess in file.sessions.iter_mut() {
+        if sess.user == old {
+            sess.user = new.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        persist(state, &file);
+    }
+}
+
 /// Sessions d'un user, pour affichage.
 pub fn list_for(state: &AppState, user: &str) -> Vec<UserSession> {
     let now = now_epoch();
