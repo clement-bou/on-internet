@@ -115,7 +115,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
 
     // ---- Apply ----
     for site in &to_create {
-        deploy::create_site(&cfg, Some(&site.environment), &site.name, site.owner.as_deref(), &site.html)
+        deploy::create_site(&cfg, Some(&site.environment), &site.name, site.owner.as_deref(), &site.html, site.public, None)
             .await
             .with_context(|| format!("create {}/{}", site.environment, site.name))?;
         if site.public == Some(false) {

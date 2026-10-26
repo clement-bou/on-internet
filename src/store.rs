@@ -220,8 +220,18 @@ fn default_webroot() -> String {
 }
 
 impl Environment {
-    pub fn url_for(&self, name: &str) -> String {
-        // Path-based : une route par site sur le domaine principal.
+    /// URL d'un site selon son style ("path" = route sur le domaine principal,
+    /// "subdomain" = <site>.<base>). Sans style (anciens sites) : le
+    /// comportement historique (path_base prioritaire sur subdomain_base).
+    pub fn url_for_style(&self, name: &str, style: Option<&str>) -> String {
+        match style {
+            Some(crate::authx::URL_STYLE_SUBDOMAIN) if self.subdomain_base.is_some() => {
+                let base = self.subdomain_base.as_deref().unwrap().trim_end_matches('/');
+                return format!("https://{name}.{base}/");
+            }
+            _ => {}
+        }
+        // Style "path" ou subdomain_base absent : routage par chemin.
         if let Some(base) = &self.path_base {
             return format!("{}/{name}/", base.trim_end_matches('/'));
         }

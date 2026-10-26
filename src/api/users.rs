@@ -130,6 +130,10 @@ pub(crate) async fn create_user(
         totp_recovery: vec![],
         required_totp: false,
         totp_last_counter: None,
+
+        default_public: false,
+
+        default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
     };
 
     let mut cfg = state.cfg.write().expect("lock config").clone();

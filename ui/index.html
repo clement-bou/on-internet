@@ -381,6 +381,21 @@
 
   <div id="tab-account" class="hidden">
     <div class="card">
+      <h2 data-i18n="defaults_title"></h2>
+      <p class="mut" data-i18n="defaults_hint"></p>
+      <label style="display:flex;gap:8px;align-items:center;margin:10px 0">
+        <input type="checkbox" id="def-public">
+        <span data-i18n="def_vis"></span>
+      </label>
+      <label for="def-style" data-i18n="def_style"></label>
+      <select id="def-style">
+        <option value="path" data-i18n="def_style_path"></option>
+        <option value="subdomain" data-i18n="def_style_sub"></option>
+      </select>
+      <button id="btn-def-save" data-i18n="save"></button>
+      <div class="ok-msg small" id="def-ok"></div>
+    </div>
+    <div class="card">
       <h2 data-i18n="account_pw_title"></h2>
       <label for="pw-cur" data-i18n="current_pw"></label>
       <input id="pw-cur" type="password" autocomplete="current-password">
@@ -536,8 +551,12 @@ function fmtKb(kb) { const g = kb / 1048576; return g >= 1 ? (g < 10 ? g.toFixed
 function show(view) { ['landing','login','app'].forEach(v => $(v).classList.add('hidden')); $(view).classList.remove('hidden'); }
 
 function enterApp() {
+  // Retour automatique vers une page partagée après login (ADR-0008) :
+  // l'interstitial pointe ici avec ?next=<url de la page>.
+  const next = new URLSearchParams(location.search).get('next');
+  if (next && /^https?:\/\//.test(next)) { location.href = next; return; }
   show('app');
-  api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; }).catch(() => {});
+  api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; initDefaults(); }).catch(() => {});
   $('whoami').textContent = ME.name + ' · ' + ME.role;
   $('tab-users-btn').classList.toggle('hidden', ME.role !== 'admin');
   $('tab-admin-btn').classList.toggle('hidden', ME.role !== 'admin');
@@ -695,6 +714,54 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
       toast(t('welcome_toast'), 'ok');
     } catch (e) { $('acc-err').textContent = e.message; }
   };
+}
+// ---------- landing d'un lien de partage (ADR-0008, parcours 1 & 2) ----------
+if (MAGIC && location.pathname.startsWith('/auth/share')) {
+  show('landing');
+  document.querySelector('#ob-steps')?.classList.add('hidden');
+  document.querySelector('.hero')?.classList.add('hidden');
+  api('GET', '/auth/share-info?token=' + encodeURIComponent(MAGIC)).then(info => {
+    const sf = $('acc-form');
+    if (info.existing_account) {
+      // Parcours 1 : un clic, session + page.
+      sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
+        + '<p class="mut">' + t('share_landing_intro') + '</p>'
+        + '<button id="btn-open-share">' + t('open_page') + '</button>'
+        + '<div class="error" id="share-err"></div>';
+      $('btn-open-share').onclick = () => busy('btn-open-share', async () => {
+        try {
+          const r = await api('POST', '/auth/share-accept', { token: MAGIC });
+          location.href = r.redirect;
+        } catch (e) { $('share-err').textContent = e.message; }
+      });
+    } else {
+      // Parcours 2 : création de compte (username éditable, email prouvé).
+      sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
+        + '<p class="mut">' + t('share_landing_new') + '</p>'
+        + '<label for="share-name">' + t('share_username') + '</label>'
+        + '<input id="share-name" name="username" autocomplete="username" value="' + esc(info.suggested_name) + '">'
+        + '<label for="share-pw">' + t('password') + '</label>'
+        + '<input id="share-pw" name="new-password" type="password" autocomplete="new-password" minlength="8">'
+        + '<label for="share-pw2">' + t('confirm_pw') + '</label>'
+        + '<input id="share-pw2" name="new-password-confirm" type="password" autocomplete="new-password" minlength="8">'
+        + '<button id="btn-open-share">' + t('open_page') + '</button>'
+        + '<div class="error" id="share-err"></div>';
+      $('btn-open-share').onclick = () => busy('btn-open-share', async () => {
+        if ($('share-pw').value !== $('share-pw2').value) { $('share-err').textContent = t('err_pw_mismatch'); return; }
+        try {
+          const r = await api('POST', '/auth/share-accept', {
+            token: MAGIC,
+            name: $('share-name').value.trim(),
+            password: $('share-pw').value
+          });
+          location.href = r.redirect;
+        } catch (e) { $('share-err').textContent = e.message; }
+      });
+    }
+  }).catch(() => {
+    $('acc-form').innerHTML = '<h2>' + t('err_share_link_title') + '</h2>'
+      + '<p class="mut">' + t('err_share_link') + '</p>';
+  });
 }
 function renderUsage() {
   const box = $('agent-usage');
@@ -892,6 +959,7 @@ function renderSites() {
       + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
       + '<button class="ghost mini" data-edit="' + esc(s.name) + '">' + t('edit') + '</button>'
       + '<button class="ghost mini" data-ren="' + esc(s.name) + '">' + t('rename') + '</button>'
+      + '<button class="ghost mini" data-share="' + esc(s.name) + '">' + t('share') + '</button>'
       + '<button class="danger mini" data-del="' + esc(s.name) + '">' + t('delete') + '</button></div>';
     list.appendChild(div);
   });
@@ -900,6 +968,7 @@ function renderSites() {
     b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del)); refresh(); } });
   list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit));
   list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren));
+  list.querySelectorAll('[data-share]').forEach(b => b.onclick = () => shareSite(b.dataset.share));
   list.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
     try {
       await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility',
@@ -919,6 +988,60 @@ function renderSites() {
       if (el) el.remove();
     });
   });
+}
+
+async function shareSite(name) {
+  const list = $('sites-list');
+  list.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'card';
+  div.innerHTML = '<button class="ghost mini" id="share-back">' + t('back_to_sites') + '</button>'
+    + '<h2 style="margin-top:10px">' + t('shares_title', name) + '</h2>'
+    + '<p class="mut">' + t('share_hint') + '</p>'
+    + '<label for="share-email">' + t('share_email') + '</label>'
+    + '<input id="share-email" type="email" placeholder="name@example.com">'
+    + '<button id="btn-share-send">' + t('share_send') + '</button>'
+    + '<div class="ok-msg small" id="share-ok"></div><div class="error" id="share-err"></div>'
+    + '<div id="shares-list" style="margin-top:16px"></div>';
+  list.appendChild(div);
+  $('share-back').onclick = () => loadSites();
+  $('btn-share-send').onclick = async () => {
+    $('share-ok').textContent = ''; $('share-err').textContent = '';
+    try {
+      const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares',
+        { email: $('share-email').value.trim() });
+      $('share-ok').textContent = t('share_sent', r.emailed_to);
+      $('share-email').value = '';
+      loadShares(name);
+    } catch (e) { $('share-err').textContent = e.message; }
+  };
+  loadShares(name);
+}
+
+async function loadShares(name) {
+  try {
+    const r = await api('GET', '/sites/' + encodeURIComponent(name) + '/shares');
+    const box = $('shares-list'); if (!box) return;
+    let html = '';
+    if (r.pending.length) {
+      html += '<p class="mut small">' + t('pending_shares') + '</p>'
+        + r.pending.map(e => '<div class="token-row"><code>' + esc(e) + '</code>'
+          + ' <span class="badge dim">' + t('pending_badge') + '</span></div>').join('');
+    }
+    html += '<p class="mut small">' + t('shared_with') + '</p>';
+    html += r.shares.length
+      ? r.shares.map(e => '<div class="token-row"><code>' + esc(e) + '</code>'
+          + ' <button class="danger mini" data-unshare="' + esc(e) + '">' + t('revoke') + '</button></div>').join('')
+      : '<p class="mut small">' + t('no_shares') + '</p>';
+    box.innerHTML = html;
+    box.querySelectorAll('[data-unshare]').forEach(b => b.onclick = async () => {
+      try {
+        await api('DELETE', '/sites/' + encodeURIComponent(name) + '/shares', { email: b.dataset.unshare });
+        toast(t('revoked_share', b.dataset.unshare), 'ok');
+        loadShares(name);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 async function editSite(name) {
@@ -1128,6 +1251,23 @@ $('btn-git-sync').onclick = () => busy('btn-git-sync', async () => {
   catch (e) { $('git-err').textContent = e.message; }
 });
 
+
+// ---------- préférences : défauts des futurs sites (ADR-0008) ----------
+function initDefaults() {
+  if (!$('def-public')) return;
+  $('def-public').checked = !!ME.default_public;
+  $('def-style').value = ME.default_url_style || 'path';
+}
+$('btn-def-save').onclick = async () => {
+  try {
+    ME = await api('PUT', '/auth/preferences', {
+      default_public: $('def-public').checked,
+      default_url_style: $('def-style').value
+    });
+    $('def-ok').textContent = t('saved');
+    setTimeout(() => { $('def-ok').textContent = ''; }, 2000);
+  } catch (e) { toast(e.message, 'err'); }
+};
 
 // ---------- sessions actives (B1a) ----------
 async function loadSessions() {

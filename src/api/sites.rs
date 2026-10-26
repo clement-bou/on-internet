@@ -2,7 +2,7 @@
 //! contenu, visibilité — délégués à deploy, filtrés par access.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 
@@ -18,6 +18,12 @@ pub struct CreateSiteRequest {
     pub name: String,
     pub html: String,
     pub environment: Option<String>,
+    /// Visibilité du site. Absent = défaut de l'owner (privé, ADR-0008).
+    #[serde(default)]
+    pub public: Option<bool>,
+    /// Style d'URL canonique : "subdomain" ou "path". Absent = défaut owner.
+    #[serde(default)]
+    pub url_style: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +74,8 @@ pub(crate) async fn create_site(
         &req.name,
         Some(&identity.name),
         &req.html,
+        req.public,
+        req.url_style.as_deref(),
     )
     .await
     {
@@ -364,4 +372,85 @@ pub(crate) async fn purge_archive(
             }
         }
     }
+}
+
+// ---------- Partage / grants (ADR-0008) ----------
+
+#[derive(Deserialize)]
+pub struct ShareRequest {
+    pub email: String,
+    #[serde(default)]
+    pub environment: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct SharesResponse {
+    pub shares: Vec<String>,
+    /// Partages en attente de consommation du lien.
+    pub pending: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ShareSentResponse {
+    /// Le lien n'est JAMAIS retourné : il vit uniquement dans l'email.
+    pub emailed_to: String,
+}
+
+/// Grants d'un site (owner/admin).
+pub(crate) async fn list_shares(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+) -> Result<Json<SharesResponse>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::site_shares(&cfg, None, &name)
+        .await
+        .map(|(shares, pending)| Json(SharesResponse { shares, pending }))
+        .map_err(|e| super::access_err(e))
+}
+
+/// Partage un site privé par email : lien one-shot envoyé par SMTP.
+pub(crate) async fn create_share(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ShareRequest>,
+) -> Result<(StatusCode, Json<ShareSentResponse>), (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
+        ));
+    }
+    access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    let base = super::base_url(&headers, &cfg);
+    deploy::share_site(&cfg, req.environment.as_deref(), &name, &req.email, &base)
+        .await
+        .map_err(|e| super::access_err(e))
+        .map(|emailed_to| (StatusCode::OK, Json(ShareSentResponse { emailed_to })))
+}
+
+/// Révoque un grant (owner/admin). Perte d'accès immédiate.
+pub(crate) async fn delete_share(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<ShareRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    access::require_site_access(&cfg, &identity, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::unshare_site(&cfg, req.environment.as_deref(), &name, &req.email)
+        .await
+        .map_err(|e| super::access_err(e))?;
+    crate::git::schedule_sync(&state);
+    Ok(StatusCode::NO_CONTENT)
 }

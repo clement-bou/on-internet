@@ -61,13 +61,33 @@ fn check_name(name: &str) -> Result<()> {
     crate::domain::validate_name(name)
 }
 
-/// Méta d'un site (.on-internet.json) : propriétaire, date de création,
-/// visibilité (public = servi à tout le monde, privé = owner/admin uniquement).
-#[derive(Debug, Clone)]
+/// Méta d'un site (.on-internet.json) : propriétaire, visibilité, grants
+/// (emails autorisés sur un site privé, ADR-0008) et style d'URL canonique.
+/// Lue et écrite comme JSON complet (fini le grep par champ : avec les
+/// shares[] et les nonces one-shot, la méta est devenue un vrai document).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct VpsMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default = "default_public")]
     pub public: bool,
+    /// Emails grantés (accès à ce site privé). Match case-insensitive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<String>,
+    /// Style d'URL canonique : "subdomain" ou "path" (défaut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_style: Option<String>,
+    /// Partages en attente de consommation : email -> nonce. Le nonce
+    /// embarqué dans le lien signé est comparé à cette valeur ; consommé
+    /// (retiré) au premier usage, remplacé au re-partage (ADR-0008).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_shares: std::collections::BTreeMap<String, String>,
+}
+
+fn default_public() -> bool {
+    true
 }
 
 /// Site tel que listé sur un VPS.
@@ -77,29 +97,56 @@ pub struct VpsSite {
     pub owner: Option<String>,
     pub created_at: Option<i64>,
     pub public: bool,
+    /// Style d'URL canonique du site ("subdomain" ou None = "path").
+    pub url_style: Option<String>,
 }
 
 /// Crée un site : répertoire webroot/<name>/index.html + méta complète.
 /// Refuse si le site existe déjà (jamais d'écrasement inter-utilisateur).
-pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Option<&str>) -> Result<()> {
+pub async fn create_site(
+    env: &Environment,
+    name: &str,
+    html: &str,
+    owner: Option<&str>,
+    public: bool,
+    url_style: Option<&str>,
+) -> Result<()> {
     check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let d = shq(&dir);
-    let owner = match owner {
-        Some(o) if o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) => {
-            format!("\"{}\"", o)
-        }
-        _ => "null".to_string(),
+    let meta = VpsMeta {
+        owner: owner
+            .filter(|o| o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))
+            .map(str::to_string),
+        created_at: Some(crate::authx::now_epoch()),
+        public,
+        url_style: url_style
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
     };
-    let meta = format!(
-        "{{\"owner\":{owner},\"created_at\":{},\"public\":true}}",
-        crate::authx::now_epoch()
-    );
+    let json = serde_json::to_string(&meta)?;
     let remote = format!(
         "if [ -e {d}/index.html ]; then echo \"existe déjà\" >&2; exit 1; fi; mkdir -p {d} && printf '%s' {m} > {d}/.on-internet.json && cat > {d}/index.html",
-        m = shq(&meta)
+        m = shq(&json)
     );
     run_ssh(env, &remote, Some(html)).await?;
+    Ok(())
+}
+
+/// Écrit la méta complète d'un site (JSON généré côté serveur, échappé).
+/// Read-modify-write : les appelants lisent via site_meta, modifient,
+/// réécrivent — chaque champ (owner, shares, url_style…) est conservé.
+pub async fn write_meta(env: &Environment, name: &str, meta: &VpsMeta) -> Result<()> {
+    check_name(name)?;
+    let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
+    let d = shq(&dir);
+    let json = serde_json::to_string(meta)?;
+    let remote = format!(
+        "if [ ! -f {d}/index.html ]; then echo \"site {name} introuvable\" >&2; exit 1; fi; printf '%s' {m} > {d}/.on-internet.json",
+        m = shq(&json)
+    );
+    run_ssh(env, &remote, None).await?;
     Ok(())
 }
 
@@ -108,38 +155,32 @@ pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<VpsMeta>>
     check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
     let d = shq(&dir);
-    let remote = format!(
-        "if [ ! -f {d}/.on-internet.json ]; then exit 3; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' {d}/.on-internet.json | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' {d}/.on-internet.json | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' {d}/.on-internet.json || true); echo \"$o|$c|$p\""
-    );
+    let remote = format!("if [ ! -f {d}/.on-internet.json ]; then exit 3; fi; cat {d}/.on-internet.json");
     let out = match run_ssh(env, &remote, None).await {
         Ok(out) => out,
         // exit 3 : pas de méta (site absent ou pré-ownership) -> None.
         Err(e) if e.to_string().contains("exit status: 3") => return Ok(None),
         Err(e) => return Err(e),
     };
-    let line = out.trim();
-    if line.is_empty() {
+    if out.trim().is_empty() {
         return Ok(None);
     }
-    let mut it = line.splitn(3, '|');
-    let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
-    let created_at = it.next().and_then(|s| s.parse::<i64>().ok());
-    let private = it.next().map(|p| p.trim().parse::<u32>().unwrap_or(0) > 0).unwrap_or(false);
-    Ok(Some(VpsMeta { owner, created_at, public: !private }))
+    // JSON illisible -> Err : fail-closed en amont (un site privé dont la
+    // méta est corrompue ne devient jamais public par défaut).
+    let meta: VpsMeta =
+        serde_json::from_str(out.trim()).map_err(|e| anyhow!("méta illisible: {e}"))?;
+    Ok(Some(meta))
 }
 
-/// Change la visibilité d'un site en réécrivant sa méta (champs conservés).
+/// Change la visibilité d'un site en réécrivant sa méta (read-modify-write :
+/// owner, shares, url_style sont conservés).
 pub async fn set_public(env: &Environment, name: &str, public: bool) -> Result<()> {
     check_name(name)?;
-    let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let d = shq(&dir);
-    let m = format!("{d}/.on-internet.json");
-    let vis = if public { "true" } else { "false" };
-    let remote = format!(
-        "if [ ! -f {m} ]; then echo \"site {name} introuvable\" >&2; exit 1; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' {m} | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' {m} | head -1 | cut -d: -f2); ow=null; [ -n \"$o\" ] && ow=\"\\\"$o\\\"\"; cw=null; [ -n \"$c\" ] && cw=$c; printf '{{\"owner\":%s,\"created_at\":%s,\"public\":{vis}}}' \"$ow\" \"$cw\" > {m}"
-    );
-    run_ssh(env, &remote, None).await?;
-    Ok(())
+    let mut meta = site_meta(env, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    meta.public = public;
+    write_meta(env, name, &meta).await
 }
 
 /// Métriques de la machine hôte (CPU, RAM, disque du webroot, load).
@@ -187,7 +228,7 @@ pub async fn site_activity(env: &Environment) -> Result<Vec<(String, Option<i64>
 pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$n|$o|$c|$p\"; done; fi"
+        "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); u=$(grep -c '\"url_style\":\"subdomain\"' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$n|$o|$c|$p|$u\"; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -197,7 +238,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             if l.is_empty() {
                 return None;
             }
-            let mut it = l.splitn(4, '|');
+            let mut it = l.splitn(5, '|');
             let name = it.next()?.to_string();
             if name.is_empty() {
                 return None;
@@ -205,7 +246,9 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
             let created_at = it.next().and_then(|s| s.parse::<i64>().ok());
             let private = it.next().map(|p| p.trim().parse::<u32>().unwrap_or(0) > 0).unwrap_or(false);
-            Some(VpsSite { name, owner, created_at, public: !private })
+            let subdomain = it.next().map(|u| u.trim().parse::<u32>().unwrap_or(0) > 0).unwrap_or(false);
+            let url_style = subdomain.then(|| crate::authx::URL_STYLE_SUBDOMAIN.to_string());
+            Some(VpsSite { name, owner, created_at, public: !private, url_style })
         })
         .collect())
 }

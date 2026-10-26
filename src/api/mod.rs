@@ -13,6 +13,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use crate::authx::Identity;
 use crate::store::{persist as persist_cfg, AppState, Config};
 
@@ -121,13 +122,21 @@ async fn whoami(
     identity: Identity,
 ) -> Json<Whoami> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let (enabled, required, max_sites) = cfg
+    let (enabled, required, max_sites, default_public, default_url_style) = cfg
         .auth
         .users
         .iter()
         .find(|u| u.name == identity.name)
-        .map(|u| (u.totp_secret.is_some(), u.required_totp, u.max_sites))
-        .unwrap_or((false, false, None));
+        .map(|u| {
+            (
+                u.totp_secret.is_some(),
+                u.required_totp,
+                u.max_sites,
+                u.default_public,
+                u.default_url_style.clone(),
+            )
+        })
+        .unwrap_or((false, false, None, false, crate::authx::URL_STYLE_PATH.to_string()));
     let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
     let sites_count = if identity.is_admin() {
         sites.len()
@@ -144,7 +153,56 @@ async fn whoami(
         totp_required: required,
         sites_count,
         max_sites,
+        default_public,
+        default_url_style,
     })
+}
+
+/// Préférences du compte : visibilité et style d'URL par défaut des
+/// FUTURS sites (ADR-0008).
+#[derive(Deserialize)]
+pub struct PreferencesRequest {
+    #[serde(default)]
+    pub default_public: Option<bool>,
+    #[serde(default)]
+    pub default_url_style: Option<String>,
+}
+
+async fn set_preferences(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<PreferencesRequest>,
+) -> Result<Json<Whoami>, (StatusCode, String)> {
+    if let Some(style) = &req.default_url_style {
+        if style != crate::authx::URL_STYLE_PATH && style != crate::authx::URL_STYLE_SUBDOMAIN {
+            return Err((StatusCode::BAD_REQUEST, "style d'URL inconnu".to_string()));
+        }
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == identity.name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    if let Some(p) = req.default_public {
+        user.default_public = p;
+    }
+    if let Some(style) = req.default_url_style {
+        user.default_url_style = style;
+    }
+    let out = Whoami {
+        name: user.name.clone(),
+        role: user.role.clone(),
+        totp_enabled: user.totp_secret.is_some(),
+        totp_required: user.required_totp,
+        sites_count: 0,
+        max_sites: user.max_sites,
+        default_public: user.default_public,
+        default_url_style: user.default_url_style.clone(),
+    };
+    persist(&state, cfg)?;
+    Ok(Json(out))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -155,6 +213,7 @@ pub fn router(state: AppState) -> Router {
         .route("/i18n-c.js", get(i18n_c))
         .route("/healthz", get(healthz))
         .route("/auth/whoami", get(whoami))
+        .route("/auth/preferences", axum::routing::put(set_preferences))
         .route("/mcp", post(crate::mcp::post_mcp))
         .route("/auth/login", post(auth_routes::login))
         .route("/auth/logout", post(auth_routes::logout))
@@ -183,6 +242,11 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/resets", post(auth_routes::create_reset))
         .route("/auth/accept", post(auth_routes::accept_invite).get(index))
         .route("/auth/site-access", get(sites::site_access))
+        // Grants (ADR-0008) : liens de partage + interstitial page privée.
+        .route("/auth/share", get(index))
+        .route("/auth/share-info", get(auth_routes::share_info))
+        .route("/auth/share-accept", post(auth_routes::share_accept))
+        .route("/auth/private-landing", get(auth_routes::private_landing))
         .route("/users", get(users::list_users).post(users::create_user))
         .route("/users/{name}", axum::routing::delete(users::delete_user))
         .route("/users/{name}/tokens", get(users::list_tokens).post(users::create_token))
@@ -221,6 +285,12 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(sites::set_site_visibility),
         )
         .route("/sites/{name}/html", get(sites::site_html))
+        .route(
+            "/sites/{name}/shares",
+            get(sites::list_shares)
+                .post(sites::create_share)
+                .delete(sites::delete_share),
+        )
         .route("/archive", get(sites::list_archive))
         .route("/archive/{name}/restore", post(sites::restore_site))
         .route("/archive/{name}", axum::routing::delete(sites::purge_archive))

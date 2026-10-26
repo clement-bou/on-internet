@@ -15,6 +15,33 @@ pub const SESSION_COOKIE: &str = "on-internet_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 pub const INVITE_TTL_SECS: i64 = 24 * 3600;
 pub const RESET_TTL_SECS: i64 = 3600;
+/// Lien de partage (grants, ADR-0008) : même TTL que les invitations.
+pub const SHARE_TTL_SECS: i64 = 24 * 3600;
+
+/// Token de partage : purpose "share", payload "<site>#<email>#<nonce>".
+/// Le séparateur `#` n'existe ni dans les noms de sites ([a-z0-9-]) ni dans
+/// les emails validés par validate_email — le découpage est non ambigu.
+/// Le nonce est comparé à `pending_shares[email]` dans la méta du site :
+/// consommé au premier usage, remplacé au re-partage (lien one-shot).
+pub fn sign_share(secret: &str, site: &str, email: &str, nonce: &str) -> String {
+    sign_token(secret, "share", &format!("{site}#{email}#{nonce}"), SHARE_TTL_SECS)
+}
+
+/// Décode un token de partage -> (site, email, nonce).
+pub fn verify_share(secret: &str, value: &str) -> Option<(String, String, String)> {
+    let (purpose, payload) = verify_token(secret, value)?;
+    if purpose != "share" {
+        return None;
+    }
+    let mut it = payload.splitn(3, '#');
+    let site = it.next()?.to_string();
+    let email = it.next()?.to_string();
+    let nonce = it.next()?.to_string();
+    if site.is_empty() || email.is_empty() || nonce.is_empty() {
+        return None;
+    }
+    Some((site, email, nonce))
+}
 
 /// Token d'agent rattaché à un user (un par agent/appareil).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +92,25 @@ pub struct AuthUser {
     /// est refusé, même dans sa fenêtre de validité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_last_counter: Option<i64>,
+    /// Visibilité par défaut des NOUVEAUX sites de ce user (grants/ADR-0008 :
+    /// privé par défaut = safe default, override par site à la création).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_public: bool,
+    /// Style d'URL par défaut des nouveaux sites : "path" (apex,
+    /// on-internet.cloud/<site>/) ou "subdomain" (<site>.on-internet.cloud).
+    #[serde(default = "default_url_style", skip_serializing_if = "is_default_url_style")]
+    pub default_url_style: String,
+}
+
+pub const URL_STYLE_PATH: &str = "path";
+pub const URL_STYLE_SUBDOMAIN: &str = "subdomain";
+
+fn default_url_style() -> String {
+    URL_STYLE_PATH.to_string()
+}
+
+fn is_default_url_style(s: &str) -> bool {
+    s == URL_STYLE_PATH
 }
 
 /// Comparaison à temps constant (évite le side-channel sur les HMAC et

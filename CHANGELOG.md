@@ -7,6 +7,23 @@ versioning follows [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Private by default + sharing (grants, ADR-0008)**: new sites are
+  private unless asked otherwise; `create_site` gains `public` and
+  `url_style`; per-user defaults (`default_public`, `default_url_style`)
+  editable in the account settings and via MCP `set_default_visibility`
+- **`share_site` / `unshare_site`** (MCP) and `POST/DELETE /sites/{name}/shares`
+  (REST): one-time emailed share links (24 h) — grant applied only when
+  the recipient opens the link; account creation in one step for
+  recipients without an account (the link IS the invitation)
+- Grants (emails) live in the site meta and are mirrored to the Git repo
+- API-served interstitial for private pages (nginx `error_page 403`):
+  sign-in with automatic return (`next`), or "no access" for signed-in
+  but ungranted visitors
+- URL style per site: `path` (`<domain>/<site>/`, default) or `subdomain`
+  (`<site>.<domain>`)
+- Site meta v2: proper JSON read/write over SSH (shares, url_style,
+  pending one-shot nonces) — fail-closed on unreadable meta
+- SMTP `encryption: none` mode (local relay / tests)
 - Auth v2: human sessions (email-or-name + password, argon2), signed
   httpOnly session cookies, admin-generated magic links for invitations
   (24 h) and one-shot password resets (1 h) — no SMTP required

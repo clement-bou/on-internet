@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use crate::authx::{self, AdminOnly, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
+use crate::authx::{self, AdminOnly, AuthUser, Identity, OptionalIdentity, ROLE_ADMIN, ROLE_USER};
 use crate::store::AppState;
 
 use super::{base_url, cookie_domain, persist, secure_request};
@@ -63,6 +63,11 @@ pub struct Whoami {
     /// Quota de sites (None = illimité).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sites: Option<usize>,
+    /// Visibilité par défaut des futurs sites (ADR-0008).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_public: bool,
+    /// Style d'URL par défaut des futurs sites ("path" | "subdomain").
+    pub default_url_style: String,
 }
 
 #[derive(serde::Serialize)]
@@ -209,6 +214,8 @@ pub(crate) async fn login(
             totp_required: required_totp,
             sites_count: 0,
             max_sites: None,
+            default_public: false,
+            default_url_style: authx::URL_STYLE_PATH.to_string(),
         }),
     ))
 }
@@ -340,6 +347,10 @@ pub(crate) async fn create_invite(
         totp_recovery: vec![],
         required_totp: false,
         totp_last_counter: None,
+
+        default_public: false,
+
+        default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
     });
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
@@ -486,6 +497,8 @@ pub(crate) async fn accept_invite(
             totp_required: false,
             sites_count: 0,
             max_sites: None,
+            default_public: false,
+            default_url_style: authx::URL_STYLE_PATH.to_string(),
         }),
     ))
 }
@@ -677,4 +690,239 @@ pub(crate) async fn accept_info(
         "name": user.name,
         "email": user.email,
     })))
+}
+
+// ---------- Partage de pages privées (grants, ADR-0008) ----------
+
+#[derive(Deserialize)]
+pub struct ShareTokenQuery {
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+pub struct ShareAcceptRequest {
+    pub token: String,
+    /// Nouveau compte uniquement : nom d'utilisateur éditable (pré-rempli
+    /// depuis l'email) et mot de passe choisi par le destinataire.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// Username suggéré depuis la partie locale de l'email (charset
+/// validate_name), suffixe numérique en cas de collision.
+fn suggested_name(cfg: &crate::store::Config, email: &str) -> String {
+    let local = email.split('@').next().unwrap_or("user");
+    let mut base: String = local
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' })
+        .collect();
+    base = base.trim_matches('-').to_string();
+    if base.is_empty() {
+        base = "user".to_string();
+    }
+    base.truncate(30);
+    let taken = |n: &str| cfg.auth.users.iter().any(|u| u.name == n);
+    if !taken(&base) {
+        return base;
+    }
+    for i in 2..1000 {
+        let cand = format!("{base}-{i}");
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    base
+}
+
+/// Info portée par un lien de partage (rendue par le SPA).
+/// Ne divulgue que ce que le porteur du lien sait déjà : site + email.
+pub(crate) async fn share_info(
+    State(state): State<AppState>,
+    Query(q): Query<ShareTokenQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config");
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
+    let Some((_site, email, _nonce)) = authx::verify_share(&secret, &q.token) else {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+    };
+    let existing = cfg.auth.users.iter().any(|u| {
+        u.email
+            .as_deref()
+            .map(|e| e.eq_ignore_ascii_case(&email))
+            .unwrap_or(false)
+    });
+    Ok(Json(serde_json::json!({
+        "site": _site,
+        "email": email,
+        "existing_account": existing,
+        "suggested_name": suggested_name(&cfg, &email),
+    })))
+}
+
+/// Consommation d'un lien de partage (parcours 1 & 2 de l'ADR-0008) :
+/// compte existant -> session + grant + redirect ; pas de compte ->
+/// création (le lien EST l'invitation, email prouvé par le token) puis
+/// session + grant + redirect. One-shot : le nonce est consommé.
+#[axum::debug_handler]
+pub(crate) async fn share_accept(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ShareAcceptRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
+    let Some((site, email, nonce)) = authx::verify_share(&secret, &req.token) else {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+    };
+    // Fail-fast : le lien est-il encore en attente ? (avant de créer un compte)
+    let (_, pending) = crate::deploy::site_shares(&cfg, None, &site)
+        .await
+        .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
+    if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
+        return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
+    }
+    // Compte existant (match email) ou création.
+    let user_name = match cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.email.as_deref().map(|e| e.eq_ignore_ascii_case(&email)).unwrap_or(false))
+    {
+        Some(u) => u.name.clone(),
+        None => {
+            let password = req
+                .password
+                .as_deref()
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "mot de passe requis pour créer le compte".into()))?;
+            if password.len() < 8 {
+                return Err((StatusCode::BAD_REQUEST, "mot de passe trop court (8 caractères minimum)".into()));
+            }
+            let name = req.name.clone().unwrap_or_else(|| suggested_name(&cfg, &email));
+            crate::domain::validate_name(&name)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            if cfg.auth.users.iter().any(|u| u.name == name) {
+                return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
+            }
+            cfg.auth.users.push(AuthUser {
+                name: name.clone(),
+                email: Some(email.clone()),
+                role: ROLE_USER.to_string(),
+                password_hash: Some(
+                    authx::hash_password(password)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+                ),
+                tokens: vec![],
+                token_hash: None,
+                reset_token_hash: None,
+                max_sites: Some(cfg.auth.default_max_sites),
+                totp_secret: None,
+                totp_pending_secret: None,
+                totp_recovery: vec![],
+                required_totp: false,
+                totp_last_counter: None,
+                default_public: false,
+                default_url_style: authx::URL_STYLE_PATH.to_string(),
+            });
+            persist(&state, cfg.clone())?;
+            name
+        }
+    };
+    // Consomme le lien (nonce one-shot) et applique le grant.
+    // NB : cloner la config — jamais de garde RwLock à travers un await.
+    let cfg2 = state.cfg.read().expect("lock config").clone();
+    let (_env, url) = crate::deploy::accept_share(&cfg2, &site, &email, &nonce)
+        .await
+        .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
+    crate::git::schedule_sync(&state);
+    // Session pour le destinataire : le lien fait office de magic login.
+    let domain = cookie_domain(&state.cfg.read().expect("lock config"));
+    let session = crate::sessions::create(
+        &state,
+        &user_name,
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    );
+    let secure = secure_request(&headers);
+    Ok((
+        StatusCode::OK,
+        [(
+            header::SET_COOKIE,
+            authx::session_cookie(&session.id, secure, domain.as_deref()),
+        )],
+        Json(serde_json::json!({ "redirect": url, "name": user_name })),
+    ))
+}
+
+/// Interstitial servi par nginx (error_page 403) quand un visiteur tombe
+/// sur une page privée. Sans session : proposition de login avec retour
+/// automatique ; avec session non grantée : « pas d'accès ».
+pub(crate) async fn private_landing(
+    State(state): State<AppState>,
+    OptionalIdentity(identity): OptionalIdentity,
+    headers: HeaderMap,
+    Query(q): Query<crate::api::sites::SiteAccessQuery>,
+) -> axum::response::Html<String> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let lang_fr = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.to_ascii_lowercase().starts_with("fr"))
+        .unwrap_or(false);
+    let site = q.site.trim().to_string();
+    let site_url = crate::deploy::site_status(&cfg, &site).await.ok().map(|s| s.url);
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let (title, body, action) = if identity.is_none() {
+        // Anonyme : page privée, bouton login avec retour (next).
+        let login = match &site_url {
+            Some(url) => format!(
+                "<a class=\"btn\" href=\"{}?login=1&amp;next={}\">{}</a>",
+                crate::api::base_url(&headers, &cfg),
+                esc(&urlencoding_compat(&url)),
+                if lang_fr { "Se connecter" } else { "Sign in" }
+            ),
+            None => String::new(),
+        };
+        if lang_fr {
+            ("Page privée", format!("La page « {} » est privée. Connecte-toi pour la voir si tu y as accès.", esc(&site)), login)
+        } else {
+            ("Private page", format!("The page \"{}\" is private. Sign in to view it if you have access.", esc(&site)), login)
+        }
+    } else {
+        if lang_fr {
+            ("Pas d'accès", "Tu es connecté, mais cette page ne t'a pas été partagée. Demande à son propriétaire de t'inviter.".to_string(), String::new())
+        } else {
+            ("No access", "You are signed in, but this page has not been shared with you. Ask its owner to share it with you.".to_string(), String::new())
+        }
+    };
+    axum::response::Html(format!(
+        r#"<!DOCTYPE html><html lang="{}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title>
+<style>body{{margin:0;background:#f2f2f7;font-family:-apple-system,'Segoe UI',sans-serif;color:#1c1c1e;display:flex;min-height:100vh;align-items:center;justify-content:center}}.card{{max-width:420px;background:#fff;border-radius:16px;padding:36px;margin:16px;text-align:center}}h1{{font-size:22px;margin:0 0 12px}}p{{font-size:15px;line-height:1.6;color:#555;margin:0 0 24px}}.btn{{display:inline-block;background:#007aff;color:#fff;text-decoration:none;border-radius:12px;padding:13px 28px;font-size:15px;font-weight:600}}</style>
+</head><body><div class="card"><h1>{}</h1><p>{}</p>{}</div></body></html>"#,
+        if lang_fr { "fr" } else { "en" },
+        esc(title),
+        esc(title),
+        body,
+        action,
+    ))
+}
+
+/// Encodage minimal pour paramètre URL (query).
+fn urlencoding_compat(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }

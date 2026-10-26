@@ -67,6 +67,10 @@ async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Result<Option<
 /// Le contenu servi du site peut-il être délivré à cette identité ?
 /// (utilisé par le auth_request nginx ; None = anonyme)
 ///
+/// Règles (ADR-0008) : public = tout le monde ; privé = owner, admins,
+/// et users dont l'EMAIL figure dans les grants du site (case-insensitive —
+/// un user sans email ne peut pas être granté).
+///
 /// Site sans méta connue -> autorisé : défaut public, et nginx rendra
 /// un 404 naturel si le répertoire n'existe pas. En revanche, une
 /// ERREUR de lecture de la méta -> Err (fail-closed : nginx refuse).
@@ -81,10 +85,29 @@ pub async fn site_access_allowed(
     for (env_name, _env) in &cfg.environments {
         match cached_meta(cfg, env_name, name).await {
             Ok(Some(meta)) => {
-                return Ok(meta.public
-                    || identity
-                        .map(|i| i.is_admin() || meta.owner.as_deref() == Some(i.name.as_str()))
-                        .unwrap_or(false));
+                if meta.public {
+                    return Ok(true);
+                }
+                let Some(id) = identity else {
+                    return Ok(false);
+                };
+                if id.is_admin() || meta.owner.as_deref() == Some(id.name.as_str()) {
+                    return Ok(true);
+                }
+                // Grant : l'email de l'utilisateur (pas son nom) doit
+                // figurer dans les shares du site.
+                let email = cfg
+                    .auth
+                    .users
+                    .iter()
+                    .find(|u| u.name == id.name)
+                    .and_then(|u| u.email.as_deref());
+                if let Some(email) = email {
+                    if meta.shares.iter().any(|s| s.eq_ignore_ascii_case(email)) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
             }
             Ok(None) => continue,
             Err(e) => return Err(anyhow!("méta illisible pour {name}: {e}")),

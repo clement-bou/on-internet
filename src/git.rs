@@ -182,6 +182,8 @@ fn archive_disappeared(dir: &str, live: &[(String, String)]) {
             if std::fs::rename(&src, format!("{dst}/index.html")).is_err() {
                 continue;
             }
+            // La méta (grants, visibilité, url_style) part avec la page.
+            let _ = std::fs::rename(site_entry.path().join("meta.json"), format!("{dst}/meta.json"));
             let meta = format!(
                 "{{\"owner\":\"{}\",\"archived_at\":{}}}",
                 read_owner_from_manifest(dir, &env, &name).unwrap_or_default(),
@@ -241,6 +243,20 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
         std::fs::create_dir_all(&site_dir)?;
         std::fs::write(format!("{site_dir}index.html"), &html)?;
 
+        // Méta complète (owner, visibilité, grants, url_style) : la perte du
+        // webroot ne doit perdre ni les partages ni les préférences.
+        let mut shares: Vec<String> = Vec::new();
+        if let Some(env) = cfg.environments.get(&site.environment) {
+            if env.type_.as_str() == "vps" && !env.host.is_empty() {
+                if let Ok(Some(meta)) = crate::providers::vps::site_meta(env, &site.name).await {
+                    if let Ok(json) = serde_json::to_string(&meta) {
+                        let _ = std::fs::write(format!("{site_dir}meta.json"), &json);
+                    }
+                    shares = meta.shares.clone();
+                }
+            }
+        }
+
         manifest.push_str(&format!(
             "  - name: {}\n    environment: {}\n    html_file: sites/{}/{}/index.html\n",
             site.name, site.environment, site.environment, site.name
@@ -250,6 +266,12 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
         }
         if !site.public {
             manifest.push_str("    public: false\n");
+        }
+        if !shares.is_empty() {
+            manifest.push_str("    shares:\n");
+            for s in &shares {
+                manifest.push_str(&format!("      - {s}\n"));
+            }
         }
     }
     std::fs::write(format!("{dir}/sites.yaml"), manifest)?;
@@ -453,8 +475,28 @@ pub async fn restore_archived(
     }
     crate::domain::validate_name(name)?;
     crate::access::check_quota(&cfg, identity).await?;
+    // Méta d'archive (grants, visibilité, url_style) : restaurée si présente.
+    let meta: Option<crate::providers::vps::VpsMeta> = std::fs::read_to_string(
+        format!("{}/archive/{env}/{name}/meta.json", cfg.git.resolved_workdir()),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str(&raw).ok());
     let owner = archived.owner.as_deref().or(Some(identity.name.as_str()));
-    let info = crate::deploy::create_site(&cfg, Some(env), name, owner, &html).await?;
+    let info = crate::deploy::create_site(
+        &cfg,
+        Some(env),
+        name,
+        owner,
+        &html,
+        meta.as_ref().map(|m| m.public),
+        meta.as_ref().and_then(|m| m.url_style.as_deref()),
+    )
+    .await?;
+    if let Some(m) = &meta {
+        if !m.shares.is_empty() {
+            let _ = crate::deploy::set_site_shares(&cfg, env, name, m.shares.clone()).await;
+        }
+    }
     // déploiement réussi : l'entrée d'archive est consommée
     let _ = std::fs::remove_dir_all(format!(
         "{}/archive/{env}/{name}",

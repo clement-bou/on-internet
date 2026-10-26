@@ -41,13 +41,15 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys a static HTML page and returns its public URL. Default target: the configured default environment; pass environment to deploy elsewhere (e.g. vps-ovh).",
+            "description": "Deploys a static HTML page and returns its live URL. New sites are PRIVATE by default (only the owner and shared users can view them). Pass public=true to publish to everyone, or share_site to grant access by email. URL style: \"path\" (https://<domain>/<name>/) is the default; pass url_style=\"subdomain\" for https://<name>.<domain>/ — offer the user both options when unsure.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Site name (lowercase, digits, hyphens)" },
                     "html": { "type": "string", "description": "Full HTML content of the page (index.html)" },
-                    "environment": { "type": "string", "description": "Target environment (e.g. k3s-local, vps-ovh). Default: the configured default environment." }
+                    "environment": { "type": "string", "description": "Target environment (e.g. k3s-local, vps-ovh). Default: the configured default environment." },
+                    "public": { "type": "boolean", "description": "Visibility: true = public (anyone with the URL), false/omitted = private (owner + shared users only)." },
+                    "url_style": { "type": "string", "enum": ["path", "subdomain"], "description": "Canonical URL style. Default: the user's preference (path)." }
                 },
                 "required": ["name", "html"]
             }
@@ -199,6 +201,41 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "share_site",
+            "description": "Shares a private site with someone by email: sends them a one-time link (valid 24h) that opens the page, creating their account if needed. The grant is applied only when they open the link.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Site name" },
+                    "email": { "type": "string", "description": "Recipient email address" }
+                },
+                "required": ["name", "email"]
+            }
+        },
+        {
+            "name": "unshare_site",
+            "description": "Revokes a share: the person immediately loses access to the private site.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Site name" },
+                    "email": { "type": "string", "description": "Email address to revoke" }
+                },
+                "required": ["name", "email"]
+            }
+        },
+        {
+            "name": "set_default_visibility",
+            "description": "Sets the default visibility of the user's FUTURE sites (private by default). Does not change existing sites.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "public": { "type": "boolean", "description": "true = future sites public, false = private" }
+                },
+                "required": ["public"]
+            }
+        },
+        {
             "name": "set_site_visibility",
             "description": "Sets whether a site is served to everyone (public: true) or restricted to its owner and admins (public: false).",
             "inputSchema": {
@@ -281,7 +318,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     return tool_error(e.to_string());
                 }
                 let environment = env_arg();
-                crate::deploy::create_site(&cfg, environment.as_deref(), &name, Some(&identity.name), &html)
+                let public = args.get("public").and_then(|v| v.as_bool());
+                let url_style = args
+                    .get("url_style")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                crate::deploy::create_site(&cfg, environment.as_deref(), &name, Some(&identity.name), &html, public, url_style.as_deref())
                     .await
                     .map(|s| {
                         crate::git::schedule_sync(state);
@@ -368,6 +410,60 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             Err(e) => Err(e),
         },
+        "share_site" => match (arg_str("name"), arg_str("email")) {
+            (Ok(name), Ok(email)) => {
+                if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+                    return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
+                }
+                if let Err(e) = crate::access::require_site_access(&cfg, identity, &name).await {
+                    return tool_error(e.to_string());
+                }
+                let base = cfg
+                    .server
+                    .public_url
+                    .clone()
+                    .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                crate::deploy::share_site(&cfg, None, &name, &email, &base)
+                    .await
+                    .map(|emailed_to| {
+                        crate::git::schedule_sync(state);
+                        serde_json::json!({ "shared": true, "emailed_to": emailed_to })
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "unshare_site" => match (arg_str("name"), arg_str("email")) {
+            (Ok(name), Ok(email)) => {
+                if let Err(e) = crate::access::require_site_access(&cfg, identity, &name).await {
+                    return tool_error(e.to_string());
+                }
+                crate::deploy::unshare_site(&cfg, None, &name, &email)
+                    .await
+                    .map(|_| {
+                        crate::git::schedule_sync(state);
+                        serde_json::json!({ "unshared": true })
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "set_default_visibility" => match args.get("public").and_then(|v| v.as_bool()) {
+            Some(public) => {
+                let mut cfg2 = cfg.clone();
+                match cfg2.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                    Some(u) => {
+                        u.default_public = public;
+                        match crate::store::persist(state, cfg2) {
+                            Ok(()) => Ok(serde_json::json!({ "default_public": public })),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => Err("user not found".to_string()),
+                }
+            }
+            None => Err("missing argument: public".to_string()),
+        },
         "set_site_visibility" => match arg_str("name") {
             Ok(name) => {
                 let public = args
@@ -439,6 +535,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     totp_recovery: vec![],
                     required_totp: false,
                     totp_last_counter: None,
+
+                    default_public: false,
+
+                    default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
                 });
                 let secret = match crate::authx::session_secret(&cfg) {
                     Some(s) => s,
