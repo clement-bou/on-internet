@@ -58,9 +58,14 @@ async fn git(workdir: Option<&str>, args: &[&str], cfg: &Config) -> Result<Strin
         cmd.current_dir(dir);
     }
     if let Some(key) = &cfg.git.identity_file {
+        // MEDIUM-8 : le chemin est admin-editable et finit dans une commande
+        // shell (GIT_SSH_COMMAND exécuté via sh par git) — single-quote strict.
         cmd.env(
             "GIT_SSH_COMMAND",
-            format!("ssh -i {key} -o StrictHostKeyChecking=accept-new -o BatchMode=yes"),
+            format!(
+                "ssh -i {} -o StrictHostKeyChecking=accept-new -o BatchMode=yes",
+                crate::providers::vps::shq(key)
+            ),
         );
     }
     cmd.args(args);
@@ -78,10 +83,34 @@ async fn git(workdir: Option<&str>, args: &[&str], cfg: &Config) -> Result<Strin
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Valide un remote Git : schémas autorisés uniquement, jamais de transport
+/// `ext::` (exécution de commande arbitraire par git) ni de métacaractères
+/// shell (MEDIUM-8).
+pub(crate) fn validate_remote(remote: &str) -> Result<()> {
+    let r = remote.trim();
+    let ok_scheme = r.starts_with("git@")
+        || r.starts_with("ssh://")
+        || r.starts_with("https://")
+        || r.starts_with("http://");
+    // Charset strict : le remote finit dans des commandes git/ssh.
+    let ok_chars = !r.is_empty()
+        && r.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '@' | ':' | '/' | '.' | '_' | '-' | '~' | '+' | '?' | '=')
+        });
+    if !ok_scheme || !ok_chars || r.contains("ext::") {
+        return Err(anyhow!(
+            "remote invalide : schéma attendu git@, ssh://, https:// ou http:// (sans espace ni métacaractères, sans ext::)"
+        ));
+    }
+    Ok(())
+}
+
 /// Clone le remote dans workdir, ou fast-forward s'il existe déjà.
 /// Repo vide (aucun commit) : init local + remote add, le push initial
 /// créera la branche.
 async fn ensure_clone(cfg: &Config) -> Result<()> {
+    validate_remote(&cfg.git.remote)?;
     let dir = cfg.git.resolved_workdir();
     if Path::new(&format!("{dir}/.git")).exists() {
         git(Some(dir), &["fetch", "origin"], cfg).await?;
@@ -286,6 +315,7 @@ pub async fn test_connection(cfg: &Config) -> Result<String, String> {
     if cfg.git.remote.is_empty() {
         return Err("remote Git vide".to_string());
     }
+    validate_remote(&cfg.git.remote).map_err(|e| e.to_string())?;
     match git(None, &["ls-remote", "--heads", &cfg.git.remote], cfg).await {
         Ok(out) => Ok(if out.is_empty() {
             "repo joignable, vide (le premier sync créera la branche)".to_string()
@@ -348,7 +378,14 @@ pub struct ArchivedSite {
 }
 
 /// Site archivé (page + méta), lu depuis le workdir du miroir.
+/// MEDIUM-6 : env et name sont validés AVANT tout accès disque (l'env doit
+/// être un environnement connu, le nom suivre les règles de nommage) —
+/// sinon `../` remontait hors de l'archive.
 fn read_archived(cfg: &Config, env: &str, name: &str) -> Result<(String, ArchivedSite)> {
+    if !cfg.environments.contains_key(env) {
+        return Err(anyhow!("environnement inconnu: {env}"));
+    }
+    crate::domain::validate_name(name)?;
     let dir = cfg.git.resolved_workdir();
     let path = format!("{dir}/archive/{env}/{name}");
     let html = std::fs::read_to_string(format!("{path}/index.html"))
@@ -395,6 +432,9 @@ pub fn list_archive(cfg: &Config) -> Vec<ArchivedSite> {
 
 /// Entrée d'archive par nom, tous environnements confondus.
 pub fn find_archived(cfg: &Config, name: &str) -> Option<ArchivedSite> {
+    if crate::domain::validate_name(name).is_err() {
+        return None;
+    }
     list_archive(cfg).into_iter().find(|a| a.name == name)
 }
 
@@ -437,4 +477,30 @@ pub fn purge_archived(
     }
     let path = format!("{}/archive/{env}/{name}", cfg.git.resolved_workdir());
     Ok(std::fs::remove_dir_all(path).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_remote;
+
+    #[test]
+    fn validate_remote_accepts_standard_schemes() {
+        assert!(validate_remote("git@github.com:clement-bou/on-internet-sites.git").is_ok());
+        assert!(validate_remote("ssh://git@github.com/clement-bou/on-internet-sites.git").is_ok());
+        assert!(validate_remote("https://github.com/clement-bou/on-internet-sites.git").is_ok());
+        assert!(validate_remote("http://git.internal/repo.git").is_ok());
+    }
+
+    #[test]
+    fn validate_remote_rejects_dangerous() {
+        // ext:: = exécution de commande arbitraire par git (MEDIUM-8).
+        assert!(validate_remote("ext::sh -c id").is_err());
+        // Espaces / métacaractères shell.
+        assert!(validate_remote("git@github.com:a b.git").is_err());
+        assert!(validate_remote("git@github.com:a;id.git").is_err());
+        // Schéma inconnu ou vide.
+        assert!(validate_remote("ftp://example.com/x.git").is_err());
+        assert!(validate_remote("/local/path.git").is_err());
+        assert!(validate_remote("").is_err());
+    }
 }

@@ -68,6 +68,14 @@ fn deployment(cfg: &KubernetesConfig, name: &str, owner: Option<&str>) -> Deploy
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
+                    // LOW-12 : les pods de sites n'ont besoin ni du token
+                    // du ServiceAccount, ni de privilèges — un site compromis
+                    // ne doit pas pouvoir parler à l'API Kubernetes.
+                    automount_service_account_token: Some(false),
+                    security_context: Some(k8s_openapi::api::core::v1::PodSecurityContext {
+                        run_as_non_root: Some(true),
+                        ..Default::default()
+                    }),
                     containers: vec![Container {
                         name: "site".to_string(),
                         image: Some(cfg.site_image.clone()),
@@ -81,6 +89,32 @@ fn deployment(cfg: &KubernetesConfig, name: &str, owner: Option<&str>) -> Deploy
                             mount_path: "/usr/share/nginx/html".to_string(),
                             ..Default::default()
                         }]),
+                        security_context: Some(
+                            k8s_openapi::api::core::v1::SecurityContext {
+                                run_as_non_root: Some(true),
+                                allow_privilege_escalation: Some(false),
+                                capabilities: Some(
+                                    k8s_openapi::api::core::v1::Capabilities {
+                                        drop: Some(vec!["ALL".to_string()]),
+                                        ..Default::default()
+                                    },
+                                ),
+                                ..Default::default()
+                            },
+                        ),
+                        resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
+                            requests: Some(
+                                [("cpu".to_string(), k8s_openapi::apimachinery::pkg::api::resource::Quantity("10m".to_string())), ("memory".to_string(), k8s_openapi::apimachinery::pkg::api::resource::Quantity("16Mi".to_string()))]
+                                    .into_iter()
+                                    .collect(),
+                            ),
+                            limits: Some(
+                                [("cpu".to_string(), k8s_openapi::apimachinery::pkg::api::resource::Quantity("100m".to_string())), ("memory".to_string(), k8s_openapi::apimachinery::pkg::api::resource::Quantity("64Mi".to_string()))]
+                                    .into_iter()
+                                    .collect(),
+                            ),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }],
                     volumes: Some(vec![Volume {

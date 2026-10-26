@@ -40,7 +40,9 @@ metadata:
 rules:
   - apiGroups: ["", "apps"]
     resources: ["configmaps", "services", "deployments"]
-    verbs: ["get", "list", "create", "delete"]
+    # update/patch : l'API met à jour les sites existants in-place
+    # (PUT /sites/{name}) au lieu de delete+recreate.
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

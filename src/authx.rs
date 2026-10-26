@@ -61,6 +61,57 @@ pub struct AuthUser {
     /// L'admin exige la 2FA pour ce user (bannière UI tant que non activée).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required_totp: bool,
+    /// Dernier compteur TOTP accepté (anti-replay : un code déjà utilisé
+    /// est refusé, même dans sa fenêtre de validité).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_last_counter: Option<i64>,
+}
+
+/// Comparaison à temps constant (évite le side-channel sur les HMAC et
+/// les codes de récupération).
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Secret de session : jamais de fallback sur chaîne vide (fail-closed).
+pub fn session_secret(cfg: &crate::store::Config) -> Option<String> {
+    cfg.auth.session_secret.clone().filter(|s| !s.is_empty())
+}
+
+/// Validation stricte d'un email (invites, resets, grants) : pas de
+/// whitespace ni de caractères d'injection HTML/CRLF, un seul @, domaine
+/// avec un point.
+pub fn validate_email(email: &str) -> bool {
+    let email = email.trim();
+    if email.is_empty() || email.len() > 254 {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if email.matches('@').count() != 1 {
+        return false;
+    }
+    let ok_local = !local.is_empty()
+        && local.len() <= 64
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c));
+    let ok_domain = !domain.is_empty()
+        && domain.len() <= 253
+        && domain.contains('.')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+    ok_local && ok_domain
 }
 
 /// Hash SHA-256 d'un token, préfixé pour distinguer le schéma.
@@ -88,16 +139,21 @@ pub fn now_epoch() -> i64 {
 
 // ---------- Mots de passe (argon2) ----------
 
+/// Hash du mot de passe (argon2id, paramètres explicites : 64 MiB / 3
+/// itérations — au-dessus du minimum OWASP. La vérification reste
+/// agnostique : les anciens hash (19 MiB) continuent de passer).
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     use argon2::password_hash::SaltString;
-    use argon2::{Argon2, PasswordHasher};
+    use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
     use std::io::Read;
     let mut buf = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
         .map_err(|e| anyhow::anyhow!("lecture /dev/urandom: {e}"))?;
     let salt = SaltString::encode_b64(&buf).map_err(|e| anyhow::anyhow!("salt: {e}"))?;
-    Argon2::default()
+    let params = Params::new(64 * 1024, 3, 1, None).map_err(|e| anyhow::anyhow!("params: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    argon2
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
         .map_err(|e| anyhow::anyhow!("hash argon2: {e}"))
@@ -145,7 +201,7 @@ pub fn verify_token(secret: &str, value: &str) -> Option<(String, String)> {
         return None;
     }
     let payload = format!("{}:{}:{}", parts[0], parts[1], parts[2]);
-    if hmac_hex(secret, &payload) != parts[3] {
+    if !ct_eq(&hmac_hex(secret, &payload), parts[3]) {
         return None;
     }
     Some((parts[0].to_string(), parts[1].to_string()))
@@ -242,15 +298,17 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     }
                 }
                 // b) Legacy HMAC : accepté jusqu'à expiration naturelle (≤ TTL).
+                // Sans secret configuré, pas de fallback sur une clé vide (L2).
                 let cfg = state.cfg.read().expect("lock config");
-                let secret = cfg.auth.session_secret.clone().unwrap_or_default();
-                if let Some((purpose, user_name)) = verify_token(&secret, token) {
-                    if purpose == "session" {
-                        if let Some(user) = cfg.auth.users.iter().find(|u| u.name == user_name) {
-                            return Ok(Identity {
-                                name: user.name.clone(),
-                                role: user.role.clone(),
-                            });
+                if let Some(secret) = session_secret(&cfg) {
+                    if let Some((purpose, user_name)) = verify_token(&secret, token) {
+                        if purpose == "session" {
+                            if let Some(user) = cfg.auth.users.iter().find(|u| u.name == user_name) {
+                                return Ok(Identity {
+                                    name: user.name.clone(),
+                                    role: user.role.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -383,25 +441,124 @@ pub fn otpauth_uri(user: &str, secret: &str) -> String {
     format!("otpauth://totp/on-internet:{user}?secret={secret}&issuer=on-internet&digits={TOTP_DIGITS}&period={TOTP_STEP_SECS}")
 }
 
-/// Vérifie un code TOTP (fenêtre ±1).
-pub fn verify_totp(secret: &str, code: &str) -> bool {
+/// Vérifie un code TOTP (fenêtre ±1). Retourne le compteur correspondant
+/// si le code est valide (pour l'anti-replay côté appelant).
+pub fn verify_totp(secret: &str, code: &str) -> Option<i64> {
     let bytes = base32_decode(secret);
     let now = now_epoch();
     let counter = now / TOTP_STEP_SECS;
     let Ok(code) = code.trim().parse::<u32>() else {
-        return false;
+        return None;
     };
-    (-TOTP_WINDOW..=TOTP_WINDOW).any(|w| hotp(&bytes, (counter + w) as u64) == code)
+    (-TOTP_WINDOW..=TOTP_WINDOW)
+        .map(|w| counter + w)
+        .find(|&c| hotp(&bytes, c as u64) == code)
 }
 
-/// Génère les codes de récupération (format xxxx-xxxx, hashés au stockage).
+/// Génère les codes de récupération (format xxxx-xxxx-xxxx, hashés au stockage).
 pub fn generate_recovery_codes() -> Vec<(String, String)> {
     (0..RECOVERY_CODE_COUNT)
         .map(|_| {
             let raw = generate_token();
-            let display = format!("{}-{}", &raw[..4], &raw[4..8]);
+            let display = format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..12]);
             let hash = hash_token(&display);
             (display, hash)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_compares_without_early_exit_semantics() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "abcd"));
+        assert!(!ct_eq("abcd", "abc"));
+        assert!(!ct_eq("", "a"));
+        assert!(!ct_eq("a", ""));
+    }
+
+    #[test]
+    fn password_hash_roundtrip_argon2id() {
+        let hash = hash_password("correct horse battery staple").unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(verify_password(&hash, "correct horse battery staple"));
+        assert!(!verify_password(&hash, "wrong password"));
+        // Deux hachages du même mot de passe diffèrent (sel aléatoire).
+        assert_ne!(hash, hash_password("correct horse battery staple").unwrap());
+    }
+
+    #[test]
+    fn recovery_codes_format_and_uniqueness() {
+        let codes = generate_recovery_codes();
+        assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
+        let mut hashes = std::collections::HashSet::new();
+        for (display, hash) in &codes {
+            // format xxxx-xxxx-xxxx
+            let parts: Vec<&str> = display.split('-').collect();
+            assert_eq!(parts.len(), 3);
+            assert!(parts.iter().all(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_alphanumeric())));
+            assert!(hashes.insert(hash.as_str()));
+            assert_eq!(hash, &hash_token(display));
+        }
+    }
+
+    #[test]
+    fn totp_verifies_and_returns_counter() {
+        let secret = generate_totp_secret();
+        let bytes = base32_decode(&secret);
+        let counter = now_epoch() / TOTP_STEP_SECS;
+        let code = format!("{:06}", hotp(&bytes, counter as u64));
+        assert_eq!(verify_totp(&secret, &code), Some(counter));
+        // Hors fenêtre : refusé. Non numérique : refusé.
+        let far = format!("{:06}", hotp(&bytes, (counter + 100) as u64));
+        assert!(verify_totp(&secret, &far).is_none());
+        assert!(verify_totp(&secret, "not-a-code").is_none());
+    }
+
+    #[test]
+    fn session_secret_fail_closed() {
+        let cfg: crate::store::Config = serde_json::from_value(serde_json::json!({
+            "server": {"listen": "127.0.0.1:8180"},
+            "kubernetes": {"namespace": "mssf", "site_image": "nginx:alpine", "node_ip": "127.0.0.1", "max_html_bytes": 900000}
+        }))
+        .unwrap();
+        // Absent -> None (fail closed, jamais de secret vide).
+        assert!(session_secret(&cfg).is_none());
+        let mut cfg = cfg;
+        cfg.auth.session_secret = Some("s3cret".to_string());
+        assert_eq!(session_secret(&cfg).as_deref(), Some("s3cret"));
+        cfg.auth.session_secret = Some("".to_string());
+        assert!(session_secret(&cfg).is_none());
+    }
+
+    #[test]
+    fn validate_email_rejects_dangerous_input() {
+        assert!(validate_email("clement.boulanger@icloud.com"));
+        assert!(validate_email("a@b.co"));
+        // CRLF (injection d'en-tête), HTML, espaces, sans @, trop long.
+        assert!(!validate_email("a@b.co\r\nBcc: x@y.z"));
+        assert!(!validate_email("<script>@b.co"));
+        assert!(!validate_email("a b@c.co"));
+        assert!(!validate_email("not-an-email"));
+        assert!(!validate_email(&format!("{}@b.co", "a".repeat(250))));
+    }
+
+    #[test]
+    fn signed_token_roundtrip_and_expiry() {
+        let secret = "test-secret";
+        let tok = sign_token(secret, "invite", "clement", 3600);
+        assert_eq!(verify_token(secret, &tok), Some(("invite".to_string(), "clement".to_string())));
+        // Secret différent : rejeté. Payload altéré : rejeté.
+        assert!(verify_token("other", &tok).is_none());
+        let mut bad = tok.clone();
+        bad.push('x');
+        assert!(verify_token(secret, &bad).is_none());
+        // Expiré : rejeté.
+        let expired = sign_token(secret, "invite", "clement", -1);
+        assert!(verify_token(secret, &expired).is_none());
+    }
 }

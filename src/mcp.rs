@@ -438,13 +438,18 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     totp_pending_secret: None,
                     totp_recovery: vec![],
                     required_totp: false,
+                    totp_last_counter: None,
                 });
-                let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+                let secret = match crate::authx::session_secret(&cfg) {
+                    Some(s) => s,
+                    None => return tool_error("server misconfigured: missing session secret".to_string()),
+                };
                 let token = crate::authx::sign_token(&secret, "invite", &name, crate::authx::INVITE_TTL_SECS);
                 if let Err(e) = crate::store::persist(state, cfg.clone()) {
                     return tool_error(e);
                 }
-                let invite_url = format!("https://api.on-internet.cloud/auth/accept?token={token}");
+                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                let invite_url = format!("{base}/auth/accept?token={token}");
                 let to = email.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::mail::send_invite(&cfg, &to, &invite_url).await {
@@ -538,6 +543,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
                     return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
+                let secret = match crate::authx::session_secret(&cfg) {
+                    Some(s) => s,
+                    None => return tool_error("server misconfigured: missing session secret".to_string()),
+                };
                 let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
                     Some(u) => u,
                     None => return tool_error("user not found".to_string()),
@@ -546,13 +555,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     Some(e) => e,
                     None => return tool_error("this user has no email on file".to_string()),
                 };
-                let secret = cfg.auth.session_secret.clone().unwrap_or_default();
                 let token = crate::authx::sign_token(&secret, "reset", &name, crate::authx::RESET_TTL_SECS);
                 user.reset_token_hash = Some(crate::authx::hash_token(&token));
                 if let Err(e) = crate::store::persist(state, cfg.clone()) {
                     return tool_error(e);
                 }
-                let reset_url = format!("https://api.on-internet.cloud/auth/accept?token={token}");
+                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                let reset_url = format!("{base}/auth/accept?token={token}");
                 let sent_to = to.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::mail::send_reset(&cfg, &to, &reset_url).await {
@@ -677,8 +686,26 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
 pub async fn post_mcp(
     State(state): State<AppState>,
     identity: Identity,
+    headers: axum::http::HeaderMap,
     body: String,
 ) -> Response {
+    // Le endpoint accepte uniquement application/json : un navigateur ne peut
+    // pas être forcé à poster du JSON cross-site via un formulaire simple,
+    // ce qui bloque les attaques CSRF par <form> (le garde CSRF couvre le cas
+    // SameSite=Lax via les cookies de session).
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_json = ct.split(';').next().unwrap_or("").trim() == "application/json";
+    if !is_json {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        )
+            .into_response();
+    }
     let parsed: Result<Value, _> = serde_json::from_str(&body);
     let msg = match parsed {
         Ok(m) => m,

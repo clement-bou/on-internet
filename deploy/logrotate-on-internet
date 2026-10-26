@@ -1,0 +1,15 @@
+# Logs d'accès par site. 0640 : le world ne lit pas (LOW-10), mais le
+# groupe deploy oui — l'API les lit via SSH pour les métriques par site.
+/var/log/nginx/sites/*.access.log /var/log/nginx/sites/*.log {
+    daily
+    missingok
+    rotate 14
+    compress
+    delaycompress
+    notifempty
+    create 0640 www-data deploy
+    sharedscripts
+    postrotate
+        [ -f /var/run/nginx.pid ] && kill -USR1 "$(cat /var/run/nginx.pid)" 2>/dev/null || true
+    endscript
+}

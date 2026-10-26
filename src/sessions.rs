@@ -44,14 +44,10 @@ fn store(state: &AppState) -> &Arc<RwLock<SessionFile>> {
 fn persist(state: &AppState, file: &SessionFile) {
     let path = path_for(state);
     let write = || -> anyhow::Result<()> {
-        std::fs::write(&path, serde_json::to_string_pretty(file)?)?;
-        // Identifiants de session au repos : fichier lisible par son
-        // propriétaire uniquement (voir SECURITY.md).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        let raw = serde_json::to_string_pretty(file)?;
+        // Identifiants de session au repos : fichier créé en 0600 dès le
+        // premier octet (pas de fenêtre 0644), resserré si préexistant.
+        crate::store::write_private(&path, &raw)?;
         Ok(())
     };
     if let Err(e) = write() {

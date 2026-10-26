@@ -433,7 +433,9 @@ function detectLang() {
 let LANG = localStorage.getItem('on-internet_lang') || detectLang();
 const t = (k, ...a) => {
   let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k;
-  a.forEach((v, i) => { s = s.split('{' + i + '}').join(v); });
+  // H1 : les arguments interpolés sont des données utilisateur (email
+  // d'invitation, nom de site…) — toujours échappés, jamais de HTML brut.
+  a.forEach((v, i) => { s = s.split('{' + i + '}').join(esc(v)); });
   return s;
 };
 function applyI18n() {

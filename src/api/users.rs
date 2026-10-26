@@ -98,8 +98,10 @@ pub(crate) async fn create_user(
     if role != ROLE_ADMIN && role != ROLE_USER {
         return Err((StatusCode::BAD_REQUEST, format!("rôle inconnu: {role}")));
     }
-    if req.name.trim().is_empty() || req.name.len() > 40 {
-        return Err((StatusCode::BAD_REQUEST, "nom d'utilisateur invalide".into()));
+    // LOW-13/L6 : mêmes règles que les noms de sites — le nom d'utilisateur
+    // finit dans les URLs de magic link, les logs et les chemins de session.
+    if let Err(e) = crate::domain::validate_name(req.name.trim()) {
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
 
     let default_quota = state
@@ -127,6 +129,7 @@ pub(crate) async fn create_user(
         totp_pending_secret: None,
         totp_recovery: vec![],
         required_totp: false,
+        totp_last_counter: None,
     };
 
     let mut cfg = state.cfg.write().expect("lock config").clone();

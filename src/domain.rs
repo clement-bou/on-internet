@@ -77,3 +77,22 @@ pub fn validate_name(name: &str) -> Result<()> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn validate_name_rules() {
+        assert!(crate::domain::validate_name("site").is_ok());
+        assert!(crate::domain::validate_name("a-b-c-1").is_ok());
+        assert!(crate::domain::validate_name("a").is_ok());
+        assert!(crate::domain::validate_name("../etc/passwd").is_err());
+        assert!(crate::domain::validate_name("a/b").is_err());
+        assert!(crate::domain::validate_name("a b").is_err());
+        assert!(crate::domain::validate_name("A").is_err());
+        assert!(crate::domain::validate_name("-a").is_err());
+        assert!(crate::domain::validate_name("a-").is_err());
+        assert!(crate::domain::validate_name("").is_err());
+        assert!(crate::domain::validate_name("a'b").is_err());
+        assert!(crate::domain::validate_name(&"a".repeat(41)).is_err());
+    }
+}

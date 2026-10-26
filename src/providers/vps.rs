@@ -46,6 +46,21 @@ async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Re
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Échappe une valeur pour interpolation dans une commande shell distante
+/// entre single quotes : `'` -> `'\''`. Toute valeur interpolée dans un
+/// script remote DOIT passer par ici (défense en profondeur, en plus de
+/// la validation des noms).
+pub(crate) fn shq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Garde-fou : un nom de site est un label DNS-1123, jamais un chemin ni
+/// une chaîne shell. Appliqué en tête de CHAQUE fonction publique du
+/// provider : le provider ne fait confiance à aucun appelant.
+fn check_name(name: &str) -> Result<()> {
+    crate::domain::validate_name(name)
+}
+
 /// Méta d'un site (.on-internet.json) : propriétaire, date de création,
 /// visibilité (public = servi à tout le monde, privé = owner/admin uniquement).
 #[derive(Debug, Clone)]
@@ -65,8 +80,11 @@ pub struct VpsSite {
 }
 
 /// Crée un site : répertoire webroot/<name>/index.html + méta complète.
+/// Refuse si le site existe déjà (jamais d'écrasement inter-utilisateur).
 pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Option<&str>) -> Result<()> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
+    let d = shq(&dir);
     let owner = match owner {
         Some(o) if o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) => {
             format!("\"{}\"", o)
@@ -77,16 +95,21 @@ pub async fn create_site(env: &Environment, name: &str, html: &str, owner: Optio
         "{{\"owner\":{owner},\"created_at\":{},\"public\":true}}",
         crate::authx::now_epoch()
     );
-    let remote = format!("mkdir -p '{dir}' && printf '%s' '{meta}' > '{dir}/.on-internet.json' && cat > '{dir}/index.html'");
+    let remote = format!(
+        "if [ -e {d}/index.html ]; then echo \"existe déjà\" >&2; exit 1; fi; mkdir -p {d} && printf '%s' {m} > {d}/.on-internet.json && cat > {d}/index.html",
+        m = shq(&meta)
+    );
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
 
 /// Méta d'un site (None si la méta ou le site est absent).
 pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<VpsMeta>> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
+    let d = shq(&dir);
     let remote = format!(
-        "if [ ! -f '{dir}/.on-internet.json' ]; then exit 3; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' '{dir}/.on-internet.json' | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{dir}/.on-internet.json' | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' '{dir}/.on-internet.json' || true); echo \"$o|$c|$p\""
+        "if [ ! -f {d}/.on-internet.json ]; then exit 3; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' {d}/.on-internet.json | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' {d}/.on-internet.json | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' {d}/.on-internet.json || true); echo \"$o|$c|$p\""
     );
     let out = match run_ssh(env, &remote, None).await {
         Ok(out) => out,
@@ -107,11 +130,13 @@ pub async fn site_meta(env: &Environment, name: &str) -> Result<Option<VpsMeta>>
 
 /// Change la visibilité d'un site en réécrivant sa méta (champs conservés).
 pub async fn set_public(env: &Environment, name: &str, public: bool) -> Result<()> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let m = format!("{dir}/.on-internet.json");
+    let d = shq(&dir);
+    let m = format!("{d}/.on-internet.json");
     let vis = if public { "true" } else { "false" };
     let remote = format!(
-        "if [ ! -f '{m}' ]; then echo \"site {name} introuvable\" >&2; exit 1; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' '{m}' | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' '{m}' | head -1 | cut -d: -f2); ow=null; [ -n \"$o\" ] && ow=\"\\\"$o\\\"\"; cw=null; [ -n \"$c\" ] && cw=$c; printf '{{\"owner\":%s,\"created_at\":%s,\"public\":{vis}}}' \"$ow\" \"$cw\" > '{m}'"
+        "if [ ! -f {m} ]; then echo \"site {name} introuvable\" >&2; exit 1; fi; o=$(grep -o '\"owner\":\"[^\"]*\"' {m} | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' {m} | head -1 | cut -d: -f2); ow=null; [ -n \"$o\" ] && ow=\"\\\"$o\\\"\"; cw=null; [ -n \"$c\" ] && cw=$c; printf '{{\"owner\":%s,\"created_at\":%s,\"public\":{vis}}}' \"$ow\" \"$cw\" > {m}"
     );
     run_ssh(env, &remote, None).await?;
     Ok(())
@@ -119,7 +144,7 @@ pub async fn set_public(env: &Environment, name: &str, public: bool) -> Result<(
 
 /// Métriques de la machine hôte (CPU, RAM, disque du webroot, load).
 pub async fn host_metrics(env: &Environment) -> Result<(String, String, String, String, String)> {
-    let root = env.webroot.trim_end_matches('/');
+    let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
         "echo \"$(nproc)|$(awk '/MemTotal/{{print $2}}' /proc/meminfo)|$(awk '/MemAvailable/{{print $2}}' /proc/meminfo)|$(df -k '{root}' | tail -1 | awk '{{print $2\"/\"$3}}')|$(cut -d' ' -f1 /proc/loadavg)\""
     );
@@ -160,7 +185,7 @@ pub async fn site_activity(env: &Environment) -> Result<Vec<(String, Option<i64>
 
 /// Liste les sites du webroot avec leur méta (owner, created_at, public).
 pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
-    let root = env.webroot.trim_end_matches('/');
+    let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
         "if [ -d '{root}' ]; then for d in '{root}'/*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$n|$o|$c|$p\"; done; fi"
     );
@@ -187,8 +212,9 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
 
 /// Le site existe-t-il (index.html présent) ?
 pub async fn site_exists(env: &Environment, name: &str) -> Result<bool> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let remote = format!("test -f '{dir}/index.html'");
+    let remote = format!("test -f {}/index.html", shq(&dir));
     match run_ssh(env, &remote, None).await {
         Ok(_) => Ok(true),
         Err(_) => Ok(false),
@@ -197,24 +223,27 @@ pub async fn site_exists(env: &Environment, name: &str) -> Result<bool> {
 
 /// Retourne le HTML courant d'un site (None si absent).
 pub async fn get_site_html(env: &Environment, name: &str) -> Result<Option<String>> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let remote = format!("cat '{dir}/index.html' 2>/dev/null");
+    let remote = format!("cat {}/index.html 2>/dev/null", shq(&dir));
     let out = run_ssh(env, &remote, None).await?;
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
 /// Met à jour le HTML d'un site (écrase le fichier, la méta owner est conservée).
 pub async fn update_site(env: &Environment, name: &str, html: &str) -> Result<()> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let remote = format!("cat > '{dir}/index.html'");
+    let remote = format!("cat > {}/index.html", shq(&dir));
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
 
 /// Supprime un site. Idempotent.
 pub async fn delete_site(env: &Environment, name: &str) -> Result<()> {
+    check_name(name)?;
     let dir = format!("{}/{name}", env.webroot.trim_end_matches('/'));
-    let remote = format!("rm -rf '{dir}'");
+    let remote = format!("rm -rf {}", shq(&dir));
     run_ssh(env, &remote, None).await?;
     Ok(())
 }
@@ -222,14 +251,58 @@ pub async fn delete_site(env: &Environment, name: &str) -> Result<()> {
 /// Renomme un site (répertoire webroot). Erreur si la source est absente
 /// ou si la destination existe déjà.
 pub async fn rename_site(env: &Environment, from: &str, to: &str) -> Result<()> {
+    check_name(from)?;
+    check_name(to)?;
     let root = env.webroot.trim_end_matches('/');
     let from_dir = format!("{root}/{from}");
     let to_dir = format!("{root}/{to}");
     let remote = format!(
-        "if [ ! -f '{from_dir}/index.html' ]; then echo \"site {from} introuvable\" >&2; exit 1; fi; \
-         if [ -e '{to_dir}' ]; then echo \"le nom {to} existe déjà\" >&2; exit 1; fi; \
-         mv '{from_dir}' '{to_dir}'"
+        "if [ ! -f {f}/index.html ]; then echo \"site {from} introuvable\" >&2; exit 1; fi; \
+         if [ -e {t} ]; then echo \"le nom {to} existe déjà\" >&2; exit 1; fi; \
+         mv {f} {t}",
+        f = shq(&from_dir),
+        t = shq(&to_dir)
     );
     run_ssh(env, &remote, None).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shq_single_quotes_safely() {
+        assert_eq!(shq("plain"), "'plain'");
+        // La séquence classique d'échappement : ' -> '\''
+        assert_eq!(shq("a'b"), "'a'\\''b'");
+        assert_eq!(shq("'); rm -rf /; '"), "''\\''); rm -rf /; '\\'''");
+        // Invariant : le résultat est un seul mot shell entre single quotes,
+        // qui se re-évalue exactement en l'entrée (vérifié via sh -c printf).
+        for input in ["", "'", "''", "a'b'c", "$(id)", "`id`", "x; y", "\n", "a\"b"] {
+            let q = shq(input);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {q}"))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), input, "round-trip shell pour {input:?}");
+        }
+    }
+
+    #[test]
+    fn check_name_accepts_site_names_only() {
+        assert!(check_name("anniversaire").is_ok());
+        assert!(check_name("a1-b2").is_ok());
+        assert!(check_name("x").is_ok());
+        // Injection shell / traversal / espaces : refusés.
+        assert!(check_name("a'; id").is_err());
+        assert!(check_name("../etc").is_err());
+        assert!(check_name("a b").is_err());
+        assert!(check_name("A").is_err());
+        assert!(check_name("-a").is_err());
+        assert!(check_name("").is_err());
+        assert!(check_name(&"a".repeat(41)).is_err());
+    }
 }

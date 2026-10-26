@@ -5,6 +5,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use crate::authx::{self, AdminOnly, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
 use crate::store::AppState;
@@ -78,13 +80,42 @@ pub struct ResetResponse {
 
 // ---------- Auth : sessions humaines + magic links ----------
 
+/// Tentatives de login par compte : 5 échecs → blocage 15 min (M4). Le
+/// compteur est effacé au premier succès.
+static LOGIN_FAILS: Mutex<BTreeMap<String, (u32, i64)>> = Mutex::new(BTreeMap::new());
+const LOGIN_MAX_FAILS: u32 = 5;
+const LOGIN_BLOCK_SECS: i64 = 15 * 60;
+
+fn record_login_fail(login: &str) {
+    let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = fails.entry(login.to_string()).or_insert((0, 0));
+    entry.0 += 1;
+    if entry.0 >= LOGIN_MAX_FAILS {
+        entry.1 = authx::now_epoch() + LOGIN_BLOCK_SECS;
+    }
+}
+
 pub(crate) async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let cfg = state.cfg.read().expect("lock config").clone();
     let login = req.login.trim().to_lowercase();
+    // Throttle AVANT le hachage argon2 : pas d'oracle de timing, pas de
+    // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
+    {
+        let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, blocked_until)) = fails.get(&login) {
+            if authx::now_epoch() < *blocked_until {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "trop de tentatives, réessayez plus tard".to_string(),
+                ));
+            }
+            fails.remove(&login);
+        }
+    }
+    let cfg = state.cfg.read().expect("lock config").clone();
     let user = cfg
         .auth
         .users
@@ -95,39 +126,66 @@ pub(crate) async fn login(
         });
     let user = match user {
         Some(u) if u.password_hash.is_some() => u,
-        _ => return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string())),
+        _ => {
+            record_login_fail(&login);
+            return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
+        }
     };
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
+        record_login_fail(&login);
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
     // Copie de ce dont on a besoin ensuite, avant d'emprunter cfg en mutable.
     let (user_name, user_role) = (user.name.clone(), user.role.clone());
     let totp_secret = user.totp_secret.clone();
-    // 2FA : TOTP ou code de récupération (consommé à l'usage).
     let totp_enabled = totp_secret.is_some();
+    let required_totp = user.required_totp;
+    if required_totp && totp_secret.is_none() {
+        // 2FA exigée par l'admin mais jamais configurée : fail closed (M3).
+        return Err((
+            StatusCode::FORBIDDEN,
+            "2FA requise sur ce compte — contactez l'administrateur".to_string(),
+        ));
+    }
+    // 2FA : TOTP ou code de récupération (consommé à l'usage).
     if let Some(secret) = &totp_secret {
-        let totp_ok = req
+        let totp_counter = req
             .totp_code
             .as_deref()
-            .map(|c| authx::verify_totp(&secret, c))
-            .unwrap_or(false);
+            .and_then(|c| authx::verify_totp(secret, c));
+        // Anti-rejeu (M1) : un compteur TOTP déjà accepté est refusé.
+        let totp_ok = match totp_counter {
+            Some(c) => !matches!(user.totp_last_counter, Some(last) if c <= last),
+            None => false,
+        };
         let recovery_hash = req.recovery_code.as_deref().map(|c| authx::hash_token(c.trim()));
+        // H3 : un code de récupération n'est valable que pour SON utilisateur
+        // (comparaison à temps constant, consommé chez ce user uniquement).
         let recovery_ok = !totp_ok
             && recovery_hash
                 .as_deref()
-                .map(|h| cfg.auth.users.iter().any(|u| u.totp_recovery.iter().any(|r| r == h)))
+                .map(|h| user.totp_recovery.iter().any(|r| authx::ct_eq(r, h)))
                 .unwrap_or(false);
         if !totp_ok && !recovery_ok {
+            record_login_fail(&login);
             return Err((StatusCode::UNAUTHORIZED, "totp_required".to_string()));
         }
-        if let Some(hash) = recovery_hash.filter(|_| recovery_ok) {
-            let mut cfg2 = cfg.clone();
-            if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == user_name) {
-                u.totp_recovery.retain(|r| r != &hash);
+        let mut cfg2 = cfg.clone();
+        if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == user_name) {
+            if let Some(c) = totp_counter.filter(|_| totp_ok) {
+                u.totp_last_counter = Some(c);
             }
-            persist(&state, cfg2)?;
+            if let Some(hash) = recovery_hash.filter(|_| recovery_ok) {
+                u.totp_recovery.retain(|r| !authx::ct_eq(r, &hash));
+            }
         }
+        persist(&state, cfg2)?;
     }
+    // Succès : on efface le compteur d'échecs.
+    LOGIN_FAILS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&login);
     let session = crate::sessions::create(
         &state,
         &user_name,
@@ -148,7 +206,7 @@ pub(crate) async fn login(
             name: user_name,
             role: user_role,
             totp_enabled,
-            totp_required: false,
+            totp_required: required_totp,
             sites_count: 0,
             max_sites: None,
         }),
@@ -164,9 +222,12 @@ pub(crate) async fn logout(
         crate::sessions::revoke_by_id(&state, &id);
     }
     let secure = secure_request(&headers);
+    // Le cookie de session est posé avec Domain=<racine>, il faut le même
+    // Domain pour que le navigateur le supprime (I1).
+    let domain = cookie_domain(&state.cfg.read().expect("lock config"));
     (
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, authx::clear_session_cookie(secure, None))],
+        [(header::SET_COOKIE, authx::clear_session_cookie(secure, domain.as_deref()))],
     )
 }
 
@@ -217,6 +278,9 @@ pub(crate) async fn set_password(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     );
     persist(&state, cfg)?;
+    // M2 : un changement de mot de passe révoque toutes les sessions
+    // (y compris celle-ci) — un voleur de session ne survit pas au reset.
+    crate::sessions::revoke_all(&state, &identity.name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -234,7 +298,9 @@ pub(crate) async fn create_invite(
     }
     let name = req.name.trim().to_string();
     let email = req.email.trim().to_string();
-    if !email.contains('@') || email.len() > 254 {
+    // Validation stricte : pas de CRLF (injection d'en-tête dans l'email),
+    // pas de caractères HTML, format local@domain raisonnable.
+    if !authx::validate_email(&email) {
         return Err((StatusCode::BAD_REQUEST, "nom ou email invalide".into()));
     }
     // Mêmes règles que les noms de sites : sans espace ni accent, sinon
@@ -273,8 +339,10 @@ pub(crate) async fn create_invite(
         totp_pending_secret: None,
         totp_recovery: vec![],
         required_totp: false,
+        totp_last_counter: None,
     });
-    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
     let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
     let email = cfg
         .auth
@@ -282,8 +350,8 @@ pub(crate) async fn create_invite(
         .iter()
         .find(|u| u.name == name)
         .and_then(|u| u.email.clone());
+    let invite_url = format!("{}/auth/accept?token={token}", base_url(&headers, &cfg));
     persist(&state, cfg)?;
-    let invite_url = format!("{}/auth/accept?token={token}", base_url(&headers));
     // Magic link par email UNIQUEMENT : le lien n'est jamais retourné au
     // panel. L'envoi reste en tâche de fond, l'admin voit la confirmation.
     let to = email.clone().unwrap_or_default();
@@ -315,7 +383,8 @@ pub(crate) async fn create_reset(
             "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
         ));
     }
-    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
     let user = cfg
         .auth
         .users
@@ -328,8 +397,8 @@ pub(crate) async fn create_reset(
         .ok_or_else(|| (StatusCode::CONFLICT, "cet utilisateur n'a pas d'email".to_string()))?;
     let token = authx::sign_token(&secret, "reset", &req.name, authx::RESET_TTL_SECS);
     user.reset_token_hash = Some(authx::hash_token(&token));
+    let reset_url = format!("{}/auth/accept?token={token}", base_url(&headers, &cfg));
     persist(&state, cfg)?;
-    let reset_url = format!("{}/auth/accept?token={token}", base_url(&headers));
     let emailed_to = to.clone();
     let cfg2 = state.cfg.read().expect("lock config").clone();
     tokio::spawn(async move {
@@ -354,7 +423,8 @@ pub(crate) async fn accept_invite(
         ));
     }
     let mut cfg = state.cfg.read().expect("lock config").clone();
-    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
     let (purpose, user_name) = authx::verify_token(&secret, &req.token)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()))?;
     let role = {
@@ -375,9 +445,12 @@ pub(crate) async fn accept_invite(
             }
             "reset" => {
                 let expected = user.reset_token_hash.take().unwrap_or_default();
-                if expected.is_empty() || expected != authx::hash_token(&req.token) {
+                if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&req.token)) {
                     return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
                 }
+                // M2 : un reset de mot de passe invalide aussi les tokens API
+                // de l'utilisateur (un voleur de token ne survit pas au reset).
+                user.tokens.clear();
             }
             _ => return Err((StatusCode::UNAUTHORIZED, "lien invalide".into())),
         }
@@ -389,6 +462,8 @@ pub(crate) async fn accept_invite(
     };
     let domain = cookie_domain(&cfg);
     persist(&state, cfg)?;
+    // M2 : (re)définir le mot de passe révoque les sessions existantes.
+    crate::sessions::revoke_all(&state, &user_name);
     let session = crate::sessions::create(
         &state,
         &user_name,
@@ -469,9 +544,10 @@ pub(crate) async fn logout_everywhere(
 ) -> impl IntoResponse {
     let revoked = crate::sessions::revoke_all(&state, &identity.name);
     let secure = secure_request(&headers);
+    let domain = cookie_domain(&state.cfg.read().expect("lock config"));
     (
         StatusCode::OK,
-        [(header::SET_COOKIE, authx::clear_session_cookie(secure, None))],
+        [(header::SET_COOKIE, authx::clear_session_cookie(secure, domain.as_deref()))],
         Json(serde_json::json!({ "revoked": revoked })),
     )
 }
@@ -528,11 +604,12 @@ pub(crate) async fn totp_enable(
         .totp_pending_secret
         .clone()
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "aucun setup en cours".to_string()))?;
-    if !authx::verify_totp(&pending, &req.code) {
-        return Err((StatusCode::UNAUTHORIZED, "code invalide".to_string()));
-    }
+    let counter = authx::verify_totp(&pending, &req.code)
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "code invalide".to_string()))?;
     user.totp_secret = Some(pending);
     user.totp_pending_secret = None;
+    // Le compteur accepté est mémorisé : pas de rejeu du même code (M1).
+    user.totp_last_counter = Some(counter);
     let codes = authx::generate_recovery_codes();
     user.totp_recovery = codes.iter().map(|(_, h)| h.clone()).collect();
     persist(&state, cfg)?;
@@ -584,7 +661,8 @@ pub(crate) async fn accept_info(
     Query(q): Query<AcceptInfoQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config");
-    let secret = cfg.auth.session_secret.clone().unwrap_or_default();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
     let Some((purpose, name)) = authx::verify_token(&secret, &q.token) else {
         return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".to_string()));
     };

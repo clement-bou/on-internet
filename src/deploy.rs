@@ -183,6 +183,7 @@ pub async fn update_site(
 
 /// HTML courant d'un site sur un environnement précis (None si absent).
 pub async fn get_site_html(cfg: &Config, env_name: &str, name: &str) -> Result<Option<String>> {
+    validate_name(name)?;
     let env = cfg
         .environments
         .get(env_name)
@@ -242,6 +243,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
 
 /// Statut d'un site, cherché dans tous les environnements.
 pub async fn site_status(cfg: &Config, name: &str) -> Result<SiteStatus> {
+    validate_name(name)?;
     let mut last_err: Option<String> = None;
     for (env_name, env) in &cfg.environments {
         match env.type_.as_str() {
@@ -295,6 +297,7 @@ pub async fn delete_site(
     requested_env: Option<&str>,
     name: &str,
 ) -> Result<()> {
+    validate_name(name)?;
     let env = match requested_env {
         Some(_) => Target::resolve(cfg, requested_env)?.env,
         None => match site_status(cfg, name).await {
@@ -384,6 +387,7 @@ pub async fn set_site_visibility(
     name: &str,
     public: bool,
 ) -> Result<()> {
+    validate_name(name)?;
     let env_name = match requested_env {
         Some(r) => r.to_string(),
         None => site_status(cfg, name).await?.environment,

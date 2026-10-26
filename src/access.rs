@@ -30,21 +30,30 @@ pub(crate) fn invalidate_meta(env_name: &str, site: &str) {
     }
 }
 
-async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Option<crate::providers::vps::VpsMeta> {
+async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Result<Option<crate::providers::vps::VpsMeta>, String> {
     let key = (env_name.to_string(), site.to_string());
     {
         let guard = META_CACHE.lock().expect("lock meta cache");
         if let Some(map) = guard.as_ref() {
             if let Some((at, meta)) = map.get(&key) {
                 if at.elapsed().as_secs() < META_TTL_SECS {
-                    return meta.clone();
+                    return Ok(meta.clone());
                 }
             }
         }
     }
-    let env = cfg.environments.get(env_name)?;
+    let env = match cfg.environments.get(env_name) {
+        Some(e) => e,
+        None => return Ok(None),
+    };
+    // Fail-closed : une erreur du provider (SSH en panne, etc.) ne doit
+    // JAMAIS être traitée comme "pas de méta = public". Seuls les Ok sont
+    // mis en cache (pas de cache négatif des erreurs).
     let meta = if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
-        crate::providers::vps::site_meta(env, site).await.unwrap_or(None)
+        match crate::providers::vps::site_meta(env, site).await {
+            Ok(m) => m,
+            Err(e) => return Err(e.to_string()),
+        }
     } else {
         None
     };
@@ -52,25 +61,33 @@ async fn cached_meta(cfg: &Config, env_name: &str, site: &str) -> Option<crate::
     guard
         .get_or_insert_with(Default::default)
         .insert(key, (std::time::Instant::now(), meta.clone()));
-    meta
+    Ok(meta)
 }
 
 /// Le contenu servi du site peut-il être délivré à cette identité ?
 /// (utilisé par le auth_request nginx ; None = anonyme)
 ///
 /// Site sans méta connue -> autorisé : défaut public, et nginx rendra
-/// un 404 naturel si le répertoire n'existe pas.
+/// un 404 naturel si le répertoire n'existe pas. En revanche, une
+/// ERREUR de lecture de la méta -> Err (fail-closed : nginx refuse).
 pub async fn site_access_allowed(
     cfg: &Config,
     identity: Option<&Identity>,
     name: &str,
 ) -> Result<bool> {
+    if crate::domain::validate_name(name).is_err() {
+        return Ok(false);
+    }
     for (env_name, _env) in &cfg.environments {
-        if let Some(meta) = cached_meta(cfg, env_name, name).await {
-            return Ok(meta.public
-                || identity
-                    .map(|i| i.is_admin() || meta.owner.as_deref() == Some(i.name.as_str()))
-                    .unwrap_or(false));
+        match cached_meta(cfg, env_name, name).await {
+            Ok(Some(meta)) => {
+                return Ok(meta.public
+                    || identity
+                        .map(|i| i.is_admin() || meta.owner.as_deref() == Some(i.name.as_str()))
+                        .unwrap_or(false));
+            }
+            Ok(None) => continue,
+            Err(e) => return Err(anyhow!("méta illisible pour {name}: {e}")),
         }
     }
     Ok(true)
@@ -83,6 +100,7 @@ pub async fn require_site_access(
     identity: &Identity,
     name: &str,
 ) -> Result<SiteStatus> {
+    crate::domain::validate_name(name)?;
     let status = crate::deploy::site_status(cfg, name).await?;
     if identity.is_admin() || status.owner.as_deref() == Some(identity.name.as_str()) {
         Ok(status)

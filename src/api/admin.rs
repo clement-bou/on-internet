@@ -8,6 +8,68 @@ use serde::{Deserialize, Serialize};
 use crate::authx::AdminOnly;
 use crate::store::{persist, AppState, Config, GitConfig};
 
+// ---------- Validation des champs host (MEDIUM-8) ----------
+// Ces champs sont éditables par l'admin et finissent interpolés dans des
+// commandes shell (provider VPS : ssh, mkdir, nginx) ou dans GIT_SSH_COMMAND.
+// Charset strict, pas de `..`, pas d'espace, pas de métacaractères shell.
+
+/// Chemin absolu de fichier/répertoire : `/` + `[A-Za-z0-9/_.-]`, sans `..`.
+fn validate_path(field: &str, value: &str) -> Result<(), (StatusCode, String)> {
+    let bad = anyhow::anyhow!("{field} invalide (chemin absolu attendu, caractères [A-Za-z0-9/_.-] uniquement)");
+    if !value.starts_with('/') {
+        return Err((StatusCode::BAD_REQUEST, bad.to_string()));
+    }
+    if value.split('/').any(|seg| seg == "..") {
+        return Err((StatusCode::BAD_REQUEST, bad.to_string()));
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-'))
+    {
+        return Err((StatusCode::BAD_REQUEST, bad.to_string()));
+    }
+    Ok(())
+}
+
+/// Host SSH : hostname ou IP (avec port optionnel `:`).
+fn validate_host(value: &str) -> Result<(), (StatusCode, String)> {
+    let bad = "host invalide (hostname ou IP, caractères [A-Za-z0-9.-:] uniquement)";
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err((StatusCode::BAD_REQUEST, bad.to_string()));
+    }
+    Ok(())
+}
+
+/// Utilisateur SSH : charset login Unix.
+fn validate_user(value: &str) -> Result<(), (StatusCode, String)> {
+    let bad = "user invalide (caractères [A-Za-z0-9._-] uniquement)";
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err((StatusCode::BAD_REQUEST, bad.to_string()));
+    }
+    Ok(())
+}
+
+/// Contexte kubeconfig : identifiant simple.
+fn validate_context(value: &str) -> Result<(), (StatusCode, String)> {
+    let bad = "context invalide (caractères [A-Za-z0-9._-] uniquement)";
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err((StatusCode::BAD_REQUEST, bad.to_string()));
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct GitAdminStatus {
     pub enabled: bool,
@@ -49,6 +111,13 @@ pub(crate) async fn update_git(
     Json(req): Json<GitAdminUpdate>,
 ) -> Result<Json<GitAdminStatus>, (StatusCode, String)> {
     let mut cfg = state.cfg.read().expect("lock config").clone();
+    if let Some(remote) = &req.remote {
+        crate::git::validate_remote(remote)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    if let Some(key) = &req.identity_file {
+        validate_path("identity_file", key)?;
+    }
     let git = GitConfig {
         enabled: req.enabled.unwrap_or(cfg.git.enabled),
         remote: req.remote.unwrap_or_else(|| cfg.git.remote.clone()),
@@ -173,7 +242,11 @@ pub(crate) async fn test_smtp(
     );
     match crate::mail::send(&cfg, &req.to, "on-internet SMTP test", &body).await {
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true, "sent_to": req.to }))),
-        Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+        // M6 : le détail SMTP (réponses serveur) est loggé, pas renvoyé.
+        Err(e) => {
+            tracing::warn!("smtp_test: {e:#}");
+            Err((StatusCode::BAD_GATEWAY, "échec de l'envoi SMTP".to_string()))
+        }
     }
 }
 
@@ -262,18 +335,30 @@ pub(crate) async fn update_environment(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "environnement introuvable".to_string()))?;
     // Le type ne change pas depuis l'UI : il définit la nature de l'env.
     if let Some(host) = &req.host {
+        validate_host(host)?;
         env.host = host.clone();
     }
     if let Some(user) = &req.user {
+        validate_user(user)?;
         env.user = user.clone();
     }
     if let Some(webroot) = &req.webroot {
+        validate_path("webroot", webroot)?;
         env.webroot = webroot.clone();
+    }
+    if let Some(key) = &req.identity_file {
+        validate_path("identity_file", key)?;
     }
     upd_opt_field(&mut env.identity_file, req.identity_file.clone());
     upd_opt_field(&mut env.path_base, req.path_base.clone());
     upd_opt_field(&mut env.subdomain_base, req.subdomain_base.clone());
+    if let Some(kubeconfig) = &req.kubeconfig {
+        validate_path("kubeconfig", kubeconfig)?;
+    }
     upd_opt_field(&mut env.kubeconfig, req.kubeconfig.clone());
+    if let Some(context) = &req.context {
+        validate_context(context)?;
+    }
     upd_opt_field(&mut env.context, req.context.clone());
     if req.max_sites_per_host.is_some() {
         env.max_sites_per_host = req.max_sites_per_host;

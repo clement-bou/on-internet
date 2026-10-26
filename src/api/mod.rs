@@ -48,13 +48,29 @@ pub(crate) fn cookie_domain(cfg: &Config) -> Option<String> {
     })
 }
 
-pub(crate) fn base_url(headers: &HeaderMap) -> String {
+pub(crate) fn base_url(headers: &HeaderMap, cfg: &Config) -> String {
+    // L'URL publique canonique prime sur le header Host (un attaquant
+    // contrôle Host, pas la config serveur) : les liens de magic link ne
+    // peuvent pas être forgés via Host header injection.
+    if let Some(p) = cfg.server.public_url.as_ref().filter(|p| !p.is_empty()) {
+        return p.trim_end_matches('/').to_string();
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
     let scheme = if secure_request(headers) { "https" } else { "http" };
     format!("{scheme}://{host}")
+}
+
+/// Erreur 500 générique : le détail (souvent stderr SSH ou chemins internes)
+/// part dans les logs, jamais dans la réponse.
+pub(crate) fn internal_err(context: &str, e: anyhow::Error) -> (StatusCode, String) {
+    tracing::warn!("{context}: {e:#}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal error".to_string(),
+    )
 }
 
 /// Mappe les erreurs d'accès site (404 introuvable, 403 non-propriétaire).

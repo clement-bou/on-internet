@@ -75,9 +75,18 @@ pub(crate) async fn create_site(
             crate::git::schedule_sync(&state);
             Ok(Json(info))
         }
-        Err(e) => match e.to_string().contains("existe déjà") {
-            true => Err((StatusCode::CONFLICT, e.to_string())),
-            false => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("existe déjà") {
+                // 409 avec message générique : pas de stderr SSH (M6).
+                Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
+            } else if msg.starts_with("nom invalide") || msg.starts_with("environnement inconnu") {
+                // Erreurs de validation : sûres à remonter telles quelles.
+                Err((StatusCode::BAD_REQUEST, msg))
+            } else {
+                // Le reste (stderr SSH, erreurs provider) : loggé, générique.
+                Err(super::internal_err("create_site", e))
+            }
         },
     }
 }
@@ -90,7 +99,7 @@ pub(crate) async fn list_sites(
     deploy::list_sites(&cfg)
         .await
         .map(|sites| Json(access::visible_sites(&identity, sites)))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| super::internal_err("list_sites", e))
 }
 
 pub(crate) async fn site_status(
@@ -127,7 +136,7 @@ pub(crate) async fn update_site(
             crate::git::schedule_sync(&state);
             StatusCode::NO_CONTENT
         })
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| super::internal_err("deploy", e))
 }
 
 pub(crate) async fn delete_site(
@@ -152,7 +161,7 @@ pub(crate) async fn delete_site(
             crate::git::schedule_sync(&state);
             StatusCode::NO_CONTENT
         })
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| super::internal_err("deploy", e))
 }
 
 pub(crate) async fn rename_site(
@@ -180,11 +189,13 @@ pub(crate) async fn rename_site(
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("existe déjà") {
-                (StatusCode::CONFLICT, msg)
+                (StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string())
             } else if msg.contains("introuvable") {
                 (StatusCode::NOT_FOUND, msg)
-            } else {
+            } else if msg.starts_with("nom invalide") {
                 (StatusCode::BAD_REQUEST, msg)
+            } else {
+                super::internal_err("rename_site", e)
             }
         })
 }
@@ -200,21 +211,49 @@ pub(crate) async fn site_html(
         .map_err(access_err)?;
     deploy::get_site_html(&cfg, &st.environment, &name)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| super::internal_err("get_site_html", e))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("contenu introuvable: {name}")))
         .map(|html| Json(SiteHtml { html }))
 }
 
+/// Endpoint interne appelé par nginx `auth_request` pour décider si un visiteur
+/// peut voir un site privé. Gaté par un secret partagé (header
+/// `X-OI-Internal-Auth`) : sans lui, l'endpoint est inutilisable depuis
+/// l'extérieur (sinon n'importe qui pouvait sonder l'existence des sites et,
+/// avant le fix d'injection, exécuter du code sur le VPS).
 pub(crate) async fn site_access(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SiteAccessQuery>,
 ) -> StatusCode {
     let cfg = state.cfg.read().expect("lock config").clone();
+    match &cfg.auth_request_secret {
+        Some(secret) => {
+            let provided = headers
+                .get("x-oi-internal-auth")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !crate::authx::ct_eq(provided, secret) {
+                return StatusCode::FORBIDDEN;
+            }
+        }
+        None => {
+            // Pas de secret configuré : l'endpoint reste ouvert mais on refuse
+            // les sondes non authentifiées côté nginx (le déploiement canonique
+            // configure toujours le secret).
+            if identity.is_none() {
+                return StatusCode::FORBIDDEN;
+            }
+        }
+    }
     match access::site_access_allowed(&cfg, identity.as_ref(), &q.site).await {
         Ok(true) => StatusCode::OK,
         Ok(false) => StatusCode::FORBIDDEN,
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        Err(e) => {
+            tracing::warn!("site_access: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }
 
@@ -235,7 +274,7 @@ pub(crate) async fn set_site_visibility(
             crate::git::schedule_sync(&state);
             StatusCode::NO_CONTENT
         })
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| super::internal_err("deploy", e))
 }
 
 // ---------- Archive (miroir Git : sites supprimés restaurables) ----------
@@ -288,9 +327,9 @@ pub(crate) async fn restore_site(
             } else if msg.contains("quota") {
                 Err((StatusCode::FORBIDDEN, msg))
             } else if msg.contains("existe déjà") {
-                Err((StatusCode::CONFLICT, msg))
+                Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
             } else {
-                Err((StatusCode::BAD_REQUEST, msg))
+                Err(super::internal_err("restore_archived", e))
             }
         }
     }
@@ -321,7 +360,7 @@ pub(crate) async fn purge_archive(
             if msg.contains("accès refusé") {
                 Err((StatusCode::FORBIDDEN, msg))
             } else {
-                Err((StatusCode::NOT_FOUND, msg))
+                Err((StatusCode::NOT_FOUND, format!("site {name} introuvable dans l'archive")))
             }
         }
     }

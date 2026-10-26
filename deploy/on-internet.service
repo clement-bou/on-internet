@@ -1,0 +1,43 @@
+[Unit]
+Description=on-internet — Artifacts as a Service API/MCP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=deploy
+Group=deploy
+WorkingDirectory=/opt/on-internet
+Environment=ON_INTERNET_CONFIG=/opt/on-internet/config.yaml
+ExecStart=/opt/on-internet/on-internet
+Restart=always
+RestartSec=3
+
+# --- Sandbox (MEDIUM-5) ---
+# Le service n'a besoin que de : lire la config et la clé SSH (ProtectHome
+# en read-only suffit — known_hosts dégrade en warning si non inscriptible),
+# écrire la config/sessions (/opt/on-internet), les sites (/var/www/on-internet)
+# et le miroir git (/var/lib/on-internet).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/on-internet /var/www/on-internet /var/lib/on-internet
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

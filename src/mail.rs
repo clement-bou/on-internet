@@ -55,8 +55,25 @@ pub async fn send_multipart(
     Ok(())
 }
 
+/// Échappe les 5 caractères spéciaux HTML (l'URL et les libellés passent
+/// dans un attribut href et du texte : defense in depth).
+fn esc_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 /// Gabarit HTML commun : carte blanche, bouton, lien de secours en dur.
 fn email_html(title: &str, intro: &str, button_label: &str, url: &str, outro: &str) -> String {
+    let (title, intro, button_label, url, outro) = (
+        esc_html(title),
+        esc_html(intro),
+        esc_html(button_label),
+        esc_html(url),
+        esc_html(outro),
+    );
     format!(
         r#"<!DOCTYPE html><html><body style="margin:0;background:#f2f2f7;font-family:-apple-system,'Segoe UI',sans-serif;color:#1c1c1e;">
 <table role="presentation" width="100%%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:32px 16px;">

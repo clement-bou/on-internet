@@ -24,6 +24,11 @@ pub struct Config {
     /// Cibles de déploiement : type kubernetes ou vps.
     #[serde(default)]
     pub environments: std::collections::BTreeMap<String, Environment>,
+    /// Secret partagé avec nginx pour l'endpoint interne d'auth_request
+    /// (/auth/site-access) : les appels qui ne portent pas ce header sont
+    /// refusés — l'endpoint n'est pas destiné à être appelé directement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_request_secret: Option<String>,
 }
 
 /// Relais SMTP pour la livraison des magic links (OVH, SendGrid, SMTP perso).
@@ -119,6 +124,11 @@ fn default_environment() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     pub listen: String,
+    /// URL publique canonique de l'API (ex: https://api.on-internet.cloud).
+    /// Sert à construire les magic links : jamais de Host header (anti
+    /// host-header poisoning). Si absent : dérivé de la requête.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -273,11 +283,34 @@ impl Config {
     }
 
     /// Réécrit le fichier de config complet (après ajout/suppression d'un user).
+    /// Le fichier contient des secrets : toujours créé/écrit en 0600.
     pub fn save(&self, path: &str) -> Result<()> {
         let raw = serde_yaml::to_string(self).context("sérialisation config")?;
-        std::fs::write(path, raw).with_context(|| format!("écriture config {path}"))?;
+        write_private(path, &raw).with_context(|| format!("écriture config {path}"))?;
         Ok(())
     }
+}
+
+/// Écrit un fichier sensible en 0600 (création ET resserrage si le fichier
+/// existait déjà avec des droits plus larges).
+#[cfg(unix)]
+pub(crate) fn write_private(path: &str, content: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true).mode(0o600);
+    let mut f = opts.open(path)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_private(path: &str, content: &str) -> Result<()> {
+    std::fs::write(path, content)?;
+    Ok(())
 }
 
 // ---------- État applicatif partagé ----------

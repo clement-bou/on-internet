@@ -15,6 +15,7 @@ mod store;
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
+use axum::response::IntoResponse;
 use kube::Client;
 
 #[tokio::main]
@@ -70,12 +71,19 @@ async fn main() -> Result<()> {
                 totp_pending_secret: None,
                 totp_recovery: vec![],
                 required_totp: false,
+                totp_last_counter: None,
             });
             changed = true;
+            // Le token admin n'est jamais loggé (journald est lisible par
+            // le groupe adm) : il est écrit une seule fois dans un fichier 0600.
+            let bootstrap_path = format!("{config_path}.bootstrap-token");
+            if let Err(e) = store::write_private(&bootstrap_path, &format!("{token}\n")) {
+                tracing::warn!("écriture du token bootstrap: {e}");
+            }
             eprintln!("\n==========================================");
             eprintln!("ADMIN BOOTSTRAP");
-            eprintln!("Token admin (affiché une seule fois) :");
-            eprintln!("{token}");
+            eprintln!("Token admin (écrit une seule fois dans un fichier 0600) :");
+            eprintln!("{bootstrap_path}");
             eprintln!("==========================================\n");
         }
         for user in &mut c.auth.users {
@@ -119,7 +127,9 @@ async fn main() -> Result<()> {
         sessions: Arc::new(RwLock::new(sessions::load(&sessions_path))),
         config_path,
     };
-    let app = api::router(state);
+    let app = api::router(state)
+        .layer(axum::middleware::from_fn(security_headers))
+        .layer(axum::middleware::from_fn(csrf_guard));
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!("on-internet écoute sur {listen} (UI : http://{listen}/)");
@@ -129,4 +139,80 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
+async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(axum::http::header::X_FRAME_OPTIONS, axum::http::HeaderValue::from_static("DENY"));
+    h.insert(axum::http::header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff"));
+    h.insert(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    res
+}
+
+/// Garde CSRF : toute requête mutante (POST/PUT/DELETE/PATCH) qui porte un
+/// cookie de session doit être same-origin. Les sites hébergés vivent sur le
+/// même site (sous-domaines de on-internet.cloud), donc un site compromis
+/// pourrait sinon forger des requêtes authentifiées (SameSite=Lax ne protège
+/// que contre le cross-site, pas le same-site).
+///
+/// Règles :
+/// - Sec-Fetch-Site doit être same-origin, none (pas de navigateur), ou absent
+///   (client non navigateur : curl, SDK) ;
+/// - si un header Origin est présent, il doit correspondre exactement au
+///   scheme://host de la requête (scheme lu depuis X-Forwarded-Proto, car
+///   nginx termine le TLS).
+async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::{Method, StatusCode};
+
+    let method = req.method().clone();
+    let is_mutating = matches!(method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
+    let has_session_cookie = req
+        .headers()
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(|c| c.contains("on-internet_session="))
+        .unwrap_or(false);
+
+    if is_mutating && has_session_cookie {
+        let sec_fetch_site = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let same_origin = matches!(sec_fetch_site.as_str(), "same-origin" | "none" | "");
+
+        let origin = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
+        let origin_ok = match origin {
+            Some(o) => {
+                let scheme = req
+                    .headers()
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("https");
+                let host = req
+                    .headers()
+                    .get(axum::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                !host.is_empty() && authx::ct_eq(o, &format!("{scheme}://{host}"))
+            }
+            None => true,
+        };
+
+        if !same_origin || !origin_ok {
+            return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+        }
+    }
+
+    next.run(req).await
 }
