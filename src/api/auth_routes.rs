@@ -110,14 +110,21 @@ pub(crate) async fn login(
     // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
     {
         let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+        // blocked_until = 0 tant que le seuil n'est pas atteint : dans ce
+        // cas on NE TOUCHE PAS à l'entrée (sinon chaque nouvelle tentative
+        // remettait le compteur à zéro avant l'enregistrement de l'échec
+        // — le blocage ne se déclenchait jamais).
         if let Some((_, blocked_until)) = fails.get(&login) {
-            if authx::now_epoch() < *blocked_until {
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "trop de tentatives, réessayez plus tard".to_string(),
-                ));
+            if *blocked_until != 0 {
+                if authx::now_epoch() < *blocked_until {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "trop de tentatives, réessayez plus tard".to_string(),
+                    ));
+                }
+                // blocage expiré : on repart de zéro
+                fails.remove(&login);
             }
-            fails.remove(&login);
         }
     }
     let cfg = state.cfg.read().expect("lock config").clone();

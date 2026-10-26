@@ -38,6 +38,33 @@ fn rand_hex(n: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect::<String>()[..n].to_string()
 }
 
+/// Prérequis machine : sshd local joignable en BatchMode pour l'utilisateur
+/// courant. En son absence (runners CI par exemple), les tests e2e se
+/// SKIPPROUVENT proprement au lieu d'échouer : ils testent le vrai chemin
+/// SSH du provider vps.
+fn ssh_ready() -> bool {
+    std::process::Command::new("ssh")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "127.0.0.1",
+            "true",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+macro_rules! e2e_skip_if_no_ssh {
+    () => {
+        if !ssh_ready() {
+            eprintln!("skip: sshd local non joignable (run `cargo test --test e2e -- --nocapture` sur une machine avec sshd)");
+            return;
+        }
+    };
+}
+
 fn whoami() -> String {
     String::from_utf8(Command::new("whoami").output().unwrap().stdout)
         .unwrap()
@@ -400,6 +427,8 @@ async fn invited_user(i: &Instance, name: &str, email: &str) -> (String, String,
 
 #[tokio::test]
 async fn ac01_bootstrap_and_token_secrecy() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("boot").await;
     // healthz déjà validé par le harnais (panique sinon) ; whoami via le token.
     let res = i.get(&i.admin_token, "/auth/whoami").await;
@@ -424,6 +453,8 @@ async fn ac01_bootstrap_and_token_secrecy() {
 
 #[tokio::test]
 async fn ac02_invite_accept_login_logout() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("invite").await;
     let res = i
         .admin("POST", "/auth/invites")
@@ -520,6 +551,8 @@ async fn ac02_invite_accept_login_logout() {
 
 #[tokio::test]
 async fn ac03_login_throttle() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("throttle").await;
     let (_, password, _) = invited_user(&i, "bob", "bob@test.local").await;
     let bad = serde_json::json!({ "login": "bob@test.local", "password": "faux" });
@@ -542,6 +575,8 @@ async fn ac03_login_throttle() {
 
 #[tokio::test]
 async fn ac04_agent_tokens_lifecycle() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("tokens").await;
     let res = i
         .admin("POST", "/users")
@@ -609,6 +644,8 @@ async fn ac04_agent_tokens_lifecycle() {
 
 #[tokio::test]
 async fn ac05_site_lifecycle() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("lifecycle").await;
     let name = "e2e-site";
     let html = "<h1>hello e2e</h1>";
@@ -688,6 +725,8 @@ async fn ac05_site_lifecycle() {
 
 #[tokio::test]
 async fn ac06_quota_enforced() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("quota").await;
     let res = i
         .admin("POST", "/users")
@@ -721,6 +760,8 @@ async fn ac06_quota_enforced() {
 
 #[tokio::test]
 async fn ac07_git_mirror_archive_restore() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start_with("gitmirror", true).await;
     let name = "e2e-git";
     let res = create_site(&i, &i.admin_token, name, "<h1>mirrored</h1>", Some(false)).await;
@@ -769,6 +810,8 @@ async fn ac07_git_mirror_archive_restore() {
 
 #[tokio::test]
 async fn ac08_mcp_flow() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("mcp").await;
     let rpc = |i: &Instance, body: Value| {
         let client = i.client.clone();
@@ -850,6 +893,8 @@ async fn ac08_mcp_flow() {
 
 #[tokio::test]
 async fn ac09_security_regressions() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("secu").await;
 
     // Injection shell dans le nom : 400, et RIEN créé hors webroot.
@@ -952,6 +997,8 @@ async fn ac09_security_regressions() {
 
 #[tokio::test]
 async fn ac10_multi_user_isolation() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("isolation").await;
     let (carol_name, _pw, carol_cookie) = invited_user(&i, "carol", "carol@test.local").await;
 
@@ -1038,6 +1085,8 @@ async fn ac10_multi_user_isolation() {
 
 #[tokio::test]
 async fn ac11_invite_validation() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("validation").await;
     // CRLF dans l'email (injection d'en-tête) -> 400.
     let res = i
@@ -1082,6 +1131,8 @@ async fn ac11_invite_validation() {
 
 #[tokio::test]
 async fn ac12_password_reset_revokes_tokens() {
+    e2e_skip_if_no_ssh!();
+
     let i = Instance::start("reset").await;
     let (_, pw_a, _) = invited_user(&i, "dave", "dave@test.local").await;
 
@@ -1138,4 +1189,50 @@ async fn ac12_password_reset_revokes_tokens() {
     assert_eq!(res.status(), 200);
     let res = i.get(&dave_token, "/auth/whoami").await;
     assert_eq!(res.status(), 401, "le reset doit révoquer les tokens API");
+}
+
+// ---------- AC-13 : Bearer périmé ne masque pas une session cookie ----------
+// Régression prod : un token agent roté laissé dans localStorage faisait
+// échouer TOUS les appels de la UI malgré une session cookie valide
+// (« Authentification requise » alors que l'utilisateur est connecté).
+
+#[tokio::test]
+async fn ac13_stale_bearer_falls_back_to_cookie() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("bearerfix").await;
+    let (name, _pw, cookie) = invited_user(&i, "erin", "erin@test.local").await;
+
+    // Cookie seul : OK.
+    let res = i
+        .req("GET", "/auth/whoami")
+        .await
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Bearer INVALIDE + cookie valide : l'identité doit tomber sur le
+    // cookie — c'est le fix.
+    let res = i
+        .req("GET", "/auth/whoami")
+        .await
+        .header("authorization", "Bearer f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "un Bearer périmé ne doit pas masquer une session valide");
+    let me: Value = res.json().await.unwrap();
+    assert_eq!(me["name"], name);
+
+    // Bearer invalide SANS cookie : refus, comme avant (agents).
+    let res = i
+        .req("GET", "/auth/whoami")
+        .await
+        .bearer_auth("f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f00f")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
 }

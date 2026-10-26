@@ -294,35 +294,38 @@ impl FromRequestParts<crate::store::AppState> for Identity {
         let err = |msg: &str| (StatusCode::UNAUTHORIZED, msg.to_string());
 
         // 1) Bearer : tokens d'agents (tokens[] + legacy token_hash).
+        // Si le Bearer est invalide, on NE REJETTE PAS immédiatement : un
+        // navigateur peut porter un token périmé en localStorage (rotation)
+        // ALORS que sa session cookie est valide — on retombe sur le cookie.
+        // Un agent (curl/SDK) n'a pas de cookie : le refus final est le même.
+        let mut had_bearer = false;
         if let Some(value) = parts.headers.get(axum::http::header::AUTHORIZATION) {
-            let header = value
-                .to_str()
-                .map_err(|_| err("header Authorization invalide"))?;
-            let token = header
-                .strip_prefix("Bearer ")
-                .ok_or_else(|| err("authentification Bearer attendue"))?;
-            let hash = hash_token(token);
-            let mut cfg = state.cfg.write().expect("lock config");
-            for user in &mut cfg.auth.users {
-                if let Some(tok) = user.tokens.iter_mut().find(|t| t.token_hash == hash) {
-                    // last_used rafraîchi au maximum toutes les heures (mémoire,
-                    // persisté à la prochaine sauvegarde de la config).
-                    if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
-                        tok.last_used_at = Some(now_epoch());
+            if let Ok(header) = value.to_str() {
+                had_bearer = true;
+                if let Some(token) = header.strip_prefix("Bearer ") {
+                    let hash = hash_token(token);
+                    let mut cfg = state.cfg.write().expect("lock config");
+                    for user in &mut cfg.auth.users {
+                        if let Some(tok) = user.tokens.iter_mut().find(|t| t.token_hash == hash) {
+                            // last_used rafraîchi au maximum toutes les heures (mémoire,
+                            // persisté à la prochaine sauvegarde de la config).
+                            if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
+                                tok.last_used_at = Some(now_epoch());
+                            }
+                            return Ok(Identity {
+                                name: user.name.clone(),
+                                role: user.role.clone(),
+                            });
+                        }
+                        if user.token_hash.as_deref() == Some(hash.as_str()) {
+                            return Ok(Identity {
+                                name: user.name.clone(),
+                                role: user.role.clone(),
+                            });
+                        }
                     }
-                    return Ok(Identity {
-                        name: user.name.clone(),
-                        role: user.role.clone(),
-                    });
-                }
-                if user.token_hash.as_deref() == Some(hash.as_str()) {
-                    return Ok(Identity {
-                        name: user.name.clone(),
-                        role: user.role.clone(),
-                    });
                 }
             }
-            return Err(err("token invalide"));
         }
 
         // 2) Cookie de session : humains. Sessions révocables côté serveur ;
@@ -363,7 +366,13 @@ impl FromRequestParts<crate::store::AppState> for Identity {
             }
         }
 
-        Err(err("authentification requise (Bearer ou session)"))
+        // Refus final : message distinct selon qu'un Bearer (invalide) était
+        // présent ou pas — aide au diagnostic côté UI.
+        if had_bearer {
+            Err(err("token invalide (ou session expirée)"))
+        } else {
+            Err(err("authentification requise (Bearer ou session)"))
+        }
     }
 }
 

@@ -591,6 +591,11 @@ async function doLoginPw() {
     TOKEN = '';
     ME = await api('POST', '/auth/login', body);
     LOGIN_2FA = false; $('login-2fa').classList.add('hidden'); $('login-code').value = '';
+    // Un login humain invalide tout token agent périmé en localStorage :
+    // la session cookie fait foi (sinon le header Authorization mort
+    // ferait échouer chaque appel après rechargement).
+    localStorage.removeItem('on-internet_token');
+    TOKEN = '';
     enterApp();
   } catch (e) {
     if (String(e.message).includes('totp_required')) {
@@ -1512,7 +1517,15 @@ applyI18n();
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
   // landing déjà affichée
 } else if (TOKEN) {
-  api('GET', '/auth/whoami').then(m => { ME = m; enterApp(); }).catch(() => { TOKEN = ''; logoutLocal(); show('login'); });
+  api('GET', '/auth/whoami')
+    .then(m => { ME = m; enterApp(); })
+    .catch(() => {
+      // Token périmé (rotation) : purge et reprise par la session cookie.
+      TOKEN = ''; logoutLocal();
+      api('GET', '/auth/whoami')
+        .then(m => { ME = m; enterApp(); })
+        .catch(() => show('login'));
+    });
 } else {
   // pas de token en stock : tenter la reprise de la session cookie
   // (login par mot de passe) avant de retomber sur l'écran de login.
