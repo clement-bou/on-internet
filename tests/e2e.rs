@@ -1275,6 +1275,10 @@ async fn ac_oauth_authorization_code_flow() {
         .build()
         .unwrap();
 
+    // Origin que poserait un navigateur sur un POST du popup (les POST
+    // de formulaire portent toujours Origin).
+    let good_origin = format!("https://{}", i.base.trim_start_matches("http://"));
+
     // 1) Well-known : discovery du resource server et de l'AS.
     let res = i.req("GET", "/.well-known/oauth-protected-resource").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -1347,6 +1351,37 @@ async fn ac_oauth_authorization_code_flow() {
         .unwrap();
     assert_eq!(res.status(), 403, "le garde CSRF doit toujours couvrir les endpoints d'API");
 
+    // Approve en popup cross-site : Origin seul décide (RFC : Origin non
+    // forgeable par un site tiers). Bon Origin → 303 ; Origin étranger → 403.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::COOKIE, &_cookie)
+        .header(reqwest::header::ORIGIN, &good_origin)
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "approve popup avec Origin légitime doit passer");
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::COOKIE, &_cookie)
+        .header(reqwest::header::ORIGIN, "https://evil.example")
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "approve avec Origin tiers doit être bloqué");
+
     // 4) Mauvais mot de passe → 401 (re-render, pas de session).
     let res = no_redirect
         .post(format!("{}/oauth/login", i.base))
@@ -1394,6 +1429,7 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ORIGIN, &good_origin)
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
@@ -1430,6 +1466,7 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ORIGIN, &good_origin)
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),

@@ -192,13 +192,16 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         .map(|c| c.contains("on-internet_session="))
         .unwrap_or(false);
 
-    // Exemption : login OAuth. Le flow authorization-code vit dans un
-    // popup ouvert par un client tiers (claude.ai) — par construction
-    // cross-site. Le formulaire exige les identifiants (argon2), le cookie
-    // de session ne joue AUCUN rôle d'autorisation ici : le garde serait
-    // un faux positif bloquant le flow. /oauth/approve reste couvert (le
-    // cookie SameSite=Lax n'est pas envoyé sur un POST cross-site, la
-    // session ne peut pas être utilisée depuis un autre site).
+    // Exemption ciblée pour le flow OAuth (popup ouvert par un client
+    // tiers type claude.ai — légitimement cross-site pour Sec-Fetch-Site) :
+    // - /oauth/login : aucune vérification ; l'autorisation vient du mot
+    //   de passe (argon2), le cookie ne joue aucun rôle.
+    // - /oauth/approve : le cookie de session autorise — vrai enjeu CSRF.
+    //   On remplace Sec-Fetch-Site (bloquant en popup) par un contrôle
+    //   Origin strict : les navigateurs posent Origin sur tout POST, et
+    //   un site tiers ne peut pas forger Origin=notre origine. Sans
+    //   Origin (client non navigateur) → refus, approve n'a de sens que
+    //   pour un humain avec cookie.
     if is_mutating && has_session_cookie && path == "/oauth/login" {
         return next.run(req).await;
     }
@@ -229,6 +232,18 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
             }
             None => true,
         };
+
+        if path == "/oauth/approve" {
+            // Approve en popup : Origin présent ET correspondant (pas de
+            // Sec-Fetch-Site, trompeur en contexte popup/clients tiers).
+            if !origin_ok || origin.is_none() {
+                tracing::warn!(
+                    "csrf_guard: approve bloqué sur {path} (origin={origin:?})"
+                );
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            }
+            return next.run(req).await;
+        }
 
         if !same_origin || !origin_ok {
             tracing::warn!(
