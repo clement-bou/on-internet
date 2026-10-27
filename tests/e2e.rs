@@ -1236,3 +1236,296 @@ async fn ac13_stale_bearer_falls_back_to_cookie() {
         .unwrap();
     assert_eq!(res.status(), 401);
 }
+
+// ---------- AC-OAUTH : flow authorization code + PKCE (clients type claude.ai) ----------
+
+/// base64url sans padding (PKCE S256), identique à src/oauth.rs.
+fn b64url_test(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(T[(b[2] & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Flow complet comme un client MCP OAuth : well-known → DCR → authorize
+/// (login + consentement) → token (PKCE) → le token minté EST un token
+/// d'agent utilisable sur /mcp ; refresh roté à usage unique.
+#[tokio::test]
+async fn ac_oauth_authorization_code_flow() {
+    // Pas de sshd requis : aucun déploiement dans ce test.
+    use sha2::Digest as _;
+    let i = Instance::start("oauth").await;
+    let (name, password, _cookie) = invited_user(&i, "mar-ortiz", "mar@example.com").await;
+
+    // Client sans suivi de redirects : le callback est externe (claude.ai).
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // 1) Well-known : discovery du resource server et de l'AS.
+    let res = i.req("GET", "/.well-known/oauth-protected-resource").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let wk: Value = res.json().await.unwrap();
+    assert_eq!(wk["resource"], format!("{}/mcp", i.base));
+    assert_eq!(wk["authorization_servers"][0], i.base);
+
+    let res = i.req("GET", "/.well-known/oauth-authorization-server").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let as_meta: Value = res.json().await.unwrap();
+    assert_eq!(as_meta["authorization_endpoint"], format!("{}/oauth/authorize", i.base));
+    assert_eq!(as_meta["registration_endpoint"], format!("{}/oauth/register", i.base));
+    assert!(as_meta["code_challenge_methods_supported"].to_string().contains("S256"));
+
+    // 2) Dynamic client registration (RFC 7591), client public.
+    let res = i
+        .req("POST", "/oauth/register")
+        .await
+        .json(&serde_json::json!({
+            "client_name": "Claude (test)",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "DCR doit réussir");
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
+
+    // 3) Authorize sans session → formulaire de login (params préservés).
+    let verifier = rand_hex(64);
+    let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st123&code_challenge={}&code_challenge_method=S256",
+        urlencode(&client_id), urlencode(&redirect_uri), urlencode(&challenge),
+    );
+    let res = i.req("GET", &auth_url).await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("/oauth/login"), "doit afficher le formulaire de login");
+
+    // 4) Mauvais mot de passe → 401 (re-render, pas de session).
+    let res = no_redirect
+        .post(format!("{}/oauth/login", i.base))
+        .form(&[
+            ("login", "mar-ortiz"), ("password", "wrong-password"),
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    // 5) Bon mot de passe → 303 + Set-Cookie + retour au consentement.
+    let res = no_redirect
+        .post(format!("{}/oauth/login", i.base))
+        .form(&[
+            ("login", "mar-ortiz"), ("password", password.as_str()),
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "login OAuth doit rediriger");
+    let cookie = session_cookie(&res).expect("cookie de session après login OAuth");
+    assert_eq!(res.headers().get("location").unwrap(), auth_url.as_str());
+
+    // 6) Authorize avec session → consentement.
+    let res = i
+        .client
+        .get(format!("{}{}", i.base, auth_url))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("/oauth/approve"), "doit afficher le consentement");
+    assert!(body.contains("Claude (test)"), "le nom du client doit être affiché");
+
+    // 7) Approbation → 303 vers le callback avec code + state.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(location.starts_with(&redirect_uri), "callback attendu: {location}");
+    let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+    assert!(location.contains("state=st123"));
+
+    // 8) Token avec mauvais verifier → invalid_grant. Le code est consommé
+    //    même à échec (usage unique strict, RFC 6749) : un nouveau cycle
+    //    authorize/approve est nécessaire pour l'échange nominal.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[
+            ("grant_type", "authorization_code"), ("code", code.as_str()),
+            ("client_id", client_id.as_str()), ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", "wrong-verifier"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let err: Value = res.json().await.unwrap();
+    assert_eq!(err["error"], "invalid_grant");
+
+    // Second cycle approve → code neuf (l'ancien est mort même raté).
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+    let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+
+    // 9) Token avec le bon verifier → access token UTILISABLE sur /mcp.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[
+            ("grant_type", "authorization_code"), ("code", code.as_str()),
+            ("client_id", client_id.as_str()), ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "échange code→token doit réussir");
+    let tok: Value = res.json().await.unwrap();
+    let access = tok["access_token"].as_str().unwrap().to_string();
+    let refresh = tok["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(tok["token_type"], "Bearer");
+
+    // Le code est à usage unique.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[
+            ("grant_type", "authorization_code"), ("code", code.as_str()),
+            ("client_id", client_id.as_str()), ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "code déjà consommé");
+
+    // 10) Le token minté est un token d'agent : MCP initialize passe.
+    let res = i
+        .req("POST", "/mcp")
+        .await
+        .bearer_auth(&access)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "claude-test", "version": "1.0"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(res.status(), 401, "le token OAuth doit authentifier le MCP");
+    assert_eq!(res.status(), 200);
+
+    // 11) Le token est visible dans la liste du user, nommé d'après le client.
+    let res = i.admin("GET", &format!("/users/{name}/tokens")).await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let tokens: Value = res.json().await.unwrap();
+    let names: Vec<String> = tokens.as_array().unwrap().iter()
+        .map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert!(names.iter().any(|n| n == "claude-test"), "token nommé claude-test attendu: {names:?}");
+
+    // 12) Refresh : rotation (nouveau couple), l'ancien refresh est mort.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "refresh doit réussir");
+    let tok2: Value = res.json().await.unwrap();
+    let access2 = tok2["access_token"].as_str().unwrap().to_string();
+    assert_ne!(access2, access, "l'access token doit être roté");
+
+    // Le refresh réutilisée (vol/bug) → invalid_grant.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "refresh token à usage unique");
+
+    // Le nouveau token marche toujours sur /mcp, l'ancien access est mort.
+    let res = i
+        .req("POST", "/mcp")
+        .await
+        .bearer_auth(&access2)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "claude-test", "version": "1.0"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "le token rafraîchi doit marcher");
+    let res = i
+        .req("POST", "/mcp")
+        .await
+        .bearer_auth(&access)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "claude-test", "version": "1.0"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401, "l'ancien access doit être révoqué par la rotation");
+}
+
+/// urlencode minimal pour les query params du test.
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}

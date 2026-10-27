@@ -335,6 +335,37 @@ pub(crate) fn validate_ns_legacy(name: &str) -> Result<()> {
     }
 }
 
+/// Préfiltre « shared with me » : pages dont la méta mentionne un email
+/// (shares[] ou pending_shares — les faux positifs pending sont filtrés
+/// par la relecture de la méta côté appelant). Un seul round-trip SSH.
+pub async fn metas_mentioning_email(
+    env: &Environment,
+    email: &str,
+) -> Result<Vec<(String, String)>> {
+    if !crate::authx::validate_email(email) {
+        return Ok(Vec::new());
+    }
+    let root = shq(env.webroot.trim_end_matches('/'));
+    let needle = shq(&format!("\"{email}\""));
+    let remote = format!(
+        "grep -rlF {needle} --include=.on-internet.json {root} 2>/dev/null || true"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            // <root>/<user>/<page>/.on-internet.json
+            let rel = l.trim().strip_prefix(env.webroot.trim_end_matches('/'))?.strip_prefix('/')?;
+            let mut it = rel.split('/');
+            let user = it.next()?.to_string();
+            let page = it.next()?.to_string();
+            crate::domain::validate_name(&user).ok()?;
+            crate::domain::validate_name(&page).ok()?;
+            Some((user, page))
+        })
+        .collect())
+}
+
 /// Renomme le NAMESPACE entier d'un user (username éditable, ADR-0009) :
 /// déplace webroot/<old> vers webroot/<new> et met à jour le champ owner
 /// de chaque méta. Les pages bougent avec, leurs URLs changent.

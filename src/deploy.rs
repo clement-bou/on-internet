@@ -604,6 +604,51 @@ pub async fn set_site_shares(
     Ok(())
 }
 
+/// Pages partagées avec l'utilisateur courant (son email figure dans
+/// les grants actifs, ADR-0008). Préfiltre grep + relecture des métas
+/// (les partages en attente ne comptent PAS : grant à la consommation).
+pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Result<Vec<SiteInfo>> {
+    let Some(email) = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == identity.name)
+        .and_then(|u| u.email.clone())
+    else {
+        return Ok(Vec::new());
+    };
+    let email = email.to_lowercase();
+    let mut out = Vec::new();
+    for (env_name, env) in &cfg.environments {
+        if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
+            continue;
+        }
+        let candidates = match crate::providers::vps::metas_mentioning_email(env, &email).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        for (user, name) in candidates {
+            // Grant ACTIF uniquement (pas pending) : relecture de la méta.
+            let Ok(Some(meta)) = crate::providers::vps::site_meta(env, &user, &name).await else {
+                continue;
+            };
+            if !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email)) {
+                continue;
+            }
+            out.push(SiteInfo {
+                name: name.clone(),
+                user: user.clone(),
+                url: env.url_for_user(&user, &name),
+                environment: env_name.clone(),
+                owner: meta.owner,
+                created_at: meta.created_at,
+                public: meta.public,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Renomme le NAMESPACE d'un user (username éditable, ADR-0009) sur tous
 /// les environnements vps : webroot/<old> -> webroot/<new>, métas owner
 /// mises à jour, toutes les URLs du user changent.

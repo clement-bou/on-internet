@@ -212,6 +212,21 @@ pub fn router(state: AppState) -> Router {
         .route("/i18n-b.js", get(i18n_b))
         .route("/i18n-c.js", get(i18n_c))
         .route("/healthz", get(healthz))
+        // OAuth 2.1 (clients MCP type claude.ai — cf. src/oauth.rs)
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::oauth::authorization_server),
+        )
+        .route("/oauth/register", post(crate::oauth::register))
+        .route("/oauth/authorize", get(crate::oauth::authorize))
+        .route("/oauth/login", post(crate::oauth::oauth_login))
+        .route("/oauth/approve", post(crate::oauth::oauth_approve))
+        .route("/oauth/deny", post(crate::oauth::oauth_deny))
+        .route("/oauth/token", post(crate::oauth::token))
         .route("/auth/whoami", get(whoami))
         .route("/auth/preferences", axum::routing::put(set_preferences))
         .route("/auth/rename-username", axum::routing::put(users::rename_self_username))
@@ -241,6 +256,18 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/set-password", post(auth_routes::set_password))
         .route("/auth/invites", post(auth_routes::create_invite))
         .route("/auth/resets", post(auth_routes::create_reset))
+        .route(
+            "/auth/invite-requests",
+            get(auth_routes::list_invite_requests).post(auth_routes::create_invite_request),
+        )
+        .route(
+            "/auth/invite-requests/{id}/approve",
+            post(auth_routes::approve_invite_request),
+        )
+        .route(
+            "/auth/invite-requests/{id}/reject",
+            post(auth_routes::reject_invite_request),
+        )
         .route("/auth/accept", post(auth_routes::accept_invite).get(index))
         .route("/auth/site-access", get(sites::site_access))
         // Grants (ADR-0008) : liens de partage + interstitial page privée.
@@ -287,6 +314,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(sites::set_site_visibility),
         )
         .route("/sites/{name}/html", get(sites::site_html))
+        .route("/sites/shared", get(sites::shared_with_me))
         .route(
             "/sites/{name}/shares",
             get(sites::list_shares)

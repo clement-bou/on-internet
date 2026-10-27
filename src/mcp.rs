@@ -225,6 +225,44 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "request_invite",
+            "description": "Asks the admins to invite someone who has no account yet (any user can request; an admin must approve before the person receives their signup email). Use when the user wants to share a page with someone who has no account.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "email": { "type": "string", "description": "Email of the person to invite" },
+                    "note": { "type": "string", "description": "Optional context for the admins" }
+                },
+                "required": ["email"]
+            }
+        },
+        {
+            "name": "list_invite_requests",
+            "description": "Admin only: pending invitation requests (who asked, for which email, when).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "approve_invite_request",
+            "description": "Admin only: approves an invitation request — creates the account placeholder and sends the signup email. The trace records the ORIGINAL requester as the inviter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Request id from list_invite_requests" },
+                    "name": { "type": "string", "description": "Username for the new account (default: derived from the email)" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "reject_invite_request",
+            "description": "Admin only: rejects an invitation request. Nothing is sent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string", "description": "Request id" } },
+                "required": ["id"]
+            }
+        },
+        {
             "name": "set_default_visibility",
             "description": "Sets the default visibility of the user's FUTURE sites (private by default). Does not change existing sites.",
             "inputSchema": {
@@ -412,6 +450,21 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
                     return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
+                // Only admins can invite to the platform: a non-admin may
+                // only share with EXISTING accounts. The error guides the
+                // agent: ASK the user whether to request an admin approval,
+                // then call request_invite.
+                if !identity.is_admin() {
+                    let e = email.trim().to_lowercase();
+                    let known = cfg.auth.users.iter().any(|u| {
+                        u.email.as_deref().map(|x| x.eq_ignore_ascii_case(&e)).unwrap_or(false)
+                    });
+                    if !known {
+                        return tool_error(format!(
+                            "{e} has no account yet. Only an admin can create one. Ask the user: do you want me to request an invitation from an admin? If yes, call request_invite(email: \"{e}\") — the admin will approve and the person will receive the signup email."
+                        ));
+                    }
+                }
                 if let Err(e) = crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                     return tool_error(e.to_string());
                 }
@@ -444,6 +497,72 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .map_err(|e| e.to_string())
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "request_invite" => match arg_str("email") {
+            Ok(email) => {
+                let note = args.get("note").and_then(|v| v.as_str()).map(str::to_string);
+                match crate::api::auth_routes::create_invite_request_core(state, &identity.name, &email, note).await {
+                    Ok(out) => Ok(serde_json::json!({
+                        "requested": true,
+                        "email": out.email,
+                        "requested_by": out.requested_by,
+                        "status": "pending admin approval — the person will receive their signup email once approved",
+                    })),
+                    Err((code, msg)) => {
+                        if code == StatusCode::CONFLICT { Err(msg) } else { Err(msg) }
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        },
+        "list_invite_requests" => {
+            if !identity.is_admin() {
+                return tool_error("admin only".to_string());
+            }
+            let cfg2 = state.cfg.read().expect("lock config");
+            Ok(serde_json::json!({ "requests": cfg2.auth.invite_requests }))
+        }
+        "approve_invite_request" => match arg_str("id") {
+            Ok(id) => {
+                if !identity.is_admin() {
+                    return tool_error("admin only".to_string());
+                }
+                let name = args.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                let base = cfg
+                    .server
+                    .public_url
+                    .clone()
+                    .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                match crate::api::auth_routes::approve_invite_core(state, &id, name, None, &base).await {
+                    Ok(out) => Ok(serde_json::json!({
+                        "approved": true,
+                        "email": out.email,
+                        "invited_by": out.requested_by,
+                        "status": "signup email sent",
+                    })),
+                    Err((_, msg)) => Err(msg),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        "reject_invite_request" => match arg_str("id") {
+            Ok(id) => {
+                if !identity.is_admin() {
+                    return tool_error("admin only".to_string());
+                }
+                let mut cfg2 = cfg.clone();
+                let before = cfg2.auth.invite_requests.len();
+                cfg2.auth.invite_requests.retain(|r| r.id != id);
+                if cfg2.auth.invite_requests.len() == before {
+                    Err("request not found".to_string())
+                } else {
+                    match crate::store::persist(state, cfg2) {
+                        Ok(()) => Ok(serde_json::json!({ "rejected": true })),
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            Err(e) => Err(e),
         },
         "set_default_visibility" => match args.get("public").and_then(|v| v.as_bool()) {
             Some(public) => {
@@ -532,6 +651,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     totp_recovery: vec![],
                     required_totp: false,
                     totp_last_counter: None,
+
+                    invited_by: None,
 
                     default_public: false,
 

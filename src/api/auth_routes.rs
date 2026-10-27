@@ -105,6 +105,41 @@ pub(crate) async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let ok = login_core(&state, &headers, &req)?;
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, ok.cookie)],
+        Json(Whoami {
+            name: ok.user,
+            role: ok.role,
+            totp_enabled: ok.totp_enabled,
+            totp_required: ok.totp_required,
+            sites_count: 0,
+            max_sites: None,
+            default_public: false,
+            default_url_style: authx::URL_STYLE_PATH.to_string(),
+        }),
+    ))
+}
+
+/// Succès de login : session créée (identifiant + cookie prêt à poser).
+pub(crate) struct LoginSuccess {
+    pub user: String,
+    pub role: String,
+    pub totp_enabled: bool,
+    pub totp_required: bool,
+    /// Valeur du cookie de session à renvoyer tel quel en Set-Cookie.
+    pub cookie: String,
+}
+
+/// Cœur du login, partagé par la REST API (Json) et le flow OAuth
+/// (formulaire HTML de /oauth/authorize) : throttle, argon2, TOTP
+/// (anti-rejeu + codes de récupération), création de session.
+pub(crate) fn login_core(
+    state: &AppState,
+    headers: &HeaderMap,
+    req: &LoginRequest,
+) -> Result<LoginSuccess, (StatusCode, String)> {
     let login = req.login.trim().to_lowercase();
     // Throttle AVANT le hachage argon2 : pas d'oracle de timing, pas de
     // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
@@ -191,7 +226,7 @@ pub(crate) async fn login(
                 u.totp_recovery.retain(|r| !authx::ct_eq(r, &hash));
             }
         }
-        persist(&state, cfg2)?;
+        persist(state, cfg2)?;
     }
     // Succès : on efface le compteur d'échecs.
     LOGIN_FAILS
@@ -199,32 +234,22 @@ pub(crate) async fn login(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&login);
     let session = crate::sessions::create(
-        &state,
+        state,
         &user_name,
         headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
     );
-    let secure = secure_request(&headers);
+    let secure = secure_request(headers);
     let domain = cookie_domain(&cfg);
-    Ok((
-        StatusCode::OK,
-        [(
-            header::SET_COOKIE,
-            authx::session_cookie(&session.id, secure, domain.as_deref()),
-        )],
-        Json(Whoami {
-            name: user_name,
-            role: user_role,
-            totp_enabled,
-            totp_required: required_totp,
-            sites_count: 0,
-            max_sites: None,
-            default_public: false,
-            default_url_style: authx::URL_STYLE_PATH.to_string(),
-        }),
-    ))
+    Ok(LoginSuccess {
+        user: user_name,
+        role: user_role,
+        totp_enabled,
+        totp_required: required_totp,
+        cookie: authx::session_cookie(&session.id, secure, domain.as_deref()),
+    })
 }
 
 pub(crate) async fn logout(
@@ -302,7 +327,7 @@ pub(crate) async fn set_password(
 /// (affiché à l'admin, remis à la main — pas de SMTP en v1).
 pub(crate) async fn create_invite(
     State(state): State<AppState>,
-    _admin: AdminOnly,
+    admin: AdminOnly,
     headers: HeaderMap,
     Json(req): Json<InviteRequest>,
 ) -> Result<(StatusCode, Json<InviteResponse>), (StatusCode, String)> {
@@ -343,6 +368,7 @@ pub(crate) async fn create_invite(
     cfg.auth.users.push(AuthUser {
         name: name.clone(),
         email: Some(email),
+        invited_by: Some(admin.0.name.clone()),
         role: role.clone(),
         password_hash: None,
         tokens: vec![],
@@ -354,7 +380,6 @@ pub(crate) async fn create_invite(
         totp_recovery: vec![],
         required_totp: false,
         totp_last_counter: None,
-
         default_public: false,
 
         default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
@@ -747,6 +772,7 @@ fn suggested_name(cfg: &crate::store::Config, email: &str) -> String {
 /// Ne divulgue que ce que le porteur du lien sait déjà : site + email.
 pub(crate) async fn share_info(
     State(state): State<AppState>,
+    OptionalIdentity(identity): OptionalIdentity,
     Query(q): Query<ShareTokenQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config");
@@ -761,12 +787,26 @@ pub(crate) async fn share_info(
             .map(|e| e.eq_ignore_ascii_case(&email))
             .unwrap_or(false)
     });
+    // AC-4.7 : connecté sous un AUTRE compte que le destinataire — la UI
+    // affichera un avertissement avant d'ouvrir (le lien ouvrira une session
+    // pour l'email destinataire, pas pour le compte courant).
+    let current_user = identity
+        .as_ref()
+        .and_then(|id| cfg.auth.users.iter().find(|u| u.name == id.name))
+        .filter(|u| {
+            u.email
+                .as_deref()
+                .map(|e| !e.eq_ignore_ascii_case(&email))
+                .unwrap_or(true)
+        })
+        .map(|u| serde_json::json!({ "name": u.name, "email": u.email }));
     Ok(Json(serde_json::json!({
         "site": _site,
         "user": user,
         "email": email,
         "existing_account": existing,
         "suggested_name": suggested_name(&cfg, &email),
+        "current_user": current_user,
     })))
 }
 
@@ -818,6 +858,12 @@ pub(crate) async fn share_accept(
             cfg.auth.users.push(AuthUser {
                 name: name.clone(),
                 email: Some(email.clone()),
+                // Partage d'un admin vers un email sans compte : le compte
+                // est créé par le lien — trace = le owner de la page.
+                invited_by: crate::deploy::site_status(&cfg, &user, &site)
+                    .await
+                    .ok()
+                    .and_then(|st| st.owner),
                 role: ROLE_USER.to_string(),
                 password_hash: Some(
                     authx::hash_password(password)
@@ -930,11 +976,216 @@ pub(crate) async fn private_landing(
 }
 
 /// Encodage minimal pour paramètre URL (query).
-fn urlencoding_compat(s: &str) -> String {
+pub(crate) fn urlencoding_compat(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+// ---------- Demandes d'invitation (un user ne peut pas inviter) ----------
+// Seul un admin invite. Un user qui veut partager une page avec un email
+// sans compte demande ici ; l'admin approuve (l'invite part alors au
+// nom du demandeur, traçabilité invited_by) ou rejette.
+
+#[derive(Deserialize)]
+pub struct InviteRequestCreate {
+    pub email: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct InviteRequestOut {
+    pub id: String,
+    pub email: String,
+    pub requested_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
+}
+
+fn request_out(r: &crate::store::InviteRequest) -> InviteRequestOut {
+    InviteRequestOut {
+        id: r.id.clone(),
+        email: r.email.clone(),
+        requested_by: r.requested_by.clone(),
+        note: r.note.clone(),
+        created_at: r.created_at,
+    }
+}
+
+/// Core de création de demande (partagé REST + MCP).
+pub(crate) async fn create_invite_request_core(
+    state: &AppState,
+    requested_by: &str,
+    email: &str,
+    note: Option<String>,
+) -> Result<InviteRequestOut, (StatusCode, String)> {
+    let email = email.trim().to_lowercase();
+    if !authx::validate_email(&email) {
+        return Err((StatusCode::BAD_REQUEST, "email invalide".into()));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if cfg.auth.users.iter().any(|u| {
+        u.email
+            .as_deref()
+            .map(|e| e.eq_ignore_ascii_case(&email))
+            .unwrap_or(false)
+    }) {
+        return Err((StatusCode::CONFLICT, "cet email a déjà un compte".into()));
+    }
+    if cfg.auth.invite_requests.iter().any(|r| r.email == email) {
+        return Err((StatusCode::CONFLICT, "une demande existe déjà pour cet email".into()));
+    }
+    let request = crate::store::InviteRequest {
+        id: authx::generate_token()[..12].to_string(),
+        email: email.clone(),
+        requested_by: requested_by.to_string(),
+        note: note.filter(|n| !n.trim().is_empty()),
+        created_at: authx::now_epoch(),
+    };
+    let out = request_out(&request);
+    cfg.auth.invite_requests.push(request);
+    persist(state, cfg)?;
+    Ok(out)
+}
+
+/// Un utilisateur (non-admin) demande l'invitation d'un email.
+pub(crate) async fn create_invite_request(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<InviteRequestCreate>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    create_invite_request_core(&state, &identity.name, &req.email, req.note).await?;
+    Ok(StatusCode::CREATED)
+}
+
+/// Demandes en attente (admin).
+pub(crate) async fn list_invite_requests(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<Vec<InviteRequestOut>> {
+    let cfg = state.cfg.read().expect("lock config");
+    Json(cfg.auth.invite_requests.iter().map(request_out).collect())
+}
+
+#[derive(Deserialize)]
+pub struct ApproveRequest {
+    /// Username souhaité pour le compte créé (défaut : dérivé de l'email).
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// Core d'approbation (partagé REST + MCP). L'invite part au nom du
+/// DEMANDEUR (invited_by), pas de l'admin qui clique — trace demandée.
+pub(crate) async fn approve_invite_core(
+    state: &AppState,
+    id: &str,
+    name: Option<String>,
+    role: Option<String>,
+    public_base: &str,
+) -> Result<InviteRequestOut, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let Some(pos) = cfg.auth.invite_requests.iter().position(|r| r.id == id) else {
+        return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+    };
+    let request = cfg.auth.invite_requests.remove(pos);
+    let role = role.unwrap_or_else(|| ROLE_USER.to_string());
+    if role != ROLE_ADMIN && role != ROLE_USER {
+        return Err((StatusCode::BAD_REQUEST, format!("rôle inconnu: {role}")));
+    }
+    let email = request.email.clone();
+    if cfg.auth.users.iter().any(|u| {
+        u.email
+            .as_deref()
+            .map(|e| e.eq_ignore_ascii_case(&email))
+            .unwrap_or(false)
+    }) {
+        return Err((StatusCode::CONFLICT, "cet email a déjà un compte".into()));
+    }
+    let name = name
+        .clone()
+        .unwrap_or_else(|| suggested_name(&cfg, &email));
+    crate::domain::validate_name(&name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if cfg.auth.users.iter().any(|u| u.name == name) {
+        return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
+    }
+    cfg.auth.users.push(AuthUser {
+        name: name.clone(),
+        email: Some(email.clone()),
+        // Trace : invité à la demande de `request.requested_by`.
+        invited_by: Some(request.requested_by.clone()),
+        role,
+        password_hash: None,
+        tokens: vec![],
+        token_hash: None,
+        reset_token_hash: None,
+        max_sites: Some(cfg.auth.default_max_sites),
+        totp_secret: None,
+        totp_pending_secret: None,
+        totp_recovery: vec![],
+        required_totp: false,
+        totp_last_counter: None,
+        default_public: false,
+        default_url_style: authx::URL_STYLE_PATH.to_string(),
+    });
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
+    let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
+    let invite_url = format!("{}/auth/accept?token={token}", public_base.trim_end_matches('/'));
+    persist(state, cfg)?;
+    let cfg2 = state.cfg.read().expect("lock config").clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::mail::send_invite(&cfg2, &email, &invite_url).await {
+            tracing::warn!("invite email (approbation): {e}");
+        }
+    });
+    Ok(InviteRequestOut {
+        id: request.id,
+        email: request.email,
+        requested_by: request.requested_by,
+        note: request.note,
+        created_at: request.created_at,
+    })
+}
+
+/// Wrapper REST de l'approbation (admin).
+pub(crate) async fn approve_invite_request(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveRequest>,
+) -> Result<(StatusCode, Json<InviteRequestOut>), (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let out = approve_invite_core(
+        &state,
+        &id,
+        req.name,
+        req.role,
+        &crate::api::base_url(&headers, &cfg),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+/// Rejet : la demande est retirée, rien n'est envoyé.
+pub(crate) async fn reject_invite_request(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let before = cfg.auth.invite_requests.len();
+    cfg.auth.invite_requests.retain(|r| r.id != id);
+    if cfg.auth.invite_requests.len() == before {
+        return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+    }
+    persist(&state, cfg)?;
+    Ok(StatusCode::NO_CONTENT)
 }

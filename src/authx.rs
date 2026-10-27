@@ -54,6 +54,10 @@ pub struct AuthToken {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub last_used_at: Option<i64>,
+    /// Hash du refresh token OAuth associé (clients MCP type claude.ai).
+    /// Rotation à chaque refresh : l'ancien est invalidé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +106,10 @@ pub struct AuthUser {
     /// on-internet.cloud/<site>/) ou "subdomain" (<site>.on-internet.cloud).
     #[serde(default = "default_url_style", skip_serializing_if = "is_default_url_style")]
     pub default_url_style: String,
+    /// Traçabilité : nom de l'utilisateur qui a invité ce compte
+    /// (admin direct, ou demandeur approuvé).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invited_by: Option<String>,
 }
 
 pub const URL_STYLE_PATH: &str = "path";

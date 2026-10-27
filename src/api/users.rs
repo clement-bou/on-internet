@@ -44,6 +44,9 @@ pub struct PublicUser {
     pub totp_enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required_totp: bool,
+    /// Traçabilité : qui a invité ce compte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invited_by: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -84,6 +87,7 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                 max_sites: u.max_sites,
                 totp_enabled: u.totp_secret.is_some(),
                 required_totp: u.required_totp,
+                invited_by: u.invited_by.clone(),
             })
             .collect(),
     )
@@ -121,6 +125,7 @@ pub(crate) async fn create_user(
             token_hash: authx::hash_token(&token),
             created_at: Some(authx::now_epoch()),
             last_used_at: None,
+            refresh_hash: None,
         }],
         token_hash: None,
         reset_token_hash: None,
@@ -130,6 +135,8 @@ pub(crate) async fn create_user(
         totp_recovery: vec![],
         required_totp: false,
         totp_last_counter: None,
+
+        invited_by: None,
 
         default_public: false,
 
@@ -238,6 +245,7 @@ pub(crate) async fn create_token(
         token_hash: authx::hash_token(&token),
         created_at: Some(authx::now_epoch()),
         last_used_at: None,
+        refresh_hash: None,
     });
     persist(&state, cfg)?;
     Ok((StatusCode::CREATED, Json(TokenCreated {

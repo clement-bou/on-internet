@@ -8,6 +8,7 @@ mod git;
 mod mail;
 mod manifest;
 mod mcp;
+mod oauth;
 mod providers;
 mod sessions;
 mod store;
@@ -63,6 +64,7 @@ async fn main() -> Result<()> {
                     token_hash: authx::hash_token(&token),
                     created_at: Some(authx::now_epoch()),
                     last_used_at: None,
+                    refresh_hash: None,
                 }],
                 token_hash: None,
                 reset_token_hash: None,
@@ -72,6 +74,8 @@ async fn main() -> Result<()> {
                 totp_recovery: vec![],
                 required_totp: false,
                 totp_last_counter: None,
+
+                invited_by: None,
 
                 default_public: false,
 
@@ -97,6 +101,7 @@ async fn main() -> Result<()> {
                     token_hash: hash,
                     created_at: None,
                     last_used_at: None,
+                    refresh_hash: None,
                 });
                 changed = true;
             }

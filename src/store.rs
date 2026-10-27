@@ -24,11 +24,29 @@ pub struct Config {
     /// Cibles de déploiement : type kubernetes ou vps.
     #[serde(default)]
     pub environments: std::collections::BTreeMap<String, Environment>,
+    /// Demandes d'invitation en attente (tracées : demandeur, date).
+    /// Seul un admin peut inviter : un user non-admin qui veut partager
+    /// avec un email sans compte demande ici, l'admin approuve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invite_requests: Vec<InviteRequest>,
     /// Secret partagé avec nginx pour l'endpoint interne d'auth_request
     /// (/auth/site-access) : les appels qui ne portent pas ce header sont
     /// refusés — l'endpoint n'est pas destiné à être appelé directement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_request_secret: Option<String>,
+}
+
+/// Demande d'invitation émise par un utilisateur (lui-même non-admin) :
+/// seul un admin peut inviter, donc la demande attend son approbation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InviteRequest {
+    pub id: String,
+    pub email: String,
+    /// Nom du user qui demande l'invitation.
+    pub requested_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
 }
 
 /// Relais SMTP pour la livraison des magic links (OVH, SendGrid, SMTP perso).
@@ -156,6 +174,28 @@ pub struct AuthConfig {
     /// Quota de sites appliqué à tout nouveau user (défaut : 5).
     #[serde(default = "default_user_quota")]
     pub default_max_sites: usize,
+    /// Demandes d'invitation en attente (tracées : demandeur, date).
+    /// Seul un admin peut inviter : un user non-admin qui veut partager
+    /// avec un email sans compte demande ici, l'admin approuve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invite_requests: Vec<InviteRequest>,
+    /// Clients OAuth enregistrés (RFC 7591 dynamic client registration) :
+    /// clients publics (PKCE, pas de secret) type claude.ai. Persistés dans
+    /// la config : l'enregistrement survit aux redémarrages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_clients: Vec<OAuthClient>,
+}
+
+/// Client OAuth public (MCP) : identifié par client_id, callback(s)
+/// exacts, PKCE obligatoire côté authorize.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthClient {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    pub created_at: i64,
 }
 
 fn default_auth_method() -> String {

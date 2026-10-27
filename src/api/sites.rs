@@ -431,6 +431,18 @@ pub struct ShareSentResponse {
     pub emailed_to: String,
 }
 
+/// Pages partagées avec l'utilisateur courant (via son email).
+pub(crate) async fn shared_with_me(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Vec<SiteInfo>>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    deploy::shared_sites(&cfg, &identity)
+        .await
+        .map(Json)
+        .map_err(|e| super::internal_err("shared_sites", e))
+}
+
 /// Grants d'un site (owner/admin).
 pub(crate) async fn list_shares(
     State(state): State<AppState>,
@@ -469,6 +481,24 @@ pub(crate) async fn create_share(
     access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
+    // Seul un admin peut inviter sur la plateforme : un non-admin ne
+    // partage qu'avec des emails ayant DÉJÀ un compte. Sinon il doit
+    // demander l'invitation (POST /auth/invite-requests).
+    if !identity.is_admin() {
+        let email = req.email.trim().to_lowercase();
+        let known = cfg.auth.users.iter().any(|u| {
+            u.email
+                .as_deref()
+                .map(|e| e.eq_ignore_ascii_case(&email))
+                .unwrap_or(false)
+        });
+        if !known {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cet email n'a pas de compte — seul un admin peut inviter : demande l'invitation (POST /auth/invite-requests)".into(),
+            ));
+        }
+    }
     let base = super::base_url(&headers, &cfg);
     deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base)
         .await
