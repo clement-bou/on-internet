@@ -10,6 +10,7 @@ function i18nMerge(entries) {
 i18nMerge({
   en: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Host capacity',
+    mcp_title: 'MCP endpoint', mcp_hint: 'Use it with one of the tokens below to plug an agent in (Vibe CLI, custom connector, etc.).',
     cpu: 'CPU', ram: 'RAM', disk: 'Disk', load: 'Load', cores: 'vCPU',
     filter_all: 'All users', created: 'Live since', last_visit: 'Last visit',
     visits_today: 'visits today', never: 'never',
@@ -59,6 +60,7 @@ i18nMerge({
   },
   fr: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Capacité de l\'hôte',
+    mcp_title: 'Lien MCP', mcp_hint: 'À utiliser avec un token ci-dessous pour brancher un agent (Vibe CLI, custom connector, etc.).',
     cpu: 'CPU', ram: 'RAM', disk: 'Disque', load: 'Charge', cores: 'vCPU',
     filter_all: 'Tous les users', created: 'Live depuis', last_visit: 'Dernière visite',
     visits_today: 'visites aujourd\'hui', never: 'jamais',

@@ -381,6 +381,14 @@
 
   <div id="tab-account" class="hidden">
     <div class="card">
+      <h2 data-i18n="mcp_title"></h2>
+      <p class="mut" data-i18n="mcp_hint"></p>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+        <code id="mcp-url" style="background:var(--bg2);color:var(--txt);padding:9px 13px;border-radius:10px;font-size:.9rem;word-break:break-all"></code>
+        <span id="mcp-copy"></span>
+      </div>
+    </div>
+    <div class="card">
       <h2 data-i18n="defaults_title"></h2>
       <p class="mut" data-i18n="defaults_hint"></p>
       <label style="display:flex;gap:8px;align-items:center;margin:10px 0">
@@ -660,6 +668,9 @@ document.addEventListener('click', e => {
 // ---------- landing (magic link) + onboarding ----------
 const MAGIC = new URLSearchParams(location.search).get('token');
 const MCP_URL = location.origin + '/mcp';
+// Lien MCP affiché en clair dans l'onglet Mon compte (statique, rempli une fois).
+document.getElementById('mcp-url').textContent = MCP_URL;
+document.getElementById('mcp-copy').innerHTML = copyBtn(MCP_URL);
 const AGENTS = {
   mistral: { tokenName: 'mistral', logo: 'vibe', label: 'Mistral Vibe', sub: 'agent_sub_mistral',
     docs: (tok) => [
