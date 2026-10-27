@@ -256,29 +256,39 @@ pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Révoque la session serveur portée par ce cookie.
-    if let Some(id) = current_session_id(&headers) {
+    // Révoque TOUTES les sessions portées par les cookies de la requête :
+    // un vieux cookie host-only peut coexister avec le Domain actuel.
+    for id in current_session_ids(&headers) {
         crate::sessions::revoke_by_id(&state, &id);
     }
     let secure = secure_request(&headers);
-    // Le cookie de session est posé avec Domain=<racine>, il faut le même
-    // Domain pour que le navigateur le supprime (I1).
+    // Double clear : le Domain=<racine> ET la variante host-only — un clear
+    // avec Domain ne supprime jamais un cookie host-only (I1), il faut
+    // émettre les deux pour nettoyer les navigateurs pollués.
     let domain = cookie_domain(&state.cfg.read().expect("lock config"));
     (
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, authx::clear_session_cookie(secure, domain.as_deref()))],
+        axum::response::AppendHeaders([
+            (header::SET_COOKIE, authx::clear_session_cookie(secure, None)),
+            (
+                header::SET_COOKIE,
+                authx::clear_session_cookie(secure, domain.as_deref()),
+            ),
+        ]),
     )
 }
 
-/// Identifiant de session porté par le cookie de la requête, s'il existe.
-fn current_session_id(headers: &HeaderMap) -> Option<String> {
-    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-    let prefix = format!("{}=", authx::SESSION_COOKIE);
-    cookies
-        .split(';')
-        .map(|c| c.trim())
-        .find_map(|c| c.strip_prefix(&prefix))
-        .map(str::to_string)
+/// Identifiants de session portés par les cookies de la requête (il peut y
+/// en avoir plusieurs : host-only historique + Domain=<racine>).
+fn current_session_ids(headers: &HeaderMap) -> Vec<String> {
+    let cookies = match headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        Some(c) => c,
+        None => return Vec::new(),
+    };
+    authx::session_cookie_values(cookies)
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 pub(crate) async fn set_password(
@@ -553,12 +563,12 @@ pub(crate) async fn list_sessions(
     identity: Identity,
     headers: HeaderMap,
 ) -> Json<Vec<PublicSession>> {
-    let current = current_session_id(&headers);
+    let current = current_session_ids(&headers);
     Json(
         crate::sessions::list_for(&state, &identity.name)
             .into_iter()
             .map(|s| PublicSession {
-                current: current.as_deref() == Some(s.id.as_str()),
+                current: current.iter().any(|c| c == &s.id),
                 id: s.id,
                 created_at: s.created_at,
                 last_seen_at: s.last_seen_at,

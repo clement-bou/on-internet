@@ -279,6 +279,20 @@ pub fn clear_session_cookie(secure: bool, domain: Option<&str>) -> String {
     )
 }
 
+/// Valeurs du cookie de session présentes dans un header Cookie, dans
+/// l'ordre. Un navigateur peut porter DEUX cookies homonymes : un host-only
+/// (posé avant que le Domain=<racine> existe) et le Domain actuel — le
+/// clear/logout ne supprime jamais la variante host-only, qui survit donc
+/// indéfiniment. Tout consommateur doit essayer TOUTES les valeurs.
+pub fn session_cookie_values(cookies: &str) -> Vec<&str> {
+    let prefix = format!("{SESSION_COOKIE}=");
+    cookies
+        .split(';')
+        .map(|c| c.trim())
+        .filter_map(|c| c.strip_prefix(&prefix))
+        .collect()
+}
+
 /// Identité authentifiée d'une requête (Bearer agent ou session humaine).
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -338,15 +352,14 @@ impl FromRequestParts<crate::store::AppState> for Identity {
 
         // 2) Cookie de session : humains. Sessions révocables côté serveur ;
         //    les anciens cookies HMAC restent acceptés jusqu'à expiration.
+        //    Plusieurs cookies homonymes peuvent coexister (host-only
+        //    historique + Domain=<racine>) : on essaie chaque valeur, la
+        //    première qui résout gagne — cf. session_cookie_values.
         if let Some(value) = parts.headers.get(axum::http::header::COOKIE) {
             let cookies = value.to_str().map_err(|_| err("cookie invalide"))?;
-            let prefix = format!("{SESSION_COOKIE}=");
-            let token = cookies
-                .split(';')
-                .map(|c| c.trim())
-                .find_map(|c| c.strip_prefix(&prefix));
-            if let Some(token) = token {
-                // a) Session serveur (B1a) : identifiant opaque dans le store.
+            let candidates = session_cookie_values(cookies);
+            // a) Sessions serveur (B1a) : identifiants opaques dans le store.
+            for token in &candidates {
                 if let Some(session) = crate::sessions::lookup(state, token) {
                     let cfg = state.cfg.read().expect("lock config");
                     if let Some(user) = cfg.auth.users.iter().find(|u| u.name == session.user) {
@@ -356,8 +369,10 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                         });
                     }
                 }
-                // b) Legacy HMAC : accepté jusqu'à expiration naturelle (≤ TTL).
-                // Sans secret configuré, pas de fallback sur une clé vide (L2).
+            }
+            // b) Legacy HMAC : accepté jusqu'à expiration naturelle (≤ TTL).
+            //    Sans secret configuré, pas de fallback sur une clé vide (L2).
+            for token in &candidates {
                 let cfg = state.cfg.read().expect("lock config");
                 if let Some(secret) = session_secret(&cfg) {
                     if let Some((purpose, user_name)) = verify_token(&secret, token) {

@@ -183,6 +183,7 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
     use axum::http::{Method, StatusCode};
 
     let method = req.method().clone();
+    let path = req.uri().path().to_string();
     let is_mutating = matches!(method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
     let has_session_cookie = req
         .headers()
@@ -190,6 +191,17 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         .and_then(|v| v.to_str().ok())
         .map(|c| c.contains("on-internet_session="))
         .unwrap_or(false);
+
+    // Exemption : login OAuth. Le flow authorization-code vit dans un
+    // popup ouvert par un client tiers (claude.ai) — par construction
+    // cross-site. Le formulaire exige les identifiants (argon2), le cookie
+    // de session ne joue AUCUN rôle d'autorisation ici : le garde serait
+    // un faux positif bloquant le flow. /oauth/approve reste couvert (le
+    // cookie SameSite=Lax n'est pas envoyé sur un POST cross-site, la
+    // session ne peut pas être utilisée depuis un autre site).
+    if is_mutating && has_session_cookie && path == "/oauth/login" {
+        return next.run(req).await;
+    }
 
     if is_mutating && has_session_cookie {
         let sec_fetch_site = req
@@ -219,6 +231,10 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         };
 
         if !same_origin || !origin_ok {
+            tracing::warn!(
+                "csrf_guard: requête bloquée sur {path} (sec-fetch-site={sec_fetch_site:?}, origin={:?})",
+                req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok())
+            );
             return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
         }
     }

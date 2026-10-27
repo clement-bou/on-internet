@@ -276,6 +276,7 @@ environments:
     user: {user}
     webroot: {webroot}
     path_base: http://127.0.0.1:{port}
+    subdomain_base: e2e.local
 auth_request_secret: {internal_secret}
 smtp:
   enabled: true
@@ -1315,6 +1316,36 @@ async fn ac_oauth_authorization_code_flow() {
     assert_eq!(res.status(), 200);
     let body = res.text().await.unwrap();
     assert!(body.contains("/oauth/login"), "doit afficher le formulaire de login");
+    // 2FA en SECOND temps : pas de champ TOTP tant que le compte ne l'exige pas.
+    assert!(!body.contains("totp_code"), "pas de champ 2FA à l'étape 1");
+
+    // 4) Popup cross-site AVEC cookie de session : le garde CSRF doit
+    //    laisser passer /oauth/login (login OAuth légitimement cross-site,
+    //    l'autorisation vient du mot de passe, pas du cookie).
+    let res = no_redirect
+        .post(format!("{}/oauth/login", i.base))
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::COOKIE, &_cookie)
+        .form(&[
+            ("login", "mar-ortiz"), ("password", "wrong-password"),
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401, "cookie + cross-site sur /oauth/login : 401 attendu, pas 403 CSRF");
+    // Le même contexte cross-site sur un endpoint d'API normal reste bloqué.
+    let res = no_redirect
+        .post(format!("{}/auth/preferences", i.base))
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::COOKIE, &_cookie)
+        .json(&serde_json::json!({ "default_public": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "le garde CSRF doit toujours couvrir les endpoints d'API");
 
     // 4) Mauvais mot de passe → 401 (re-render, pas de session).
     let res = no_redirect
@@ -1528,4 +1559,80 @@ fn urlencode(s: &str) -> String {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
         _ => format!("%{b:02X}"),
     }).collect()
+}
+
+// ---------- AC-cookie : cookies de session dupliqués (host-only + Domain) ----------
+//
+// Régression prod : un navigateur ayant un vieux cookie host-only
+// `on-internet_session` (d'avant l'attribut Domain) envoie DEUX valeurs
+// homonymes ; l'ancien parser ne lisait que la première (morte) → 401
+// partout après un login pourtant réussi. Le parser doit essayer toutes
+// les valeurs, dans n'importe quel ordre.
+#[tokio::test]
+async fn ac_duplicate_session_cookies_authenticate() {
+    let i = Instance::start("dupcookies").await;
+    let (_name, _pw, cookie) = invited_user(&i, "dup-cookies", "dup@test.local").await;
+    let fresh = cookie.split('=').nth(1).unwrap().to_string();
+
+    // Stale host-only devant + frais derrière (l'ordre navigateur typique).
+    for header_val in [
+        format!("on-internet_session=deadbeef; on-internet_session={fresh}"),
+        format!("on-internet_session={fresh}; on-internet_session=deadbeef"),
+    ] {
+        let res = i
+            .req("GET", "/auth/whoami")
+            .await
+            .header(reqwest::header::COOKIE, &header_val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "cookie valide caché derrière un mort: {header_val}");
+        let me: Value = res.json().await.unwrap();
+        assert_eq!(me["name"], "dup-cookies");
+    }
+
+    // Logout avec les deux cookies : les DEUX sessions sont révoquées, et
+    // la réponse posse deux clears (host-only + Domain).
+    let fresh2 = {
+        // seconde session pour vérifier la révocation multiple
+        let res = i
+            .req("POST", "/auth/login")
+            .await
+            .json(&serde_json::json!({ "login": "dup-cookies", "password": "Passw0rd!dup-cookies" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        session_cookie(&res).unwrap().split('=').nth(1).unwrap().to_string()
+    };
+    let res = i
+        .req("POST", "/auth/logout")
+        .await
+        .header(
+            reqwest::header::COOKIE,
+            format!("on-internet_session={fresh}; on-internet_session={fresh2}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 204);
+    let clears = res
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter(|v| v.contains("Max-Age=0"))
+        .count();
+    let all: Vec<String> = res.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).map(str::to_string).collect();
+    assert_eq!(clears, 2, "logout doit clearer host-only ET Domain, got {all:?}");
+    for id in [&fresh, &fresh2] {
+        let res = i
+            .req("GET", "/auth/whoami")
+            .await
+            .header(reqwest::header::COOKIE, format!("on-internet_session={id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401, "session révoquée au logout");
+    }
 }

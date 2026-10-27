@@ -261,6 +261,73 @@ fn lang_fr(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+/// Formulaire de login du flow OAuth, en DEUX étapes (comme la UI SPA) :
+/// 1. identifiants seuls ; 2. le champ 2FA n'apparaît QUE si le compte a
+/// une 2FA activée (réponse "totp_required" du premier essai). Les noms
+/// de champs (username / current-password / one-time-code) suivent les
+/// conventions des gestionnaires de mots de passe pour le préremplissage.
+fn login_form(
+    p: &AuthorizeParams,
+    fr: bool,
+    prefill: Option<&str>,
+    error: Option<&str>,
+    show_totp: bool,
+) -> Html<String> {
+    let (t, sub, u, p_, btn, totp_lbl, totp_hint) = if fr {
+        (
+            "Connexion",
+            "Connecte-toi pour autoriser cette application.",
+            "Email ou nom d'utilisateur",
+            "Mot de passe",
+            "Se connecter",
+            "Code 2FA",
+            "Ce compte a une 2FA activée. Entre le code de ton app, ou un code de récupération.",
+        )
+    } else {
+        (
+            "Sign in",
+            "Sign in to authorize this application.",
+            "Email or username",
+            "Password",
+            "Sign in",
+            "2FA code",
+            "This account has 2FA enabled. Enter the code from your app, or a recovery code.",
+        )
+    };
+    let err_html = error
+        .map(|e| format!(r#"<p style="color:#c00">{}</p>"#, esc(e)))
+        .unwrap_or_default();
+    let value = prefill.map(|v| format!(r#" value="{}""#, esc(v))).unwrap_or_default();
+    let totp_html = if show_totp {
+        format!(
+            r#"<label for="totp">{}</label><input id="totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code" required><p class="sub">{}</p>"#,
+            esc(totp_lbl),
+            esc(totp_hint),
+        )
+    } else {
+        String::new()
+    };
+    page(
+        fr,
+        t,
+        &format!(
+            r#"<p>{}</p>{err_html}<form method="post" action="/oauth/login">{hidden}
+            <label for="username">{}</label><input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"{value} required>
+            <label for="password">{}</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+            {totp_html}
+            <button class="btn" type="submit">{}</button></form>"#,
+            sub,
+            esc(u),
+            esc(p_),
+            esc(btn),
+            err_html = err_html,
+            value = value,
+            totp_html = totp_html,
+            hidden = hidden_params(p),
+        ),
+    )
+}
+
 pub(crate) async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -281,49 +348,7 @@ pub(crate) async fn authorize(
         }
     };
     match identity {
-        None => {
-            // Pas de session : formulaire de login, paramètres OAuth
-            // préservés en champs cachés.
-            let (t, sub, u, p_, btn, hint, totp) = if fr {
-                (
-                    "Connexion",
-                    "Connecte-toi pour autoriser cette application.",
-                    "Email ou nom d'utilisateur",
-                    "Mot de passe",
-                    "Se connecter",
-                    "",
-                    "Code 2FA (si activée)",
-                )
-            } else {
-                (
-                    "Sign in",
-                    "Sign in to authorize this application.",
-                    "Email or username",
-                    "Password",
-                    "Sign in",
-                    "",
-                    "2FA code (if enabled)",
-                )
-            };
-            page(
-                fr,
-                &t,
-                &format!(
-                    r#"<p>{}</p><form method="post" action="/oauth/login">{hidden}
-                    <label for="login">{}</label><input id="login" name="login" autocomplete="username" required>
-                    <label for="password">{}</label><input id="password" name="password" type="password" autocomplete="current-password" required>
-                    <label for="totp">{}</label><input id="totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code">
-                    <button class="btn" type="submit">{}</button><p class="sub">{}</p></form>"#,
-                    sub,
-                    esc(u),
-                    esc(p_),
-                    esc(totp),
-                    esc(btn),
-                    hint,
-                    hidden = hidden_params(&p),
-                ),
-            )
-        }
+        None => login_form(&p, fr, None, None, false),
         Some(id) => {
             // Session valide : page de consentement.
             let app = esc(client.client_name.as_deref().unwrap_or("MCP client"));
@@ -365,7 +390,9 @@ pub(crate) async fn authorize(
 /// serde_urlencoded). Succès → session + redirect vers /oauth/authorize.
 #[derive(Deserialize)]
 pub struct OAuthLoginForm {
-    pub login: String,
+    /// Accepte "username" (password managers) et l'alias "login".
+    #[serde(default, alias = "login")]
+    pub username: String,
     pub password: String,
     #[serde(default)]
     pub totp_code: Option<String>,
@@ -405,7 +432,7 @@ pub(crate) async fn oauth_login(
 ) -> axum::response::Response {
     let fr = lang_fr(&headers);
     let req = LoginRequest {
-        login: form.login.clone(),
+        login: form.username.clone(),
         password: form.password.clone(),
         totp_code: form.totp_code.clone(),
         recovery_code: form.recovery_code.clone(),
@@ -420,56 +447,49 @@ pub(crate) async fn oauth_login(
                 .into_response()
         }
         Err((status, msg)) => {
-            let (t, u, p_, btn, totp, hint) = if fr {
+            let params = form.oauth_params();
+            // Deux étapes : la 2FA n'est demandée QUE sur "totp_required"
+            // (compte avec TOTP activé). Le username est pré-rempli pour
+            // la seconde étape, jamais le mot de passe.
+            let (error, show_totp, form_status) = if msg == "totp_required" {
                 (
-                    "Connexion",
-                    "Email ou nom d'utilisateur",
-                    "Mot de passe",
-                    "Se connecter",
-                    "Code 2FA (si activée)",
-                    if msg == "totp_required" {
+                    if fr {
                         "Entre ton code 2FA ou un code de récupération."
-                    } else if status == StatusCode::TOO_MANY_REQUESTS {
+                    } else {
+                        "Enter your 2FA code or a recovery code."
+                    },
+                    true,
+                    StatusCode::UNAUTHORIZED,
+                )
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                (
+                    if fr {
                         "Trop de tentatives, réessaie plus tard."
                     } else {
-                        "Identifiants invalides."
+                        "Too many attempts, try again later."
                     },
+                    false,
+                    StatusCode::TOO_MANY_REQUESTS,
                 )
             } else {
                 (
-                    "Sign in",
-                    "Email or username",
-                    "Password",
-                    "Sign in",
-                    "2FA code (if enabled)",
-                    if msg == "totp_required" {
-                        "Enter your 2FA code or a recovery code."
-                    } else if status == StatusCode::TOO_MANY_REQUESTS {
-                        "Too many attempts, try again later."
+                    if fr {
+                        "Identifiants invalides."
                     } else {
                         "Invalid credentials."
                     },
+                    false,
+                    StatusCode::UNAUTHORIZED,
                 )
             };
+            let prefill = if show_totp {
+                Some(form.username.as_str())
+            } else {
+                None
+            };
             (
-                StatusCode::UNAUTHORIZED,
-                page(
-                    fr,
-                    t,
-                    &format!(
-                        r#"<p style="color:#c00">{}</p><form method="post" action="/oauth/login">{hidden}
-                        <label for="login">{}</label><input id="login" name="login" autocomplete="username" required>
-                        <label for="password">{}</label><input id="password" name="password" type="password" autocomplete="current-password" required>
-                        <label for="totp">{}</label><input id="totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code">
-                        <button class="btn" type="submit">{}</button></form>"#,
-                        esc(hint),
-                        esc(u),
-                        esc(p_),
-                        esc(totp),
-                        esc(btn),
-                        hidden = hidden_params(&form.oauth_params()),
-                    ),
-                ),
+                form_status,
+                login_form(&params, fr, prefill, Some(error), show_totp),
             )
                 .into_response()
         }
