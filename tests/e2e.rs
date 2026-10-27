@@ -1275,10 +1275,6 @@ async fn ac_oauth_authorization_code_flow() {
         .build()
         .unwrap();
 
-    // Origin que poserait un navigateur sur un POST du popup (les POST
-    // de formulaire portent toujours Origin).
-    let good_origin = format!("https://{}", i.base.trim_start_matches("http://"));
-
     // 1) Well-known : discovery du resource server et de l'AS.
     let res = i.req("GET", "/.well-known/oauth-protected-resource").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -1351,36 +1347,7 @@ async fn ac_oauth_authorization_code_flow() {
         .unwrap();
     assert_eq!(res.status(), 403, "le garde CSRF doit toujours couvrir les endpoints d'API");
 
-    // Approve en popup cross-site : Origin seul décide (RFC : Origin non
-    // forgeable par un site tiers). Bon Origin → 303 ; Origin étranger → 403.
-    let res = no_redirect
-        .post(format!("{}/oauth/approve", i.base))
-        .header("sec-fetch-site", "cross-site")
-        .header(reqwest::header::COOKIE, &_cookie)
-        .header(reqwest::header::ORIGIN, &good_origin)
-        .form(&[
-            ("response_type", "code"), ("client_id", client_id.as_str()),
-            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
-            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 303, "approve popup avec Origin légitime doit passer");
-    let res = no_redirect
-        .post(format!("{}/oauth/approve", i.base))
-        .header("sec-fetch-site", "cross-site")
-        .header(reqwest::header::COOKIE, &_cookie)
-        .header(reqwest::header::ORIGIN, "https://evil.example")
-        .form(&[
-            ("response_type", "code"), ("client_id", client_id.as_str()),
-            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
-            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 403, "approve avec Origin tiers doit être bloqué");
+
 
     // 4) Mauvais mot de passe → 401 (re-render, pas de session).
     let res = no_redirect
@@ -1424,16 +1391,53 @@ async fn ac_oauth_authorization_code_flow() {
     let body = res.text().await.unwrap();
     assert!(body.contains("/oauth/approve"), "doit afficher le consentement");
     assert!(body.contains("Claude (test)"), "le nom du client doit être affiché");
+    // Token de consentement signé embarqué dans la page (pattern
+    // synchronizer) : seul un client qui a LU cette page peut approver.
+    let consent = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent.is_empty(), "token de consentement attendu dans la page");
+    // Approve en popup cross-site : le token de consentement signé
+    // (émis seulement dans la page de consentement) fait foi — les
+    // en-têtes navigateurs sont inutilisables en popup (Origin: null).
+    // Bon token → 303 ; token forgé → 403.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::COOKIE, &_cookie)
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "approve popup cross-site avec consent valide doit passer");
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::COOKIE, &_cookie)
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", "forged-token-attacker-cannot-have"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "approve avec consent forgé doit être bloqué");
 
     // 7) Approbation → 303 vers le callback avec code + state.
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &good_origin)
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
             ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent.as_str()),
         ])
         .send()
         .await
@@ -1466,11 +1470,11 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &good_origin)
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
             ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent.as_str()),
         ])
         .send()
         .await

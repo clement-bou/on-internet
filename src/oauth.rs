@@ -186,6 +186,35 @@ pub struct AuthorizeParams {
     pub code_challenge: String,
     #[serde(default)]
     pub code_challenge_method: String,
+    /// Consentement signé (anti-CSRF du POST /oauth/approve, pattern
+    /// synchronizer) : la page de consentement embarque un token HMAC
+    /// lié au client + callback + PKCE, court TTL. Les en-têtes
+    /// navigateurs (Origin, Sec-Fetch-Site) sont inutilisables dans un
+    /// popup ouvert par un tiers (Origin: null constaté sur Firefox).
+    #[serde(default)]
+    pub consent: String,
+}
+
+/// Digest des paramètres liés au consentement (client, callback, PKCE).
+fn consent_digest(p: &AuthorizeParams) -> String {
+    let payload = format!("{}|{}|{}", p.client_id, p.redirect_uri, p.code_challenge);
+    let d = Sha256::digest(payload.as_bytes());
+    d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string()
+}
+
+/// Token de consentement pour ces paramètres (TTL 10 min).
+fn consent_token(secret: &str, p: &AuthorizeParams) -> String {
+    authx::sign_token(secret, "consent", &format!("{}|{}", p.client_id, consent_digest(p)), 600)
+}
+
+/// Vérifie le token de consentement soumis par le formulaire.
+fn consent_valid(secret: &str, p: &AuthorizeParams) -> bool {
+    match authx::verify_token(secret, &p.consent) {
+        Some((purpose, subject)) if purpose == "consent" => {
+            authx::ct_eq(&subject, &format!("{}|{}", p.client_id, consent_digest(p)))
+        }
+        _ => false,
+    }
 }
 
 fn validate_authorize(cfg: &Config, p: &AuthorizeParams) -> Result<OAuthClient, String> {
@@ -350,7 +379,9 @@ pub(crate) async fn authorize(
     match identity {
         None => login_form(&p, fr, None, None, false),
         Some(id) => {
-            // Session valide : page de consentement.
+            // Session valide : page de consentement. Le formulaire porte
+            // un token de consentement signé : seul un client qui a LU
+            // cette page (donc avec la session) peut soumettre l'approve.
             let app = esc(client.client_name.as_deref().unwrap_or("MCP client"));
             let (t, ask, grant, deny) = if fr {
                 (
@@ -367,15 +398,20 @@ pub(crate) async fn authorize(
                     "Deny",
                 )
             };
+            let consent = authx::session_secret(&cfg)
+                .filter(|s| !s.is_empty())
+                .map(|s| consent_token(&s, &p))
+                .unwrap_or_default();
             page(
                 fr,
                 &t,
                 &format!(
-                    r#"<p>{}</p><form method="post" action="/oauth/approve">{hidden}
+                    r#"<p>{}</p><form method="post" action="/oauth/approve">{hidden}<input type="hidden" name="consent" value="{}">
                     <button class="btn" type="submit">{}</button></form>
                     <form method="post" action="/oauth/deny">{hidden}
                     <button class="btn" type="submit" style="background:#d1d1d6;color:#1c1c1e;margin-top:12px">{}</button></form>"#,
                     ask,
+                    esc(&consent),
                     esc(grant),
                     esc(deny),
                     hidden = hidden_params(&p),
@@ -421,6 +457,7 @@ impl OAuthLoginForm {
             state: self.state.clone(),
             code_challenge: self.code_challenge.clone(),
             code_challenge_method: self.code_challenge_method.clone(),
+            consent: String::new(),
         }
     }
 }
@@ -513,6 +550,30 @@ pub(crate) async fn oauth_approve(
         tracing::warn!("oauth approve refusé: {e}");
         return page(fr, if fr { "Connexion impossible" } else { "Cannot connect" },
             &format!("<p>{}</p>", esc(&e))).into_response();
+    }
+    // Anti-CSRF du consentement : token signé émis UNIQUEMENT dans la page
+    // de consentement (accessible avec la session). Un POST forgé depuis
+    // un site tiers ne peut pas le connaître — indépendant des en-têtes
+    // navigateurs (Origin: null en popup, Sec-Fetch-Site trompeur).
+    let consent_ok = authx::session_secret(&cfg)
+        .filter(|s| !s.is_empty())
+        .map(|s| consent_valid(&s, &p))
+        .unwrap_or(false);
+    if !consent_ok {
+        tracing::warn!("oauth approve: token de consentement invalide/absent");
+        return (
+            StatusCode::FORBIDDEN,
+            page(
+                fr,
+                if fr { "Connexion impossible" } else { "Cannot connect" },
+                &format!("<p>{}</p>", esc(if fr {
+                    "Consentement invalide ou expiré. Recommence la connexion depuis l'application."
+                } else {
+                    "Consent invalid or expired. Restart the connection from the application."
+                })),
+            ),
+        )
+            .into_response();
     }
     let code = authx::generate_token();
     push_code(AuthzCode {
