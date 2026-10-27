@@ -224,9 +224,24 @@ kubernetes:
 - [x] Streamable HTTP MCP server (network, stateless, Bearer token)
 - [x] Multi-environment (kubernetes / vps), targeted update/delete, site rename
 - [x] Auth v2: passwords (argon2), sessions, admin invites, per-user agent tokens
+- [x] Automatic Git versioning of every page (mirror + archive + restore)
+- [x] Site ownership per user, default quota of 5 sites
+- [x] Grants: pages private by default, sharing by email via one-shot links
+- [x] URLs v3: user namespaces, `https://<username>.on-internet.cloud/<page>/`
+- [x] Full admin user lifecycle from the agent (invite, quota, reset, tokens)
+- [ ] MCP hygiene: drop the obsolete `url_style` arg from `create_site`, document
+  the v3 URL model in the tool descriptions (#3)
+- [ ] UI parity with v3 namespaces: share revoke and archive restore/purge must
+  carry `?user=` (#5, #8)
+- [ ] Security: validate the `next` redirect param (open redirect) (#4)
+- [ ] Onboarding: don't create a duplicate agent token on every click (#7)
+- [ ] Write ADR-0009 (URL v3 / user namespaces) — referenced in the code but
+  missing from `docs/adr/` (#2)
+- [ ] "Shared with me" listing in the UI, grant expiry (ADR-0008 follow-ups)
+- [ ] Kubernetes parity for visibility/grants/meta (same seam as the vps provider)
+- [ ] Custom domains per page for the managed offering
 - [ ] in-cluster container (waiting for an image builder on the machine)
 - [ ] Ingress + wildcard DNS (replace NodePort with `http://<name>.mssf.local`)
-- [ ] automatic Git versioning + CI/CD (Gitea/Woodpecker chain)
-- [ ] site ownership per user, quotas, on-prem/cloud environments
+- [ ] CI/CD pipeline (Gitea/Woodpecker chain)
 - [ ] per-artifact DB provisioner
 - [ ] React UI (the current UI consumes the same REST API)
