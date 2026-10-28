@@ -12,3 +12,6 @@ Template: Status / Context / Decision / Consequences. Content is in English.
 | 0005 | The Git repository is the interface, not the engine | Accepted |
 | 0006 | Attached-mode Git mirror (no platform-managed repo creation) | Accepted |
 | 0007 | Self-hosted first; SaaS would be one full-option deployment plus pricing | Accepted |
+| 0008 | Grants: private-by-default, one-shot share links | Accepted |
+| 0009 | v3 namespace model — user-owned namespaces, editable username | Accepted (retroactive) |
+| 0010 | OAuth 2.1 provider for hosted MCP clients (claude.ai et al.) | Accepted |
