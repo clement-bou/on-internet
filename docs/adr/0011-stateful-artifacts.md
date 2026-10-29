@@ -1,65 +1,66 @@
-# ADR-0011: Stateful artifacts — apps, APIs and MCP servers with persistent volumes
+# ADR-0011: Stateful artifacts — apps, APIs and MCP servers
 
 ## Status
 
-Proposed (companion issue: #13 — not implemented yet)
+Accepted (arbitrated 2026-10-27) — VPS-first scope; implementation pending
 
 ## Context
 
 Today a site is a single static `index.html` deployed to the webroot. The
-product direction includes stateful artifacts: small web apps, APIs, and
-eventually MCP servers and user-managed databases. These need:
+product direction includes dynamic artifacts: full apps (frontend +
+backend, e.g. a todo list with a database), APIs, and later MCP servers
+and user-managed databases. The hosting model has two tiers:
 
-- execution (process/container) instead of a file,
-- persistent state that survives redeploys,
-- per-site storage limits (e.g. 100 MB) tied to the quota model (ADR-0008
-  added `max_sites`; storage adds a second dimension),
-- isolation: untrusted code on the host is a new threat class — the static
-  path never executed anything.
+- **easy mode**: VMs/VPS → containers (podman) — the current production
+  target (`vps-ovh`);
+- **advanced mode**: Kubernetes → pods — carried by the provider seam
+  (ADR-0001), implemented later.
 
-## Decision (direction)
+## Decision
 
-Two artifact kinds, one platform:
+Two artifact kinds now, a third later:
 
-- `static` (current, default): unchanged — `index.html` to the webroot.
-- `app`: a **container** per site, reverse-proxied by nginx under the same
-  namespace rules (ADR-0009):
-  - VPS environment: one container (systemd-managed runtime: Docker or
-    podman, to decide with the host hardening constraints) named
-    `on-internet-<user>-<site>`, with a named volume
-    `/srv/on-internet/<user>/<site>/` mounted at the app's data path;
-  - Kubernetes environment: Deployment + PVC per site (the provider seam,
-    ADR-0001, carries the difference);
-  - a **storage quota** on the volume (hard limit at the filesystem or
-    runtime level), surfaced as a first-class error to the UI and to the
-    agent via MCP ("quota exceeded: clean up or ask for more");
-  - **backup**: the Git mirror (ADR-0005/0006) snapshots volumes as
-    archives (not in Git itself) or a dedicated snapshot path — volume data
-    does not belong in a Git repo, the manifest only references it.
+- `static` (current, default): unchanged — `index.html` to the webroot,
+  nothing executes.
+- `app`: a **structured project folder** (source code: frontend, backend,
+  `Dockerfile`) submitted by the agent, **built and wrapped into a
+  container by the platform**, run with **rootless podman**:
+  - `--network=none` with a localhost-only published port, nginx proxies
+    the namespace URL to it (ADR-0009 rules unchanged);
+  - memory/CPU caps; the container is disposable — redeploys replace it;
+  - **persistence is all object storage**: an S3-compatible object store
+    (self-hosted, e.g. MinIO/Garage on the same host) exposes per-user
+    buckets; quota model is (number of buckets per user, size per bucket
+    — default 100 MB, configurable). App data lives in buckets, not
+    volumes;
+  - the container's local filesystem is ephemeral — anything that must
+    survive a redeploy goes through the bucket API;
+  - **secrets**: deferred (a dedicated mechanism comes later; the first
+    iteration does not pass secrets).
 
-Not decided yet (blocking implementation) — recommendations on the table:
+- `kind=mcp` (MCP servers with inbound streamable-HTTP + their own token
+  chain): a separate follow-up ADR, deliberately not folded into `app`.
 
-1. **Runtime on VPS: rootless podman** (not the docker daemon).
-   `podman` runs each site container as an unprivileged user with
-   `--network=none` + a published port on localhost only (nginx proxies to
-   it), `--memory`/`--cpus` caps, and a `--storage-opt size=`-style quota
-   (or an XFS/project-quota mount per site). No root daemon to compromise,
-   the systemd unit per site gets the same hardening treatment as the
-   on-internet service itself. Cost: less ecosystem tooling than Docker.
-2. **Artifact source: OCI image reference first.** `create_site` with
-   `kind=app` takes `image` (+ optional `env`), pulled from a registry the
-   admin allows (allowlist in config). Git-branch build comes later
-   (buildpack territory, out of scope); the attached-mode philosophy
-   (ADR-0006) applies: the user brings the image, we run it.
-3. **MCP-server artifacts: a third kind, later.** They need inbound
-   streamable-HTTP at a stable path + their own auth chain (tokens per
-   user); pretending they are `app`s would leak the complexity into the
-   app path. Ship `static` + `app` first; `kind=mcp` is a follow-up ADR.
+Backup: the Git mirror (ADR-0005/0006) keeps snapshotting the static
+webroot and the manifest; bucket data is backed up by object-store
+snapshot (not in Git), referenced from the manifest.
+
+## Known tension (to resolve during implementation)
+
+Embedded databases (SQLite in the app container) need a filesystem; under
+the all-object-storage model a DB file is wiped at each redeploy. Options:
+(a) v1 apps persist as objects (key/value style) and DB-backed apps wait
+for the future databases chantier; (b) allow one small quota'd local
+volume for the DB file alongside buckets. Default: (a) — simplest, and
+the databases chantier will bring the right primitive.
 
 ## Consequences
 
-- The static path stays the default and stays trivially safe.
-- `create_site` MCP tool grows a `kind` field; quotas become
-  (sites, storage) per user; the UI site cards show a storage bar.
-- The security model change (code execution) is the main cost and the
-  reason this stays Proposed until the runtime decision is made.
+- The static path stays the default and trivially safe.
+- `create_site` grows `kind` + a multi-file project payload; MCP surfaces
+  quota errors ("bucket quota exceeded") as first-class, actionable
+  messages.
+- Running user-provided code on the host is contained by rootless podman
+  + network isolation + the S3 egress path only.
+- The object store becomes a new platform component with its own
+  hardening surface (per-user credentials, bucket policies).

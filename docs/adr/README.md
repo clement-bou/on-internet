@@ -15,4 +15,4 @@ Template: Status / Context / Decision / Consequences. Content is in English.
 | 0008 | Grants: private-by-default, one-shot share links | Accepted |
 | 0009 | v3 namespace model — user-owned namespaces, editable username | Accepted (retroactive) |
 | 0010 | OAuth 2.1 provider for hosted MCP clients (claude.ai et al.) | Accepted |
-| 0011 | Stateful artifacts — apps, APIs, MCP servers with persistent volumes | Proposed |
+| 0011 | Stateful artifacts — apps via podman + object storage; VPS first, K8s later | Accepted (VPS-first scope) |
