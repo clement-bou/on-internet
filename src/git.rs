@@ -179,19 +179,31 @@ fn archive_disappeared(dir: &str, live: &[(String, String, String)]) {
                 if live.contains(&(env.clone(), user.clone(), name.clone())) {
                     continue;
                 }
-                let src = page_entry.path().join("index.html");
-                if !src.exists() {
-                    continue;
-                }
                 let dst = format!("{dir}/archive/{env}/{user}/{name}");
                 if std::fs::create_dir_all(&dst).is_err() {
                     continue;
                 }
-                if std::fs::rename(&src, format!("{dst}/index.html")).is_err() {
+                let src = page_entry.path().join("index.html");
+                if src.exists() {
+                    // Site statique : page + méta partent à l'identique.
+                    if std::fs::rename(&src, format!("{dst}/index.html")).is_err() {
+                        continue;
+                    }
+                    let _ = std::fs::rename(page_entry.path().join("meta.json"), format!("{dst}/meta.json"));
+                } else if page_entry.path().join("meta.json").exists() {
+                    // kind=app (ADR-0011) : pas d'index.html — le dossier
+                    // complet (sources + méta) part à l'archive.
+                    if std::fs::rename(page_entry.path().join("meta.json"), format!("{dst}/meta.json")).is_err() {
+                        continue;
+                    }
+                    if let Ok(entries) = std::fs::read_dir(page_entry.path()) {
+                        for e in entries.flatten() {
+                            let _ = std::fs::rename(e.path(), format!("{dst}/{}", e.file_name().to_string_lossy()));
+                        }
+                    }
+                } else {
                     continue;
                 }
-                // La méta (grants, visibilité) part avec la page.
-                let _ = std::fs::rename(page_entry.path().join("meta.json"), format!("{dst}/meta.json"));
                 let _ = std::fs::write(
                     format!("{dst}/archived.json"),
                     format!("{{\"user\":\"{user}\",\"archived_at\":{}}}", crate::authx::now_epoch()),
@@ -219,6 +231,49 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
     std::fs::create_dir_all(&sites_dir)?;
     let mut manifest = String::from("# Managed by on-internet — desired state of published sites.\n# Restore with: on-internet apply -f sites.yaml\nsites:\n");
     for site in &sites {
+        // kind=app (ADR-0011) : le snapshot embarque le DOSSIER SOURCES
+        // complet (récupéré du VPS) — le miroir Git est le backup de code
+        // des apps autant que le contenu des pages statiques.
+        if site.kind == crate::domain::KIND_APP {
+            let Some(env) = cfg.environments.get(&site.environment) else {
+                continue;
+            };
+            if env.type_.as_str() != "vps" || env.host.is_empty() {
+                continue;
+            }
+            let Some(files) = crate::providers::vps::app_files(env, &site.user, &site.name).await?
+            else {
+                tracing::warn!("app {}/{} : sources introuvables, snapshot méta seule", site.user, site.name);
+                continue;
+            };
+            let site_dir = format!("{sites_dir}/{}/{}/{}/", site.environment, site.user, site.name);
+            std::fs::create_dir_all(&site_dir)?;
+            for (path, content) in &files {
+                let full = format!("{site_dir}{path}");
+                if let Some(parent) = std::path::Path::new(&full).parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&full, content)?;
+            }
+            if let Ok(meta) = crate::providers::vps::site_meta(env, &site.user, &site.name).await {
+                if let Some(meta) = meta {
+                    if let Ok(json) = serde_json::to_string(&meta) {
+                        let _ = std::fs::write(format!("{site_dir}meta.json"), &json);
+                    }
+                }
+            }
+            manifest.push_str(&format!(
+                "  - name: {}\n    user: {}\n    environment: {}\n    kind: app\n    files_dir: sites/{}/{}/{}/\n",
+                site.name, site.user, site.environment, site.environment, site.user, site.name
+            ));
+            if let Some(owner) = &site.owner {
+                manifest.push_str(&format!("    owner: {owner}\n"));
+            }
+            if !site.public {
+                manifest.push_str("    public: false\n");
+            }
+            continue;
+        }
         let Some(html) = crate::deploy::get_site_html(cfg, &site.environment, &site.user, &site.name).await?
         else {
             continue;
@@ -290,6 +345,7 @@ async fn run_sync(cfg: &Config) -> Result<Option<String>> {
     .await?;
     let hash = git(Some(dir), &["rev-parse", "--short", "HEAD"], cfg).await?;
     git(Some(dir), &["push", "origin", &cfg.git.branch], cfg).await?;
+    set_status(|st| st.sites_synced = count);
     Ok(Some(hash))
 }
 
@@ -389,7 +445,7 @@ pub struct ArchivedSite {
 /// MEDIUM-6 : env et name sont validés AVANT tout accès disque (l'env doit
 /// être un environnement connu, le nom suivre les règles de nommage) —
 /// sinon `../` remontait hors de l'archive.
-fn read_archived(cfg: &Config, env: &str, user: &str, name: &str) -> Result<(String, ArchivedSite)> {
+fn read_archived(cfg: &Config, env: &str, user: &str, name: &str) -> Result<(Option<String>, ArchivedSite)> {
     if !cfg.environments.contains_key(env) {
         return Err(anyhow!("environnement inconnu: {env}"));
     }
@@ -397,8 +453,11 @@ fn read_archived(cfg: &Config, env: &str, user: &str, name: &str) -> Result<(Str
     crate::domain::validate_name(user)?;
     let dir = cfg.git.resolved_workdir();
     let path = format!("{dir}/archive/{env}/{user}/{name}");
-    let html = std::fs::read_to_string(format!("{path}/index.html"))
-        .with_context(|| format!("site {user}/{name} introuvable dans l'archive"))?;
+    if !std::path::Path::new(&path).is_dir() {
+        return Err(anyhow!("site {user}/{name} introuvable dans l'archive"));
+    }
+    // Statique : index.html ; app (ADR-0011) : le dossier sources.
+    let html = std::fs::read_to_string(format!("{path}/index.html")).ok();
     let meta: Option<serde_json::Value> = std::fs::read_to_string(format!("{path}/meta.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
@@ -460,6 +519,31 @@ pub fn find_archived(cfg: &Config, user: &str, name: &str) -> Option<ArchivedSit
 
 /// Restaure un site archivé : owner/admin, passe le quota et l'admission
 /// comme une création. Retire l'entrée d'archive si le déploiement réussit.
+/// Collecte les fichiers d'une archive d'app (récursif, chemins relatifs),
+/// hors meta.json/archived.json (les entrées de gestion de l'archive).
+fn collect_archived_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if prefix.is_empty() && (name == "meta.json" || name == "archived.json") {
+            continue;
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let path = e.path();
+        if path.is_dir() {
+            collect_archived_files(&path, &rel, out);
+        } else if let Ok(content) = std::fs::read_to_string(&path) {
+            out.insert(rel, content);
+        }
+    }
+}
+
 pub async fn restore_archived(
     state: &crate::store::AppState,
     identity: &crate::authx::Identity,
@@ -480,15 +564,34 @@ pub async fn restore_archived(
     )
     .ok()
     .and_then(|raw| serde_json::from_str(&raw).ok());
+    // kind=app (ADR-0011) : restaurer les SOURCES archivées (dossier
+    // complet hors meta.json/archived.json) ; le runtime rebuild le
+    // conteneur. Statique : index.html requis.
+    let is_app = meta.as_ref().and_then(|m| m.kind.as_deref()) == Some(crate::domain::KIND_APP);
+    let files = if is_app {
+        let dir = format!("{}/archive/{env}/{user}/{name}", cfg.git.resolved_workdir());
+        let mut m = std::collections::BTreeMap::new();
+        collect_archived_files(std::path::Path::new(&dir), "", &mut m);
+        Some(m)
+    } else {
+        None
+    };
+    let kind = if is_app { Some(crate::domain::KIND_APP) } else { None };
+    if !is_app {
+        let page = html.as_deref().filter(|h| !h.is_empty());
+        if page.is_none() {
+            return Err(anyhow!("archive incomplète : pas d'index.html"));
+        }
+    }
     let info = crate::deploy::create_site(
         &cfg,
         Some(env),
         user,
         name,
         Some(user),
-        &html,
-        meta.as_ref().and_then(|m| m.kind.as_deref()),
-        None,
+        html.as_deref().unwrap_or(""),
+        kind,
+        files.as_ref(),
         meta.as_ref().map(|m| m.public),
     )
     .await?;

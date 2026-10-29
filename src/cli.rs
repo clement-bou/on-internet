@@ -126,7 +126,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
         println!("ok + {}/{}", site.environment, site.name);
     }
     for site in &to_update {
-        deploy::update_site(&cfg, Some(&site.environment), &site.user, &site.name, &site.html)
+        deploy::update_site(&cfg, Some(&site.environment), &site.user, &site.name, &site.html, None)
             .await
             .with_context(|| format!("update {}/{}", site.environment, site.name))?;
         println!("ok ~ {}/{}", site.environment, site.name);

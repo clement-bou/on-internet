@@ -236,6 +236,15 @@ pub struct Environment {
     /// VPS : clé privée SSH à utiliser (optionnel)
     #[serde(default)]
     pub identity_file: Option<String>,
+    /// VPS : racine des SOURCES d'apps kind=app (ADR-0011) — hors webroot :
+    /// jamais servies en statique par nginx. Contenu : <user>/<page>/…
+    #[serde(default = "default_apps_root")]
+    pub apps_root: String,
+    /// VPS : chemin du fichier « map » nginx des upstreams d'apps
+    /// (généré par la plateforme). Absent = pas de reverse-proxy géré
+    /// (e2e, environnements sans nginx).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps_nginx_map: Option<String>,
     /// Kubernetes : chemin de kubeconfig dédié (défaut : kubeconfig de la machine)
     #[serde(default)]
     pub kubeconfig: Option<String>,
@@ -257,6 +266,10 @@ fn default_vps_user() -> String {
 
 fn default_webroot() -> String {
     "/var/www/on-internet".to_string()
+}
+
+fn default_apps_root() -> String {
+    "/var/lib/on-internet/apps".to_string()
 }
 
 impl Environment {

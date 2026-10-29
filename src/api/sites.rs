@@ -34,8 +34,13 @@ pub struct CreateSiteRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateSiteRequest {
-    pub html: String,
+    /// HTML (kind=static). Pour une app : vide + files requis.
+    #[serde(default)]
+    pub html: Option<String>,
     pub environment: Option<String>,
+    /// kind=app : dossier projet complet de remplacement.
+    #[serde(default)]
+    pub files: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -182,7 +187,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, &req.html)
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.files.as_ref())
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);

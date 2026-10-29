@@ -124,12 +124,55 @@ pub async fn create_site(
                 anyhow!("kind=app exige un dossier projet (files : {{chemin: contenu}}), avec un Dockerfile à la racine")
             })?;
             crate::domain::validate_project_files(files)?;
-            return Err(anyhow!(
-                "applications dynamiques (kind=app) pas encore disponibles sur cette instance : le runtime conteneur (podman) arrive. En attendant, déployez une page statique (kind=static) — la structure de dossier projet sera déjà valide"
-            ));
+            ensure_host_capacity(cfg, target.name, target.env).await?;
+
+            // Défaut de visibilité de l'owner (privé si inconnu).
+            let def_public = ns_user
+                .split('/')
+                .next()
+                .and_then(|u| cfg.auth.users.iter().find(|x| x.name == u))
+                .map(|u| u.default_public)
+                .unwrap_or(false);
+            let public = public.unwrap_or(def_public);
+
+            if target.env.type_ != ENV_VPS {
+                return Err(anyhow!(
+                    "kind=app n'est supporté que sur un environnement VPS (podman) pour l'instant (ADR-0011)"
+                ));
+            }
+            if target.env.host.is_empty() {
+                return Err(anyhow!(
+                    "environnement {} : host non configuré",
+                    target.name
+                ));
+            }
+            let port = crate::providers::vps::create_app(
+                target.env,
+                ns_user,
+                name,
+                files,
+                owner,
+                public,
+            )
+            .await?;
+            let mut info = SiteInfo {
+                name: name.to_string(),
+                user: ns_user.to_string(),
+                url: target.env.url_for_user(ns_user, name),
+                environment: String::new(),
+                owner: owner.map(str::to_string),
+                created_at: Some(crate::authx::now_epoch()),
+                public,
+                kind: crate::domain::KIND_APP.to_string(),
+            };
+            info.environment = target.name.to_string();
+            tracing::info!(
+                "app {ns_user}/{name} déployée (conteneur 127.0.0.1:{port})"
+            );
+            return Ok(info);
         }
         other => return Err(anyhow!("kind inconnu: {other}")),
-    }
+    };
     if html.len() > cfg.kubernetes.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
     }
@@ -199,13 +242,32 @@ pub async fn update_site(
     user: &str,
     name: &str,
     html: &str,
+    files: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<()> {
     validate_name(name)?;
     crate::domain::validate_name(user)?;
+    let env = resolve_site_env(cfg, requested_env, user, name).await?;
+    // kind=app (ADR-0011) : la mise à jour remplace les SOURCES puis
+    // rebuild le conteneur — pas de « html » pour une app.
+    if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
+        if let Some(meta) = crate::providers::vps::site_meta(env, user, name).await? {
+            if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
+                let files = files.ok_or_else(|| {
+                    anyhow!("mise à jour d'une app : envoyez files (dossier projet complet), pas html")
+                })?;
+                crate::domain::validate_project_files(files)?;
+                return crate::providers::vps::update_app(env, user, name, files).await;
+            }
+        }
+    }
+    if files.is_some() {
+        return Err(anyhow!(
+            "files ne s'applique qu'aux apps (kind=app) — ce site est statique, envoyez html"
+        ));
+    }
     if html.len() > cfg.kubernetes.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
     }
-    let env = resolve_site_env(cfg, requested_env, user, name).await?;
     match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
@@ -274,7 +336,9 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             owner: site.owner,
                             created_at: site.created_at,
                             public: site.public,
-                            kind: crate::domain::KIND_STATIC.to_string(),
+                            kind: site
+                                .kind
+                                .unwrap_or_else(|| crate::domain::KIND_STATIC.to_string()),
                         });
                     }
                 }
@@ -313,17 +377,36 @@ pub async fn site_status(cfg: &Config, user: &str, name: &str) -> Result<SiteSta
                 if env.host.is_empty() {
                     continue;
                 }
-                if crate::providers::vps::site_exists(env, user, name).await.unwrap_or(false) {
-                    let meta = crate::providers::vps::site_meta(env, user, name).await.unwrap_or(None);
+                // kind=app (ADR-0011) : « prêt » = conteneur podman vivant.
+                let meta = crate::providers::vps::site_meta(env, user, name).await.unwrap_or(None);
+                let is_app = meta
+                    .as_ref()
+                    .map(|m| m.kind.as_deref() == Some(crate::domain::KIND_APP))
+                    .unwrap_or(false);
+                let exists = if is_app {
+                    true
+                } else {
+                    crate::providers::vps::site_exists(env, user, name)
+                        .await
+                        .unwrap_or(false)
+                };
+                if exists {
                     let owner = meta.as_ref().and_then(|m| m.owner.clone());
                     let created_at = meta.as_ref().and_then(|m| m.created_at);
                     let public = meta.as_ref().map(|m| m.public).unwrap_or(true);
+                    let ready = if is_app {
+                        crate::providers::vps::app_running(env, user, name)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        true
+                    };
                     return Ok(SiteStatus {
                         name: name.to_string(),
                         user: user.to_string(),
                         url: env.url_for_user(user, name),
                         environment: env_name.clone(),
-                        ready_replicas: 1,
+                        ready_replicas: if ready { 1 } else { 0 },
                         replicas: 1,
                         owner,
                         created_at,
@@ -366,6 +449,12 @@ pub async fn delete_site(
             if env.host.is_empty() {
                 return Err(anyhow!("host non configuré pour cet environnement"));
             }
+            // kind=app (ADR-0011) : conteneur + image + sources + méta.
+            if let Ok(Some(meta)) = crate::providers::vps::site_meta(env, user, name).await {
+                if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
+                    return crate::providers::vps::delete_app(env, user, name).await;
+                }
+            }
             crate::providers::vps::delete_site(env, user, name).await
         }
         other => Err(anyhow!("type d'environnement inconnu: {other}")),
@@ -392,6 +481,19 @@ pub async fn rename_site(
         .environments
         .get(&env_name)
         .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+    // kind=app : le nom vit dans l'image, le conteneur et la map nginx —
+    // le rename est une recréation complète, pas encore supporté (ADR-0011).
+    if env.type_.as_str() == ENV_VPS
+        && !env.host.is_empty()
+        && matches!(
+            crate::providers::vps::site_meta(env, user, from).await,
+            Ok(Some(ref m)) if m.kind.as_deref() == Some(crate::domain::KIND_APP)
+        )
+    {
+        return Err(anyhow!(
+            "renommer une application (kind=app) n'est pas encore supporté — supprimez et recréez-la"
+        ));
+    }
     let (owner, created_at, public) = match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;

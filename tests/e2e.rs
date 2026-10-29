@@ -56,6 +56,23 @@ fn ssh_ready() -> bool {
         .unwrap_or(false)
 }
 
+/// Prérequis des tests kind=app : podman rootless utilisable par l'utilisateur
+/// courant (le runtime conteneur, ADR-0011). Absent (CI, conteneurs de dev)
+/// → le test d'app se SKIPPROUVE, les tests de contrat restent valides.
+fn podman_ready() -> bool {
+    std::process::Command::new("ssh")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "127.0.0.1",
+            "export XDG_RUNTIME_DIR=/run/user/$(id -u); podman info >/dev/null 2>&1",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 macro_rules! e2e_skip_if_no_ssh {
     () => {
         if !ssh_ready() {
@@ -282,6 +299,7 @@ environments:
     host: 127.0.0.1
     user: {user}
     webroot: {webroot}
+    apps_root: {apps_root}
     path_base: http://127.0.0.1:{port}
     subdomain_base: e2e.local
 auth_request_secret: {internal_secret}
@@ -301,6 +319,7 @@ git:
   identity_file: "{git_key}"
 "#,
             webroot = dir.join("www").display(),
+            apps_root = dir.join("apps").display(),
             workdir = dir.join("repo-work").display(),
             smtp_port = smtp.port,
         );
@@ -1724,13 +1743,16 @@ async fn ac_duplicate_session_cookies_authenticate() {
 // exécution future (traversal, Dockerfile manquant, bornes).
 #[tokio::test]
 async fn ac_app_kind_contract() {
-    let i = Instance::start("appkind").await;
+    // git_mirror = true : le test vérifie AUSSI le snapshot Git des sources
+    // d'app (backup de code, ADR-0005/0011).
+    let i = Instance::start_with("appkind", true).await;
 
     let files = serde_json::json!({
-        "Dockerfile": "FROM alpine\nCMD [\"/bin/true\"]\n",
+        "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
         "src/main.rs": "fn main() {}",
     });
-    // Dossier VALIDE -> 422 "runtime pas encore disponible" (pas un 500).
+    // Dossier VALIDE : avec podman -> déploiement réel ; sans podman ->
+    // échec PROPRE avec rollback (aucun site à moitié créé).
     let res = i
         .req("POST", "/sites")
         .await
@@ -1739,9 +1761,34 @@ async fn ac_app_kind_contract() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 422, "kind=app valide doit refuser proprement (runtime absent)");
-    let body = res.text().await.unwrap();
-    assert!(body.contains("kind=static"), "message actionnable attendu: {body}");
+    if podman_ready() {
+        assert_eq!(res.status(), 200, "kind=app doit se déployer quand podman est là");
+        let app: Value = res.json().await.unwrap();
+        assert_eq!(app["kind"], "app");
+        // Les sources vivent hors webroot (jamais servies en statique).
+        assert!(i.dir.join("apps/admin/todo-app/Dockerfile").exists(), "sources écrites");
+        assert!(!i.dir.join("www/admin/todo-app/index.html").exists(), "pas d'index.html pour une app");
+        // Le conteneur tourne et le statut le reflète.
+        let res = i.get(&i.admin_token, "/sites/todo-app").await;
+        assert_eq!(res.status(), 200);
+        let st: Value = res.json().await.unwrap();
+        assert_eq!(st["ready_replicas"], 1, "conteneur vivant");
+        // Miroir Git : les SOURCES partent dans le repo (backup de code).
+        let _ = i.admin("POST", "/admin/git/sync").await.send().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let workdir = i.dir.join("repo-work");
+        assert!(workdir.join("sites/vps-test/admin/todo-app/Dockerfile").exists(), "sources dans le miroir");
+        // Suppression : conteneur + sources + méta.
+        let res = i.req("DELETE", "/sites/todo-app").await.bearer_auth(&i.admin_token).send().await.unwrap();
+        assert_eq!(res.status(), 204);
+        assert!(!i.dir.join("apps/admin/todo-app").exists(), "sources supprimées");
+    } else {
+        // Pas de podman : le déploiement échoue mais NE LAISSE RIEN.
+        assert_eq!(res.status(), 500, "build impossible sans podman");
+        let res = i.get(&i.admin_token, "/sites/todo-app").await;
+        assert_ne!(res.status(), 200, "aucun site à moitié créé (rollback)");
+        assert!(!i.dir.join("apps/admin/todo-app").exists(), "sources rollbackées");
+    }
 
     // Sans dossier -> 400 (files requis pour app).
     let res = i
@@ -1802,7 +1849,7 @@ async fn ac_app_kind_contract() {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "create_site", "arguments": {
                 "name": "agent-app", "kind": "app",
-                "files": { "Dockerfile": "FROM alpine\nCMD [\"/bin/true\"]\n" }
+                "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n" }
             } }
         }))
         .send()
@@ -1810,6 +1857,9 @@ async fn ac_app_kind_contract() {
         .unwrap();
     let r: Value = res.json().await.unwrap();
     let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(r["result"]["isError"] == true, "kind=app doit être isError via MCP");
-    assert!(text.contains("kind=static"), "message MCP actionnable: {text}");
+    if !podman_ready() {
+        assert!(r["result"]["isError"] == true, "sans podman, kind=app doit être isError via MCP");
+    } else {
+        assert!(r["result"]["isError"] != true, "avec podman, kind=app doit réussir via MCP");
+    }
 }

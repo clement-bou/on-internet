@@ -394,27 +394,32 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         },
-        "update_site" => match (arg_str("name"), arg_str("html")) {
-            (Ok(name), Ok(html)) => {
-                let environment = env_arg();
-                match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
-                    Ok(st) => {
-                        if environment.map_or(false, |e| e != st.environment) {
-                            Err(format!("invalid environment: the site lives on {}", st.environment))
-                        } else {
-                            crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, &html)
-                                .await
-                                .map(|_| {
-                                    crate::git::schedule_sync(state);
-                                    serde_json::to_value(st).unwrap()
-                                })
-                                .map_err(|e| e.to_string())
-                        }
+        "update_site" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            let html = args.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let files: Option<std::collections::BTreeMap<String, String>> = args
+                .get("files")
+                .and_then(|v| v.as_object())
+                .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect());
+            let environment = env_arg();
+            match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                Ok(st) => {
+                    if environment.map_or(false, |e| e != st.environment) {
+                        Err(format!("invalid environment: the site lives on {}", st.environment))
+                    } else {
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, files.as_ref())
+                            .await
+                            .map(|_| {
+                                crate::git::schedule_sync(state);
+                                serde_json::to_value(st).unwrap()
+                            })
+                            .map_err(|e| e.to_string())
                     }
-                    Err(e) => Err(e.to_string()),
                 }
+                Err(e) => Err(e.to_string()),
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "rename_site" => match (arg_str("name"), arg_str("new_name")) {
             (Ok(name), Ok(new_name)) => {

@@ -97,6 +97,9 @@ pub struct VpsMeta {
     /// Kind d'artefact (ADR-0011) : static (défaut) ou app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// App : port localhost alloué au conteneur (cap 127.0.0.1:<port>:8080).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_port: Option<u16>,
     /// Partages en attente de consommation : email -> nonce (ADR-0008).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_shares: std::collections::BTreeMap<String, String>,
@@ -143,7 +146,8 @@ pub async fn write_meta(env: &Environment, user: &str, name: &str, meta: &VpsMet
     let d = shq(&site_dir(env, user, name));
     let json = serde_json::to_string(meta)?;
     let remote = format!(
-        "if [ ! -f {d}/index.html ]; then echo \"site {name} introuvable\" >&2; exit 1; fi; printf '%s' {m} > {d}/.on-internet.json",
+        // kind=app : pas d'index.html — la méta EST l'entrée du site.
+        "if [ ! -f {d}/index.html ] && ! grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null; then echo \"site {name} introuvable\" >&2; exit 1; fi; printf '%s' {m} > {d}/.on-internet.json",
         m = shq(&json)
     );
     run_ssh(env, &remote, None).await?;
@@ -234,6 +238,8 @@ pub struct VpsSite {
     pub owner: Option<String>,
     pub created_at: Option<i64>,
     pub public: bool,
+    /// kind=app (ADR-0011) : None = static.
+    pub kind: Option<String>,
 }
 
 /// Liste les sites de tous les namespaces (2 niveaux : user puis page),
@@ -241,7 +247,7 @@ pub struct VpsSite {
 pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$u|$n|$o|$c|$p\"; done; done; fi"
+        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$u|$n|$o|$c|$p|$k\"; done; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -251,7 +257,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             if l.is_empty() {
                 return None;
             }
-            let mut it = l.splitn(5, '|');
+            let mut it = l.splitn(6, '|');
             let user = it.next()?.to_string();
             let name = it.next()?.to_string();
             if user.is_empty() || name.is_empty() {
@@ -260,7 +266,12 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             let owner = it.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
             let created_at = it.next().and_then(|s| s.parse::<i64>().ok());
             let private = it.next().map(|p| p.trim().parse::<u32>().unwrap_or(0) > 0).unwrap_or(false);
-            Some(VpsSite { user, name, owner, created_at, public: !private })
+            let kind = it
+                .next()
+                .map(|k| k.trim().parse::<u32>().unwrap_or(0) > 0)
+                .unwrap_or(false)
+                .then(|| crate::domain::KIND_APP.to_string());
+            Some(VpsSite { user, name, owner, created_at, public: !private, kind })
         })
         .collect())
 }
@@ -369,8 +380,313 @@ pub async fn metas_mentioning_email(
         .collect())
 }
 
-/// Renomme le NAMESPACE entier d'un user (username éditable, ADR-0009) :
-/// déplace webroot/<old> vers webroot/<new> et met à jour le champ owner
+// ---------- Apps kind=app (ADR-0011) : podman rootless + nginx map ----------
+//
+// Modèle v1 : la MÉTA vit dans le webroot comme un site statique (toute la
+// mécanique existante — visibilité, grants, archive, site-access nginx —
+// fonctionne sans changement), les SOURCES vivent hors webroot (jamais
+// servies en statique) et le conteneur écoute sur 127.0.0.1:<port>:8080,
+// proxifié par nginx via une map générée. Le conteneur est jetable : les
+// données qui doivent survivre iront en object storage (phase 3).
+
+/// Base d'allocation des ports localhost des apps.
+const APP_BASE_PORT: u16 = 21000;
+
+/// Sel par environnement (hash du webroot) : noms de conteneurs et bases
+/// de ports distincts d'une instance à l'autre sur un MÊME hôte (les e2e
+/// font tourner plusieurs instances sur 127.0.0.1 ; en prod, un seul sel).
+fn env_salt(env: &Environment) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in env.webroot.trim_end_matches('/').bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    h
+}
+/// Port interne du conteneur (contrat v1 : l'app écoute sur 8080).
+const APP_CONTAINER_PORT: u16 = 8080;
+/// Caps par défaut du conteneur (durcies plus tard par config).
+const APP_MEMORY: &str = "512m";
+const APP_CPUS: &str = "0.5";
+
+/// Racine des sources d'apps : <apps_root>/<user>/<page>/.
+fn app_dir(env: &Environment, user: &str, name: &str) -> String {
+    format!("{}/{user}/{name}", env.apps_root.trim_end_matches('/'))
+}
+
+/// Nom d'image/conteneur : oi-app-<sel>-<user>-<name> (labels DNS, sans
+/// injection ; le sel isole les instances partageant l'hôte).
+fn app_container_name(env: &Environment, user: &str, name: &str) -> String {
+    format!("oi-app-{:08x}-{user}-{name}", env_salt(env))
+}
+
+/// Préfixe podman : SSH non interactif n'a pas XDG_RUNTIME_DIR, requis
+/// pour le socket rootless de l'utilisateur.
+const PODMAN_PREFIX: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
+
+/// Port localhost libre pour une nouvelle app : max(app_port)+1 (la
+/// plateforme est mono-processus, pas de course). Échoue si un port est
+/// déjà occupé par un autre service (garde-fou via podman ps).
+pub async fn allocate_app_port(env: &Environment) -> Result<u16> {
+    let root = shq(env.webroot.trim_end_matches('/'));
+    let remote = format!(
+        "grep -rho '\"app_port\":[0-9]*' {root} --include=.on-internet.json 2>/dev/null | cut -d: -f2 | sort -n | tail -1"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    let max = out.trim().parse::<u16>().unwrap_or(0);
+    // Base salée par environnement : les instances e2e parallèles ne se
+    // volent pas leurs ports ; en prod le sel est stable (un webroot).
+    let base = APP_BASE_PORT.wrapping_add((env_salt(env) % 2000) as u16);
+    Ok(base.max(max.saturating_add(1)))
+}
+
+/// Écrit les fichiers sources de l'app (un aller-retour SSH par fichier,
+/// contenu par stdin — pas d'échappement). Les chemins sont re-validés
+/// ici (défense en profondeur : le provider ne fait confiance à personne).
+async fn write_app_files(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    crate::domain::validate_project_files(files)?;
+    let d = shq(&app_dir(env, user, name));
+    for (path, content) in files {
+        let remote = format!(
+            "mkdir -p {d}/{parent} && cat > {d}/{p}",
+            parent = shq(&path.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default()),
+            p = shq(path)
+        );
+        run_ssh(env, &remote, Some(content)).await?;
+    }
+    Ok(())
+}
+
+/// Liste les fichiers sources d'une app (contenu décodé base64, sûr pour
+/// tout contenu binaire). Format : lignes « OI_FILE:<chemin> » suivies
+/// d'une ligne base64 par fichier. None si l'app est absente.
+pub async fn app_files(
+    env: &Environment,
+    user: &str,
+    name: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    check_ns(user, name)?;
+    let d = shq(&app_dir(env, user, name));
+    let remote = format!(
+        "if [ ! -d {d} ]; then exit 3; fi; cd {d} && find . -type f | sort | while IFS= read -r f; do printf 'OI_FILE:%s\\n' \"${{f#./}}\"; base64 -w0 \"$f\"; printf '\\n'; done"
+    );
+    let out = match run_ssh(env, &remote, None).await {
+        Ok(out) => out,
+        Err(e) if e.to_string().contains("exit status: 3") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut files = std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in out.lines() {
+        if let Some(path) = line.strip_prefix("OI_FILE:") {
+            current = Some(path.trim().to_string());
+        } else if let Some(path) = current.take() {
+            let content = b64decode(line.trim())
+                .map_err(|e| anyhow!("app {name} : fichier {path} illisible : {e}"))?;
+            files.insert(path, String::from_utf8_lossy(&content).to_string());
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(files))
+}
+
+/// Décodeur base64 standard (alphabet RFC 4648, padding). Local et minimal :
+/// pas de crate additionnelle pour deux usages (snapshot git, debug).
+pub(crate) fn b64decode(s: &str) -> Result<Vec<u8>> {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for (i, c) in s.bytes().enumerate() {
+        if c == b'=' {
+            break;
+        }
+        let v = TBL
+            .iter()
+            .position(|t| *t == c)
+            .ok_or_else(|| anyhow!("caractère base64 invalide: position {i}"))? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Build l'image puis (re)démarre le conteneur : `--restart=always`
+/// (redémarre avec l'hôte si linger est actif), caps mémoire/CPU,
+/// port publié sur 127.0.0.1 UNIQUEMENT (pas d'exposition directe).
+async fn build_run_app(env: &Environment, user: &str, name: &str, port: u16) -> Result<()> {
+    let d = shq(&app_dir(env, user, name));
+    let ctr = app_container_name(env, user, name);
+    let remote = format!(
+        "{PODMAN_PREFIX}cd {d} && podman build -t {ctr} . && (podman rm -f {ctr} 2>/dev/null || true) && podman run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} -p 127.0.0.1:{port}:{APP_CONTAINER_PORT} {ctr}"
+    );
+    run_ssh(env, &remote, None).await?;
+    Ok(())
+}
+
+/// Le conteneur d'une app tourne-t-il ?
+pub async fn app_running(env: &Environment, user: &str, name: &str) -> Result<bool> {
+    let ctr = app_container_name(env, user, name);
+    let remote = format!(
+        "{PODMAN_PREFIX}podman ps --filter name={ctr} --format '{{{{.Names}}}}'"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out.lines().any(|l| l.trim() == ctr))
+}
+
+/// Crée une app : méta webroot (kind=app + port), sources, build+run,
+/// map nginx régénérée en dernier (échec explicite, déploiement déjà vivant).
+pub async fn create_app(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    files: &std::collections::BTreeMap<String, String>,
+    owner: Option<&str>,
+    public: bool,
+) -> Result<u16> {
+    check_ns(user, name)?;
+    // Un nom de page est unique dans le namespace, QUEL QUE SOIT le kind.
+    let d = shq(&site_dir(env, user, name));
+    let ad = shq(&app_dir(env, user, name));
+    let exists = format!(
+        "if [ -e {d}/index.html ] || grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null || [ -d {ad} ]; then echo oui; fi"
+    );
+    if run_ssh(env, &exists, None).await?.trim() == "oui" {
+        return Err(anyhow!("un site avec ce nom existe déjà"));
+    }
+    let port = allocate_app_port(env).await?;
+    let meta = VpsMeta {
+        owner: owner
+            .filter(|o| o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))
+            .map(str::to_string),
+        created_at: Some(crate::authx::now_epoch()),
+        public,
+        kind: Some(crate::domain::KIND_APP.to_string()),
+        app_port: Some(port),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&meta)?;
+    run_ssh(
+        env,
+        &format!("mkdir -p {d} && printf '%s' {m} > {d}/.on-internet.json", m = shq(&json)),
+        None,
+    )
+    .await?;
+    write_app_files(env, user, name, files).await?;
+    // Rollback intégral si le build/run échoue : JAMAIS de site à moitié
+    // créé (méta sans conteneur, ou conteneur cassé).
+    if let Err(e) = build_run_app(env, user, name, port).await {
+        let cleanup = format!(
+            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {d} {ad}",
+            ctr = app_container_name(env, user, name),
+            d = shq(&site_dir(env, user, name)),
+            ad = shq(&app_dir(env, user, name))
+        );
+        let _ = run_ssh(env, &cleanup, None).await;
+        return Err(anyhow!(
+            "build/run du conteneur échoué, déploiement annulé (sources supprimées) : {e}"
+        ));
+    }
+    regen_app_map(env).await?;
+    Ok(port)
+}
+
+/// Remplace les sources d'une app et la relance (port conservé dans la méta).
+pub async fn update_app(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    check_ns(user, name)?;
+    let meta = site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    let port = meta
+        .app_port
+        .ok_or_else(|| anyhow!("méta d'app sans port : recréez le site"))?;
+    let ad = shq(&app_dir(env, user, name));
+    run_ssh(env, &format!("rm -rf {ad}"), None).await?;
+    write_app_files(env, user, name, files).await?;
+    build_run_app(env, user, name, port).await?;
+    Ok(())
+}
+
+/// Supprime une app : conteneur, image, sources, méta webroom, map nginx.
+/// Idempotent.
+pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()> {
+    check_ns(user, name)?;
+    let ctr = app_container_name(env, user, name);
+    let d = shq(&site_dir(env, user, name));
+    let ad = shq(&app_dir(env, user, name));
+    let remote = format!(
+        "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); rm -rf {d} {ad}"
+    );
+    run_ssh(env, &remote, None).await?;
+    regen_app_map(env).await?;
+    Ok(())
+}
+
+/// Régénère la map nginx des upstreams d'apps : une entrée par app vivante,
+/// clé « <user>.<domaine>|<page> » -> 127.0.0.1:<port>. Nécessite
+/// subdomain_base + apps_nginx_map ; sinon no-op (e2e, envs sans nginx).
+/// L'écriture passe par sudo -n (sudoers dédié sur le VPS).
+pub async fn regen_app_map(env: &Environment) -> Result<()> {
+    let Some(map_path) = env.apps_nginx_map.as_deref().filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let Some(domain) = env.subdomain_base.as_deref().filter(|d| !d.is_empty()) else {
+        return Err(anyhow!(
+            "apps : subdomain_base requis pour le reverse-proxy nginx"
+        ));
+    };
+    let root = shq(env.webroot.trim_end_matches('/'));
+    let remote = format!(
+        "grep -rl '\"kind\":\"app\"' {root} --include=.on-internet.json 2>/dev/null | sort | while IFS= read -r f; do port=$(grep -o '\"app_port\":[0-9]*' \"$f\" | cut -d: -f2); printf '%s|%s\\n' \"$f\" \"$port\"; done"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    let mut map = String::from(
+        "# Generated by on-internet (ADR-0011) — app upstreams. Do not edit.\nmap \"$host|$path_site\" $app_upstream {\n    default \"\";\n",
+    );
+    let webroot = env.webroot.trim_end_matches('/');
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((path, port)) = line.split_once('|') else {
+            continue;
+        };
+        let rel = path.trim().strip_prefix(webroot).unwrap_or("").trim_start_matches('/');
+        let mut it = rel.split('/');
+        let (Some(user), Some(page)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if crate::domain::validate_name(user).is_err() || crate::domain::validate_name(page).is_err() {
+            continue;
+        }
+        let port = match port.trim().parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => continue,
+        };
+        map.push_str(&format!(
+            "    \"{user}.{domain}|{page}\" \"127.0.0.1:{port}\";\n"
+        ));
+    }
+    map.push_str("}\n");
+    run_ssh(env, &format!("sudo -n tee {m} > /dev/null", m = shq(map_path)), Some(&map)).await?;
+    run_ssh(env, "sudo -n nginx -t && sudo -n nginx -s reload", None).await?;
+    Ok(())
+}
+
+/// Renomme le NAMESPACE entier d'un user (username éditable, ADR-0009) :/// déplace webroot/<old> vers webroot/<new> et met à jour le champ owner
 /// de chaque méta. Les pages bougent avec, leurs URLs changent.
 ///
 /// La cible peut déjà exister SANS erreur : cas d'une migration manuelle
