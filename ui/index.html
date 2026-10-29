@@ -306,6 +306,10 @@
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
     <div id="sites-list"></div>
+    <div class="card hidden" id="shared-card">
+      <h2 data-i18n="shared_title"></h2>
+      <div id="shared-list"></div>
+    </div>
     <div class="card hidden" id="archive-card">
       <h2 data-i18n="archive_title"></h2>
       <div id="archive-list"></div>
@@ -328,6 +332,11 @@
       <button id="btn-invite" data-i18n="invite_btn"></button>
       <div id="invite-out"></div>
       <div class="error" id="inv-err"></div>
+    </div>
+    <div class="card hidden" id="requests-card">
+      <h2 data-i18n="requests_title"></h2>
+      <p class="mut" data-i18n="requests_hint"></p>
+      <div id="requests-list"></div>
     </div>
     <p class="mut" id="users-hint" data-i18n="select_user"></p>
     <div id="users-list" class="ulist"></div>
@@ -559,9 +568,23 @@ function show(view) { ['landing','login','app'].forEach(v => $(v).classList.add(
 
 function enterApp() {
   // Retour automatique vers une page partagée après login (ADR-0008) :
-  // l'interstitial pointe ici avec ?next=<url de la page>.
+  // l'interstitial pointe ici avec ?next=<url de la page>, ex.
+  // https://<user>.<domain>/<page>/ — un SOUS-DOMAINE du panel, pas la
+  // même origine. `next` est forgeable par quiconque construit un lien
+  // vers le panel : on n'accepte que les URLs same-origin ou sur un
+  // sous-domaine du domaine du panel (anti open-redirect phishing).
   const next = new URLSearchParams(location.search).get('next');
-  if (next && /^https?:\/\//.test(next)) { location.href = next; return; }
+  let nextSafe = null;
+  if (next) {
+    try {
+      const u = new URL(next, location.origin);
+      const isSameOrigin = u.origin === location.origin;
+      const base = location.hostname.split('.').slice(-2).join('.');
+      const isOurs = base !== location.hostname && u.hostname.endsWith('.' + base);
+      if (isSameOrigin || isOurs) nextSafe = u.href;
+    } catch (e) { /* URL invalide : ignorée */ }
+  }
+  if (nextSafe) { location.href = nextSafe; return; }
   show('app');
   api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; initDefaults(); }).catch(() => {});
   $('whoami').textContent = ME.name + ' · ' + ME.role;
@@ -577,9 +600,62 @@ async function refresh() {
     ME.role === 'admin' ? loadGit() : Promise.resolve(),
     ME.role === 'admin' ? loadSmtp() : Promise.resolve(),
     ME.role === 'admin' ? loadEnvironments() : Promise.resolve(),
+    ME.role === 'admin' ? loadRequests() : Promise.resolve(),
+    loadShared(),
     loadMyTokens(),
     ME ? loadSessions() : Promise.resolve(),
     ME ? loadTotp() : Promise.resolve()]);
+}
+
+// ---------- Demandes d'invitation (admin) + pages partagées avec moi ----------
+
+async function loadRequests() {
+  const card = $('requests-card'), box = $('requests-list');
+  try {
+    const reqs = await api('GET', '/auth/invite-requests');
+    card.classList.toggle('hidden', !reqs.length);
+    if (!reqs.length) return;
+    box.innerHTML = reqs.map(r =>
+      '<div class="urow"><div><strong>' + esc(r.email) + '</strong>'
+      + ' <span class="badge dim">' + esc(t('requested_by')) + ' ' + esc(r.requested_by) + '</span>'
+      + (r.note ? '<div class="mut small">' + esc(r.note) + '</div>' : '')
+      + '<div class="mut small">' + (r.created_at ? fmtDateTime(r.created_at) : '') + '</div></div>'
+      + '<div style="display:flex;gap:6px">'
+      + '<button class="mini" data-reqok="' + esc(r.id) + '">' + t('approve') + '</button>'
+      + '<button class="danger mini" data-reqno="' + esc(r.id) + '">' + t('reject') + '</button>'
+      + '</div></div>').join('');
+    box.querySelectorAll('[data-reqok]').forEach(b => b.onclick = () =>
+      busy(b, async () => {
+        const name = prompt(t('prompt_username_for'));
+        if (!name) return;
+        try {
+          const body = { name: name.trim() };
+          await api('POST', '/auth/invite-requests/' + encodeURIComponent(b.dataset.reqok) + '/approve', body);
+          toast(t('approved_toast'), 'ok');
+          loadRequests();
+        } catch (e) { toast(e.message, 'err'); }
+      }));
+    box.querySelectorAll('[data-reqno]').forEach(b => b.onclick = async () => {
+      try {
+        await api('POST', '/auth/invite-requests/' + encodeURIComponent(b.dataset.reqno) + '/reject', {});
+        toast(t('rejected_toast'), 'ok');
+        loadRequests();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  } catch (e) { card.classList.add('hidden'); }
+}
+
+async function loadShared() {
+  const card = $('shared-card'), box = $('shared-list');
+  try {
+    const sites = await api('GET', '/sites/shared');
+    card.classList.toggle('hidden', !sites.length);
+    if (!sites.length) return;
+    box.innerHTML = sites.map(s =>
+      '<div class="urow"><div><strong>' + esc(s.name) + '</strong>'
+      + ' <span class="badge dim">' + esc(s.owner || '') + '</span>'
+      + '</div><a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a></div>').join('');
+  } catch (e) { card.classList.add('hidden'); }
 }
 
 // ---------- login ----------
@@ -824,7 +900,29 @@ async function showAgentSetup(key) {
   let tok;
   try {
     tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
-  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; return; }
+  } catch (e) {
+    // Le backend refuse un doublon de nom (409) : plutôt qu'une erreur
+    // brute, proposer la rotation du token existant (l'ancienne valeur
+    // cesse immédiatement de marcher, la nouvelle est affichée une fois).
+    if (String(e.message).includes('existe déjà')) {
+      box.innerHTML = '<div class="row-actions" style="margin:0 0 10px"><button class="ghost mini" id="btn-back-agent">' + t('back') + '</button></div>'
+        + '<h2>' + t('token_exists', a.tokenName) + '</h2>'
+        + '<p class="mut">' + t('token_exists_hint') + '</p>'
+        + '<button id="btn-rotate-tok">' + t('rotate_token_btn') + '</button>'
+        + '<div class="error" id="rotate-err"></div>';
+      $('btn-back-agent').onclick = () => { $('agent-grid').classList.remove('hidden'); box.innerHTML = ''; };
+      $('btn-rotate-tok').onclick = () => busy($('btn-rotate-tok'), async () => {
+        $('rotate-err').textContent = '';
+        try {
+          const tok2 = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(a.tokenName) + '/rotate', {});
+          ONBOARD = { view: 'setup', key: key, token: tok2.token };
+          renderSetup(key, tok2.token);
+        } catch (e2) { $('rotate-err').textContent = e2.message; }
+      });
+      return;
+    }
+    box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; return;
+  }
   ONBOARD = { view: 'setup', key: key, token: tok.token };
   renderSetup(key, tok.token);
 }
@@ -870,13 +968,17 @@ async function loadArchive() {
       + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '')
       + '<div class="mut small">' + esc(t('archived_on')) + ' ' + (a.archived_at ? fmtDateTime(a.archived_at) : '—') + '</div></div>'
       + '<div style="display:flex;gap:6px">'
-      + '<button class="mini" data-arch="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '">' + t('restore_btn') + '</button>'
-      + '<button class="danger mini" data-archdel="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '">' + t('delete') + '</button>'
+      + '<button class="mini" data-arch="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '" data-archuser="' + esc(a.owner || '') + '">' + t('restore_btn') + '</button>'
+      + '<button class="danger mini" data-archdel="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '" data-archuser="' + esc(a.owner || '') + '">' + t('delete') + '</button>'
       + '</div></div>').join('');
     box.querySelectorAll('[data-arch]').forEach(b => b.onclick = () =>
       busy(b, async () => {
         try {
-          const site = await api('POST', '/archive/' + encodeURIComponent(b.dataset.arch) + '/restore', { environment: b.dataset.archenv });
+          // v3/ADR-0009 : la restauration doit viser le NAMESPACE de
+          // l'owner de l'archive (sinon un admin restaure "dans le sien").
+          const body = { environment: b.dataset.archenv };
+          if (b.dataset.archuser && b.dataset.archuser !== ME.name) body.user = b.dataset.archuser;
+          const site = await api('POST', '/archive/' + encodeURIComponent(b.dataset.arch) + '/restore', body);
           toast(t('deployed_toast', site.url), 'ok');
           refresh();
         } catch (e) { toast(e.message, 'err'); }
@@ -884,7 +986,9 @@ async function loadArchive() {
     box.querySelectorAll('[data-archdel]').forEach(b => b.onclick = async () => {
       if (!confirm(t('confirm_purge_archive', b.dataset.archdel))) return;
       try {
-        await api('DELETE', '/archive/' + encodeURIComponent(b.dataset.archdel) + '?environment=' + encodeURIComponent(b.dataset.archenv));
+        let q = '?environment=' + encodeURIComponent(b.dataset.archenv);
+        if (b.dataset.archuser && b.dataset.archuser !== ME.name) q += '&user=' + encodeURIComponent(b.dataset.archuser);
+        await api('DELETE', '/archive/' + encodeURIComponent(b.dataset.archdel) + q);
         toast(t('purged_toast'), 'ok');
         loadArchive();
       } catch (e) { toast(e.message, 'err'); }
@@ -923,7 +1027,9 @@ function renderStats(hostm) {
   let html = ''
     + '<div class="stat"><div class="v">' + live + '</div><div class="l">' + esc(t('metrics_sites')) + '</div>'
     + (ME && ME.max_sites != null ? '<div class="sub">' + live + ' / ' + ME.max_sites + '</div>' : '') + '</div>'
-    + '<div class="stat"><div class="v">' + live + '</div><div class="l">' + esc(t('metrics_live')) + '</div></div>';
+    // « En ligne » = sites réellement UP (statuts patchés après rendu),
+    // pas un doublon du total ci-dessus.
+    + '<div class="stat"><div class="v" id="live-count">' + live + '</div><div class="l">' + esc(t('metrics_live')) + '</div></div>';
   (hostm || []).forEach(h => {
     if (h.env_type === 'vps' && h.data) {
       const d = h.data;
@@ -995,41 +1101,72 @@ function renderSites() {
   });
 
   // Badges de statut : patch après résolution, sans bloquer l'affichage.
+  // Chaque résolution met aussi à jour la tuile « En ligne » (comptage
+  // des badges ok = ready_replicas >= 1), uniquement sans filtre actif —
+  // la tuile reste globale comme celle des sites.
+  const refreshLiveCount = () => {
+    const lc = $('live-count');
+    if (lc && OWNERS_FILTER === 'all') lc.textContent = String(list.querySelectorAll('.badge.ok').length);
+  };
   sites.forEach(s => {
     api('GET', '/sites/' + encodeURIComponent(s.name) + (s.user && s.user !== ME.name ? '?user=' + encodeURIComponent(s.user) : '')).then(st => {
       const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
       if (el) el.outerHTML = badge(st);
+      refreshLiveCount();
     }).catch(() => {
       const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
       if (el) el.remove();
+      refreshLiveCount();
     });
   });
 }
 
 async function shareSite(name, user) {
+  // v3/ADR-0009 : quand un admin gère le site d'un autre user, TOUS les
+  // appels doivent viser son namespace (?user=), sinon POST/DELETE
+  // tombent sur le namespace de l'admin (403 ou mauvais site).
+  const uq = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
   const list = $('sites-list');
   list.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'card';
   div.innerHTML = '<button class="ghost mini" id="share-back">' + t('back_to_sites') + '</button>'
-    + '<h2 style="margin-top:10px">' + t('shares_title', name) + '</h2>'
+    + '<h2 style="margin-top:10px">' + t('shares_title', name) + (uq ? ' <span class="badge dim">' + esc(user) + '</span>' : '') + '</h2>'
     + '<p class="mut">' + t('share_hint') + '</p>'
     + '<label for="share-email">' + t('share_email') + '</label>'
     + '<input id="share-email" type="email" placeholder="name@example.com">'
     + '<button id="btn-share-send">' + t('share_send') + '</button>'
     + '<div class="ok-msg small" id="share-ok"></div><div class="error" id="share-err"></div>'
+    + '<div id="share-req" style="margin-top:10px"></div>'
     + '<div id="shares-list" style="margin-top:16px"></div>';
   list.appendChild(div);
   $('share-back').onclick = () => loadSites();
   $('btn-share-send').onclick = async () => {
-    $('share-ok').textContent = ''; $('share-err').textContent = '';
+    $('share-ok').textContent = ''; $('share-err').textContent = ''; $('share-req').innerHTML = '';
     try {
-      const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares',
+      const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares' + uq,
         { email: $('share-email').value.trim() });
       $('share-ok').textContent = t('share_sent', r.emailed_to);
       $('share-email').value = '';
-      loadShares(name);
-    } catch (e) { $('share-err').textContent = e.message; }
+      loadShares(name, user);
+    } catch (e) {
+      // Un user non-admin ne peut partager qu'avec des comptes existants.
+      // Si l'email n'a pas de compte, proposer de demander une invitation
+      // à l'admin (policy v2) au lieu d'afficher l'erreur brute.
+      if (String(e.message).includes("pas de compte")) {
+        const email = $('share-email').value.trim();
+        $('share-err').textContent = t('share_no_account');
+        $('share-req').innerHTML = '<button id="btn-share-invreq">' + t('request_invite_btn') + '</button>';
+        $('btn-share-invreq').onclick = () => busy($('btn-share-invreq'), async () => {
+          try {
+            await api('POST', '/auth/invite-requests', { email: email });
+            $('share-req').innerHTML = '<p class="ok-msg small">' + t('request_sent') + '</p>';
+          } catch (e2) { $('share-req').innerHTML = '<p class="error">' + esc(e2.message) + '</p>'; }
+        });
+      } else {
+        $('share-err').textContent = e.message;
+      }
+    }
   };
   loadShares(name, user);
 }
@@ -1052,9 +1189,10 @@ async function loadShares(name, user) {
     box.innerHTML = html;
     box.querySelectorAll('[data-unshare]').forEach(b => b.onclick = async () => {
       try {
-        await api('DELETE', '/sites/' + encodeURIComponent(name) + '/shares', { email: b.dataset.unshare });
+        const q = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
+        await api('DELETE', '/sites/' + encodeURIComponent(name) + '/shares' + q, { email: b.dataset.unshare });
         toast(t('revoked_share', b.dataset.unshare), 'ok');
-        loadShares(name);
+        loadShares(name, user);
       } catch (e) { toast(e.message, 'err'); }
     });
   } catch (e) { toast(e.message, 'err'); }
@@ -1127,7 +1265,9 @@ async function loadUsers() {
       div.innerHTML = '<div class="urow">'
         + '<div><strong>' + esc(u.name) + '</strong> <span class="badge role">' + esc(u.role) + '</span>'
         + (u.password_set ? ' <span class="badge ok">' + t('pw_badge') + '</span>' : ' <span class="badge wait">' + t('no_password') + '</span>') + '</div>'
-        + '<div class="mut small">' + esc(u.email || '') + '</div></div>'
+        + '<div class="mut small">' + esc(u.email || '')
+        + (u.invited_by ? ' <span class="badge dim">' + esc(t('invited_by')) + ' ' + esc(u.invited_by) + '</span>' : '')
+        + '</div></div>'
         + '<div class="mut small" style="margin-top:6px">'
         + owned + ' ' + esc(t('sites_count')) + ' · ' + u.tokens.length + ' ' + esc(t('tokens_count'))
         + (u.max_sites != null ? ' · ' + esc(t('quota_btn')) + ' ' + u.max_sites : '')

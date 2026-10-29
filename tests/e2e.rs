@@ -78,6 +78,10 @@ fn whoami() -> String {
 struct SmtpSink {
     port: u16,
     messages: Arc<Mutex<Vec<String>>>,
+    /// Liens déjà RETOURNÉS par wait_link : chaque appel renvoie un lien
+    /// neuf (sinon un test qui attend un 2e magic link récupère le 1er,
+    /// déjà consommé — cf. ac12 reset après invitation).
+    seen: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 async fn smtp_handle(socket: tokio::net::TcpStream, messages: Arc<Mutex<Vec<String>>>) {
@@ -128,7 +132,7 @@ impl SmtpSink {
                 tokio::spawn(async move { smtp_handle(socket, m).await });
             }
         });
-        SmtpSink { port, messages }
+        SmtpSink { port, messages, seen: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())) }
     }
 
     fn bodies(&self) -> Vec<String> {
@@ -141,7 +145,10 @@ impl SmtpSink {
             for body in self.bodies() {
                 let decoded = qp_decode(&body);
                 if let Some(link) = extract_link(&decoded, what) {
-                    return link;
+                    let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.insert(link.clone()) {
+                        return link;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -365,8 +372,15 @@ git:
 
     // ---------- helpers disque ----------
 
+    // v3 (ADR-0009) : un site vit dans le NAMESPACE de son owner —
+    // disque webroot/<user>/<page>. La quasi-totalité des tests déploie
+    // avec le token admin bootstrap (namespace "admin").
     fn webroot(&self, site: &str) -> std::path::PathBuf {
-        self.dir.join("www").join(site)
+        self.webroot_as("admin", site)
+    }
+
+    fn webroot_as(&self, user: &str, site: &str) -> std::path::PathBuf {
+        self.dir.join("www").join(user).join(site)
     }
 
     fn html_on_disk(&self, site: &str) -> String {
@@ -773,8 +787,8 @@ async fn ac07_git_mirror_archive_restore() {
     assert_eq!(res.status(), 200);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let workdir = i.dir.join("repo-work");
-    assert!(workdir.join("sites/vps-test").join(name).join("index.html").exists(), "snapshot local");
-    let meta = std::fs::read_to_string(workdir.join("sites/vps-test").join(name).join("meta.json")).expect("meta.json dans le miroir");
+    assert!(workdir.join("sites/vps-test").join("admin").join(name).join("index.html").exists(), "snapshot local");
+    let meta = std::fs::read_to_string(workdir.join("sites/vps-test").join("admin").join(name).join("meta.json")).expect("meta.json dans le miroir");
     assert!(meta.contains("\"public\":false"));
     let log = Command::new("git")
         .current_dir(i.dir.join("repo.git"))
@@ -791,7 +805,7 @@ async fn ac07_git_mirror_archive_restore() {
     let res = i.get(&i.admin_token, "/archive").await;
     let archive: Value = res.json().await.unwrap();
     assert!(archive.as_array().unwrap().iter().any(|a| a["name"] == name), "site archivé");
-    assert!(workdir.join("archive/vps-test").join(name).join("index.html").exists(), "page archivée");
+    assert!(workdir.join("archive/vps-test").join("admin").join(name).join("index.html").exists(), "page archivée");
 
     // Restauration : le site revient sur le webroot.
     let res = i
@@ -859,7 +873,7 @@ async fn ac08_mcp_flow() {
     let r: Value = res.json().await.unwrap();
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     let info: Value = serde_json::from_str(text).unwrap();
-    assert!(info["sites_count"].as_u64().unwrap() >= 1);
+    assert!(info["sites"].as_u64().unwrap() >= 1);
 
     // tool inconnu : erreur JSON-RPC.
     let res = rpc(&i, serde_json::json!({
@@ -953,10 +967,10 @@ async fn ac09_security_regressions() {
     assert_eq!(res.status(), 200);
     let res = create_site(&i, &i.admin_token, "priv", "<h1>priv</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
-    let res = i.req("GET", "/auth/site-access?site=pub").await.send().await.unwrap();
+    let res = i.req("GET", "/auth/site-access?site=pub&user=admin").await.send().await.unwrap();
     assert_eq!(res.status(), 403, "sans header interne");
     let res = i
-        .req("GET", "/auth/site-access?site=pub")
+        .req("GET", "/auth/site-access?site=pub&user=admin")
         .await
         .header("x-oi-internal-auth", "faux")
         .send()
@@ -964,7 +978,7 @@ async fn ac09_security_regressions() {
         .unwrap();
     assert_eq!(res.status(), 403, "mauvais secret");
     let res = i
-        .req("GET", "/auth/site-access?site=pub")
+        .req("GET", "/auth/site-access?site=pub&user=admin")
         .await
         .header("x-oi-internal-auth", &i.internal_secret)
         .send()
@@ -972,7 +986,7 @@ async fn ac09_security_regressions() {
         .unwrap();
     assert_eq!(res.status(), 200, "site public via le bon secret");
     let res = i
-        .req("GET", "/auth/site-access?site=priv")
+        .req("GET", "/auth/site-access?site=priv&user=admin")
         .await
         .header("x-oi-internal-auth", &i.internal_secret)
         .send()
@@ -1001,7 +1015,7 @@ async fn ac10_multi_user_isolation() {
     e2e_skip_if_no_ssh!();
 
     let i = Instance::start("isolation").await;
-    let (carol_name, _pw, carol_cookie) = invited_user(&i, "carol", "carol@test.local").await;
+    let (_carol_name, _pw, carol_cookie) = invited_user(&i, "carol", "carol@test.local").await;
 
     // Carol crée un token (via sa session) et un site privé.
     let res = i
@@ -1039,9 +1053,11 @@ async fn ac10_multi_user_isolation() {
     let m: Value = res.json().await.unwrap();
     let mallory_token = m["token"].as_str().unwrap().to_string();
     let res = create_site(&i, &mallory_token, "carol-secret", "<h1>PIRATE</h1>", None).await;
-    assert_eq!(res.status(), 409, "mallory ne peut pas créer par-dessus le site de carol");
+    // v3 (ADR-0009) : les namespaces sont distincts — mallory PEUT avoir un
+    // site homonyme dans SON namespace, sans toucher celui de carol.
+    assert_eq!(res.status(), 200, "mallory peut créer un site homonyme dans son namespace");
     let res = i.get(&mallory_token, "/sites/carol-secret").await;
-    assert_eq!(res.status(), 403, "mallory ne peut pas lire le statut du site de carol");
+    assert_eq!(res.status(), 200, "statut de SON site homonyme");
     let res = i
         .req("DELETE", "/sites/carol-secret")
         .await
@@ -1049,12 +1065,16 @@ async fn ac10_multi_user_isolation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "mallory ne peut pas supprimer le site de carol");
-    assert_eq!(i.html_on_disk("carol-secret"), "<h1>a carol</h1>", "le site doit survivre");
+    assert_eq!(res.status(), 204, "mallory supprime SON site homonyme");
+    // Le site de carol est intact (ni écrasé ni supprimé).
+    let res = i.get(&mallory_token, "/sites/carol-secret").await;
+    assert_eq!(res.status(), 404, "après suppression : plus rien dans SON namespace");
+    let carol_html = std::fs::read_to_string(i.webroot_as("carol", "carol-secret").join("index.html")).unwrap();
+    assert_eq!(carol_html, "<h1>a carol</h1>", "le site doit survivre");
 
     // Accès privé : owner -> 200 via site-access, inconnu -> 403.
     let res = i
-        .req("GET", "/auth/site-access?site=carol-secret")
+        .req("GET", "/auth/site-access?site=carol-secret&user=carol")
         .await
         .header("x-oi-internal-auth", &i.internal_secret)
         .header("cookie", &carol_cookie)
@@ -1063,7 +1083,7 @@ async fn ac10_multi_user_isolation() {
         .unwrap();
     assert_eq!(res.status(), 200, "l'owner doit accéder à son site privé");
     let res = i
-        .req("GET", "/auth/site-access?site=carol-secret")
+        .req("GET", "/auth/site-access?site=carol-secret&user=carol")
         .await
         .header("x-oi-internal-auth", &i.internal_secret)
         .send()
@@ -1072,7 +1092,7 @@ async fn ac10_multi_user_isolation() {
     assert_eq!(res.status(), 403, "l'anonyme doit être refusé");
     // admin via bearer ? site-access lit le cookie OU bearer — admin tout puissant.
     let res = i
-        .req("GET", "/auth/site-access?site=carol-secret")
+        .req("GET", "/auth/site-access?site=carol-secret&user=carol")
         .await
         .bearer_auth(&i.admin_token)
         .header("x-oi-internal-auth", &i.internal_secret)

@@ -41,15 +41,14 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys a static HTML page and returns its live URL. New sites are PRIVATE by default (only the owner and shared users can view them). Pass public=true to publish to everyone, or share_site to grant access by email. URL style: \"path\" (https://<domain>/<name>/) is the default; pass url_style=\"subdomain\" for https://<name>.<domain>/ — offer the user both options when unsure.",
+            "description": "Deploys a static HTML page and returns its live URL. New sites are PRIVATE by default (only the owner and shared users can view them). Pass public=true to publish to everyone, or share_site to grant access by email. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/ (subdomain) or https://<domain>/<username>/<page>/ (path), as configured on the hosting environment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Site name (lowercase, digits, hyphens)" },
                     "html": { "type": "string", "description": "Full HTML content of the page (index.html)" },
                     "environment": { "type": "string", "description": "Target environment (e.g. k3s-local, vps-ovh). Default: the configured default environment." },
-                    "public": { "type": "boolean", "description": "Visibility: true = public (anyone with the URL), false/omitted = private (owner + shared users only)." },
-                    "url_style": { "type": "string", "enum": ["path", "subdomain"], "description": "Canonical URL style. Default: the user's preference (path)." }
+                    "public": { "type": "boolean", "description": "Visibility: true = public (anyone with the URL), false/omitted = private (owner + shared users only)." }
                 },
                 "required": ["name", "html"]
             }
@@ -656,7 +655,6 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
 
                     default_public: false,
 
-                    default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
                 });
                 let secret = match crate::authx::session_secret(&cfg) {
                     Some(s) => s,

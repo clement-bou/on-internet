@@ -66,8 +66,6 @@ pub struct Whoami {
     /// Visibilité par défaut des futurs sites (ADR-0008).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_public: bool,
-    /// Style d'URL par défaut des futurs sites ("path" | "subdomain").
-    pub default_url_style: String,
 }
 
 #[derive(serde::Serialize)]
@@ -117,7 +115,6 @@ pub(crate) async fn login(
             sites_count: 0,
             max_sites: None,
             default_public: false,
-            default_url_style: authx::URL_STYLE_PATH.to_string(),
         }),
     ))
 }
@@ -392,7 +389,6 @@ pub(crate) async fn create_invite(
         totp_last_counter: None,
         default_public: false,
 
-        default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
     });
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
@@ -540,7 +536,6 @@ pub(crate) async fn accept_invite(
             sites_count: 0,
             max_sites: None,
             default_public: false,
-            default_url_style: authx::URL_STYLE_PATH.to_string(),
         }),
     ))
 }
@@ -889,7 +884,6 @@ pub(crate) async fn share_accept(
                 required_totp: false,
                 totp_last_counter: None,
                 default_public: false,
-                default_url_style: authx::URL_STYLE_PATH.to_string(),
             });
             persist(&state, cfg.clone())?;
             name
@@ -1142,7 +1136,6 @@ pub(crate) async fn approve_invite_core(
         required_totp: false,
         totp_last_counter: None,
         default_public: false,
-        default_url_style: authx::URL_STYLE_PATH.to_string(),
     });
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;

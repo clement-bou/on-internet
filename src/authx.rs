@@ -102,25 +102,10 @@ pub struct AuthUser {
     /// privé par défaut = safe default, override par site à la création).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_public: bool,
-    /// Style d'URL par défaut des nouveaux sites : "path" (apex,
-    /// on-internet.cloud/<site>/) ou "subdomain" (<site>.on-internet.cloud).
-    #[serde(default = "default_url_style", skip_serializing_if = "is_default_url_style")]
-    pub default_url_style: String,
     /// Traçabilité : nom de l'utilisateur qui a invité ce compte
     /// (admin direct, ou demandeur approuvé).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invited_by: Option<String>,
-}
-
-pub const URL_STYLE_PATH: &str = "path";
-pub const URL_STYLE_SUBDOMAIN: &str = "subdomain";
-
-fn default_url_style() -> String {
-    URL_STYLE_PATH.to_string()
-}
-
-fn is_default_url_style(s: &str) -> bool {
-    s == URL_STYLE_PATH
 }
 
 /// Comparaison à temps constant (évite le side-channel sur les HMAC et

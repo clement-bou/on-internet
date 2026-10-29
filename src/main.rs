@@ -79,7 +79,6 @@ async fn main() -> Result<()> {
 
                 default_public: false,
 
-                default_url_style: crate::authx::URL_STYLE_PATH.to_string(),
             });
             changed = true;
             // Le token admin n'est jamais loggé (journald est lisible par

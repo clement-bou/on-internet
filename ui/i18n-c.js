@@ -11,6 +11,13 @@ i18nMerge({
   en: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Host capacity',
     mcp_title: 'MCP endpoint', mcp_hint: 'Use it with one of the tokens below to plug an agent in (Vibe CLI, custom connector, etc.).',
+    requests_title: 'Invitation requests', requests_hint: 'Users can ask an admin to invite an account. Approving sends the magic link by email in the requester\'s name.',
+    requested_by: 'by', approve: 'Approve', reject: 'Reject',
+    prompt_username_for: 'Username for the invited account:', approved_toast: 'Invitation approved and emailed',
+    rejected_toast: 'Request rejected', invited_by: 'invited by',
+    share_no_account: 'This email has no account yet — only an admin can invite one.',
+    request_invite_btn: 'Request an invitation', request_sent: 'Invitation request sent to the administrators.',
+    shared_title: 'Shared with me',
     cpu: 'CPU', ram: 'RAM', disk: 'Disk', load: 'Load', cores: 'vCPU',
     filter_all: 'All users', created: 'Live since', last_visit: 'Last visit',
     visits_today: 'visits today', never: 'never',
@@ -61,6 +68,13 @@ i18nMerge({
   fr: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Capacité de l\'hôte',
     mcp_title: 'Lien MCP', mcp_hint: 'À utiliser avec un token ci-dessous pour brancher un agent (Vibe CLI, custom connector, etc.).',
+    requests_title: 'Demandes d\'invitation', requests_hint: 'Les users peuvent demander à un admin d\'inviter un compte. L\'approbation envoie le magic link par email au nom du demandeur.',
+    requested_by: 'par', approve: 'Approuver', reject: 'Rejeter',
+    prompt_username_for: 'Nom d\'utilisateur pour le compte invité :', approved_toast: 'Invitation approuvée et envoyée',
+    rejected_toast: 'Demande rejetée', invited_by: 'invité par',
+    share_no_account: 'Cet email n\'a pas encore de compte — seul un admin peut en inviter un.',
+    request_invite_btn: 'Demander une invitation', request_sent: 'Demande envoyée aux administrateurs.',
+    shared_title: 'Partagé avec moi',
     cpu: 'CPU', ram: 'RAM', disk: 'Disque', load: 'Charge', cores: 'vCPU',
     filter_all: 'Tous les users', created: 'Live depuis', last_visit: 'Dernière visite',
     visits_today: 'visites aujourd\'hui', never: 'jamais',
@@ -509,7 +523,8 @@ i18nMerge({
 
 // --- onboarding & tokens : copier / renouveler ---
 const I18N_C2 = {
-  en: { copy: 'Copy', rotate: 'Rotate', back: 'Back', your_token: 'Your token', config_for: 'Configuration for {0}', agent_sub_cli: 'On your machine', agent_sub_web: 'In the browser', agent_sub_claude: 'Desktop & web', agent_sub_gemini: 'Terminal', agent_sub_codex: 'Terminal',
+  en: { copy: 'Copy', rotate: 'Rotate', back: 'Back', your_token: 'Your token',
+    token_exists: 'You already have a "{0}" token', token_exists_hint: 'You can rotate it: the old value stops working immediately and the new one is shown once. If the current setup works, keep it and go back.', rotate_token_btn: 'Rotate token', config_for: 'Configuration for {0}', agent_sub_cli: 'On your machine', agent_sub_web: 'In the browser', agent_sub_claude: 'Desktop & web', agent_sub_gemini: 'Terminal', agent_sub_codex: 'Terminal',
     agent_sub_mistral: 'CLI and web', agent_sub_chatgpt: 'Custom connector',
     agent_cli_title: 'CLI \u2014 ~/.vibe/config.toml', agent_web_title: 'Web \u2014 custom connector',
     mistral_cli_instr: 'Add this block AT THE END of ~/.vibe/config.toml (never in the middle):',
@@ -532,7 +547,8 @@ const I18N_C2 = {
     usage_quota_title: 'Quotas', usage_quota_txt: 'An admin sets your maximum number of sites. At the limit, new deployments are refused with an explicit error \u2014 archive or delete a site to free a slot, or ask your admin for more.',
     usage_panel_txt: 'Everything is visible in the panel: sites, archives, sessions and tokens.',
     usage_ready: 'You are all set \u2014 close this page and just ask your agent.', confirm_rotate_token: 'Rotate the token {0} of {1}? The old token stops working immediately.' },
-  fr: { copy: 'Copier', rotate: 'Renouveler', back: 'Retour', your_token: 'Ton token', config_for: 'Configuration pour {0}', agent_sub_cli: 'Sur ta machine', agent_sub_web: 'Dans le navigateur', agent_sub_claude: 'Bureau et web', agent_sub_gemini: 'Terminal', agent_sub_codex: 'Terminal',
+  fr: { copy: 'Copier', rotate: 'Renouveler', back: 'Retour', your_token: 'Ton token',
+    token_exists: 'Tu as déjà un token « {0} »', token_exists_hint: 'Tu peux le renouveler : l\'ancienne valeur cessera immédiatement de marcher et la nouvelle sera affichée une seule fois. Si ta config actuelle fonctionne, garde-la et reviens en arrière.', rotate_token_btn: 'Renouveler le token', config_for: 'Configuration pour {0}', agent_sub_cli: 'Sur ta machine', agent_sub_web: 'Dans le navigateur', agent_sub_claude: 'Bureau et web', agent_sub_gemini: 'Terminal', agent_sub_codex: 'Terminal',
     agent_sub_mistral: 'CLI et web', agent_sub_chatgpt: 'Connecteur personnalis\u00e9',
     agent_cli_title: 'CLI \u2014 ~/.vibe/config.toml', agent_web_title: 'Web \u2014 connecteur personnalis\u00e9',
     mistral_cli_instr: 'Ajoute ce bloc \u00e0 la FIN de ~/.vibe/config.toml (jamais au milieu) :',

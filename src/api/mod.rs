@@ -122,7 +122,7 @@ async fn whoami(
     identity: Identity,
 ) -> Json<Whoami> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let (enabled, required, max_sites, default_public, default_url_style) = cfg
+    let (enabled, required, max_sites, default_public) = cfg
         .auth
         .users
         .iter()
@@ -133,10 +133,9 @@ async fn whoami(
                 u.required_totp,
                 u.max_sites,
                 u.default_public,
-                u.default_url_style.clone(),
             )
         })
-        .unwrap_or((false, false, None, false, crate::authx::URL_STYLE_PATH.to_string()));
+        .unwrap_or((false, false, None, false));
     let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
     let sites_count = if identity.is_admin() {
         sites.len()
@@ -154,7 +153,6 @@ async fn whoami(
         sites_count,
         max_sites,
         default_public,
-        default_url_style,
     })
 }
 
@@ -164,8 +162,6 @@ async fn whoami(
 pub struct PreferencesRequest {
     #[serde(default)]
     pub default_public: Option<bool>,
-    #[serde(default)]
-    pub default_url_style: Option<String>,
 }
 
 async fn set_preferences(
@@ -173,11 +169,6 @@ async fn set_preferences(
     identity: Identity,
     Json(req): Json<PreferencesRequest>,
 ) -> Result<Json<Whoami>, (StatusCode, String)> {
-    if let Some(style) = &req.default_url_style {
-        if style != crate::authx::URL_STYLE_PATH && style != crate::authx::URL_STYLE_SUBDOMAIN {
-            return Err((StatusCode::BAD_REQUEST, "style d'URL inconnu".to_string()));
-        }
-    }
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let user = cfg
         .auth
@@ -188,9 +179,6 @@ async fn set_preferences(
     if let Some(p) = req.default_public {
         user.default_public = p;
     }
-    if let Some(style) = req.default_url_style {
-        user.default_url_style = style;
-    }
     let out = Whoami {
         name: user.name.clone(),
         role: user.role.clone(),
@@ -199,7 +187,6 @@ async fn set_preferences(
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,
-        default_url_style: user.default_url_style.clone(),
     };
     persist(&state, cfg)?;
     Ok(Json(out))
