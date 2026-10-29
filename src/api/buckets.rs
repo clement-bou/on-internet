@@ -23,15 +23,29 @@ pub struct BucketOut {
     pub created_at: i64,
     /// Taille max appliquée côté S3 (Mo).
     pub quota_mb: u64,
+    /// Usage réel du bucket (octets), lu dans le store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
 }
 
-fn out(e: &BucketEntry, quota_mb: u64) -> BucketOut {
+#[derive(Serialize)]
+pub struct BucketsResponse {
+    pub buckets: Vec<BucketOut>,
+    /// Usage TOTAL des buckets visibles (octets).
+    pub used_bytes: u64,
+    /// Quota de stockage total (max_buckets * bucket_quota_mb).
+    pub quota_bytes: u64,
+    pub quota_buckets: usize,
+}
+
+fn out(e: &BucketEntry, quota_mb: u64, used: Option<u64>) -> BucketOut {
     BucketOut {
         name: e.name.clone(),
         full_name: e.full_name.clone(),
         owner: e.owner.clone(),
         created_at: e.created_at,
         quota_mb,
+        used_bytes: used,
     }
 }
 
@@ -46,7 +60,7 @@ pub(crate) async fn create_bucket(
 ) -> Result<(StatusCode, Json<BucketOut>), (StatusCode, String)> {
     let quota = state.cfg.read().expect("lock config").storage.bucket_quota_mb;
     match crate::storage::create_bucket(&state, &identity.name, req.name.trim()).await {
-        Ok(e) => Ok((StatusCode::CREATED, Json(out(&e, quota)))),
+        Ok(e) => Ok((StatusCode::CREATED, Json(out(&e, quota, Some(0))))),
         Err(e) => {
             let msg = e.to_string();
             if msg.contains("quota") {
@@ -64,18 +78,31 @@ pub(crate) async fn create_bucket(
 }
 
 /// Buckets : les siens ; un admin voit TOUS les buckets de l'instance.
+/// La réponse embarque l'usage réel de chaque bucket + le résumé de quota
+/// (pour la barre « % stockage » de la UI, comme pour les sites).
 pub(crate) async fn list_buckets(
     State(state): State<AppState>,
     identity: Identity,
-) -> Json<Vec<BucketOut>> {
+) -> Json<BucketsResponse> {
     let cfg = state.cfg.read().expect("lock config").clone();
     let scope = if identity.is_admin() { None } else { Some(identity.name.as_str()) };
-    Json(
-        crate::storage::list_buckets(&cfg, scope)
-            .iter()
-            .map(|e| out(e, cfg.storage.bucket_quota_mb))
-            .collect(),
-    )
+    // Usage réel : une passe SSH pour TOUS les buckets du registre ;
+    // indisponible (store down) -> None par bucket, résumé dégradé à 0.
+    let usage = crate::storage::buckets_usage(&cfg).await.unwrap_or_default();
+    let buckets = crate::storage::list_buckets(&cfg, scope)
+        .iter()
+        .map(|e| {
+            let used = usage.get(&e.full_name).copied();
+            out(e, cfg.storage.bucket_quota_mb, used)
+        })
+        .collect::<Vec<_>>();
+    let used_total = buckets.iter().map(|b| b.used_bytes.unwrap_or(0)).sum();
+    Json(BucketsResponse {
+        buckets,
+        used_bytes: used_total,
+        quota_bytes: crate::storage::user_storage_quota(&cfg),
+        quota_buckets: cfg.storage.max_buckets_per_user,
+    })
 }
 
 /// Suppression : le sien (un admin peut viser celui d'un autre via le

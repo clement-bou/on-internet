@@ -164,6 +164,7 @@ pub async fn create_site(
                 created_at: Some(crate::authx::now_epoch()),
                 public,
                 kind: crate::domain::KIND_APP.to_string(),
+                size_bytes: None,
             };
             info.environment = target.name.to_string();
             tracing::info!(
@@ -207,6 +208,7 @@ pub async fn create_site(
                 created_at: Some(crate::authx::now_epoch()),
                 public,
                 kind: crate::domain::KIND_STATIC.to_string(),
+        size_bytes: None,
             }
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
@@ -339,6 +341,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             kind: site
                                 .kind
                                 .unwrap_or_else(|| crate::domain::KIND_STATIC.to_string()),
+                            size_bytes: Some(site.size_kb * 1024),
                         });
                     }
                 }
@@ -530,6 +533,7 @@ pub async fn rename_site(
         created_at,
         public,
         kind: crate::domain::KIND_STATIC.to_string(),
+        size_bytes: None,
     })
 }
 
@@ -769,6 +773,7 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
                 created_at: meta.created_at,
                 public: meta.public,
                 kind: crate::domain::KIND_STATIC.to_string(),
+        size_bytes: None,
             });
         }
     }

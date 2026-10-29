@@ -464,17 +464,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
         }
         "list_buckets" => {
-            let cfg = state.cfg.read().expect("lock config").clone();
-            let scope = if identity.is_admin() { None } else { Some(identity.name.as_str()) };
-            serde_json::to_value(
-                crate::storage::list_buckets(&cfg, scope)
-                    .iter()
-                    .map(|e| serde_json::json!({ "name": e.name, "full_name": e.full_name,
-                        "owner": e.owner, "created_at": e.created_at,
-                        "quota_mb": cfg.storage.bucket_quota_mb }))
-                    .collect::<Vec<_>>(),
+            let out = crate::api::buckets::list_buckets(
+                axum::extract::State(state.clone()),
+                identity.clone(),
             )
-            .map_err(|e| e.to_string())
+            .await;
+            let axum::Json(out) = out;
+            serde_json::to_value(&out).map_err(|e| e.to_string())
         }
         "delete_bucket" => {
             let Ok(name) = arg_str("name") else {
@@ -936,6 +932,19 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "account_info" => {
             let cfg = state.cfg.read().expect("lock config").clone();
+            // Usage réel du stockage du user (passe SSH ; 0 si indisponible).
+            let used_storage = crate::storage::buckets_usage(&cfg)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|(full, used)| {
+                    cfg.storage
+                        .buckets
+                        .iter()
+                        .find(|b| &b.full_name == full && b.owner == identity.name)
+                        .map(|_| *used)
+                })
+                .sum::<u64>();
             let (max, tokens_used, max_tokens) = cfg
                 .auth
                 .users
@@ -958,6 +967,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 "max_tokens": max_tokens,
                 "buckets_used": cfg.storage.buckets.iter().filter(|b| b.owner == identity.name).count(),
                 "max_buckets": cfg.storage.max_buckets_per_user,
+                "storage_used_bytes": used_storage,
+                "storage_quota_bytes": crate::storage::user_storage_quota(&cfg),
             }))
         }
         "list_archive" => {

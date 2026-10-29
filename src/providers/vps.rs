@@ -240,14 +240,19 @@ pub struct VpsSite {
     pub public: bool,
     /// kind=app (ADR-0011) : None = static.
     pub kind: Option<String>,
+    /// Empreinte disque du site (KiB) : page + méta (statique),
+    /// sources + méta (app). Approximation d'un `du` — pour l'affichage
+    /// et le suivi, pas pour la facturation.
+    pub size_kb: u64,
 }
 
 /// Liste les sites de tous les namespaces (2 niveaux : user puis page),
 /// avec leur méta (owner, created_at, public).
 pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = shq(env.webroot.trim_end_matches('/'));
+    let apps_root = shq(env.apps_root.trim_end_matches('/'));
     let remote = format!(
-        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); echo \"$u|$n|$o|$c|$p|$k\"; done; done; fi"
+        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); s=$(du -sk \"$d\" 2>/dev/null | cut -f1); if [ \"$k\" = \"1\" ] && [ -d {apps_root}/\"$u\"/\"$n\" ]; then s2=$(du -sk {apps_root}/\"$u\"/\"$n\" 2>/dev/null | cut -f1); s=$((s + s2)); fi; echo \"$u|$n|$o|$c|$p|$k|$s\"; done; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -257,7 +262,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             if l.is_empty() {
                 return None;
             }
-            let mut it = l.splitn(6, '|');
+            let mut it = l.splitn(7, '|');
             let user = it.next()?.to_string();
             let name = it.next()?.to_string();
             if user.is_empty() || name.is_empty() {
@@ -271,7 +276,11 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
                 .map(|k| k.trim().parse::<u32>().unwrap_or(0) > 0)
                 .unwrap_or(false)
                 .then(|| crate::domain::KIND_APP.to_string());
-            Some(VpsSite { user, name, owner, created_at, public: !private, kind })
+            let size_kb = it
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            Some(VpsSite { user, name, owner, created_at, public: !private, kind, size_kb })
         })
         .collect())
 }

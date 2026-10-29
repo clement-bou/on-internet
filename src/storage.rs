@@ -180,4 +180,85 @@ mod tests {
         assert!(validate_bucket_name(&"x".repeat(41)).is_err(), "trop long");
         assert!(validate_bucket_name("../etc").is_err(), "pas de traversal");
     }
+
+    #[test]
+    fn human_sizes_parsed() {
+        assert_eq!(parse_human_size("Size:            0 B (0 B)"), 0);
+        assert_eq!(parse_human_size("Size:            1.2 kB (1.2 kB)"), 1200);
+        assert_eq!(parse_human_size("Size:            12.3 MB (12.9 MB)"), 12_300_000);
+        assert_eq!(parse_human_size("Size:            2.0 GB (2.1 GB)"), 2_000_000_000);
+    }
+}
+
+/// Usage réel (octets) de CHAQUE bucket du registre — une seule passe SSH
+/// sur la CLI garage (bucket info par bucket). Les tailles garage sont en
+/// unités décimales : « 12.3 MB » = 12.3e6 octets.
+pub async fn buckets_usage(cfg: &Config) -> Result<std::collections::BTreeMap<String, u64>> {
+    use std::collections::BTreeMap;
+    let env = storage_env(cfg)?;
+    if cfg.storage.buckets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let names: Vec<String> = cfg
+        .storage
+        .buckets
+        .iter()
+        .map(|b| b.full_name.clone())
+        .collect();
+    let script = names
+        .iter()
+        .map(|n| {
+            format!(
+                "{b} -c {c} bucket info {q} 2>/dev/null | grep '^Size:' | head -1",
+                b = cfg.storage.garage_bin,
+                c = crate::providers::vps::shq(cfg.storage.garage_config.as_deref().unwrap_or_default()),
+                q = crate::providers::vps::shq(n)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; echo '---'; ");
+    let out = crate::providers::vps::run_ssh(env, &script, None).await?;
+    let mut map = BTreeMap::new();
+    for (chunk, name) in out.split("---").zip(names.iter()) {
+        map.insert(name.clone(), parse_human_size(chunk));
+    }
+    Ok(map)
+}
+
+/// « Size: 12.3 MB (12.9 MB) » -> 12.3e6 octets. Les affichages garage
+/// portent la valeur décimale puis la binaire entre parenthèses — on ne
+/// garde que la première paire valeur+unité.
+pub fn parse_human_size(text: &str) -> u64 {
+    let mut value = 0.0f64;
+    let mut unit = 1u64;
+    for tok in text.split_whitespace() {
+        if tok.starts_with('(') {
+            break;
+        }
+        if let Ok(n) = tok.parse::<f64>() {
+            value = n;
+            continue;
+        }
+        // Seuls les vrais tokens d'unité comptent (« kB », « MB »…) —
+        // « Size: » et autres labels sont ignorés.
+        let u = tok.strip_suffix('B').unwrap_or(tok);
+        let next = match u {
+            "K" | "k" => Some(1_000u64),
+            "M" | "m" => Some(1_000_000),
+            "G" | "g" => Some(1_000_000_000),
+            "T" | "t" => Some(1_000_000_000_000),
+            "" => Some(1), // « B » nu (octets)
+            _ => None,
+        };
+        if let Some(u) = next {
+            unit = u;
+            break;
+        }
+    }
+    (value * unit as f64) as u64
+}
+
+/// Quota de stockage TOTAL d'un user : max_buckets * bucket_quota_mb.
+pub fn user_storage_quota(cfg: &Config) -> u64 {
+    cfg.storage.max_buckets_per_user as u64 * cfg.storage.bucket_quota_mb * 1024 * 1024
 }

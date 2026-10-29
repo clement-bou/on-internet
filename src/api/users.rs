@@ -47,6 +47,12 @@ pub struct PublicUser {
     /// Traçabilité : qui a invité ce compte.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invited_by: Option<String>,
+    /// Usage de stockage S3 du user (octets) — None si store indisponible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_used_bytes: Option<u64>,
+    /// Quota de stockage total du user (max_buckets * bucket_quota_mb).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_quota_bytes: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -65,7 +71,32 @@ pub struct TokenCreated {
 // ---------- Users et tokens d'agents ----------
 
 pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly) -> Json<Vec<PublicUser>> {
-    let cfg = state.cfg.read().expect("lock config");
+    let cfg = state.cfg.read().expect("lock config").clone();
+    // Métriques de stockage (une seule passe SSH pour tous les buckets) :
+    // usage par user pour la barre « % du quota », comme pour les sites.
+    let usage: std::collections::BTreeMap<String, u64> =
+        crate::storage::buckets_usage(&cfg)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|(full, used)| {
+                // <owner>-<name> : le owner est l'entrée du registre la plus
+                // fiable — on mappe full_name -> owner via le registre.
+                let owner = cfg
+                    .storage
+                    .buckets
+                    .iter()
+                    .find(|b| &b.full_name == full)
+                    .map(|b| b.owner.clone())
+                    .unwrap_or_default();
+                (owner, *used)
+            })
+            .fold(std::collections::BTreeMap::new(), |mut acc, (owner, used)| {
+                *acc.entry(owner).or_insert(0) += used;
+                acc
+            });
+    let quota = crate::storage::user_storage_quota(&cfg);
+    let storage_on = crate::storage::storage_env(&cfg).is_ok();
     Json(
         cfg.auth
             .users
@@ -88,6 +119,8 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                 totp_enabled: u.totp_secret.is_some(),
                 required_totp: u.required_totp,
                 invited_by: u.invited_by.clone(),
+                storage_used_bytes: storage_on.then(|| usage.get(&u.name).copied().unwrap_or(0)),
+                storage_quota_bytes: storage_on.then_some(quota),
             })
             .collect(),
     )

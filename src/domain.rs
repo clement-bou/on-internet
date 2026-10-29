@@ -83,6 +83,10 @@ pub struct SiteInfo {
     /// Kind d'artefact (ADR-0011) : static (défaut) ou app.
     #[serde(skip_serializing_if = "is_static_kind")]
     pub kind: String,
+    /// Empreinte disque (octets, approx KiB) : page pour un statique,
+    /// sources + méta pour une app. None = inconnu (k8s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 fn is_static_kind(k: &str) -> bool {
