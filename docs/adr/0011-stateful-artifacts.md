@@ -37,14 +37,24 @@ Two artifact kinds, one platform:
     archives (not in Git itself) or a dedicated snapshot path — volume data
     does not belong in a Git repo, the manifest only references it.
 
-Not decided yet (blocking implementation):
+Not decided yet (blocking implementation) — recommendations on the table:
 
-1. Runtime choice on VPS (docker vs podman/rootless) and the egress/CPU
-   isolation policy — needs a security review like the hardening sprint.
-2. Artifact source for `app`: build from a Git repo branch, or accept an
-   OCI image reference, or both.
-3. Where MCP-server artifacts fit (they need inbound MCP transport, not
-   only HTTP) — likely a third kind rather than an `app` subtype.
+1. **Runtime on VPS: rootless podman** (not the docker daemon).
+   `podman` runs each site container as an unprivileged user with
+   `--network=none` + a published port on localhost only (nginx proxies to
+   it), `--memory`/`--cpus` caps, and a `--storage-opt size=`-style quota
+   (or an XFS/project-quota mount per site). No root daemon to compromise,
+   the systemd unit per site gets the same hardening treatment as the
+   on-internet service itself. Cost: less ecosystem tooling than Docker.
+2. **Artifact source: OCI image reference first.** `create_site` with
+   `kind=app` takes `image` (+ optional `env`), pulled from a registry the
+   admin allows (allowlist in config). Git-branch build comes later
+   (buildpack territory, out of scope); the attached-mode philosophy
+   (ADR-0006) applies: the user brings the image, we run it.
+3. **MCP-server artifacts: a third kind, later.** They need inbound
+   streamable-HTTP at a stable path + their own auth chain (tokens per
+   user); pretending they are `app`s would leak the complexity into the
+   app path. Ship `static` + `app` first; `kind=mcp` is a follow-up ADR.
 
 ## Consequences
 
