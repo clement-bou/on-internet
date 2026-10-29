@@ -45,6 +45,22 @@ Backup: the Git mirror (ADR-0005/0006) keeps snapshotting the static
 webroot and the manifest; bucket data is backed up by object-store
 snapshot (not in Git), referenced from the manifest.
 
+## Storage backends (decided 2026-10-29)
+
+The object storage is **self-hosted on the platform host by default**
+(Garage on the default VPS environment, driven over SSH — store
+credentials never transit the platform). An **external object storage**
+(a remote S3-compatible endpoint) is a supported *configuration option*:
+
+- `storage.backend = "hosted"` (default): Garage on the host, native
+  per-bucket quotas, full lifecycle managed by the platform.
+- `storage.backend = "external"`: a remote endpoint (e.g. a managed S3
+  service, or a remote Garage). Not implemented yet; the boot refuses
+  it explicitly rather than silently ignoring it. When it lands, it
+  will drive the Garage admin API over HTTP (same operations) or fall
+  back to platform-side quota tracking for vanilla S3 (degraded:
+  quotas reported, not enforced).
+
 ## Known tension (to resolve during implementation)
 
 Embedded databases (SQLite in the app container) need a filesystem; under

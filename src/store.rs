@@ -148,8 +148,14 @@ fn default_environment() -> String {
 /// le préfixe user, mais le parsing serait ambigu : usernames avec '-').
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageConfig {
-    /// Chemin du garage.toml SUR le VPS de l'environnement par défaut.
-    /// Absent = stockage désactivé sur cette instance.
+    /// Backend de stockage (ADR-0011) : "hosted" (défaut — Garage sur le
+    /// VPS de l'environnement par défaut, piloté par SSH, quotas natifs)
+    /// ou "external" (object storage S3-compatible distant — pas encore
+    /// implémenté, le boot refuse explicitement plutôt que d'ignorer).
+    #[serde(default = "default_storage_backend")]
+    pub backend: String,
+    /// Chemin du garage.toml SUR le VPS de l'environnement par défaut
+    /// (backend hosted). Absent = stockage désactivé sur cette instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub garage_config: Option<String>,
     /// Binaire garage distant (chemin standard).
@@ -178,6 +184,10 @@ pub struct BucketEntry {
 
 fn default_garage_bin() -> String {
     "/usr/local/bin/garage".to_string()
+}
+
+fn default_storage_backend() -> String {
+    "hosted".to_string()
 }
 
 fn default_max_buckets() -> usize {

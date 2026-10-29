@@ -126,7 +126,17 @@ async fn main() -> Result<()> {
                 changed = true;
             }
         }
-        if c.auth.session_secret.is_none() {
+        // Backend de stockage (ADR-0011) : "hosted" est implémenté (Garage
+    // sur le VPS, quotas natifs) ; tout autre valeur est refusée au boot —
+    // jamais d'option silencieusement ignorée.
+    if !c.storage.backend.is_empty() && c.storage.backend != "hosted" {
+        eprintln!(
+            "backend de stockage non supporté : {} (implémenté : hosted)",
+            c.storage.backend
+        );
+        std::process::exit(1);
+    }
+    if c.auth.session_secret.is_none() {
             c.auth.session_secret = Some(authx::generate_token());
             changed = true;
         }
