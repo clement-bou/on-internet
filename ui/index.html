@@ -259,10 +259,6 @@
 <!-- ===== Login ===== -->
 <div id="login" class="card">
   <div class="brand" style="margin-bottom:16px"><span class="dot"></span> on-internet</div>
-  <div class="tabs" style="margin:0 0 14px">
-    <button id="tab-pw" class="active" data-i18n="tab_password"></button>
-    <button id="tab-token" data-i18n="tab_token"></button>
-  </div>
   <div id="login-pw-view">
     <label for="login-id" data-i18n="login_id"></label>
     <input id="login-id" autocomplete="username">
@@ -274,12 +270,6 @@
     </div>
     <button id="btn-login" data-i18n="login_btn"></button>
     <p class="mut" style="margin-top:12px" data-i18n="login_forgot"></p>
-  </div>
-  <div id="login-token-view" class="hidden">
-    <label for="token" data-i18n="token_label"></label>
-    <input id="token" type="password" placeholder="…">
-    <button id="btn-login-token" data-i18n="login_btn"></button>
-    <p class="mut" style="margin-top:12px" data-i18n="token_hint"></p>
   </div>
   <div class="error" id="login-err"></div>
 </div>
@@ -506,7 +496,6 @@ function applyI18n() {
   refreshLangBtn();
 }
 // ---------- state & helpers ----------
-let TOKEN = localStorage.getItem('on-internet_token') || '';
 let ME = null;
 let SITES = [];          // sites visibles
 let ACTIVITY = {};       // name|env -> {last_access, hits_today} (admin)
@@ -514,23 +503,14 @@ let OWNERS_FILTER = 'all';
 let SELECTED_USER = null;
 
 async function api(method, path, body) {
+  // Auth humaine : cookie de session uniquement (#11 — le token n'est
+  // PAS un moyen de connexion à la UI, il vit dans les agents/MCP).
   const opts = { method, headers: {} };
-  if (TOKEN) opts.headers['Authorization'] = 'Bearer ' + TOKEN;
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);
-  if (res.status === 401) { logoutLocal(); throw new Error(t('err_required')); }
+  if (res.status === 401) throw new Error(t('err_required'));
   if (!res.ok) throw new Error((await res.text()) || res.status);
   return res.status === 204 ? null : res.json();
-}
-function logoutLocal() { localStorage.removeItem('on-internet_token'); }
-async function adoptRotatedLoginToken(newToken) {
-  if (!TOKEN) return;
-  try {
-    const r = await fetch('/auth/whoami', { headers: { Authorization: 'Bearer ' + TOKEN } });
-    if (r.ok) return;
-  } catch (e) { return; }
-  TOKEN = newToken;
-  localStorage.setItem('on-internet_token', TOKEN);
 }
 function updateThemeBtn() {
   const b = $('theme-btn');
@@ -659,10 +639,6 @@ async function loadShared() {
 }
 
 // ---------- login ----------
-$('tab-pw').onclick = () => { $('tab-pw').classList.add('active'); $('tab-token').classList.remove('active');
-  $('login-pw-view').classList.remove('hidden'); $('login-token-view').classList.add('hidden'); };
-$('tab-token').onclick = () => { $('tab-token').classList.add('active'); $('tab-pw').classList.remove('active');
-  $('login-token-view').classList.remove('hidden'); $('login-pw-view').classList.add('hidden'); };
 let LOGIN_2FA = false;
 async function loginPw() {
   $('login-err').textContent = '';
@@ -672,14 +648,8 @@ async function doLoginPw() {
   const body = { login: $('login-id').value.trim(), password: $('login-pw').value };
   if (LOGIN_2FA) body.totp_code = $('login-code').value.trim();
   try {
-    TOKEN = '';
     ME = await api('POST', '/auth/login', body);
     LOGIN_2FA = false; $('login-2fa').classList.add('hidden'); $('login-code').value = '';
-    // Un login humain invalide tout token agent périmé en localStorage :
-    // la session cookie fait foi (sinon le header Authorization mort
-    // ferait échouer chaque appel après rechargement).
-    localStorage.removeItem('on-internet_token');
-    TOKEN = '';
     enterApp();
   } catch (e) {
     if (String(e.message).includes('totp_required')) {
@@ -690,24 +660,10 @@ async function doLoginPw() {
     } else { $('login-err').textContent = t('err_credentials'); }
   }
 }
-async function loginToken() {
-  return busy('btn-login-token', doLoginToken);
-}
-async function doLoginToken() {
-  $('login-err').textContent = '';
-  try {
-    TOKEN = $('token').value.trim();
-    ME = await api('GET', '/auth/whoami');
-    localStorage.setItem('on-internet_token', TOKEN);
-    enterApp();
-  } catch (e) { $('login-err').textContent = t('err_token'); TOKEN = ''; }
-}
 $('btn-login').onclick = loginPw;
 $('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') loginPw(); });
-$('btn-login-token').onclick = loginToken;
-$('token').addEventListener('keydown', e => { if (e.key === 'Enter') loginToken(); });
 $('btn-refresh').onclick = () => busy('btn-refresh', refresh);
-$('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} logoutLocal(); location.href = '/'; };
+$('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} location.href = '/'; };
 
 // ---------- logos & icônes (SVG inline, pas d'assets externes) ----------
 const ICO = {
@@ -1309,7 +1265,6 @@ async function loadUsers() {
       if (!confirm(t('confirm_rotate_token', parts[1], parts[0]))) return;
       try {
         const tok = await api('POST', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1]) + '/rotate');
-        await adoptRotatedLoginToken(tok.token);
         b.closest('.card').querySelector('.user-out').innerHTML =
           '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>'
           + '<p class="mut small">' + t('shown_once') + '</p>';
@@ -1446,7 +1401,6 @@ document.addEventListener('click', async e => {
 $('btn-logout-all').onclick = async () => {
   if (!confirm(t('confirm_logout_everywhere'))) return;
   try { await api('POST', '/auth/sessions/logout-all'); } catch (e) {}
-  logoutLocal();
   location.href = '/';
 };
 
@@ -1637,7 +1591,6 @@ async function loadMyTokens() {
       if (!confirm(t('confirm_rotate_token', b.dataset.mrotate, ME.name))) return;
       try {
         const tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens/' + encodeURIComponent(b.dataset.mrotate) + '/rotate');
-        await adoptRotatedLoginToken(tok.token);
         $('tok-out').innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
         refresh();
       } catch (e) { toast(e.message, 'err'); }
@@ -1669,16 +1622,6 @@ if (MAGIC && (location.pathname.startsWith('/auth/accept') || location.pathname.
   // landing magic-link déjà affichée (invitation OU partage) : ne PAS
   // retomber sur l'écran de login — un destinataire sans compte verrait
   // "se connecter" alors que la landing propose la création de compte.
-} else if (TOKEN) {
-  api('GET', '/auth/whoami')
-    .then(m => { ME = m; enterApp(); })
-    .catch(() => {
-      // Token périmé (rotation) : purge et reprise par la session cookie.
-      TOKEN = ''; logoutLocal();
-      api('GET', '/auth/whoami')
-        .then(m => { ME = m; enterApp(); })
-        .catch(() => show('login'));
-    });
 } else {
   // pas de token en stock : tenter la reprise de la session cookie
   // (login par mot de passe) avant de retomber sur l'écran de login.

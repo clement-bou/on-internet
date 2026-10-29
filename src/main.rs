@@ -54,11 +54,23 @@ async fn main() -> Result<()> {
         let mut changed = false;
         if c.auth.users.is_empty() {
             let token = authx::generate_token();
+            // Connexion humaine dès la première minute (ADR-0003) : l'admin
+            // naît avec un MOT DE PASSE généré (argon2), écrit une seule fois
+            // dans un fichier 0600 — jamais dans les logs. Le token reste
+            // pour les premiers appels API/MCP et l'harnais e2e.
+            let password = authx::generate_bootstrap_password();
+            let password_hash = match authx::hash_password(&password) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("bootstrap admin : hash du mot de passe impossible: {e}");
+                    String::new()
+                }
+            };
             c.auth.users.push(authx::AuthUser {
                 name: "admin".to_string(),
                 email: None,
                 role: authx::ROLE_ADMIN.to_string(),
-                password_hash: None,
+                password_hash: (!password_hash.is_empty()).then_some(password_hash),
                 tokens: vec![authx::AuthToken {
                     name: "principal".to_string(),
                     token_hash: authx::hash_token(&token),
@@ -81,16 +93,24 @@ async fn main() -> Result<()> {
 
             });
             changed = true;
-            // Le token admin n'est jamais loggé (journald est lisible par
-            // le groupe adm) : il est écrit une seule fois dans un fichier 0600.
+            // Ni le token ni le mot de passe ne sont jamais loggés (journald
+            // est lisible par le groupe adm) : chacun est écrit une seule
+            // fois dans un fichier 0600.
             let bootstrap_path = format!("{config_path}.bootstrap-token");
             if let Err(e) = store::write_private(&bootstrap_path, &format!("{token}\n")) {
                 tracing::warn!("écriture du token bootstrap: {e}");
             }
+            let password_path = format!("{config_path}.bootstrap-password");
+            if let Err(e) = store::write_private(&password_path, &format!("{password}\n")) {
+                tracing::warn!("écriture du mot de passe bootstrap: {e}");
+            }
             eprintln!("\n==========================================");
             eprintln!("ADMIN BOOTSTRAP");
-            eprintln!("Token admin (écrit une seule fois dans un fichier 0600) :");
-            eprintln!("{bootstrap_path}");
+            eprintln!("Identifiants admin (écrits une seule fois dans des fichiers 0600) :");
+            eprintln!("  utilisateur : admin");
+            eprintln!("  mot de passe: {password_path}");
+            eprintln!("  token API/MCP: {bootstrap_path}");
+            eprintln!("Changez le mot de passe après la première connexion.");
             eprintln!("==========================================\n");
         }
         for user in &mut c.auth.users {

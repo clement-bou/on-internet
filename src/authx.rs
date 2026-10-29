@@ -171,6 +171,26 @@ pub fn generate_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Mot de passe bootstrap lisible et fort (20 caractères sans
+/// ambigus, 4 groupes de 5) : l'admin le retape une fois puis le change.
+pub fn generate_bootstrap_password() -> String {
+    use std::io::Read;
+    // Alphabet sans confusion (0/O, 1/l/I, u/v séparés).
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut buf = [0u8; 20];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .expect("lecture /dev/urandom");
+    let chars: Vec<char> = buf
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect();
+    (0..4)
+        .map(|g| chars[g * 5..g * 5 + 5].iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 pub fn now_epoch() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

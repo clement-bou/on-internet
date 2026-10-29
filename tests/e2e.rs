@@ -461,6 +461,24 @@ async fn ac01_bootstrap_and_token_secrecy() {
         use std::os::unix::fs::PermissionsExt;
         let perms = std::fs::metadata(i.dir.join("config.yaml.bootstrap-token")).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
+        // Mot de passe bootstrap : fichier 0600, jamais dans stderr, et le
+        // login admin par IDENTIFIANTS fonctionne dès la première minute (#12).
+        let pw_path = i.dir.join("config.yaml.bootstrap-password");
+        let password = std::fs::read_to_string(&pw_path).unwrap().trim().to_string();
+        assert!(!password.is_empty(), "mot de passe bootstrap attendu");
+        let perms = std::fs::metadata(&pw_path).unwrap().permissions();
+        assert_eq!(perms.mode() & 0o777, 0o600);
+        assert!(!stderr.contains(&password), "le mot de passe admin a fui dans stderr");
+        let res = i
+            .req("POST", "/auth/login")
+            .await
+            .json(&serde_json::json!({ "login": "admin", "password": password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "login admin avec le mot de passe bootstrap");
+        let me: Value = res.json().await.unwrap();
+        assert_eq!(me["role"], "admin");
     }
 }
 
