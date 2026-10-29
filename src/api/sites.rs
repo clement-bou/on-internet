@@ -16,11 +16,20 @@ use super::access_err;
 #[derive(Deserialize)]
 pub struct CreateSiteRequest {
     pub name: String,
-    pub html: String,
+    /// HTML de la page (kind=static, défaut). Optionnel pour kind=app.
+    #[serde(default)]
+    pub html: Option<String>,
     pub environment: Option<String>,
     /// Visibilité du site. Absent = défaut de l'owner (privé, ADR-0008).
     #[serde(default)]
     pub public: Option<bool>,
+    /// Kind d'artefact (ADR-0011) : "static" (défaut) ou "app".
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Dossier projet pour kind=app : { chemin relatif: contenu },
+    /// Dockerfile à la racine (contrat v1, figé).
+    #[serde(default)]
+    pub files: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -85,13 +94,16 @@ pub(crate) async fn create_site(
         return Err((StatusCode::FORBIDDEN, e.to_string()));
     }
     // v3 : le site naît dans le NAMESPACE de son créateur (ADR-0009).
+    let html = req.html.clone().unwrap_or_default();
     match deploy::create_site(
         &cfg,
         req.environment.as_deref(),
         &identity.name,
         &req.name,
         Some(&identity.name),
-        &req.html,
+        &html,
+        req.kind.as_deref(),
+        req.files.as_ref(),
         req.public,
     )
     .await
@@ -107,6 +119,17 @@ pub(crate) async fn create_site(
                 Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
             } else if msg.starts_with("nom invalide") || msg.starts_with("environnement inconnu") {
                 // Erreurs de validation : sûres à remonter telles quelles.
+                Err((StatusCode::BAD_REQUEST, msg))
+            } else if msg.starts_with("applications dynamiques") {
+                // kind=app tant que le runtime n'est pas livré (ADR-0011) :
+                // 422 actionnable, pas un 500.
+                Err((StatusCode::UNPROCESSABLE_ENTITY, msg))
+            } else if msg.starts_with("kind inconnu")
+                || msg.starts_with("kind=app exige")
+                || msg.starts_with("dossier projet")
+            {
+                // Contrat du dossier projet (ADR-0011) : erreurs de
+                // validation sûres à remonter telles quelles.
                 Err((StatusCode::BAD_REQUEST, msg))
             } else {
                 // Le reste (stderr SSH, erreurs provider) : loggé, générique.

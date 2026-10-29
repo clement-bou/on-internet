@@ -94,6 +94,9 @@ pub struct VpsMeta {
     /// conservé pour compat méta.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_style: Option<String>,
+    /// Kind d'artefact (ADR-0011) : static (défaut) ou app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Partages en attente de consommation : email -> nonce (ADR-0008).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_shares: std::collections::BTreeMap<String, String>,

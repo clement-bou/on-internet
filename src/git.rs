@@ -487,6 +487,8 @@ pub async fn restore_archived(
         name,
         Some(user),
         &html,
+        meta.as_ref().and_then(|m| m.kind.as_deref()),
+        None,
         meta.as_ref().map(|m| m.public),
     )
     .await?;

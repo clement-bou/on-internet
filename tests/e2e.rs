@@ -1715,3 +1715,101 @@ async fn ac_duplicate_session_cookies_authenticate() {
         assert_eq!(res.status(), 401, "session révoquée au logout");
     }
 }
+
+// ---------- AC-APP : contrat kind=app (ADR-0011, phase 1) ----------
+//
+// Le runtime conteneur n'est pas livré : le CONTRAT d'API est figé et
+// défendu — un dossier projet valide est ACCEPTÉ puis refusé proprement
+// (422 actionnable), un dossier invalide est rejeté en 400 AVANT toute
+// exécution future (traversal, Dockerfile manquant, bornes).
+#[tokio::test]
+async fn ac_app_kind_contract() {
+    let i = Instance::start("appkind").await;
+
+    let files = serde_json::json!({
+        "Dockerfile": "FROM alpine\nCMD [\"/bin/true\"]\n",
+        "src/main.rs": "fn main() {}",
+    });
+    // Dossier VALIDE -> 422 "runtime pas encore disponible" (pas un 500).
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "todo-app", "kind": "app", "files": files }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 422, "kind=app valide doit refuser proprement (runtime absent)");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("kind=static"), "message actionnable attendu: {body}");
+
+    // Sans dossier -> 400 (files requis pour app).
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "todo-app", "kind": "app" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // Dockerfile manquant -> 400.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "todo-app", "kind": "app",
+            "files": { "src/main.rs": "fn main() {}" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // Traversal dans les chemins -> 400, AVANT toute écriture.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "todo-app", "kind": "app",
+            "files": { "Dockerfile": "FROM alpine", "../evil.sh": "rm -rf /" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "chemin ../ doit être rejeté");
+
+    // Kind inconnu -> 400.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "x", "kind": "serverless", "html": "<h1>x</h1>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // static par défaut : inchangé (pas de kind -> HTML pur).
+    let res = create_site(&i, &i.admin_token, "classic", "<h1>classic</h1>", None).await;
+    assert_eq!(res.status(), 200, "le chemin statique ne doit pas changer");
+
+    // MCP : kind=app via l'agent -> erreur isError actionnable.
+    let res = i
+        .client
+        .post(format!("{}/mcp", i.base))
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "create_site", "arguments": {
+                "name": "agent-app", "kind": "app",
+                "files": { "Dockerfile": "FROM alpine\nCMD [\"/bin/true\"]\n" }
+            } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let r: Value = res.json().await.unwrap();
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(r["result"]["isError"] == true, "kind=app doit être isError via MCP");
+    assert!(text.contains("kind=static"), "message MCP actionnable: {text}");
+}

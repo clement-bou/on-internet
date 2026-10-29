@@ -222,6 +222,7 @@ pub async fn create_site(
         owner: owner.map(str::to_string),
         created_at: None,
         public: true,
+        kind: crate::domain::KIND_STATIC.to_string(),
     })
 }
 
@@ -260,6 +261,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
             owner,
             created_at,
             public: true,
+            kind: crate::domain::KIND_STATIC.to_string(),
         });
     }
     Ok(sites)

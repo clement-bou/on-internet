@@ -5,6 +5,66 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 
+/// Kinds d'artefacts (ADR-0011) : `static` = page HTML servie par nginx,
+/// `app` = dossier projet (front + back + Dockerfile) buildé et wrappé en
+/// conteneur podman — runtime pas encore implémenté, le contrat d'API est
+/// posé (phase 1).
+pub const KIND_STATIC: &str = "static";
+pub const KIND_APP: &str = "app";
+
+/// Limites du dossier projet d'une app (contrat v1, bornes prudentes).
+pub const MAX_PROJECT_FILES: usize = 200;
+pub const MAX_PROJECT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Valide le dossier projet d'une app (ADR-0011) AVANT toute exécution :
+/// un Dockerfile à la racine, des chemins relatifs sûrs (pas de traversal,
+/// pas de chemin absolu), des tailles bornées. Le contrat est figé dès la
+/// phase 1 pour que les agents ne bâtissent pas sur un format qui change.
+pub fn validate_project_files(files: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    if files.is_empty() {
+        return Err(anyhow!("dossier projet vide : kind=app exige des fichiers"));
+    }
+    if !files.contains_key("Dockerfile") {
+        return Err(anyhow!(
+            "dossier projet invalide : un Dockerfile est requis à la racine (l'image est buildée par la plateforme)"
+        ));
+    }
+    if files.len() > MAX_PROJECT_FILES {
+        return Err(anyhow!(
+            "dossier projet : trop de fichiers : {} (max {MAX_PROJECT_FILES})",
+            files.len()
+        ));
+    }
+    let mut total = 0usize;
+    for (path, content) in files {
+        if path.len() > 128 {
+            return Err(anyhow!("dossier projet : chemin trop long : {path}"));
+        }
+        // Chemins relatifs uniquement : charset sûr, pas de traversal, pas
+        // de composant vide ou caché qui sortirait du dossier.
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.contains("..")
+            || path.contains('\\')
+            || path.contains('\0')
+            || path.split('/').any(|seg| seg.is_empty() || seg == ".")
+            || !path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-/@".contains(c))
+            || path.split('/').count() > 8
+        {
+            return Err(anyhow!("dossier projet : chemin invalide : {path}"));
+        }
+        total += content.len();
+    }
+    if total > MAX_PROJECT_TOTAL_BYTES {
+        return Err(anyhow!(
+            "dossier projet : trop volumineux : {total} octets (max {MAX_PROJECT_TOTAL_BYTES})"
+        ));
+    }
+    Ok(())
+}
+
 /// Site déployé, tel que listé par un provider.
 #[derive(Debug, Serialize)]
 pub struct SiteInfo {
@@ -20,6 +80,13 @@ pub struct SiteInfo {
     pub created_at: Option<i64>,
     /// Visibilité : false = réservé au owner/admin (non appliqué sur k8s).
     pub public: bool,
+    /// Kind d'artefact (ADR-0011) : static (défaut) ou app.
+    #[serde(skip_serializing_if = "is_static_kind")]
+    pub kind: String,
+}
+
+fn is_static_kind(k: &str) -> bool {
+    k == KIND_STATIC
 }
 
 /// Statut détaillé d'un site (répliques pour kubernetes).

@@ -105,11 +105,31 @@ pub async fn create_site(
     name: &str,
     owner: Option<&str>,
     html: &str,
+    kind: Option<&str>,
+    files: Option<&std::collections::BTreeMap<String, String>>,
     public: Option<bool>,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
     crate::domain::validate_name(ns_user)?;
     validate_name(name)?;
+    // Kind d'artefact (ADR-0011) : le CONTRAT v1 est figé ici. `app`
+    // valide son dossier projet (Dockerfile + sources + bornes) puis
+    // refuse proprement tant que le runtime conteneur n'est pas livré —
+    // l'agent reçoit un message actionnable, pas un 500 opaque.
+    let kind = kind.unwrap_or(crate::domain::KIND_STATIC);
+    match kind {
+        crate::domain::KIND_STATIC => {}
+        crate::domain::KIND_APP => {
+            let files = files.ok_or_else(|| {
+                anyhow!("kind=app exige un dossier projet (files : {{chemin: contenu}}), avec un Dockerfile à la racine")
+            })?;
+            crate::domain::validate_project_files(files)?;
+            return Err(anyhow!(
+                "applications dynamiques (kind=app) pas encore disponibles sur cette instance : le runtime conteneur (podman) arrive. En attendant, déployez une page statique (kind=static) — la structure de dossier projet sera déjà valide"
+            ));
+        }
+        other => return Err(anyhow!("kind inconnu: {other}")),
+    }
     if html.len() > cfg.kubernetes.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
     }
@@ -143,6 +163,7 @@ pub async fn create_site(
                 owner: owner.map(str::to_string),
                 created_at: Some(crate::authx::now_epoch()),
                 public,
+                kind: crate::domain::KIND_STATIC.to_string(),
             }
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
@@ -253,6 +274,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             owner: site.owner,
                             created_at: site.created_at,
                             public: site.public,
+                            kind: crate::domain::KIND_STATIC.to_string(),
                         });
                     }
                 }
@@ -405,6 +427,7 @@ pub async fn rename_site(
         owner,
         created_at,
         public,
+        kind: crate::domain::KIND_STATIC.to_string(),
     })
 }
 
@@ -643,6 +666,7 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
                 owner: meta.owner,
                 created_at: meta.created_at,
                 public: meta.public,
+                kind: crate::domain::KIND_STATIC.to_string(),
             });
         }
     }

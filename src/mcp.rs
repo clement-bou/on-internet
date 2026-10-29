@@ -41,16 +41,18 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys a static HTML page and returns its live URL. New sites are PRIVATE by default (only the owner and shared users can view them). Pass public=true to publish to everyone, or share_site to grant access by email. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/ (subdomain) or https://<domain>/<username>/<page>/ (path), as configured on the hosting environment.",
+            "description": "Deploys an artifact and returns its live URL. Kinds (ADR-0011): 'static' (default) — a single HTML page, nothing executes; 'app' — a structured project folder (Dockerfile + frontend + backend sources) that the platform builds and runs as a container: pass files={relative path: content}. Note: kind=app is validated but the container runtime is not enabled on this instance yet — you will get an actionable error; build the folder per the contract anyway if the user asks. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/ (or the configured path style).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Site name (lowercase, digits, hyphens)" },
-                    "html": { "type": "string", "description": "Full HTML content of the page (index.html)" },
+                    "kind": { "type": "string", "enum": ["static", "app"], "description": "Artifact kind. Default: static." },
+                    "html": { "type": "string", "description": "Full HTML of the page (kind=static)" },
+                    "files": { "type": "object", "description": "kind=app project folder: relative path -> file content. A Dockerfile is REQUIRED at the root (the platform builds the image). Limits: 200 files, 2 MB total, relative safe paths only.", "additionalProperties": { "type": "string" } },
                     "environment": { "type": "string", "description": "Target environment (e.g. k3s-local, vps-ovh). Default: the configured default environment." },
                     "public": { "type": "boolean", "description": "Visibility: true = public (anyone with the URL), false/omitted = private (owner + shared users only)." }
                 },
-                "required": ["name", "html"]
+                "required": ["name"]
             }
         },
         {
@@ -349,24 +351,38 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
     };
 
     let outcome: Result<Value, String> = match tool {
-        "create_site" => match (arg_str("name"), arg_str("html")) {
-            (Ok(name), Ok(html)) => {
-                if let Err(e) = crate::access::check_quota(&cfg, identity).await {
-                    return tool_error(e.to_string());
-                }
-                let environment = env_arg();
-                let public = args.get("public").and_then(|v| v.as_bool());
-                // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-                crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), &html, public)
-                    .await
-                    .map(|s| {
-                        crate::git::schedule_sync(state);
-                        serde_json::to_value(s).unwrap()
-                    })
-                    .map_err(|e| e.to_string())
+        "create_site" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error(format!("missing argument: name"));
+            };
+            if let Err(e) = crate::access::check_quota(&cfg, identity).await {
+                return tool_error(e.to_string());
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        },
+            let environment = env_arg();
+            let public = args.get("public").and_then(|v| v.as_bool());
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::domain::KIND_STATIC);
+            let html = args.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            // Dossier projet (kind=app) : { chemin: contenu }.
+            let files: Option<std::collections::BTreeMap<String, String>> = args
+                .get("files")
+                .and_then(|v| v.as_object())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                });
+            // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
+            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public)
+                .await
+                .map(|s| {
+                    crate::git::schedule_sync(state);
+                    serde_json::to_value(s).unwrap()
+                })
+                .map_err(|e| e.to_string())
+        }
         "list_sites" => crate::deploy::list_sites(&cfg)
             .await
             .map(|sites| serde_json::to_value(crate::access::visible_sites(identity, sites)).unwrap())
