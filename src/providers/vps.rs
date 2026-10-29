@@ -100,6 +100,10 @@ pub struct VpsMeta {
     /// App : port localhost alloué au conteneur (cap 127.0.0.1:<port>:8080).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_port: Option<u16>,
+    /// Icône de site (emoji), facultative — affichée par les navigateurs
+    /// comme favicon (ADR : l'agent propose, le user change/supprime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Partages en attente de consommation : email -> nonce (ADR-0008).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_shares: std::collections::BTreeMap<String, String>,
@@ -603,8 +607,17 @@ pub async fn create_app(
             ad = shq(&app_dir(env, user, name))
         );
         let _ = run_ssh(env, &cleanup, None).await;
+        // Le stderr SSH contient le log complet du build podman : on
+        // retourne la QUEUE à l'appelant (REST 422 / MCP isError) pour
+        // que l'AGENT corrige son Dockerfile — c'est le but.
+        let raw = e.to_string();
+        let tail: String = if raw.len() > 4000 {
+            format!("…{}", &raw[raw.len() - 4000..])
+        } else {
+            raw
+        };
         return Err(anyhow!(
-            "build/run du conteneur échoué, déploiement annulé (sources supprimées) : {e}"
+            "build/run du conteneur échoué, déploiement annulé (sources supprimées). BUILD LOGS (tail) — fix the Dockerfile/code and retry:\n{tail}"
         ));
     }
     regen_app_map(env).await?;

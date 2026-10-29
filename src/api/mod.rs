@@ -154,6 +154,7 @@ async fn whoami(
         sites_count,
         max_sites,
         default_public,
+        max_tokens: cfg.auth.max_tokens_per_user,
     })
 }
 
@@ -188,6 +189,7 @@ async fn set_preferences(
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,
+        max_tokens: cfg.auth.max_tokens_per_user,
     };
     persist(&state, cfg)?;
     Ok(Json(out))

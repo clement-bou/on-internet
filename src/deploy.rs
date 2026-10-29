@@ -108,6 +108,7 @@ pub async fn create_site(
     kind: Option<&str>,
     files: Option<&std::collections::BTreeMap<String, String>>,
     public: Option<bool>,
+    icon: Option<&str>,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
     crate::domain::validate_name(ns_user)?;
@@ -167,6 +168,15 @@ pub async fn create_site(
                 size_bytes: None,
             };
             info.environment = target.name.to_string();
+            if let Some(icon) = icon.filter(|i| !i.is_empty()) {
+                let _ = crate::providers::vps::site_meta(target.env, ns_user, name).await;
+                if let Ok(Some(mut meta)) =
+                    crate::providers::vps::site_meta(target.env, ns_user, name).await
+                {
+                    meta.icon = Some(icon.to_string());
+                    let _ = crate::providers::vps::write_meta(target.env, ns_user, name, &meta).await;
+                }
+            }
             tracing::info!(
                 "app {ns_user}/{name} déployée (conteneur 127.0.0.1:{port})"
             );
@@ -187,6 +197,9 @@ pub async fn create_site(
         .map(|u| u.default_public)
         .unwrap_or(false);
     let public = public.unwrap_or(def_public);
+    // Icône (emoji, facultative) : le HTML STATIQUE est servi tel quel
+    // par nginx — le favicon est injecté dans la page, pas servi à part.
+    let html = &crate::domain::inject_icon(html, icon);
 
     let mut info = match target.env.type_.as_str() {
         ENV_KUBERNETES => {
@@ -214,6 +227,9 @@ pub async fn create_site(
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
     };
     info.environment = target.name.to_string();
+    if let Some(icon) = icon.filter(|i| !i.is_empty()) {
+        let _ = set_site_icon(cfg, Some(target.name), ns_user, name, Some(icon)).await;
+    }
     Ok(info)
 }
 
@@ -245,6 +261,7 @@ pub async fn update_site(
     name: &str,
     html: &str,
     files: Option<&std::collections::BTreeMap<String, String>>,
+    icon: Option<&str>,
 ) -> Result<()> {
     validate_name(name)?;
     crate::domain::validate_name(user)?;
@@ -269,6 +286,13 @@ pub async fn update_site(
     }
     if html.len() > cfg.kubernetes.max_html_bytes {
         return Err(anyhow!("html trop volumineux (> {} octets)", cfg.kubernetes.max_html_bytes));
+    }
+    // Icône (emoji) : injectée dans la page statique + persistée en méta.
+    let html = &crate::domain::inject_icon(html, icon);
+    if let Some(icon) = icon.filter(|i| !i.is_empty()) {
+        let _ = set_site_icon(cfg, requested_env, user, name, Some(icon)).await;
+    } else {
+        let _ = set_site_icon(cfg, requested_env, user, name, None).await;
     }
     match env.type_.as_str() {
         ENV_KUBERNETES => {
@@ -538,6 +562,38 @@ pub async fn rename_site(
 }
 
 /// Change la visibilité d'un site (owner/admin via l'API).
+/// Change l'icône d'un site (emoji, facultatif — l'agent propose, le user
+/// change/supprime). Persiste dans la méta ; l'injection dans le HTML
+/// statique se fait au moment de l'écriture de la page.
+pub async fn set_site_icon(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+    icon: Option<&str>,
+) -> Result<()> {
+    validate_name(name)?;
+    crate::domain::validate_name(user)?;
+    let env_name = match requested_env {
+        Some(r) => r.to_string(),
+        None => site_status(cfg, user, name).await?.environment,
+    };
+    let env = cfg
+        .environments
+        .get(&env_name)
+        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+    if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
+        let mut meta = crate::providers::vps::site_meta(env, user, name)
+            .await?
+            .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        meta.icon = icon.map(str::to_string).filter(|i| !i.is_empty());
+        crate::providers::vps::write_meta(env, user, name, &meta).await?;
+        Ok(())
+    } else {
+        Err(anyhow!("icônes : environnement non supporté"))
+    }
+}
+
 pub async fn set_site_visibility(
     cfg: &Config,
     requested_env: Option<&str>,

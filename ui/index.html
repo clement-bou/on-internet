@@ -295,6 +295,7 @@
   <div id="tab-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
+    <div class="chips" id="kind-filter"></div>
     <div id="sites-list"></div>
     <div class="card hidden" id="shared-card">
       <h2 data-i18n="shared_title"></h2>
@@ -423,6 +424,7 @@
     <div class="card">
       <h2 data-i18n="my_tokens_title"></h2>
       <p class="mut" data-i18n="my_tokens_hint"></p>
+      <p class="mut small" id="tokens-quota"></p>
       <div id="my-tokens"></div>
       <label for="tok-name" data-i18n="new_token_name"></label>
       <input id="tok-name" placeholder="vibe-cli">
@@ -507,6 +509,7 @@ let ME = null;
 let SITES = [];          // sites visibles
 let ACTIVITY = {};       // name|env -> {last_access, hits_today} (admin)
 let OWNERS_FILTER = 'all';
+let KIND_FILTER = 'all';   // 'all' | 'static' | 'app'
 let SELECTED_USER = null;
 
 async function api(method, path, body) {
@@ -996,7 +999,7 @@ async function loadSites() {
       ACTIVITY = {};
       activity.forEach(a => { ACTIVITY[a.name + '|' + a.environment] = a; });
       renderStats(hostm);
-      renderOwnerFilter();
+      renderOwnerFilter(); renderKindFilter();
     } else {
       SITES = await api('GET', '/sites');
       ACTIVITY = {};
@@ -1032,18 +1035,30 @@ function renderStats(hostm) {
   row.innerHTML = html;
 }
 
+function renderKindFilter() {
+  const box = $('kind-filter');
+  box.innerHTML = [['all', t('filter_all_kinds')], ['static', t('kind_static')], ['app', t('kind_app')]]
+    .map(([k, label]) =>
+      '<span class="chip' + (KIND_FILTER === k ? ' on' : '') + '" data-kf="' + k + '">' + esc(label) + '</span>').join('');
+  box.querySelectorAll('[data-kf]').forEach(b => b.onclick = () => {
+    KIND_FILTER = b.dataset.kf;
+    renderKindFilter();
+    renderSites();
+  });
+}
 function renderOwnerFilter() {
   const owners = [...new Set(SITES.map(s => s.owner).filter(Boolean))].sort();
   const box = $('owner-filter');
   if (!owners.length) { box.innerHTML = ''; return; }
   const mk = (v, label) => '<span class="chipf' + (OWNERS_FILTER === v ? ' on' : '') + '" data-f="' + esc(v) + '">' + esc(label) + '</span>';
   box.innerHTML = mk('all', t('filter_all')) + owners.map(o => mk(o, o)).join('');
-  box.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { OWNERS_FILTER = b.dataset.f; renderOwnerFilter(); renderSites(); });
+  box.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { OWNERS_FILTER = b.dataset.f; renderOwnerFilter(); renderKindFilter(); renderSites(); });
 }
 
 function renderSites() {
   const list = $('sites-list');
-  const sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
+  let sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
+  sites = KIND_FILTER === 'all' ? sites : sites.filter(s => (s.kind || 'static') === KIND_FILTER);
   if (!sites.length) { list.innerHTML = '<p class="mut">' + t('no_sites') + '</p>'; return; }
 
   // Rendu immédiat : les cartes s'affichent tout de suite, les badges de
@@ -1612,6 +1627,8 @@ async function loadMyTokens() {
   const box = $('my-tokens');
   try {
     const tokens = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
+    const q = $('tokens-quota');
+    if (q) q.textContent = tokens.length + ' / ' + (ME.max_tokens || 10) + ' ' + t('tokens_count');
     box.innerHTML = '<div class="tokens-chips">' + (tokens.map(tok =>
       '<span class="chip">' + esc(tok.name) + ' <span class="mut small">' + fmtDate(tok.last_used_at || tok.created_at) + '</span>'
       + ' <button data-mrotate="' + esc(tok.name) + '" title="' + t('rotate') + '">' + ICO.rotate + '</button>'

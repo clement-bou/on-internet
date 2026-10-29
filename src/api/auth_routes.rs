@@ -66,6 +66,13 @@ pub struct Whoami {
     /// Visibilité par défaut des futurs sites (ADR-0008).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_public: bool,
+    /// Quota de tokens d'agents (borne, affichée dans la UI).
+    #[serde(default = "default_max_tokens_field")]
+    pub max_tokens: usize,
+}
+
+fn default_max_tokens_field() -> usize {
+    10
 }
 
 #[derive(serde::Serialize)]
@@ -115,6 +122,7 @@ pub(crate) async fn login(
             sites_count: 0,
             max_sites: None,
             default_public: false,
+            max_tokens: ok.max_tokens,
         }),
     ))
 }
@@ -125,6 +133,8 @@ pub(crate) struct LoginSuccess {
     pub role: String,
     pub totp_enabled: bool,
     pub totp_required: bool,
+    /// Quota de tokens d'agents (affiché par la UI).
+    pub max_tokens: usize,
     /// Valeur du cookie de session à renvoyer tel quel en Set-Cookie.
     pub cookie: String,
 }
@@ -245,6 +255,7 @@ pub(crate) fn login_core(
         role: user_role,
         totp_enabled,
         totp_required: required_totp,
+        max_tokens: cfg.auth.max_tokens_per_user,
         cookie: authx::session_cookie(&session.id, secure, domain.as_deref()),
     })
 }
@@ -510,6 +521,7 @@ pub(crate) async fn accept_invite(
         user.role.clone()
     };
     let domain = cookie_domain(&cfg);
+    let max_tokens = cfg.auth.max_tokens_per_user;
     persist(&state, cfg)?;
     // M2 : (re)définir le mot de passe révoque les sessions existantes.
     crate::sessions::revoke_all(&state, &user_name);
@@ -536,6 +548,7 @@ pub(crate) async fn accept_invite(
             sites_count: 0,
             max_sites: None,
             default_public: false,
+            max_tokens,
         }),
     ))
 }

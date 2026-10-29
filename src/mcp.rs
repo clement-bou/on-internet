@@ -41,7 +41,7 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys an artifact and returns its live URL. Kinds (ADR-0011): 'static' (default) — a single HTML page, nothing executes; 'app' — a structured project folder (Dockerfile + frontend + backend sources) that the platform builds and runs as a container: pass files={relative path: content}. Note: kind=app is validated but the container runtime is not enabled on this instance yet — you will get an actionable error; build the folder per the contract anyway if the user asks. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/ (or the configured path style).",
+            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data (S3 buckets) and serve dynamic content — slower to deploy (image build). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. Optional icon: a THEMED EMOJI for the site (e.g. a cake for a birthday site) shown as the browser favicon — the user can change or remove it anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -50,7 +50,8 @@ fn tools_definition() -> Value {
                     "html": { "type": "string", "description": "Full HTML of the page (kind=static)" },
                     "files": { "type": "object", "description": "kind=app project folder: relative path -> file content. A Dockerfile is REQUIRED at the root (the platform builds the image). Limits: 200 files, 2 MB total, relative safe paths only.", "additionalProperties": { "type": "string" } },
                     "environment": { "type": "string", "description": "Target environment (e.g. k3s-local, vps-ovh). Default: the configured default environment." },
-                    "public": { "type": "boolean", "description": "Visibility: true = public (anyone with the URL), false/omitted = private (owner + shared users only)." }
+                    "public": { "type": "boolean", "description": "Visibility: true = public (anyone with the URL), false/omitted = private (owner + shared users only)." },
+                    "icon": { "type": "string", "description": "Optional site icon: ONE themed emoji (e.g. a birthday cake for a birthday site). Shown as the favicon; the user can change or remove it later." }
                 },
                 "required": ["name"]
             }
@@ -387,6 +388,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             let environment = env_arg();
             let public = args.get("public").and_then(|v| v.as_bool());
+            let icon = args.get("icon").and_then(|v| v.as_str()).filter(|i| !i.trim().is_empty());
             let kind = args
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -402,7 +404,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .collect()
                 });
             // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public)
+            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon)
                 .await
                 .map(|s| {
                     crate::git::schedule_sync(state);
@@ -430,13 +432,14 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .get("files")
                 .and_then(|v| v.as_object())
                 .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect());
+            let icon = args.get("icon").and_then(|v| v.as_str());
             let environment = env_arg();
             match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                 Ok(st) => {
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, files.as_ref())
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, files.as_ref(), icon)
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);

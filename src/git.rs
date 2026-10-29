@@ -593,6 +593,7 @@ pub async fn restore_archived(
         kind,
         files.as_ref(),
         meta.as_ref().map(|m| m.public),
+        meta.as_ref().and_then(|m| m.icon.as_deref()),
     )
     .await?;
     if let Some(m) = &meta {

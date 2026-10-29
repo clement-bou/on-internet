@@ -174,3 +174,49 @@ mod tests {
         assert!(crate::domain::validate_name(&"a".repeat(41)).is_err());
     }
 }
+
+/// Injecte l'icône (emoji) comme favicon DANS le HTML servi : les
+/// navigateurs n'ont pas de convention fiable pour favicon.svg sans
+/// balise, et nginx sert les fichiers tels quels. Idempotent : la
+/// balise est marquée, une ré-injection remplace au lieu de dupliquer.
+pub fn inject_icon(html: &str, icon: Option<&str>) -> String {
+    let Some(icon) = icon.map(str::trim).filter(|i| !i.is_empty()) else {
+        return html.to_string();
+    };
+    // Un seul caractère raisonnable (emoji, éventuellement avec
+    // variation selector) : jamais de balise ou de script ici.
+    let icon: String = icon.chars().take(2).collect();
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><text y=\".9em\" font-size=\"90\">{icon}</text></svg>"
+    );
+    let uri: String = svg
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b" _-.~()<>/=:;#&?\"".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let tag = format!(
+        "<link rel=\"icon\" href=\"data:image/svg+xml,{uri}\"><!--oi-icon-->"
+    );
+    // Balise existante (marqueur oi-icon) : remplacement.
+    if let Some(start) = html.find("<!--oi-icon-->") {
+        let line_start = html[..start].rfind("<link rel=\"icon\"").unwrap_or(start);
+        let mut out = String::from(&html[..line_start]);
+        out.push_str(&tag);
+        out.push_str(&html[start + "<!--oi-icon-->".len()..]);
+        return out;
+    }
+    // Pas de favicon déclaré : injection en tête de <head>, sinon
+    // en tête de document.
+    if let Some(head) = html.find("<head") {
+        if let Some(gt) = html[head..].find('>') {
+            let at = head + gt + 1;
+            return format!("{}{}{}", &html[..at], tag, &html[at..]);
+        }
+    }
+    format!("{tag}{html}")
+}

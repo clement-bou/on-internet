@@ -30,6 +30,10 @@ pub struct CreateSiteRequest {
     /// Dockerfile à la racine (contrat v1, figé).
     #[serde(default)]
     pub files: Option<std::collections::BTreeMap<String, String>>,
+    /// Icône du site (emoji) — facultative, l'agent la propose, le user
+    /// la change ou la supprime (update_site icon="").
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +45,9 @@ pub struct UpdateSiteRequest {
     /// kind=app : dossier projet complet de remplacement.
     #[serde(default)]
     pub files: Option<std::collections::BTreeMap<String, String>>,
+    /// Icône (emoji) : change/supprime ("" = suppression).
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +117,7 @@ pub(crate) async fn create_site(
         req.kind.as_deref(),
         req.files.as_ref(),
         req.public,
+        req.icon.as_deref(),
     )
     .await
     {
@@ -125,9 +133,12 @@ pub(crate) async fn create_site(
             } else if msg.starts_with("nom invalide") || msg.starts_with("environnement inconnu") {
                 // Erreurs de validation : sûres à remonter telles quelles.
                 Err((StatusCode::BAD_REQUEST, msg))
-            } else if msg.starts_with("applications dynamiques") {
-                // kind=app tant que le runtime n'est pas livré (ADR-0011) :
-                // 422 actionnable, pas un 500.
+            } else if msg.starts_with("applications dynamiques")
+                || msg.starts_with("build/run du conteneur")
+            {
+                // kind=app (ADR-0011) : 422 actionnable, pas un 500 —
+                // le message du build embarque la QUEUE des logs podman
+                // pour que l'agent corrige sa delivery.
                 Err((StatusCode::UNPROCESSABLE_ENTITY, msg))
             } else if msg.starts_with("kind inconnu")
                 || msg.starts_with("kind=app exige")
@@ -187,7 +198,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.files.as_ref())
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.files.as_ref(), req.icon.as_deref())
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
