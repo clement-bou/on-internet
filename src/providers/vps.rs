@@ -13,7 +13,7 @@ use tokio::process::Command;
 use crate::store::Environment;
 
 /// Exécute une commande SSH distante. `stdin` alimente le shell distant.
-async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Result<String> {
+pub(crate) async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Result<String> {
     let target = format!("{}@{}", env.user, env.host);
     let mut cmd = Command::new("ssh");
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new")

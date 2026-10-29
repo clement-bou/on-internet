@@ -18,6 +18,8 @@ pub struct Config {
     /// Désactivé par défaut : sans SMTP, les liens restent affichés à l'admin.
     #[serde(default)]
     pub smtp: SmtpConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
     /// Environnement utilisé quand la requête n'en précise pas.
     #[serde(default = "default_environment")]
     pub default_environment: String,
@@ -139,6 +141,53 @@ fn default_environment() -> String {
     "kubernetes".to_string()
 }
 
+/// Stockage object (ADR-0011 phase 3) : buckets S3 par user, quota en
+/// nombre de buckets + taille par bucket. Garage (S3-compatible) tourne
+/// sur le VPS de l'environnement par défaut ; le registre ci-dessous est
+/// la source de vérité de l'APPERTENANCE (les noms de buckets contiennent
+/// le préfixe user, mais le parsing serait ambigu : usernames avec '-').
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageConfig {
+    /// Chemin du garage.toml SUR le VPS de l'environnement par défaut.
+    /// Absent = stockage désactivé sur cette instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub garage_config: Option<String>,
+    /// Binaire garage distant (chemin standard).
+    #[serde(default = "default_garage_bin")]
+    pub garage_bin: String,
+    /// Quota de buckets PAR USER.
+    #[serde(default = "default_max_buckets")]
+    pub max_buckets_per_user: usize,
+    /// Taille max d'un bucket (Mo) — appliquée au niveau S3 (hard limit).
+    #[serde(default = "default_bucket_quota_mb")]
+    pub bucket_quota_mb: u64,
+    /// Registre : appartenance et date de création de chaque bucket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<BucketEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BucketEntry {
+    /// Nom complet du bucket : <user>-<name>.
+    pub full_name: String,
+    /// Nom « court » choisi par le user.
+    pub name: String,
+    pub owner: String,
+    pub created_at: i64,
+}
+
+fn default_garage_bin() -> String {
+    "/usr/local/bin/garage".to_string()
+}
+
+fn default_max_buckets() -> usize {
+    5
+}
+
+fn default_bucket_quota_mb() -> u64 {
+    100
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     pub listen: String,
@@ -174,6 +223,11 @@ pub struct AuthConfig {
     /// Quota de sites appliqué à tout nouveau user (défaut : 5).
     #[serde(default = "default_user_quota")]
     pub default_max_sites: usize,
+    /// Quota de tokens d'agents PAR USER (défaut : 10) — chaque token est
+    /// un identifiant révocable, une fuite non bornée multiplie la surface
+    /// (le flow OAuth en minte un par reconnexion de client).
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens_per_user: usize,
     /// Demandes d'invitation en attente (tracées : demandeur, date).
     /// Seul un admin peut inviter : un user non-admin qui veut partager
     /// avec un email sans compte demande ici, l'admin approuve.
@@ -204,6 +258,10 @@ fn default_auth_method() -> String {
 
 fn default_user_quota() -> usize {
     5
+}
+
+fn default_max_tokens() -> usize {
+    10
 }
 
 pub const ENV_KUBERNETES: &str = "kubernetes";

@@ -11,6 +11,7 @@ mod mcp;
 mod oauth;
 mod providers;
 mod sessions;
+mod storage;
 mod store;
 
 use std::sync::{Arc, RwLock};

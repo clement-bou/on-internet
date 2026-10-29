@@ -680,6 +680,12 @@ fn mint_agent_token(
         .iter_mut()
         .find(|u| u.name == user_name)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "user disparu".to_string()))?;
+    // Quota de tokens (auth.max_tokens_per_user) : le flow OAuth en minte
+    // un par connexion — sans borne, un client qui se reconnecte en boucle
+    // sature le compte de tokens révocables.
+    if user.tokens.len() >= cfg.auth.max_tokens_per_user {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint".to_string()));
+    }
     let mut name = base_name.to_string();
     let mut n = 1;
     while user.tokens.iter().any(|t| t.name == name) {

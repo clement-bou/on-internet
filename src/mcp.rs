@@ -83,6 +83,33 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "create_bucket",
+            "description": "Creates an S3 storage bucket for the user (persistent object storage, ADR-0011). Quotas: limited number of buckets per user, each capped in size (default 100 MB, enforced by the S3 store). Bucket credentials are NOT delivered yet (secrets come later) — creating a bucket now reserves the storage.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Bucket name (3-40 chars, lowercase, digits, hyphens)" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "list_buckets",
+            "description": "Lists the user's S3 buckets with their quotas (admins see every bucket of the instance).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "delete_bucket",
+            "description": "Deletes one of the user's S3 buckets (data is destroyed). Requires confirmation from the user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Bucket name (short or full)" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "rename_site",
             "description": "Renames a site — the new name becomes the new URL. Without environment, targets the environment where the site lives.",
             "inputSchema": {
@@ -421,6 +448,52 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Err(e) => Err(e.to_string()),
             }
         },
+        "create_bucket" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            match crate::storage::create_bucket(state, &identity.name, name.trim()).await {
+                Ok(e) => {
+                    let cfg = state.cfg.read().expect("lock config");
+                    serde_json::to_value(
+                        serde_json::json!({ "name": e.name, "full_name": e.full_name, "owner": e.owner,
+                                            "quota_mb": cfg.storage.bucket_quota_mb })
+                    ).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "list_buckets" => {
+            let cfg = state.cfg.read().expect("lock config").clone();
+            let scope = if identity.is_admin() { None } else { Some(identity.name.as_str()) };
+            serde_json::to_value(
+                crate::storage::list_buckets(&cfg, scope)
+                    .iter()
+                    .map(|e| serde_json::json!({ "name": e.name, "full_name": e.full_name,
+                        "owner": e.owner, "created_at": e.created_at,
+                        "quota_mb": cfg.storage.bucket_quota_mb }))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| e.to_string())
+        }
+        "delete_bucket" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            let (owner, short) = if identity.is_admin() {
+                let cfg = state.cfg.read().expect("lock config").clone();
+                match cfg.storage.buckets.iter().find(|b| b.name == name || b.full_name == name) {
+                    Some(e) => (e.owner.clone(), e.name.clone()),
+                    None => return tool_error("bucket introuvable".to_string()),
+                }
+            } else {
+                (identity.name.clone(), name)
+            };
+            crate::storage::delete_bucket(state, &owner, &short)
+                .await
+                .map(|_| serde_json::json!({ "deleted": short }))
+                .map_err(|e| e.to_string())
+        }
         "rename_site" => match (arg_str("name"), arg_str("new_name")) {
             (Ok(name), Ok(new_name)) => {
                 let environment = env_arg();
@@ -863,12 +936,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "account_info" => {
             let cfg = state.cfg.read().expect("lock config").clone();
-            let max = cfg
+            let (max, tokens_used, max_tokens) = cfg
                 .auth
                 .users
                 .iter()
                 .find(|u| u.name == identity.name)
-                .and_then(|u| u.max_sites);
+                .map(|u| (u.max_sites, u.tokens.len(), cfg.auth.max_tokens_per_user))
+                .unwrap_or((None, 0, cfg.auth.max_tokens_per_user));
             let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
             let owned = sites
                 .iter()
@@ -880,6 +954,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 "sites": owned,
                 "max_sites": max,
                 "remaining": max.map(|m| m.saturating_sub(owned)),
+                "tokens_used": tokens_used,
+                "max_tokens": max_tokens,
+                "buckets_used": cfg.storage.buckets.iter().filter(|b| b.owner == identity.name).count(),
+                "max_buckets": cfg.storage.max_buckets_per_user,
             }))
         }
         "list_archive" => {

@@ -238,6 +238,17 @@ pub(crate) async fn create_token(
     if user.tokens.iter().any(|t| t.name == token_name) {
         return Err((StatusCode::CONFLICT, "ce nom de token existe déjà".into()));
     }
+    // Quota de tokens (garde-fou : chaque token est un identifiant vivant).
+    if user.tokens.len() >= cfg.auth.max_tokens_per_user {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "quota de tokens atteint ({} / {}) — révoquez un token avant d\'en créer un autre",
+                user.tokens.len(),
+                cfg.auth.max_tokens_per_user
+            ),
+        ));
+    }
     let token = authx::generate_token();
     user.tokens.push(AuthToken {
         name: token_name.clone(),

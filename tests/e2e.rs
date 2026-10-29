@@ -1863,3 +1863,53 @@ async fn ac_app_kind_contract() {
         assert!(r["result"]["isError"] != true, "avec podman, kind=app doit réussir via MCP");
     }
 }
+
+// ---------- AC-QUOTA-TOKENS : borne de tokens d'agents ----------
+//
+// Sans borne, un user (ou un client OAuth qui se reconnecte en boucle)
+// minte des tokens à l'infini — chaque token est un identifiant vivant.
+#[tokio::test]
+async fn ac_token_quota_enforced() {
+    let i = Instance::start("tokenquota").await;
+    let (_, _pw, _cookie) = invited_user(&i, "tok-user", "tok@test.local").await;
+    // Un token d'invité existe déjà (« principal ») — le quota par défaut
+    // est de 10 : on crée jusqu'à 10 au total, le suivant est refusé.
+    let admin_created = i
+        .admin("GET", "/users/tok-user/tokens").await.send().await.unwrap();
+    let existing: Value = admin_created.json().await.unwrap();
+    let mut created = existing.as_array().unwrap().len();
+    let mut status = 201;
+    while status == 201 && created < 10 {
+        let res = i
+            .admin("POST", "/users/tok-user/tokens")
+            .await
+            .json(&serde_json::json!({ "name": format!("tok-{created}") }))
+            .send()
+            .await
+            .unwrap();
+        status = res.status().as_u16();
+        if status == 201 { created += 1; }
+    }
+    assert_eq!(created, 10, "10 tokens créés au total (quota par défaut)");
+    let res = i
+        .admin("POST", "/users/tok-user/tokens")
+        .await
+        .json(&serde_json::json!({ "name": "overflow" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 429, "le 11e token doit être refusé");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("quota"), "message explicite: {body}");
+    // La révocation libère de la place.
+    let res = i.admin("DELETE", "/users/tok-user/tokens/tok-0").await.send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i
+        .admin("POST", "/users/tok-user/tokens")
+        .await
+        .json(&serde_json::json!({ "name": "after-revoke" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "révoquer libère un slot");
+}
