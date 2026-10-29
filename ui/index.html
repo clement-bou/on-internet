@@ -1665,8 +1665,10 @@ $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
 
 // ---------- boot ----------
 applyI18n();
-if (MAGIC && location.pathname.startsWith('/auth/accept')) {
-  // landing déjà affichée
+if (MAGIC && (location.pathname.startsWith('/auth/accept') || location.pathname.startsWith('/auth/share'))) {
+  // landing magic-link déjà affichée (invitation OU partage) : ne PAS
+  // retomber sur l'écran de login — un destinataire sans compte verrait
+  // "se connecter" alors que la landing propose la création de compte.
 } else if (TOKEN) {
   api('GET', '/auth/whoami')
     .then(m => { ME = m; enterApp(); })
