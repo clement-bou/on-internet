@@ -45,21 +45,29 @@ Backup: the Git mirror (ADR-0005/0006) keeps snapshotting the static
 webroot and the manifest; bucket data is backed up by object-store
 snapshot (not in Git), referenced from the manifest.
 
-## Storage backends (decided 2026-10-29)
+## Storage backends (refined 2026-10-29)
 
-The object storage is **self-hosted on the platform host by default**
-(Garage on the default VPS environment, driven over SSH — store
-credentials never transit the platform). An **external object storage**
-(a remote S3-compatible endpoint) is a supported *configuration option*:
+Two modes, decided:
 
-- `storage.backend = "hosted"` (default): Garage on the host, native
-  per-bucket quotas, full lifecycle managed by the platform.
-- `storage.backend = "external"`: a remote endpoint (e.g. a managed S3
-  service, or a remote Garage). Not implemented yet; the boot refuses
-  it explicitly rather than silently ignoring it. When it lands, it
-  will drive the Garage admin API over HTTP (same operations) or fall
-  back to platform-side quota tracking for vanilla S3 (degraded:
-  quotas reported, not enforced).
+- **`local` (default)**: the object store runs ON the hosting
+  environment as a **pod-style instance** — a rootless podman container
+  (Garage) started and managed by the platform itself, data dir on a
+  volume (`/var/lib/on-internet/garage/data`), S3 API bound to the host
+  loopback only. Same isolation class as app sites; the platform owns
+  the lifecycle (start at boot, upgrade = pull image, no manual install
+  step in the self-hosting journey). Platform operations go through
+  the container (`podman exec oi-storage garage ...`).
+  *Transitional*: today's production runs Garage as a bare systemd
+  service installed by hand — migrating it into the platform-managed
+  container is part of this decision's implementation.
+- **`dedicated`**: a remote, dedicated object-storage endpoint (managed
+  S3, or a remote Garage). Not implemented yet; the boot refuses it
+  fail-closed. When it lands: Garage admin API over HTTP for remote
+  Garage instances, or platform-side quota tracking for vanilla S3
+  (degraded: quotas reported, not enforced).
+
+The S3-credentials injection (#14, shipped) applies to both modes —
+apps always receive their owner's key; only the endpoint differs.
 
 ## Known tension (to resolve during implementation)
 
