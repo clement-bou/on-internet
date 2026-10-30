@@ -170,6 +170,31 @@ pub struct StorageConfig {
     /// Registre : appartenance et date de création de chaque bucket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buckets: Vec<BucketEntry>,
+    /// Clés S3 par user (#14) — injectées dans les conteneurs d'apps.
+    /// secret_key AU REPOS dans config.yaml (0600) : même classe que le
+    /// session_secret et les secrets TOTP. JAMAIS retournée par l'API,
+    /// le MCP ou la UI — la clé ne vit que côté serveur et dans le
+    /// conteneur de l'app qui l'utilise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_keys: Vec<S3KeyEntry>,
+    /// Endpoint S3 VU PAR LES CONTENEURS d'apps (mode VPS standalone) :
+    /// passerelle hôte slirp — 10.0.2.2 = loopback de l'hôte depuis un
+    /// conteneur rootless, pointe vers Garage (127.0.0.1:3900).
+    #[serde(default = "default_app_s3_endpoint")]
+    pub app_s3_endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S3KeyEntry {
+    pub owner: String,
+    pub access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key: Option<String>,
+    pub created_at: i64,
+}
+
+fn default_app_s3_endpoint() -> String {
+    "http://10.0.2.2:3900".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -210,6 +210,9 @@ pub(crate) async fn delete_user(
         return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
     }
     persist(&state, cfg)?;
+    // #14 : la clé S3 du compte supprimé est révoquée côté store (les
+    // buckets restent, administrables par l'admin).
+    let _ = crate::storage::delete_user_key(&state, &name).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

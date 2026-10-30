@@ -538,11 +538,37 @@ pub(crate) fn b64decode(s: &str) -> Result<Vec<u8>> {
 /// Build l'image puis (re)démarre le conteneur : `--restart=always`
 /// (redémarre avec l'hôte si linger est actif), caps mémoire/CPU,
 /// port publié sur 127.0.0.1 UNIQUEMENT (pas d'exposition directe).
-async fn build_run_app(env: &Environment, user: &str, name: &str, port: u16) -> Result<()> {
+async fn build_run_app(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    port: u16,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<()> {
     let d = shq(&app_dir(env, user, name));
     let ctr = app_container_name(env, user, name);
+    // #14 : credentials S3 du owner injectés comme env du conteneur
+    // (option du mode VPS standalone — absent si stockage non configuré).
+    // Clé/valeurs échappées pour le shell : jamais de -e HOSTILE=1.
+    let env_flags = s3_env
+        .map(|vars| {
+            vars.iter()
+                .map(|(k, v)| format!("--env {}={}", shq(k), shq(v)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    // Avec S3 (#14) : réseau pasta + map-host-loopback — l'adresse
+    // 10.0.2.2 DANS le conteneur pointe vers le loopback de l'hôte (là où
+    // vit Garage, jamais exposé autrement). Podman >= 5 requis (pasta) ;
+    // sans S3, réseau par défaut inchangé (compatibilité maximale).
+    let network_flag = if s3_env.is_some() {
+        "--network pasta:--map-host-loopback=10.0.2.2"
+    } else {
+        ""
+    };
     let remote = format!(
-        "{PODMAN_PREFIX}cd {d} && podman build -t {ctr} . && (podman rm -f {ctr} 2>/dev/null || true) && podman run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} -p 127.0.0.1:{port}:{APP_CONTAINER_PORT} {ctr}"
+        "{PODMAN_PREFIX}cd {d} && podman build -t {ctr} . && (podman rm -f {ctr} 2>/dev/null || true) && podman run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} {network_flag} {env_flags} -p 127.0.0.1:{port}:{APP_CONTAINER_PORT} {ctr}"
     );
     run_ssh(env, &remote, None).await?;
     Ok(())
@@ -567,6 +593,7 @@ pub async fn create_app(
     files: &std::collections::BTreeMap<String, String>,
     owner: Option<&str>,
     public: bool,
+    s3_env: Option<&[(String, String)]>,
 ) -> Result<u16> {
     check_ns(user, name)?;
     // Un nom de page est unique dans le namespace, QUEL QUE SOIT le kind.
@@ -597,9 +624,10 @@ pub async fn create_app(
     )
     .await?;
     write_app_files(env, user, name, files).await?;
+    let _ = &s3_env; // voir build_run_app ci-dessous
     // Rollback intégral si le build/run échoue : JAMAIS de site à moitié
     // créé (méta sans conteneur, ou conteneur cassé).
-    if let Err(e) = build_run_app(env, user, name, port).await {
+    if let Err(e) = build_run_app(env, user, name, port, s3_env).await {
         let cleanup = format!(
             "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {d} {ad}",
             ctr = app_container_name(env, user, name),
@@ -630,6 +658,7 @@ pub async fn update_app(
     user: &str,
     name: &str,
     files: &std::collections::BTreeMap<String, String>,
+    s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
     check_ns(user, name)?;
     let meta = site_meta(env, user, name)
@@ -641,7 +670,7 @@ pub async fn update_app(
     let ad = shq(&app_dir(env, user, name));
     run_ssh(env, &format!("rm -rf {ad}"), None).await?;
     write_app_files(env, user, name, files).await?;
-    build_run_app(env, user, name, port).await?;
+    build_run_app(env, user, name, port, s3_env).await?;
     Ok(())
 }
 

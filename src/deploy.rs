@@ -109,6 +109,7 @@ pub async fn create_site(
     files: Option<&std::collections::BTreeMap<String, String>>,
     public: Option<bool>,
     icon: Option<&str>,
+    s3_env: Option<&[(String, String)]>,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
     crate::domain::validate_name(ns_user)?;
@@ -154,6 +155,7 @@ pub async fn create_site(
                 files,
                 owner,
                 public,
+                s3_env,
             )
             .await?;
             let mut info = SiteInfo {
@@ -262,6 +264,7 @@ pub async fn update_site(
     html: &str,
     files: Option<&std::collections::BTreeMap<String, String>>,
     icon: Option<&str>,
+    s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
     validate_name(name)?;
     crate::domain::validate_name(user)?;
@@ -275,7 +278,7 @@ pub async fn update_site(
                     anyhow!("mise à jour d'une app : envoyez files (dossier projet complet), pas html")
                 })?;
                 crate::domain::validate_project_files(files)?;
-                return crate::providers::vps::update_app(env, user, name, files).await;
+                return crate::providers::vps::update_app(env, user, name, files, s3_env).await;
             }
         }
     }

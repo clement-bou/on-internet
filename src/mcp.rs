@@ -41,7 +41,7 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data (S3 buckets) and serve dynamic content — slower to deploy (image build). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. Optional icon: a THEMED EMOJI for the site (e.g. a cake for a birthday site) shown as the browser favicon — the user can change or remove it anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/.",
+            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data and serve dynamic content — slower to deploy (image build). When the instance has storage configured, the app container automatically receives S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_REGION in its environment: use any S3 client to read/write the user's buckets (persistent state). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. Optional icon: a THEMED EMOJI for the site (e.g. a cake for a birthday site) shown as the browser favicon — the user can change or remove it anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -404,7 +404,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .collect()
                 });
             // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon)
+            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
                 .await
                 .map(|s| {
                     crate::git::schedule_sync(state);
@@ -439,7 +439,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, files.as_ref(), icon)
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);

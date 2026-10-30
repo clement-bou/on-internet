@@ -14,7 +14,7 @@
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::store::{AppState, BucketEntry, Config, Environment};
+use crate::store::{AppState, BucketEntry, Config, Environment, S3KeyEntry};
 
 /// Le stockage est-il actif sur cette instance ? Exige un environnement
 /// VPS par défaut + un garage.toml configuré.
@@ -99,6 +99,9 @@ pub async fn create_bucket(
     }
     let quota_bytes = cfg0.storage.bucket_quota_mb * 1024 * 1024;
     garage(env, &cfg0, &format!("bucket create {}", crate::providers::vps::shq(&full_name))).await?;
+    // #14 : la clé S3 du user (créée à la demande) accède à SON bucket.
+    ensure_user_key(state, owner).await?;
+    allow_key_on_bucket(state, owner, &full_name).await?;
     garage(
         env,
         &cfg0,
@@ -261,4 +264,105 @@ pub fn parse_human_size(text: &str) -> u64 {
 /// Quota de stockage TOTAL d'un user : max_buckets * bucket_quota_mb.
 pub fn user_storage_quota(cfg: &Config) -> u64 {
     cfg.storage.max_buckets_per_user as u64 * cfg.storage.bucket_quota_mb * 1024 * 1024
+}
+
+// ---------- Clés S3 par user (#14) ----------
+//
+// Option du mode VPS standalone : si le stockage est configuré
+// (storage.garage_config), CHAQUE app reçoit les credentials S3 de son
+// owner dans son environnement (S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY
+// [+S3_BUCKET_NAME? non : l'app liste ses buckets]). Sans stockage
+// configuré, aucune injection — l'option est OFF par défaut.
+
+/// La clé S3 d'un user (réutilisée), créée à la première app s'il
+/// n'en a pas. Sortie de `garage key create` :
+///   Key ID:       GKxxxxxxxx
+///   Secret key:   <hex>
+pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry> {
+    crate::domain::validate_name(owner)?;
+    let cfg0 = state.cfg.read().expect("lock config").clone();
+    if let Some(entry) = cfg0.storage.user_keys.iter().find(|k| k.owner == owner) {
+        return Ok(entry.clone());
+    }
+    let env = storage_env(&cfg0)?;
+    let out = garage(env, &cfg0, &format!("key create {}", crate::providers::vps::shq(owner))).await?;
+    let access = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Key ID:").map(str::trim))
+        .ok_or_else(|| anyhow!("garage key create : Key ID introuvable"))?
+        .to_string();
+    let secret = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Secret key:").map(str::trim))
+        .ok_or_else(|| anyhow!("garage key create : Secret key introuvable"))?
+        .to_string();
+    let entry = S3KeyEntry {
+        owner: owner.to_string(),
+        access_key: access,
+        secret_key: Some(secret),
+        created_at: crate::authx::now_epoch(),
+    };
+    let mut cfg = cfg0;
+    cfg.storage.user_keys.push(entry.clone());
+    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    tracing::info!("clé S3 créée pour {owner}");
+    Ok(entry)
+}
+
+/// Accorde la clé du user sur son nouveau bucket (read + write) — Garage
+/// scope les clés PAR BUCKET, pas par préfixe.
+pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str) -> Result<()> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let entry = cfg
+        .storage
+        .user_keys
+        .iter()
+        .find(|k| k.owner == owner)
+        .ok_or_else(|| anyhow!("clé S3 absente pour {owner}"))?;
+    let env = storage_env(&cfg)?;
+    garage(
+        env,
+        &cfg,
+        &format!(
+            "bucket allow --read --write {} --key {}",
+            crate::providers::vps::shq(full_name),
+            crate::providers::vps::shq(&entry.access_key)
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Variables d'environnement S3 à injecter dans le conteneur d'une app
+/// (mode VPS standalone + stockage configuré). None = option OFF.
+/// La clé S3 n'est JAMAIS exposée ailleurs que dans le conteneur.
+pub async fn app_s3_env(state: &AppState, owner: &str) -> Option<Vec<(String, String)>> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if storage_env(&cfg).is_err() {
+        return None;
+    }
+    let entry = ensure_user_key(state, owner).await.ok()?;
+    let secret = entry.secret_key.clone()?;
+    Some(vec![
+        ("S3_ENDPOINT".into(), cfg.storage.app_s3_endpoint.clone()),
+        ("S3_ACCESS_KEY".into(), entry.access_key.clone()),
+        ("S3_SECRET_KEY".into(), secret),
+        ("S3_REGION".into(), "on-internet".into()),
+    ])
+}
+
+/// Supprime la clé S3 d'un user (suppression du compte) : le store puis
+/// le registre. Idempotent.
+pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
+    let cfg0 = state.cfg.read().expect("lock config").clone();
+    let Some(entry) = cfg0.storage.user_keys.iter().find(|k| k.owner == owner).cloned() else {
+        return Ok(());
+    };
+    if let Ok(env) = storage_env(&cfg0) {
+        let _ = garage(env, &cfg0, &format!("key delete --yes {}", crate::providers::vps::shq(&entry.access_key))).await;
+    }
+    let mut cfg = cfg0;
+    cfg.storage.user_keys.retain(|k| k.owner != owner);
+    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    Ok(())
 }

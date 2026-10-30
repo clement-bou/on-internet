@@ -118,6 +118,7 @@ pub(crate) async fn create_site(
         req.files.as_ref(),
         req.public,
         req.icon.as_deref(),
+        crate::storage::app_s3_env(&state, &identity.name).await.as_deref(),
     )
     .await
     {
@@ -198,7 +199,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.files.as_ref(), req.icon.as_deref())
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user).await.as_deref())
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
