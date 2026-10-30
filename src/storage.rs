@@ -298,10 +298,33 @@ pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry
         .to_string();
     let entry = S3KeyEntry {
         owner: owner.to_string(),
-        access_key: access,
+        access_key: access.clone(),
         secret_key: Some(secret),
         created_at: crate::authx::now_epoch(),
     };
+    // La clé est NOUVELLE : Garage scope les permissions PAR BUCKET, or les
+    // buckets déjà créés par ce user référencent l'ancienne clé. Sans ce
+    // re-grant, une clé recréée (audit, rotation) coupe l'accès S3 de TOUTES
+    // les apps existantes (vu en prod : PutObject AccessDenied).
+    let owned: Vec<String> = cfg0
+        .storage
+        .buckets
+        .iter()
+        .filter(|b| b.owner == owner)
+        .map(|b| b.full_name.clone())
+        .collect();
+    for full_name in owned {
+        garage(
+            env,
+            &cfg0,
+            &format!(
+                "bucket allow --read --write {} --key {}",
+                crate::providers::vps::shq(&full_name),
+                crate::providers::vps::shq(&access)
+            ),
+        )
+        .await?;
+    }
     let mut cfg = cfg0;
     cfg.storage.user_keys.push(entry.clone());
     crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
