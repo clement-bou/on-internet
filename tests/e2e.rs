@@ -1743,6 +1743,7 @@ async fn ac_duplicate_session_cookies_authenticate() {
 // exécution future (traversal, Dockerfile manquant, bornes).
 #[tokio::test]
 async fn ac_app_kind_contract() {
+    e2e_skip_if_no_ssh!();
     // git_mirror = true : le test vérifie AUSSI le snapshot Git des sources
     // d'app (backup de code, ADR-0005/0011).
     let i = Instance::start_with("appkind", true).await;
