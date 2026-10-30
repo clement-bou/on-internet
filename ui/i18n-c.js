@@ -624,3 +624,23 @@ const I18N_C4 = {
 for (const [code, dict] of Object.entries(I18N_C4)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- fin de vie des tokens (#11) ---
+const I18N_C5 = {
+  en: { expires: 'expires' }, fr: { expires: 'expire' },
+  de: { expires: 'läuft ab' }, es: { expires: 'caduca' },
+  it: { expires: 'scade' }, pt: { expires: 'expira' },
+  nl: { expires: 'verloopt' }, pl: { expires: 'wygasa' },
+  sv: { expires: 'upphör' }, da: { expires: 'udløber' },
+  fi: { expires: 'vanhenee' }, nb: { expires: 'utløper' },
+  cs: { expires: 'vyprší' }, sk: { expires: 'vyprší' },
+  hu: { expires: 'lejár' }, ro: { expires: 'expiră' },
+  bg: { expires: 'изтича' }, el: { expires: 'λήγει' },
+  hr: { expires: 'ističe' }, sl: { expires: 'poteče' },
+  et: { expires: 'aegub' }, lv: { expires: 'beidzas' },
+  lt: { expires: 'baigiasi' }, mt: { expires: 'jispiċċa' },
+  ga: { expires: 'in éag' }
+};
+for (const [code, dict] of Object.entries(I18N_C5)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

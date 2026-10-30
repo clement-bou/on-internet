@@ -1630,7 +1630,8 @@ async function loadMyTokens() {
     const q = $('tokens-quota');
     if (q) q.textContent = tokens.length + ' / ' + (ME.max_tokens || 10) + ' ' + t('tokens_count');
     box.innerHTML = '<div class="tokens-chips">' + (tokens.map(tok =>
-      '<span class="chip">' + esc(tok.name) + ' <span class="mut small">' + fmtDate(tok.last_used_at || tok.created_at) + '</span>'
+      '<span class="chip">' + esc(tok.name) + ' <span class="mut small">' + fmtDate(tok.last_used_at || tok.created_at)
+      + (tok.expires_at ? ' · ' + esc(t('expires')) + ' ' + fmtDate(tok.expires_at) : '') + '</span>'
       + ' <button data-mrotate="' + esc(tok.name) + '" title="' + t('rotate') + '">' + ICO.rotate + '</button>'
       + ' <button data-mrevoke="' + esc(tok.name) + '" title="' + t('delete') + '">×</button></span>').join('') || '<span class="mut small">' + t('no_tokens') + '</span>') + '</div>';
     box.querySelectorAll('[data-mrevoke]').forEach(b => b.onclick = async () => {

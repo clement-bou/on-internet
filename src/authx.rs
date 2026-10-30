@@ -13,6 +13,10 @@ pub const ROLE_USER: &str = "user";
 
 pub const SESSION_COOKIE: &str = "on-internet_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+/// Durée de vie maximale d'un token d'agent (bearer). AUCUN token n'est
+/// permanent (issue #11) : à l'expiration l'agent doit être reconfiguré
+/// (rollout) ou repasser par le refresh OAuth, qui renouvelle le couple.
+pub const TOKEN_TTL_SECS: i64 = 90 * 24 * 3600;
 pub const INVITE_TTL_SECS: i64 = 24 * 3600;
 pub const RESET_TTL_SECS: i64 = 3600;
 /// Lien de partage (grants, ADR-0008) : même TTL que les invitations.
@@ -58,6 +62,20 @@ pub struct AuthToken {
     /// Rotation à chaque refresh : l'ancien est invalidé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_hash: Option<String>,
+    /// Fin de vie du token (epoch secondes) — TOUJOURS fixée à la création
+    /// (created_at + auth.token_ttl_secs). Un token expiré est refusé au
+    /// bearer ; les tokens pré-existant sans date (pré-TTL) reçoivent la
+    /// leur au boot (migration main.rs, âge réel pris en compte).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+impl AuthToken {
+    /// Calcule la fin de vie d'un token : âge connu + TTL, sinon maintenant
+    /// + TTL (migration des tokens hérités sans created_at).
+    pub fn expiry_from(created_at: Option<i64>, ttl_secs: i64) -> i64 {
+        created_at.unwrap_or_else(crate::authx::now_epoch) + ttl_secs
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,9 +349,16 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                 had_bearer = true;
                 if let Some(token) = header.strip_prefix("Bearer ") {
                     let hash = hash_token(token);
+                    let now = now_epoch();
                     let mut cfg = state.cfg.write().expect("lock config");
                     for user in &mut cfg.auth.users {
-                        if let Some(tok) = user.tokens.iter_mut().find(|t| t.token_hash == hash) {
+                        // Fin de vie OBLIGATOIRE (issue #11) : un token
+                        // expiré (ou sans date, fail-closed) est refusé —
+                        // pas de bearer permanent.
+                        if let Some(tok) = user.tokens.iter_mut().find(|t| {
+                            t.token_hash == hash
+                                && t.expires_at.map(|e| e > now).unwrap_or(false)
+                        }) {
                             // last_used rafraîchi au maximum toutes les heures (mémoire,
                             // persisté à la prochaine sauvegarde de la config).
                             if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
@@ -630,6 +655,19 @@ mod tests {
         assert!(!validate_email("a b@c.co"));
         assert!(!validate_email("not-an-email"));
         assert!(!validate_email(&format!("{}@b.co", "a".repeat(250))));
+    }
+
+    #[test]
+    fn token_expiry_from_age() {
+        // Issue #11 : fin de vie calculée depuis l'âge RÉEL du token.
+        let now = now_epoch();
+        assert_eq!(AuthToken::expiry_from(Some(now - 3600), 7200), now - 3600 + 7200);
+        // Token hérité sans created_at : bail complet depuis maintenant.
+        let e = AuthToken::expiry_from(None, 100);
+        assert!(e >= now + 100 && e <= now_epoch() + 100);
+        // Un token ancien au-delà du TTL est déjà mort à la migration.
+        let dead = AuthToken::expiry_from(Some(now - TOKEN_TTL_SECS - 1), TOKEN_TTL_SECS);
+        assert!(dead < now, "les tokens infinis hérités meurent selon leur âge");
     }
 
     #[test]

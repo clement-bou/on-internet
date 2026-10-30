@@ -30,6 +30,9 @@ pub struct PublicToken {
     pub name: String,
     pub created_at: Option<i64>,
     pub last_used_at: Option<i64>,
+    /// Fin de vie du token (#11) : affichée dans la UI, aucun token
+    /// permanent.
+    pub expires_at: Option<i64>,
 }
 
 #[derive(serde::Serialize)]
@@ -113,6 +116,7 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                         name: t.name.clone(),
                         created_at: t.created_at,
                         last_used_at: t.last_used_at,
+                        expires_at: t.expires_at,
                     })
                     .collect(),
                 max_sites: u.max_sites,
@@ -147,6 +151,12 @@ pub(crate) async fn create_user(
         .expect("lock config")
         .auth
         .default_max_sites;
+    let token_ttl = state
+        .cfg
+        .read()
+        .expect("lock config")
+        .auth
+        .token_ttl_secs;
     let token = authx::generate_token();
     let user = AuthUser {
         name: req.name.trim().to_string(),
@@ -159,6 +169,7 @@ pub(crate) async fn create_user(
             created_at: Some(authx::now_epoch()),
             last_used_at: None,
             refresh_hash: None,
+            expires_at: Some(authx::now_epoch() + token_ttl),
         }],
         token_hash: None,
         reset_token_hash: None,
@@ -242,6 +253,7 @@ pub(crate) async fn list_tokens(
                 name: t.name.clone(),
                 created_at: t.created_at,
                 last_used_at: t.last_used_at,
+                expires_at: t.expires_at,
             })
             .collect(),
     ))
@@ -292,6 +304,7 @@ pub(crate) async fn create_token(
         created_at: Some(authx::now_epoch()),
         last_used_at: None,
         refresh_hash: None,
+        expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
     });
     persist(&state, cfg)?;
     Ok((StatusCode::CREATED, Json(TokenCreated {
@@ -356,6 +369,9 @@ pub(crate) async fn rotate_token(
     tok.token_hash = authx::hash_token(&token);
     tok.created_at = Some(authx::now_epoch());
     tok.last_used_at = None;
+    // Le rollout RENOUVELLE la fin de vie (#11) : c'est le moyen prévu
+    // de prolonger un agent — pas de token permanent, un nouveau bail.
+    tok.expires_at = Some(authx::now_epoch() + cfg.auth.token_ttl_secs);
     persist(&state, cfg)?;
     Ok(Json(TokenCreated {
         name: token_name,

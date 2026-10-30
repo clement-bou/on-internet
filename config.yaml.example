@@ -39,6 +39,10 @@ environments:
     # min_free_disk_mb: 1024        # défaut : 1024
 
 auth:
+  # Durée de vie des tokens d'agents, en secondes (défaut : 90 jours).
+  # Aucun token n'est permanent : à l'expiration, l'agent doit être
+  # reconfiguré (rollout depuis la UI) ou repasser par le refresh OAuth.
+  token_ttl_secs: 7776000
   users:
   # token_hash = "sha256$" + sha256 hex du token :
   #   printf '%s' "$TOKEN" | sha256sum

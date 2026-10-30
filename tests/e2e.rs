@@ -250,6 +250,12 @@ impl Instance {
     /// `git_mirror = true` : active le miroir git vers un bare repo local
     /// exposé en ssh://127.0.0.1 (valide validate_remote).
     async fn start_with(tag: &str, git_mirror: bool) -> Instance {
+        Self::start_with_ttl(tag, git_mirror, 90 * 24 * 3600).await
+    }
+
+    /// Variante avec TTL de tokens court : pour tester la fin de vie
+    /// OBLIGATOIRE des tokens d'agents (issue #11) sans attendre 90 jours.
+    async fn start_with_ttl(tag: &str, git_mirror: bool, token_ttl: i64) -> Instance {
         // IMPORTANT : le webroot est écrit PAR SSH — le sshd de 127.0.0.1
         // vit sur la machine hôte alors que ce test peut tourner dans un
         // sandbox au /tmp privé. On travaille donc sous le projet (montage
@@ -291,6 +297,7 @@ kubernetes:
 auth:
   session_secret: {session_secret}
   default_max_sites: 50
+  token_ttl_secs: {token_ttl}
   users: []
 default_environment: vps-test
 environments:
@@ -322,6 +329,7 @@ git:
             apps_root = dir.join("apps").display(),
             workdir = dir.join("repo-work").display(),
             smtp_port = smtp.port,
+            token_ttl = token_ttl,
         );
         let cfg_path = dir.join("config.yaml");
         std::fs::write(&cfg_path, cfg).unwrap();
@@ -1913,4 +1921,51 @@ async fn ac_token_quota_enforced() {
         .await
         .unwrap();
     assert_eq!(res.status(), 201, "révoquer libère un slot");
+}
+
+/// Issue #11 : AUCUN token d'agent n'est permanent. La fin de vie est
+/// fixée à la création (auth.token_ttl_secs), le bearer expiré est refusé
+/// fail-closed, et le rollout RENOUVELLE le bail (nouveau couple
+/// valeur/date) — c'est le moyen prévu de prolonger un agent.
+#[tokio::test]
+async fn ac14_token_ttl_enforced() {
+    e2e_skip_if_no_ssh!();
+    // TTL court (6 s) pour tester sans attendre 90 jours.
+    let i = Instance::start_with_ttl("tokenttl", false, 6).await;
+
+    // Token frais : accepté.
+    let res = i.get(&i.admin_token, "/sites").await;
+    assert_eq!(res.status(), 200, "token frais accepté");
+
+    // Rollout AVANT expiration : renouvelle la fin de vie.
+    let res = i
+        .req("POST", "/users/admin/tokens/principal/rotate")
+        .await
+        .bearer_auth(&i.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "rollout accepté");
+    let rotated: Value = res.json().await.unwrap();
+    let fresh = rotated["token"].as_str().unwrap_or("").to_string();
+    assert!(!fresh.is_empty(), "rollout retourne la nouvelle valeur");
+
+    // L'ancienne valeur est morte immédiatement (rotation).
+    let res = i.get(&i.admin_token, "/sites").await;
+    assert_eq!(res.status(), 401, "ancienne valeur refusée après rollout");
+
+    // La liste expose la fin de vie (visible dans la UI).
+    let res = i.get(&fresh, "/users/admin/tokens").await;
+    assert_eq!(res.status(), 200);
+    let toks: Value = res.json().await.unwrap();
+    assert!(
+        toks.as_array().unwrap().iter().all(|t| t["expires_at"].is_number()),
+        "expires_at exposé pour chaque token"
+    );
+
+    // Le token renouvelé vit… puis meurt à sa fin de vie. Pas de token
+    // permanent, pas d'exception.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let res = i.get(&fresh, "/sites").await;
+    assert_eq!(res.status(), 401, "token expiré refusé (fin de vie #11)");
 }

@@ -22,7 +22,11 @@ Relevant points for vulnerability analysis:
 
 - **Agent authentication**: Bearer tokens (`Authorization: Bearer <token>`)
   on all sensitive routes (REST API and MCP server). Tokens are named,
-  scoped per user, individually revocable.
+  scoped per user, individually revocable. **No token is permanent**:
+  every token carries a mandatory end of life (`expires_at`, set at
+  creation to `auth.token_ttl_secs`, default 90 days); expired or
+  dateless tokens are refused fail-closed. The rollout (rotate) and the
+  OAuth refresh grant are the supported ways to renew a lease.
 - **Human authentication**: passwords hashed with **argon2**; optional
   **TOTP two-factor authentication** (RFC 6238) with one-time recovery codes
   stored hashed; an administrator can require 2FA per user; one-shot magic

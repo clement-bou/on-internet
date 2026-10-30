@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
     {
         let mut c = cfg.write().expect("lock config");
         let mut changed = false;
+        let token_ttl = c.auth.token_ttl_secs;
         if c.auth.users.is_empty() {
             let token = authx::generate_token();
             // Connexion humaine dès la première minute (ADR-0003) : l'admin
@@ -78,6 +79,7 @@ async fn main() -> Result<()> {
                     created_at: Some(authx::now_epoch()),
                     last_used_at: None,
                     refresh_hash: None,
+                    expires_at: Some(authx::now_epoch() + token_ttl),
                 }],
                 token_hash: None,
                 reset_token_hash: None,
@@ -122,8 +124,21 @@ async fn main() -> Result<()> {
                     created_at: None,
                     last_used_at: None,
                     refresh_hash: None,
+                    expires_at: Some(authx::AuthToken::expiry_from(None, token_ttl)),
                 });
                 changed = true;
+            }
+            // Fin de vie rétroactive (issue #11) : tout token sans date
+            // (créé avant le TTL) en reçoit une selon son âge RÉEL — les
+            // tokens anciens meurent dès le boot, pas dans 90 jours.
+            for tok in &mut user.tokens {
+                if tok.expires_at.is_none() {
+                    tok.expires_at = Some(authx::AuthToken::expiry_from(
+                        tok.created_at,
+                        token_ttl,
+                    ));
+                    changed = true;
+                }
             }
         }
         // Backend de stockage (ADR-0011) : "hosted" est implémenté (Garage

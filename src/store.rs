@@ -263,6 +263,13 @@ pub struct AuthConfig {
     /// (le flow OAuth en minte un par reconnexion de client).
     #[serde(default = "default_max_tokens")]
     pub max_tokens_per_user: usize,
+    /// Durée de vie des tokens d'agents, en secondes (défaut : 90 jours,
+    /// `authx::TOKEN_TTL_SECS`). Aucun token n'est permanent : à
+    /// l'expiration, l'agent est reconfiguré (rollout) ou repasse par le
+    /// refresh OAuth. Les tokens existants sans date reçoivent la leur au
+    /// boot selon leur âge réel.
+    #[serde(default = "default_token_ttl")]
+    pub token_ttl_secs: i64,
     /// Demandes d'invitation en attente (tracées : demandeur, date).
     /// Seul un admin peut inviter : un user non-admin qui veut partager
     /// avec un email sans compte demande ici, l'admin approuve.
@@ -289,6 +296,10 @@ pub struct OAuthClient {
 
 fn default_auth_method() -> String {
     "local".to_string()
+}
+
+fn default_token_ttl() -> i64 {
+    crate::authx::TOKEN_TTL_SECS
 }
 
 fn default_user_quota() -> usize {

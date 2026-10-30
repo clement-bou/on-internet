@@ -700,6 +700,7 @@ fn mint_agent_token(
         created_at: Some(authx::now_epoch()),
         last_used_at: None,
         refresh_hash: Some(authx::hash_token(&refresh)),
+        expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
     });
     persist(state, cfg)?;
     Ok((access, refresh))
@@ -746,10 +747,14 @@ pub(crate) async fn token(
                         // Rotation : nouveaux access + refresh, l'ancien
                         // couple est invalidé (détention d'un refresh volé
                         // détectable côté légitime au prochain refresh).
+                        // Le refresh RENOUVELLE la fin de vie (#11) : le
+                        // client actif ne meurt pas, le token abandonné si.
                         let access = authx::generate_token();
                         let refresh = authx::generate_token();
                         t.token_hash = authx::hash_token(&access);
                         t.refresh_hash = Some(authx::hash_token(&refresh));
+                        t.expires_at =
+                            Some(authx::now_epoch() + cfg.auth.token_ttl_secs);
                         found = Some(format!("{}|{access}|{refresh}", user.name));
                         break;
                     }
