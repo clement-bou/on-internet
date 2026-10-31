@@ -210,7 +210,7 @@
   .bar i.ok { background:#34c759; } .bar i.warn { background:#ff9500; } .bar i.danger { background:#ff3b30; }
   .udetail-inner h3 { font-size:15px; margin-bottom:8px; }
   #users-toolbar .row-actions { gap:8px; }
-  .ucards { display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:14px; }
+  .ucards { display:grid; grid-template-columns:1fr; gap:12px; }
   .ucard { border:1px solid var(--line); border-radius:14px; }
   .uname { font-size:16px; }
   .quota-line { display:flex; flex-wrap:wrap; gap:14px; margin-top:10px; padding-top:10px; border-top:1px solid var(--line); }
@@ -1549,24 +1549,19 @@ function quotaLine(u) {
     + '</div>';
 }
 
-async function siteRowsHtml(u) {
+function siteRowsHtml(u) {
   const live = SITES.filter(s => s.owner === u.name || s.user === u.name);
   const arch = ARCHIVE.filter(a => (a.owner || a.user) === u.name);
   const rows = [];
   for (const s of live) {
-    let vis = s.public ? t('public') : t('private');
-    try {
-      const sh = await api('GET', '/sites/' + encodeURIComponent(s.name) + '/shares?user=' + encodeURIComponent(u.name));
-      if (sh && (sh.emails || []).length) vis = t('shared');
-    } catch (e) {}
     const gl = gitLinkFor(s);
     rows.push('<div class="srow"><span class="badge ok">' + esc(t('live')) + '</span>'
-      + '<a href="' + esc(s.url) + '" target="_blank"><strong>' + esc(s.name) + '</strong></a>'
+      + '<a href="' + esc(s.url) + '" target="_blank" rel="noopener"><strong>' + esc(s.name) + '</strong></a>'
       + '<span class="badge dim">' + (s.kind === 'app' ? 'app' : 'static') + '</span>'
-      + '<span class="badge ' + (s.public ? 'ok' : 'dim') + '">' + esc(vis) + '</span>'
+      + '<span class="badge ' + (s.public ? 'ok' : 'dim') + ' vis" data-vis="' + esc(s.name) + '">' + (s.public ? esc(t('public')) : esc(t('private'))) + '</span>'
       + '<span class="mut small">' + fmtBytes(s.size_bytes || 0) + '</span>'
-      + (gl ? '<a class="mut small" href="' + esc(gl) + '" target="_blank">git &#8599;</a>' : '')
-      + '<span class="mut small st" data-st="' + esc(s.name) + '" data-user="' + esc(u.name) + '">…</span></div>');
+      + (gl ? '<a class="mut small" href="' + esc(gl) + '" target="_blank" rel="noopener">git &#8599;</a>' : '')
+      + '<span class="mut small st" data-st="' + esc(s.name) + '"></span></div>');
   }
   for (const a of arch) {
     rows.push('<div class="srow"><span class="badge wait">' + esc(t('archived')) + '</span>'
@@ -1575,6 +1570,24 @@ async function siteRowsHtml(u) {
       + '<span class="mut small">' + (a.archived_at ? fmtDate(a.archived_at) : '') + '</span></div>');
   }
   return rows.join('') || '<p class="mut small">' + esc(t('no_sites')) + '</p>';
+}
+
+// enrichissements async après rendu : visibilité shared + statut live
+async function enhanceSites(box, user) {
+  box.querySelectorAll('[data-vis]').forEach(async c => {
+    try {
+      const sh = await api('GET', '/sites/' + encodeURIComponent(c.dataset.vis) + '/shares?user=' + encodeURIComponent(user));
+      if (sh && (sh.shares || []).length) { c.textContent = t('shared'); c.className = 'badge warn vis'; }
+    } catch (e) {}
+  });
+  box.querySelectorAll('[data-st]').forEach(async c => {
+    try {
+      const st = await api('GET', '/sites/' + encodeURIComponent(c.dataset.st) + '?user=' + encodeURIComponent(user));
+      const ok = st.ready_replicas > 0 || st.replicas > 0;
+      c.textContent = ok ? t('live') : t('down');
+      c.className = 'mut small st ' + (ok ? 'ok' : 'danger');
+    } catch (e) {}
+  });
 }
 
 function renderUsers() {
@@ -1619,7 +1632,7 @@ function renderUsers() {
       + '<button class="ghost mini sites-toggle" data-uexp="' + esc(u.name) + '">'
       + live + ' ' + esc(t('live')) + ' · ' + arch + ' ' + esc(t('archived')) + ' ' + (open ? '▴' : '▾') + '</button>'
       + '<div class="sites-wrap' + (open ? '' : ' hidden') + '" data-sites="' + esc(u.name) + '">'
-      + (open ? '<div class="muted small">…</div>' : '') + '</div>'
+      + '</div>'
       + '<div class="row-actions" style="margin-top:8px">'
       + '<button class="ghost mini" data-utok="' + esc(u.name) + '">' + esc(t('add_token')) + '</button>'
       + '<button class="warn mini" data-ureset="' + esc(u.name) + '">' + esc(t('reset_pw')) + '</button>'
@@ -1629,27 +1642,15 @@ function renderUsers() {
       + '</div><div class="user-out"></div></div>';
   }
   wrap.innerHTML = html;
-  // remplir les listes de sites dépliées + statuts live
+  // remplir les listes dépliées (synchro : les liens sont là tout de suite)
   for (const u of rows) {
     if (!EXPANDED.has(u.name)) continue;
     const box = wrap.querySelector('[data-sites="' + CSS.escape(u.name) + '"]');
-    if (box && !box.dataset.filled) {
-      box.dataset.filled = '1';
-      siteRowsHtml(u).then(h => { box.innerHTML = h; fillStatuses(box, u.name); });
+    if (box) {
+      box.innerHTML = siteRowsHtml(u);
+      enhanceSites(box, u.name);
     }
   }
-}
-
-async function fillStatuses(box, user) {
-  const cells = box.querySelectorAll('[data-st]');
-  await Promise.all([...cells].map(async c => {
-    try {
-      const st = await api('GET', '/sites/' + encodeURIComponent(c.dataset.st) + '?user=' + encodeURIComponent(user));
-      const ok = st.ready_replicas > 0 || st.replicas > 0;
-      c.textContent = ok ? t('live') : t('down');
-      c.className = 'mut small st ' + (ok ? 'ok' : 'danger');
-    } catch (e) { c.textContent = ''; }
-  }));
 }
 
 function renderUserDetail() { renderUsers(); }
