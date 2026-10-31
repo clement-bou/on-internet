@@ -2668,7 +2668,7 @@ async fn ac22_mcp_full_catalog() {
         "create_site", "update_site", "convert_site", "delete_site", "rename_site",
         "set_site_visibility", "share_site", "unshare_site", "restore_site",
         "list_archive", "account_info", "create_bucket", "list_buckets",
-        "list_profiles", "create_profile", "update_profile", "delete_profile",
+        "list_profiles", "create_profile", "update_profile", "delete_profile", "link_bucket",
         "set_user_profile", "publish_preview", "discard_preview", "report_feedback",
     ] {
         assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");

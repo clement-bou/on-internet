@@ -200,8 +200,20 @@ fn tools_definition() -> Value {
         },
         {
             "name": "list_buckets",
-            "description": "Lists the user's S3 buckets with their quotas (admins see every bucket of the instance).",
+            "description": "Lists the user's S3 buckets with their quotas and site links (admins see every bucket of the instance).",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "link_bucket",
+            "description": "Links an S3 bucket to an app (site) — or unlinks it (site omitted/null). Only the linked app's S3 key can then access the bucket (per-app keys, ADR-0015). Unlinking immediately denies the app key on the bucket.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Bucket name (short or full)" },
+                    "site": { "type": "string", "description": "App/site name to link. Omit or null to UNLINK (the app key loses access immediately)." }
+                },
+                "required": ["name"]
+            }
         },
         {
             "name": "delete_bucket",
@@ -716,6 +728,27 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                             "site": e.site, "quota_mb": cfg.storage.bucket_quota_mb })
                     ).map_err(|e| e.to_string())
                 }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "link_bucket" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            // "site" absent/null = déliaison ; présent = lien.
+            let site: Option<String> = match args.get("site") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            };
+            match crate::storage::link_bucket_site(state, &identity.name, name.trim(), site.as_deref()).await {
+                Ok(e) => serde_json::to_value(serde_json::json!({
+                    "name": e.name, "full_name": e.full_name, "owner": e.owner, "site": e.site,
+                    "note": if e.site.is_some() {
+                        "bucket linked: only that app's S3 key can access it"
+                    } else {
+                        "bucket unlinked: any app key on it has been denied"
+                    }
+                })).map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             }
         }
