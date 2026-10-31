@@ -20,3 +20,4 @@ Template: Status / Context / Decision / Consequences. Content is in English.
 | 0013 | Apps expose API/MCP endpoints; tokens revealed only in the panel, never to agents | Accepted |
 | 0014 | App preview slot (`/<name>-pv/`) for UI iteration without touching the live | Accepted |
 | 0015 | Per-app internal networks — zero runtime egress, containerized storage, no host loopback | Accepted (verified in prod) |
+| 0016 | User home dashboard at `<user>.<domain>/` — consolidated personal overview, liquid-glass UI | Proposed |
