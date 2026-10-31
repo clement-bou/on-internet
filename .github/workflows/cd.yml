@@ -44,5 +44,5 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
         run: |
-          ssh -i ~/.ssh/id_ed25519 -p "${VPS_SSH_PORT:-22}" "$VPS_USER@$VPS_HOST" \
+          ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -p "${VPS_SSH_PORT:-22}" "$VPS_USER@$VPS_HOST" \
             'sudo install -m 0755 /tmp/on-internet.new /opt/on-internet/on-internet && sudo systemctl restart on-internet && sleep 2 && systemctl is-active on-internet'
