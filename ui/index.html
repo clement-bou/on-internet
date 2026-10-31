@@ -1206,6 +1206,7 @@ function siteCardHtml(s) {
     + '<button class="ghost mini" data-edit="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('edit') + '</button>'
     + '<button class="ghost mini" data-ren="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('rename') + '</button>'
     + '<button class="ghost mini" data-acc="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('access_details') + ' ▾</button>'
+    + '<button class="ghost mini" data-qr="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('qr_code') + '</button>'
     + (isApp && s.preview ? '<button class="ghost mini" data-pubpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('publish_preview') + '</button><button class="danger mini" data-discpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('discard_preview') + '</button>' : '')
     + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>'
     + '<div class="detail">' + accessBoxHtml(s, uq, exposed) + '</div>'
@@ -1282,6 +1283,26 @@ function renderSites() {
       if (!confirm(t('confirm_discard_preview', b.dataset.discpv))) return;
       try { await api('POST', '/sites/' + encodeURIComponent(b.dataset.discpv) + '/discard-preview' + uq(b.dataset.user)); toast(t('discarded_preview'), 'ok'); refresh(); }
       catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-qr]').forEach(b => b.onclick = () => {
+      const uq = n => n ? '?user=' + encodeURIComponent(n) : '';
+      let m = $('qr-modal');
+      if (!m) {
+        m = document.createElement('div');
+        m.id = 'qr-modal';
+        m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:50';
+        m.innerHTML = '<div class="card" style="max-width:340px;text-align:center"><h2 id="qr-title"></h2><div id="qr-img" style="margin:12px auto"></div><p class="mut small" id="qr-url" style="word-break:break-all"></p><div class="actions"><button class="ghost mini" id="qr-copy"></button><button class="mini" id="qr-close"></button></div></div>';
+        document.body.appendChild(m);
+        m.onclick = e => { if (e.target === m) m.classList.add('hidden'); };
+        $('qr-close').onclick = () => m.classList.add('hidden');
+      }
+      $('qr-title').textContent = b.dataset.qr;
+      const url = '/sites/' + encodeURIComponent(b.dataset.qr) + '/qr.svg' + uq(b.dataset.user);
+      $('qr-img').innerHTML = '<img src="' + url + '" alt="QR" style="width:220px;height:220px">';
+      api('GET', '/sites/' + encodeURIComponent(b.dataset.qr) + uq(b.dataset.user)).then(st => { $('qr-url').textContent = st.url || ''; }).catch(() => {});
+      $('qr-copy').textContent = t('copy_url');
+      $('qr-copy').onclick = () => { navigator.clipboard.writeText($('qr-url').textContent); toast(t('copied'), 'ok'); };
+      m.classList.remove('hidden');
     });
     box.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
       try { await api('POST', '/archive/' + encodeURIComponent(b.dataset.restore) + '/restore' + uq(b.dataset.user)); toast(t('restored'), 'ok'); refresh(); }

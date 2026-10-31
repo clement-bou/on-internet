@@ -408,6 +408,32 @@ pub(crate) async fn rename_site(
         })
 }
 
+/// QR code (SVG) de l'URL publique du site — pour partager hors email
+/// (affichage, slide, print). Le contenu est l'URL, jamais un secret.
+pub(crate) async fn site_qr(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    let st = deploy::site_status(&cfg, &user, &name)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("site introuvable: {e}")))?;
+    let code = qrcode::QrCode::with_error_correction_level(&st.url, qrcode::EcLevel::M)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("qr: {e}")))?;
+    let svg = code.render::<qrcode::render::svg::Color>().min_dimensions(180, 180).build();
+    Ok(axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "image/svg+xml")
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(svg))
+        .unwrap())
+}
+
 pub(crate) async fn site_html(
     State(state): State<AppState>,
     identity: Identity,

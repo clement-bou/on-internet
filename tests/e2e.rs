@@ -2979,6 +2979,14 @@ async fn ac24_update_share_channels() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["shares"][0]["channels"].as_array().unwrap().len(), 1);
 
+    // QR code SVG de l'URL du site.
+    let res = i.req("GET", "/sites/doc/qr.svg").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "qr.svg 200");
+    assert!(res.headers().get("content-type").unwrap().to_str().unwrap().contains("image/svg+xml"));
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<svg"), "QR SVG valide");
+
     // Erreur : email non partagé.
     let r = i.client.post(&url).bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",

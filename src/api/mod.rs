@@ -327,6 +327,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(sites::set_site_visibility),
         )
         .route("/sites/{name}/html", get(sites::site_html))
+        .route("/sites/{name}/qr.svg", get(sites::site_qr))
         .route("/sites/shared", get(sites::shared_with_me))
         .route("/sites/shared/{owner}/{name}/rollout", post(sites::shared_rollout))
         .route(
