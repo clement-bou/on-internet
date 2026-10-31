@@ -2669,7 +2669,7 @@ async fn ac22_mcp_full_catalog() {
         "set_site_visibility", "share_site", "unshare_site", "restore_site",
         "list_archive", "account_info", "create_bucket", "list_buckets",
         "list_profiles", "create_profile", "update_profile", "delete_profile", "link_bucket",
-        "set_user_profile", "publish_preview", "discard_preview", "report_feedback", "update_share",
+        "set_user_profile", "publish_preview", "discard_preview", "report_feedback", "update_share", "me_overview",
     ] {
         assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");
     }
@@ -3045,4 +3045,67 @@ async fn ac24_update_share_channels() {
             .bearer_auth(&tok_api).send().await.unwrap();
         assert!(res.status() == 401 || res.status() == 403, "token api révoqué après retrait du canal: {}", res.status());
     }
+}
+
+/// AC-25 : home dashboard ADR-0016 — /api/me/overview (owner-only),
+/// tool MCP me_overview, page /home, endpoint interne /auth/ns-access.
+#[tokio::test]
+async fn ac25_home_dashboard() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("home").await;
+
+    // Owner : overview OK, sections présentes.
+    let res = i.req("GET", "/api/me/overview").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "overview owner");
+    let v: Value = res.json().await.unwrap();
+    for k in ["user", "sites", "grants_given", "shares_received", "buckets", "resources", "tokens", "archive", "secrets"] {
+        assert!(v.get(k).is_some(), "section manquante: {k}");
+    }
+    assert_eq!(v["user"]["name"], "admin");
+    assert!(v["secrets"].as_array().unwrap().is_empty(), "jamais de valeurs de secret");
+
+    // Un autre user ne voit PAS le dashboard d'admin.
+    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let res = i.req("GET", "/api/me/overview?user=admin").await
+        .header("cookie", &mar_cookie).send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-owner non-admin = 403");
+    // Son propre overview fonctionne.
+    let res = i.req("GET", "/api/me/overview").await
+        .header("cookie", &mar_cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["user"]["name"], "mar");
+
+    // Page /home : HTML avec données embarquées.
+    let res = i.req("GET", "/home").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__HOME_DATA__"), "données embarquées");
+    assert!(html.contains("\"user\""), "JSON présent");
+    assert!(!html.contains("/*__HOME_DATA__*/"), "placeholder remplacé");
+
+    // ns-access interne : avec le secret + identité owner => 200 ; sans identité => 403.
+    let res = i.req("GET", "/auth/ns-access?user=admin").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "ns-access owner");
+    let res = i.req("GET", "/auth/ns-access?user=admin").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("cookie", &mar_cookie).send().await.unwrap();
+    assert_eq!(res.status(), 403, "ns-access non-owner = 403");
+    let res = i.req("GET", "/auth/ns-access?user=admin").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 403, "sans secret interne = 403");
+
+    // MCP me_overview dans le catalogue + réponse structurée, sans secrets.
+    let url = format!("{}/mcp", i.base);
+    let r = i.client.post(&url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "me_overview", "arguments": {} } }))
+        .send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("\"user\"") && txt.contains("\"resources\""), "me_overview structuré: {txt}");
 }

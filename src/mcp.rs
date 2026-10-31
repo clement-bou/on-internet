@@ -324,6 +324,11 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "me_overview",
+            "description": "Personal dashboard overview (ADR-0016): my sites/apps/previews, access grants given and shares received (with channels), resources vs quotas, buckets, active sessions count, agent tokens (metadata), archive. Read-only. Never contains secret values (ADR-0013).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "account_info",
             "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots, and sites shared WITH the caller (with their access channels ui/api/mcp). Use this to answer 'how many sites do I have', 'how much quota is left' or 'what has been shared with me'. Access tokens for api/mcp shares are revealed only in the web panel, never here.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -1282,6 +1287,17 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
+        "me_overview" => {
+            let r = crate::api::home::me_overview(
+                axum::extract::State(state.clone()),
+                identity.clone(),
+                axum::extract::Query(crate::api::home::MeQuery { user: None }),
+            ).await;
+            match r {
+                Ok(axum::Json(v)) => Ok(v),
+                Err((_, msg)) => Err(msg),
+            }
+        }
         "account_info" => {
             let cfg = state.cfg.read().expect("lock config").clone();
             // Usage réel du stockage du user (passe SSH ; 0 si indisponible).

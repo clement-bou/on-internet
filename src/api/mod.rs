@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod buckets;
+pub mod home;
 pub mod auth_routes;
 pub mod metrics;
 pub mod sites;
@@ -226,6 +227,9 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/deny", post(crate::oauth::oauth_deny))
         .route("/oauth/token", post(crate::oauth::token))
         .route("/auth/whoami", get(whoami))
+        .route("/api/me/overview", get(home::me_overview))
+        .route("/auth/ns-access", get(home::ns_access))
+        .route("/home", get(home::home_page))
         .route("/auth/preferences", axum::routing::put(set_preferences))
         .route("/auth/rename-username", axum::routing::put(users::rename_self_username))
         .route("/mcp", post(crate::mcp::post_mcp))

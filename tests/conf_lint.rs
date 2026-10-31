@@ -18,8 +18,8 @@ fn no_empty_content_length_in_auth_subrequests() {
     );
     assert_eq!(
         CONF.matches("proxy_set_header Content-Length \"0\";").count(),
-        3,
-        "3 sous-requêtes internes (_site_auth, _site_auth_bearer, __oi_denied) attendues avec Content-Length \"0\""
+        4,
+        "4 sous-requêtes internes (_site_auth, _site_auth_bearer, _ns_auth, __oi_denied) attendues avec Content-Length \"0\""
     );
 }
 
@@ -76,4 +76,14 @@ fn internal_secret_placeholder() {
     // contenir en dur.
     assert!(CONF.contains("__INTERNAL_AUTH_SECRET__"));
     assert!(!CONF.contains("X-OI-Internal-Auth \"6929"));
+}
+
+#[test]
+fn home_dashboard_root_wired() {
+    // ADR-0016 : location = / sert le dashboard via l'API, guardée par /_ns_auth.
+    assert!(CONF.contains("location = / {"));
+    assert!(CONF.contains("auth_request /_ns_auth;"));
+    assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/home?user=$ns_user;"));
+    assert!(CONF.contains("location = /_ns_auth"));
+    assert!(CONF.contains("/auth/ns-access?user=$ns_user"));
 }

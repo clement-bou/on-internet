@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 mod access;
 mod api;
 mod authx;
