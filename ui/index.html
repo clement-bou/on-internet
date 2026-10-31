@@ -1217,6 +1217,10 @@ async function shareSite(name, user) {
       const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares' + uq,
         { email: $('share-email').value.trim() });
       $('share-ok').textContent = t('share_sent', r.emailed_to);
+      if (r.access_token) {
+        $('share-ok').innerHTML += '<div class="token-row" style="margin-top:8px"><code>' + esc(r.access_token) + '</code>' + copyBtn(r.access_token)
+          + '<p class="mut small">' + esc(t('access_token_once')) + '</p></div>';
+      }
       $('share-email').value = '';
       loadShares(name, user);
     } catch (e) {
@@ -1254,9 +1258,21 @@ async function loadShares(name, user) {
     html += '<p class="mut small">' + t('shared_with') + '</p>';
     html += r.shares.length
       ? r.shares.map(e => '<div class="token-row"><code>' + esc(e) + '</code>'
+          + ' <button class="ghost mini" data-rollout="' + esc(e) + '">' + t('rollout_token') + '</button>'
           + ' <button class="danger mini" data-unshare="' + esc(e) + '">' + t('revoke') + '</button></div>').join('')
       : '<p class="mut small">' + t('no_shares') + '</p>';
     box.innerHTML = html;
+    box.querySelectorAll('[data-rollout]').forEach(b => b.onclick = async () => {
+      try {
+        const q = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
+        const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares/rollout' + q, { email: b.dataset.rollout });
+        toast(t('token_rollout'), 'ok');
+        const d = document.createElement('div');
+        d.className = 'token-row';
+        d.innerHTML = '<code>' + esc(r.token) + '</code>' + copyBtn(r.token) + '<p class="mut small">' + esc(t('access_token_once')) + '</p>';
+        box.prepend(d);
+      } catch (e) { toast(e.message, 'err'); }
+    });
     box.querySelectorAll('[data-unshare]').forEach(b => b.onclick = async () => {
       try {
         const q = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';

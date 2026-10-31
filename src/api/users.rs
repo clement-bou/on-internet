@@ -187,7 +187,8 @@ pub(crate) async fn create_user(
             last_used_at: None,
             refresh_hash: None,
             expires_at: Some(authx::now_epoch() + token_ttl),
-        }],
+            scope: None,
+    }],
         token_hash: None,
         reset_token_hash: None,
         max_sites: None, // le PROFIL décide (ADR-0012)
@@ -323,6 +324,7 @@ pub(crate) async fn create_token(
         last_used_at: None,
         refresh_hash: None,
         expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
+        scope: None,
     });
     persist(&state, cfg)?;
     Ok((StatusCode::CREATED, Json(TokenCreated {

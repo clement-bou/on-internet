@@ -62,6 +62,11 @@ pub struct AuthToken {
     /// Rotation à chaque refresh : l'ancien est invalidé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_hash: Option<String>,
+    /// Scope restrictif (ADR-0013) : un token scopé « site#<owner>#<site>#<email> »
+    /// n'ouvre QUE ce site en bearer (endpoints exposés API/MCP) — il ne
+    /// donne JAMAIS une Identity complète (les extracteurs l'ignorent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Fin de vie du token (epoch secondes) — TOUJOURS fixée à la création
     /// (created_at + auth.token_ttl_secs). Un token expiré est refusé au
     /// bearer ; les tokens pré-existant sans date (pré-TTL) reçoivent la
@@ -347,7 +352,9 @@ pub fn identity_from_bearer(
     let mut cfg = state.cfg.write().expect("lock config");
     for user in &mut cfg.auth.users {
         if let Some(tok) = user.tokens.iter_mut().find(|t| {
-            t.token_hash == hash && t.expires_at.map(|e| e > now).unwrap_or(false)
+            t.token_hash == hash
+                && t.scope.is_none() // les tokens scopés ne sont pas des identities
+                && t.expires_at.map(|e| e > now).unwrap_or(false)
         }) {
             if tok.last_used_at.map(|t| now - t > 3600).unwrap_or(true) {
                 tok.last_used_at = Some(now);
@@ -359,6 +366,33 @@ pub fn identity_from_bearer(
         }
     }
     None
+}
+
+/// Vrai si le header Authorization contient un token SCOPÉ valide qui
+/// couvre ce site : scope "site#<owner>#<site>#<email>" (ADR-0013).
+/// Utilisé par les endpoints d'accès interne (site_access*) en plus des
+/// tokens utilisateur complets.
+pub fn scoped_site_token_allows(
+    state: &crate::store::AppState,
+    headers: &axum::http::HeaderMap,
+    owner: &str,
+    site: &str,
+) -> bool {
+    let Some(value) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let hash = hash_token(token);
+    let now = now_epoch();
+    let prefix = format!("site#{owner}#{site}#");
+    let cfg = state.cfg.read().expect("lock config");
+    cfg.auth.users.iter().flat_map(|u| &u.tokens).any(|t| {
+        t.token_hash == hash
+            && t.expires_at.map(|e| e > now).unwrap_or(false)
+            && t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false)
+    })
 }
 
 impl FromRequestParts<crate::store::AppState> for Identity {
@@ -389,6 +423,7 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                         // pas de bearer permanent.
                         if let Some(tok) = user.tokens.iter_mut().find(|t| {
                             t.token_hash == hash
+                                && t.scope.is_none() // scopé = pas une identity
                                 && t.expires_at.map(|e| e > now).unwrap_or(false)
                         }) {
                             // last_used rafraîchi au maximum toutes les heures (mémoire,

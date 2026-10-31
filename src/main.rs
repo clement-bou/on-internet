@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
                     last_used_at: None,
                     refresh_hash: None,
                     expires_at: Some(authx::now_epoch() + token_ttl),
+                    scope: None,
                 }],
                 token_hash: None,
                 reset_token_hash: None,
@@ -144,6 +145,7 @@ async fn main() -> Result<()> {
                     last_used_at: None,
                     refresh_hash: None,
                     expires_at: Some(authx::AuthToken::expiry_from(None, token_ttl)),
+                    scope: None,
                 });
                 changed = true;
             }

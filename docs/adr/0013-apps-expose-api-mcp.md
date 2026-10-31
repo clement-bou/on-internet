@@ -70,3 +70,20 @@ sites via the upstream map, else 404) with `auth_request
 `authx::identity_from_bearer`, no cookie fallback). 401 is rendered as
 JSON via `error_page 401 = @mcp_401`. `proxy_buffering off` + long
 timeouts for streamable-http/SSE.
+
+## Share-scoped tokens for exposed apps (2026-10-31)
+
+Sharing a **private app that exposes API/MCP** mints a **site-scoped
+bearer token** (`scope = "site#<owner>#<site>#<email>"`):
+
+- It opens ONLY that site for bearer callers (`/auth/site-access` and
+  `/auth/site-access-bearer` accept it) — on `/<site>/mcp` it works even
+  without an account.
+- It NEVER yields a full identity: the bearer extractors skip scoped
+  tokens, so it cannot call the general API.
+- Delivered once in the share response (UI copy button) AND in the share
+  email; rollout via `POST /sites/{name}/shares/rollout` (old value
+  revoked immediately); revoked on unshare. TTL = `auth.token_ttl_secs`.
+- Grant model: `ui` = account-based share (session, existing flow);
+  `api`/`mcp` = the scoped bearer token. An owner can thus invite Mar to
+  the UI only, or UI + MCP + API.

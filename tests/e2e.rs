@@ -2326,3 +2326,79 @@ async fn ac18_mcp_endpoint_requires_bearer() {
     let res = auth(&i, "prive", Some(&stranger_token)).await.send().await.unwrap();
     assert_eq!(res.status(), 401, "étranger refusé sur site privé");
 }
+
+/// ADR-0013 : partage d'une app exposée (API/MCP) = mint d'un token SCOPÉ
+/// « site#owner#site#email » : il ouvre le site en bearer (site_access et
+/// site_access_bearer) mais ne donne JAMAIS une identity complète.
+/// Rollout = nouvelle valeur, révocation de l'ancienne ; unshare = révocation.
+#[tokio::test]
+async fn ac19_scoped_share_tokens() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        eprintln!("skip: podman requis pour créer une app");
+        return;
+    }
+    let i = Instance::start("scopedshare").await;
+
+    // App privée exposée MCP+API.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({
+            "name": "mcpapp", "kind": "app", "public": false,
+            "expose_mcp": true, "expose_api": true,
+            "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" }
+        }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "app créée");
+
+    // Partage par email (admin) : la réponse contient le token scopé UNE fois.
+    let res = i
+        .admin("POST", "/sites/mcpapp/shares")
+        .await
+        .json(&serde_json::json!({ "email": "mar@example.com" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    let scoped = body["access_token"].as_str().expect("access_token pour app exposée").to_string();
+
+    // Le token scopé ouvre le site en bearer (endpoint interne MCP).
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
+    assert_eq!(res.status(), 200, "token scopé accepté sur /mcp");
+    // … et via l'endpoint générique (API du site privé).
+    let res = i.req("GET", "/auth/site-access?user=admin&site=mcpapp").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
+    assert_eq!(res.status(), 200, "token scopé accepté sur le site (api)");
+    // … mais sur un AUTRE site : refusé.
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=autre").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
+    assert_eq!(res.status(), 401, "scope limité à son site");
+    // … et JAMAIS une identity complète : l'API générale refuse le token scopé.
+    let res = i.get(&scoped, "/sites").await;
+    assert_eq!(res.status(), 401, "token scopé ≠ compte : API refusée");
+
+    // Rollout : nouvelle valeur OK, ancienne révoquée.
+    let res = i.admin("POST", "/sites/mcpapp/shares/rollout").await
+        .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let newtok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    assert_ne!(newtok, scoped);
+    async fn chk(i: &Instance, tok: &str) -> u16 {
+        i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await
+            .header("X-OI-Internal-Auth", &i.internal_secret)
+            .header("Authorization", format!("Bearer {tok}")).send().await.unwrap().status().as_u16()
+    }
+    assert_eq!(chk(&i, &newtok).await, 200, "nouveau token scopé accepté");
+    assert_eq!(chk(&i, &scoped).await, 401, "ancien token scopé révoqué");
+
+    // Unshare : le token scopé est révoqué.
+    let res = i.admin("DELETE", "/sites/mcpapp/shares").await
+        .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    assert_eq!(chk(&i, &newtok).await, 401, "unshare révoque le token scopé");
+}

@@ -317,6 +317,10 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/{name}/html", get(sites::site_html))
         .route("/sites/shared", get(sites::shared_with_me))
         .route(
+            "/sites/{name}/shares/rollout",
+            post(sites::rollout_share_token),
+        )
+        .route(
             "/sites/{name}/shares",
             get(sites::list_shares)
                 .post(sites::create_share)

@@ -752,11 +752,21 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .public_url
                     .clone()
                     .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
-                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base)
+                // App exposée (API/MCP) : mint d'un token scopé, retourné
+                // une fois à l'agent pour le transmettre au destinataire.
+                let access_token = if crate::api::sites::site_is_exposed_app_pub(&cfg, &identity.name, &name).await {
+                    match crate::api::sites::mint_scoped_site_token_pub(state, &identity.name, &name, &email) {
+                        Ok(t) => Some(t),
+                        Err((_, msg)) => return tool_error(msg),
+                    }
+                } else {
+                    None
+                };
+                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base, access_token.as_deref())
                     .await
                     .map(|emailed_to| {
                         crate::git::schedule_sync(state);
-                        serde_json::json!({ "shared": true, "emailed_to": emailed_to })
+                        serde_json::json!({ "shared": true, "emailed_to": emailed_to, "access_token": access_token })
                     })
                     .map_err(|e| e.to_string())
             }

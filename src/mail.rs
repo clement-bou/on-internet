@@ -116,18 +116,26 @@ pub async fn send_invite(cfg: &Config, to: &str, url: &str) -> Result<()> {
 }
 
 /// Email de partage (grants, ADR-0008) : « on t'a partagé une page ».
-pub async fn send_share(cfg: &Config, to: &str, site_name: &str, url: &str) -> Result<()> {
+pub async fn send_share(cfg: &Config, to: &str, site_name: &str, url: &str, access_token: Option<&str>) -> Result<()> {
     let subject = format!("A page has been shared with you: {site_name}");
+    let token_section = match access_token {
+        Some(t) => format!("\n\nThis site also exposes an API/MCP endpoint. Call it with this bearer token (scoped to this site only, revocable by the owner):\n\nAuthorization: Bearer {t}\n\nExample: curl -H \"Authorization: Bearer {t}\" https://<owner>.on-internet.cloud/{site_name}/mcp\n"),
+        None => String::new(),
+    };
     let text = format!(
-        "A private page \"{site_name}\" has been shared with you on on-internet.\n\nOpen this link to view it (valid for 24 hours, single use — it will sign you in or let you create your account):\n\n<{url}>\n\nIf you did not expect this, ignore this email.\n"
+        "A private page \"{site_name}\" has been shared with you on on-internet.\n\nOpen this link to view it (valid for 24 hours, single use — it will sign you in or let you create your account):\n\n<{url}>\n{token_section}\nIf you did not expect this, ignore this email.\n"
     );
+    let extra_html = match access_token {
+        Some(t) => format!("<p style=\"margin-top:16px\">This site also exposes an <strong>API/MCP endpoint</strong>. Call it with this bearer token (scoped to this site only):</p><pre style=\"background:#f4f4f5;padding:10px;border-radius:8px;overflow:auto\">Authorization: Bearer {t}</pre>"),
+        None => String::new(),
+    };
     let html = email_html(
         &format!("\u{201c}{site_name}\u{201d} has been shared with you"),
         &format!("Someone shared the private page \u{201c}{site_name}\u{201d} with you."),
         "Open the page",
         url,
         "This link is valid for 24 hours and can be used once. If you do not have an account yet, it will let you create one in one step.",
-    );
+    ) + &extra_html;
     send_multipart(cfg, to, &subject, &text, Some(html)).await
 }
 

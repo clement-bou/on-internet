@@ -410,7 +410,13 @@ pub(crate) async fn site_access(
             }
         }
     }
-    match access::site_access_allowed(&cfg, identity.as_ref(), q.user.as_deref().unwrap_or(""), &q.site).await {
+    let user = q.user.as_deref().unwrap_or("");
+    // Token scopé « site#user#site#email » (ADR-0013) : ouvre le site en
+    // bearer même sans compte (endpoints API/MCP exposés d'une app).
+    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site) {
+        return StatusCode::OK;
+    }
+    match access::site_access_allowed(&cfg, identity.as_ref(), user, &q.site).await {
         Ok(true) => StatusCode::OK,
         Ok(false) => StatusCode::FORBIDDEN,
         Err(e) => {
@@ -440,10 +446,15 @@ pub(crate) async fn site_access_bearer(
             return SC::FORBIDDEN;
         }
     }
+    let user = q.user.as_deref().unwrap_or("");
+    // Token scopé du site (partage API/MCP d'une app) accepté même sans compte.
+    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site) {
+        return SC::OK;
+    }
     let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
         return SC::UNAUTHORIZED;
     };
-    match access::site_access_allowed(&cfg, Some(&identity), q.user.as_deref().unwrap_or(""), &q.site).await {
+    match access::site_access_allowed(&cfg, Some(&identity), user, &q.site).await {
         Ok(true) => SC::OK,
         _ => SC::UNAUTHORIZED,
     }
@@ -587,6 +598,10 @@ pub struct SharesResponse {
 pub struct ShareSentResponse {
     /// Le lien n'est JAMAIS retourné : il vit uniquement dans l'email.
     pub emailed_to: String,
+    /// Token scopé du site (ADR-0013), uniquement si le site est une app
+    /// exposée (API/MCP) : à copier UNE FOIS (également envoyé par email).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
 }
 
 /// Pages partagées avec l'utilisateur courant (via son email).
@@ -617,6 +632,63 @@ pub(crate) async fn list_shares(
         .await
         .map(|(shares, pending)| Json(SharesResponse { shares, pending }))
         .map_err(|e| super::access_err(e))
+}
+
+
+/// Mint (ou réactive) le token scopé d'un partage app : scope
+/// « site#<owner>#<site>#<email> » — il n'ouvre QUE ce site en bearer,
+/// jamais une identity complète (ADR-0013). Retourné UNE fois.
+pub(crate) fn mint_scoped_site_token(
+    state: &AppState,
+    owner: &str,
+    site: &str,
+    email: &str,
+) -> Result<String, (StatusCode, String)> {
+    use crate::authx::AuthToken;
+    let scope = format!("site#{owner}#{site}#{email}");
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let now = crate::authx::now_epoch();
+    let ttl = cfg.auth.token_ttl_secs;
+    let token = crate::authx::generate_token();
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == owner)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "owner introuvable".into()))?;
+    if let Some(t) = user.tokens.iter_mut().find(|t| t.scope.as_deref() == Some(scope.as_str())) {
+        t.token_hash = crate::authx::hash_token(&token);
+        t.expires_at = Some(now + ttl);
+    } else {
+        if user.tokens.len() >= cfg.auth.max_tokens_per_user {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint — révoquez-en un".into()));
+        }
+        let short = &email[..email.len().min(12)];
+        user.tokens.push(AuthToken {
+            name: format!("share-{site}-{short}"),
+            token_hash: crate::authx::hash_token(&token),
+            created_at: Some(now),
+            last_used_at: None,
+            refresh_hash: None,
+            expires_at: Some(now + ttl),
+            scope: Some(scope),
+        });
+    }
+    crate::store::persist(state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(token)
+}
+
+/// Le site est-il une app exposée (API/MCP) ? Lit la méta sur tous les envs.
+pub(crate) async fn site_is_exposed_app(cfg: &crate::store::Config, user: &str, name: &str) -> bool {
+    for (_env_name, env) in &cfg.environments {
+        if env.type_ == "vps" && !env.host.is_empty() {
+            if let Ok(Some(meta)) = crate::providers::vps::site_meta(env, user, name).await {
+                return meta.kind.as_deref() == Some(crate::domain::KIND_APP)
+                    && (meta.expose_mcp == Some(true) || meta.expose_api == Some(true));
+            }
+        }
+    }
+    false
 }
 
 /// Partage un site privé par email : lien one-shot envoyé par SMTP.
@@ -658,10 +730,48 @@ pub(crate) async fn create_share(
         }
     }
     let base = super::base_url(&headers, &cfg);
-    deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base)
+    // App exposée (API/MCP) : on mint un token scopé pour ce partage,
+    // envoyé dans l'email ET retourné une fois à l'UI (ADR-0013).
+    let access_token = if site_is_exposed_app(&cfg, &user, &name).await {
+        Some(mint_scoped_site_token(&state, &user, &name, &req.email).map_err(|e| e)?)
+    } else {
+        None
+    };
+    deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base, access_token.as_deref())
         .await
         .map_err(|e| super::access_err(e))
-        .map(|emailed_to| (StatusCode::OK, Json(ShareSentResponse { emailed_to })))
+        .map(|emailed_to| (StatusCode::OK, Json(ShareSentResponse { emailed_to, access_token })))
+}
+
+/// Rollout du token scopé d'un partage app (ADR-0013) : nouvelle valeur,
+/// nouvelle fin de vie, retournée UNE fois.
+pub(crate) async fn rollout_share_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+    Json(req): Json<ShareRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref().or(req.user.as_deref()))?;
+    access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    let email = req.email.trim().to_lowercase();
+    let scope = format!("site#{user}#{name}#{email}");
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let now = crate::authx::now_epoch();
+    let ttl = cfg.auth.token_ttl_secs;
+    let token = crate::authx::generate_token();
+    let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
+    let Some(t) = owner.tokens.iter_mut().find(|t| t.scope.as_deref() == Some(scope.as_str())) else {
+        return Err((StatusCode::NOT_FOUND, "pas de token scopé pour ce partage".into()));
+    };
+    t.token_hash = crate::authx::hash_token(&token);
+    t.expires_at = Some(now + ttl);
+    let tok_name = t.name.clone();
+    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(Json(serde_json::json!({ "name": tok_name, "token": token, "note": "shown once; old value revoked" })))
 }
 
 /// Révoque un grant (owner/admin). Perte d'accès immédiate.
@@ -680,6 +790,23 @@ pub(crate) async fn delete_share(
     deploy::unshare_site(&cfg, req.environment.as_deref(), &user, &name, &req.email)
         .await
         .map_err(|e| super::access_err(e))?;
+    // Révoque le token scopé du partage (ADR-0013) : perte d'accès API/MCP immédiate.
+    {
+        let mut cfg2 = state.cfg.read().expect("lock config").clone();
+        let scope_prefix = format!("site#{user}#{name}#{}", req.email.trim().to_lowercase());
+        if let Some(owner) = cfg2.auth.users.iter_mut().find(|u| u.name == user) {
+            owner.tokens.retain(|t| t.scope.as_deref() != Some(scope_prefix.as_str()));
+        }
+        let _ = crate::store::persist(&state, cfg2);
+    }
     crate::git::schedule_sync(&state);
     Ok(StatusCode::NO_CONTENT)
+}
+
+// wrappers pub pour le MCP
+pub fn mint_scoped_site_token_pub(state: &AppState, owner: &str, site: &str, email: &str) -> Result<String, (StatusCode, String)> {
+    mint_scoped_site_token(state, owner, site, email)
+}
+pub async fn site_is_exposed_app_pub(cfg: &crate::store::Config, user: &str, name: &str) -> bool {
+    site_is_exposed_app(cfg, user, name).await
 }

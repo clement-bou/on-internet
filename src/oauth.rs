@@ -701,6 +701,7 @@ fn mint_agent_token(
         last_used_at: None,
         refresh_hash: Some(authx::hash_token(&refresh)),
         expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
+        scope: None,
     });
     persist(state, cfg)?;
     Ok((access, refresh))

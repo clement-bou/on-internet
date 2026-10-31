@@ -677,3 +677,12 @@ const I18N_C8 = {
 for (const [code, dict] of Object.entries(I18N_C8)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- tokens scopés de partage (ADR-0013) ---
+const I18N_C9 = {
+  en: { access_token_once: 'API/MCP access token — copy it now, it is shown only once (also sent by email).', rollout_token: 'Rollout token', token_rollout: 'Token rolled out — new value shown once, old revoked' },
+  fr: { access_token_once: 'Token d\'accès API/MCP — copiez-le maintenant, affiché une seule fois (aussi envoyé par email).', rollout_token: 'Renouveler le token', token_rollout: 'Token renouvelé — nouvelle valeur affichée une fois, ancienne révoquée' }
+};
+for (const [code, dict] of Object.entries(I18N_C9)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
