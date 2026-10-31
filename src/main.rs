@@ -3,6 +3,7 @@ mod api;
 mod authx;
 mod cli;
 mod deploy;
+mod feedback;
 mod domain;
 mod git;
 mod mail;

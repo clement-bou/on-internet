@@ -6,6 +6,8 @@ use crate::authx::AuthUser;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub feedback: FeedbackConfig,
     pub server: ServerConfig,
     pub kubernetes: KubernetesConfig,
     #[serde(default)]
@@ -279,6 +281,26 @@ fn default_profiles() -> Vec<Profile> {
 
 fn default_profile_name() -> String {
     DEFAULT_PROFILE_NAME.to_string()
+}
+
+/// Feedback utilisateur (feature request / bug) posté dans les issues
+/// GitHub via l'API — piloté par le MCP (report_feedback). Le token est
+/// un secret : jamais sérialisé, lu depuis la config (0600) ou
+/// l'env OI_GITHUB_TOKEN.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeedbackConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub github_repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token: Option<String>,
+    #[serde(default = "default_feedback_api")]
+    pub github_api: String,
+}
+
+fn default_feedback_api() -> String {
+    "https://api.github.com".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

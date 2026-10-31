@@ -174,6 +174,19 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "report_feedback",
+            "description": "Report a feature request or a bug on behalf of the user, as a GitHub issue in the project repo. kind: 'feature' or 'bug'. If a similar open issue already exists, a vote (+1) is added to it instead of duplicating. Use when the user says things like 'it would be great to...' or 'this didn't work'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["feature", "bug"] },
+                    "title": { "type": "string", "description": "Short title of the request/bug" },
+                    "details": { "type": "string", "description": "What the user asked for / what happened vs expected" }
+                },
+                "required": ["kind", "title", "details"]
+            }
+        },
+        {
             "name": "create_bucket",
             "description": "Creates an S3 storage bucket for the user (persistent object storage, ADR-0011). Quotas: limited number of buckets per user, each capped in size (default 100 MB, enforced by the S3 store). Bucket credentials are NOT delivered yet (secrets come later) — creating a bucket now reserves the storage.",
             "inputSchema": {
@@ -674,6 +687,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .await
                     .map(|_| serde_json::json!({ "discarded": name }))
                     .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "report_feedback" => {
+            let Ok(kind) = arg_str("kind") else { return tool_error("missing argument: kind (feature|bug)".to_string()); };
+            let Ok(title) = arg_str("title") else { return tool_error("missing argument: title".to_string()); };
+            let details = args.get("details").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::feedback::report(&cfg, &kind, &title, details, &identity.name).await {
+                Ok(msg) => Ok(serde_json::json!({ "ok": true, "message": msg })),
                 Err(e) => Err(e.to_string()),
             }
         }
