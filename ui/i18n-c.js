@@ -644,3 +644,18 @@ const I18N_C5 = {
 for (const [code, dict] of Object.entries(I18N_C5)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- vue admin users (tableau filtrable) ---
+const I18N_C6 = {
+  en: { search_user: 'Search user or email…', all_roles: 'All roles', all_profiles: 'All profiles',
+    sort_name: 'Sort: name', sort_sites: 'Sort: sites', sort_storage: 'Sort: storage', sort_sessions: 'Sort: sessions',
+    col_user: 'User', col_profile: 'Profile', col_role: 'Role', col_sessions: 'Sessions', col_sites: 'Sites', col_storage: 'Storage', col_tokens: 'Tokens', col_actions: 'Actions',
+    status: 'Status', live: 'live', down: 'down' },
+  fr: { search_user: 'Rechercher un user ou un email…', all_roles: 'Tous les rôles', all_profiles: 'Tous les profils',
+    sort_name: 'Tri : nom', sort_sites: 'Tri : sites', sort_storage: 'Tri : stockage', sort_sessions: 'Tri : sessions',
+    col_user: 'Utilisateur', col_profile: 'Profil', col_role: 'Rôle', col_sessions: 'Sessions', col_sites: 'Sites', col_storage: 'Stockage', col_tokens: 'Tokens', col_actions: 'Actions',
+    status: 'Statut', live: 'en ligne', down: 'arrêté' }
+};
+for (const [code, dict] of Object.entries(I18N_C6)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

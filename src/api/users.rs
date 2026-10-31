@@ -62,6 +62,10 @@ pub struct PublicUser {
     /// Quota de sites effectif (override user, sinon profil). None = illimité.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sites_effective: Option<usize>,
+    /// Sessions actives (cookies serveur valides).
+    pub sessions_count: usize,
+    /// Nombre de sites possédés.
+    pub sites_count: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -105,6 +109,7 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                 acc
             });
     let storage_on = crate::storage::storage_env(&cfg).is_ok();
+    let all_sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
     Json(
         cfg.auth
             .users
@@ -134,6 +139,11 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                     .flatten(),
                 profile: u.profile.clone(),
                 max_sites_effective: crate::store::effective_max_sites(&cfg, u),
+                sessions_count: crate::sessions::list_for(&state, &u.name).len(),
+                sites_count: all_sites
+                    .iter()
+                    .filter(|s| s.user == u.name || s.owner.as_deref() == Some(u.name.as_str()))
+                    .count(),
             })
             .collect(),
     )

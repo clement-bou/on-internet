@@ -192,6 +192,16 @@
   .copyb.ok { color:#1e9e43; }
   .copyb svg { display:block; }
   .ulist { display:grid; grid-template-columns:1fr; gap:10px; }
+  .utable { width:100%; border-collapse:collapse; font-size:14px; }
+  .utable th { text-align:left; color:var(--mut); font-weight:600; font-size:12px; padding:10px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  .utable td { padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  .utable tr.urow:hover { background:rgba(118,118,128,.06); }
+  .utable tr.urow.sel { background:rgba(0,113,227,.08); }
+  .utable tr.udetail > td { background:rgba(118,118,128,.05); padding:14px 16px; }
+  .bar { display:inline-block; width:70px; vertical-align:middle; }
+  .bar i.ok { background:#34c759; } .bar i.warn { background:#ff9500; } .bar i.danger { background:#ff3b30; }
+  .udetail-inner h3 { font-size:15px; margin-bottom:8px; }
+  #users-toolbar .row-actions { gap:8px; }
   table.mini { width:100%; border-collapse:collapse; font-size:.84rem; margin-top:6px; }
   table.mini td { padding:7px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
   table.mini tr:last-child td { border-bottom:none; }
@@ -329,8 +339,27 @@
       <p class="mut" data-i18n="requests_hint"></p>
       <div id="requests-list"></div>
     </div>
-    <p class="mut" id="users-hint" data-i18n="select_user"></p>
-    <div id="users-list" class="ulist"></div>
+    <div class="card" id="users-toolbar">
+      <div class="row-actions" style="flex-wrap:wrap;align-items:center">
+        <input id="uf-search" type="search" style="min-width:180px" data-i18n-placeholder="search_user">
+        <select id="uf-role" class="mini">
+          <option value="" data-i18n="all_roles"></option>
+          <option value="admin">admin</option>
+          <option value="user">user</option>
+        </select>
+        <select id="uf-profile" class="mini"></select>
+        <select id="uf-sort" class="mini">
+          <option value="name" data-i18n="sort_name"></option>
+          <option value="sites" data-i18n="sort_sites"></option>
+          <option value="storage" data-i18n="sort_storage"></option>
+          <option value="sessions" data-i18n="sort_sessions"></option>
+        </select>
+        <button id="uf-refresh" class="ghost mini" title="refresh">&#8635;</button>
+      </div>
+    </div>
+    <div class="card" style="padding:0;overflow-x:auto">
+      <div id="users-table-wrap"></div>
+    </div>
     <div id="user-detail"></div>
   </div>
 
@@ -483,6 +512,7 @@ const t = (k, ...a) => {
 function applyI18n() {
   document.documentElement.lang = LANG;
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
   const FLAGS = { en: '\u{1F1EC}\u{1F1E7}', fr: '\u{1F1EB}\u{1F1F7}', de: '\u{1F1E9}\u{1F1EA}', es: '\u{1F1EA}\u{1F1F8}', it: '\u{1F1EE}\u{1F1F9}', pt: '\u{1F1E5}\u{1F1F9}', nl: '\u{1F1F3}\u{1F1F1}', pl: '\u{1F1F5}\u{1F1F1}', sv: '\u{1F1F8}\u{1F1EA}', da: '\u{1F1E9}\u{1F1B0}', fi: '\u{1F1EB}\u{1F1EE}', nb: '\u{1F1F3}\u{1F1F4}', cs: '\u{1F1E8}\u{1F1FF}', sk: '\u{1F1F8}\u{1F1F0}', hu: '\u{1F1ED}\u{1F1FA}', ro: '\u{1F1F7}\u{1F1F4}', bg: '\u{1F1E7}\u{1F1EC}', el: '\u{1F1EC}\u{1F1F7}', hr: '\u{1F1ED}\u{1F1F7}', sl: '\u{1F1F8}\u{1F1EE}', et: '\u{1F1EA}\u{1F1EA}', lv: '\u{1F1F1}\u{1F1FB}', lt: '\u{1F1F1}\u{1F1F9}', mt: '\u{1F1F2}\u{1F1F9}', ga: '\u{1F1EE}\u{1F1EA}' };
   const NAMES = { en: 'English', fr: 'Fran\u00e7ais', de: 'Deutsch', es: 'Espa\u00f1ol', it: 'Italiano', pt: 'Portugu\u00eas', nl: 'Nederlands', pl: 'Polski', sv: 'Svenska', da: 'Dansk', fi: 'Suomi', nb: 'Norsk', cs: '\u010ce\u0161tina', sk: 'Sloven\u010dina', hu: 'Magyar', ro: 'Rom\u00e2n\u0103', bg: '\u0411\u044a\u043b\u0433\u0430\u0440\u0441\u043a\u0438', el: '\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac', hr: 'Hrvatski', sl: 'Sloven\u0161\u010dina', et: 'Eesti', lv: 'Latvie\u0161u', lt: 'Lietuvi\u0173', mt: 'Malti', ga: 'Gaeilge' };
   function refreshLangBtn() {
@@ -600,7 +630,7 @@ function enterApp() {
   $('whoami').textContent = ME.name + ' · ' + ME.role;
   $('tab-users-btn').classList.toggle('hidden', ME.role !== 'admin');
   $('tab-admin-btn').classList.toggle('hidden', ME.role !== 'admin');
-  $('users-hint').classList.toggle('hidden', ME.role !== 'admin');
+  const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', ME.role !== 'admin');
   refresh();
 }
 async function refresh() {
@@ -1263,124 +1293,197 @@ function tokenChips(user) {
     || '<span class="mut small">' + t('no_tokens') + '</span>';
 }
 
-async function loadUsers() {
-  const list = $('users-list');
-  try {
-    const users = await api('GET', '/users');
-    list.innerHTML = '';
-    if (!users.length) {
-      list.innerHTML = '<div class="card" style="text-align:center">' + t('no_users') + '</div>';
-      return;
-    }
-    users.forEach(u => {
-      const owned = SITES.filter(s => s.owner === u.name).length;
-      const div = document.createElement('div');
-      div.className = 'card hoverable ucard' + (SELECTED_USER === u.name ? ' sel' : '');
-      div.dataset.user = u.name;
-      div.innerHTML = '<div class="urow">'
-        + '<div><strong>' + esc(u.name) + '</strong> <span class="badge role">' + esc(u.role) + '</span>'
-        + (u.password_set ? ' <span class="badge ok">' + t('pw_badge') + '</span>' : ' <span class="badge wait">' + t('no_password') + '</span>') + '</div>'
-        + '<div class="mut small">' + esc(u.email || '')
-        + (u.invited_by ? ' <span class="badge dim">' + esc(t('invited_by')) + ' ' + esc(u.invited_by) + '</span>' : '')
-        + '</div></div>'
-        + '<div class="mut small" style="margin-top:6px">'
-        + owned + ' ' + esc(t('sites_count')) + ' · ' + u.tokens.length + ' ' + esc(t('tokens_count'))
-        + (u.profile ? ' · <span class="badge dim">' + esc(t('profile_badge')) + ' ' + esc(u.profile) + '</span>' : '')
-        + (u.max_sites_effective != null ? ' · ' + esc(t('quota_btn')) + ' ' + u.max_sites_effective : '')
-        + (u.storage_quota_bytes != null ? ' · ' + esc(t('storage')) + ' ' + fmtBytes(u.storage_used_bytes) + ' / ' + fmtBytes(u.storage_quota_bytes)
-           + ' (' + (u.storage_quota_bytes ? Math.round(100 * (u.storage_used_bytes || 0) / u.storage_quota_bytes) : 0) + '%)' : '')
-        + (u.totp_enabled ? ' · <span class="badge ok">2FA</span>' : '')
-        + (u.required_totp ? ' · <span class="badge wait">' + esc(t('totp_req_badge')) + '</span>' : '') + '</div>'
-        + '<div class="tokens-chips">' + tokenChips(u) + '</div>'
-        + '<div class="row-actions">'
-        + '<button class="ghost mini" data-utok="' + esc(u.name) + '">' + t('add_token') + '</button>'
-        + '<button class="warn mini" data-ureset="' + esc(u.name) + '">' + t('reset_pw') + '</button>'
-        + '<button class="ghost mini" data-uquota="' + esc(u.name) + '">' + t('quota_btn') + '</button>'
-        + '<select class="mini" data-uprofile="' + esc(u.name) + '" data-cur="' + esc(u.profile || '') + '" title="' + esc(t('profile_assign')) + '"></select>'
-        + '<button class="ghost mini" data-u2fa="' + esc(u.name) + '" data-on="' + (u.required_totp ? 1 : 0) + '">' + (u.required_totp ? t('totp_unrequire') : t('totp_require')) + '</button>'
-        + (u.name !== ME.name ? '<button class="danger mini" data-udel="' + esc(u.name) + '">' + t('delete_user') + '</button>' : '')
-        + '</div><div class="user-out"></div>';
-      list.appendChild(div);
-    });
-    list.querySelectorAll('.ucard').forEach(c => c.onclick = e => {
-      if (e.target.closest('button')) return;
-      SELECTED_USER = SELECTED_USER === c.dataset.user ? null : c.dataset.user;
-      renderUserDetail();
-      loadUsers();
-    });
-    list.querySelectorAll('[data-utok]').forEach(b => b.onclick = async () => {
-      const name = prompt(t('prompt_token_name', b.dataset.utok), 'agent');
-      if (!name) return;
-      try {
-        const tok = await api('POST', '/users/' + encodeURIComponent(b.dataset.utok) + '/tokens', { name: name.trim() });
-        b.closest('.card').querySelector('.user-out').innerHTML =
-          '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
-      } catch (e) { toast(e.message, 'err'); }
-    });
-    list.querySelectorAll('[data-revoke]').forEach(b => b.onclick = async () => {
-      const parts = b.dataset.revoke.split('|');
-      if (!confirm(t('confirm_revoke_token', parts[1], parts[0]))) return;
-      try { await api('DELETE', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1])); loadUsers(); }
-      catch (e) { toast(e.message, 'err'); }
-    });
-    list.querySelectorAll('[data-rotate]').forEach(b => b.onclick = async () => {
-      const parts = b.dataset.rotate.split('|');
-      if (!confirm(t('confirm_rotate_token', parts[1], parts[0]))) return;
-      try {
-        const tok = await api('POST', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1]) + '/rotate');
-        b.closest('.card').querySelector('.user-out').innerHTML =
-          '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div>'
-          + '<p class="mut small">' + t('shown_once') + '</p>';
-      } catch (e) { toast(e.message, 'err'); }
-    });
-    list.querySelectorAll('[data-ureset]').forEach(b => b.onclick = async () => {
-      try {
-        const r = await api('POST', '/auth/resets', { name: b.dataset.ureset });
-        b.closest('.card').querySelector('.user-out').innerHTML =
-          '<p class="ok-msg small">' + t('reset_sent', r.emailed_to) + '</p>';
-      } catch (e) { toast(e.message, 'err'); }
-    });
-    list.querySelectorAll('[data-u2fa]').forEach(b => b.onclick = async () => {
-      const req = b.dataset.on !== '1';
-      try { await api('PUT', '/users/' + encodeURIComponent(b.dataset.u2fa) + '/require-totp', { required: req }); loadUsers(); }
-      catch (e) { toast(e.message, 'err'); }
-    });
-    list.querySelectorAll('[data-uquota]').forEach(b => b.onclick = async () => {
-      const n = prompt(t('quota_prompt', b.dataset.uquota), '');
-      if (n === null) return;
-      let body = { max_sites: null };
-      if (n.trim() !== '') {
-        const v = parseInt(n.trim(), 10);
-        if (isNaN(v) || v < 0) { toast(t('quota_prompt', b.dataset.uquota), 'err'); return; }
-        body.max_sites = v;
-      }
-      try { await api('PUT', '/users/' + encodeURIComponent(b.dataset.uquota) + '/max-sites', body); loadUsers(); }
-      catch (e) { toast(e.message, 'err'); }
-    });
-    list.querySelectorAll('[data-udel]').forEach(b => b.onclick = async () => {
-      if (!confirm(t('confirm_delete_user', b.dataset.udel))) return;
-      try { await api('DELETE', '/users/' + encodeURIComponent(b.dataset.udel)); SELECTED_USER = null; loadUsers(); renderUserDetail(); }
-      catch (e) { toast(e.message, 'err'); }
-    });
-    renderUserDetail();
-  } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+let USERS = [];
+let UF = { search: '', role: '', profile: '', sort: 'name' };
+let USERS_BOUND = false;
+
+const profName = u => u.profile || ((PROFILES.find(p => p.is_default) || {}).name) || 'basic';
+
+function bar(used, max) {
+  if (max == null) return '<span class="mut small">' + fmtBytes(used || 0) + ' / ∞</span>';
+  const pct = max ? Math.min(100, Math.round(100 * (used || 0) / max)) : 0;
+  const cls = pct >= 90 ? 'danger' : (pct >= 70 ? 'warn' : 'ok');
+  return '<span class="bar"><i class="' + cls + '" style="width:' + pct + '%"></i></span>'
+    + '<span class="mut small">' + fmtBytes(used || 0) + ' / ' + fmtBytes(max) + '</span>';
 }
 
-function renderUserDetail() {
-  const box = $('user-detail');
-  if (!SELECTED_USER) { box.innerHTML = ''; return; }
-  const sites = SITES.filter(s => s.owner === SELECTED_USER);
-  let rows = sites.map(s => {
-    const a = act(s);
-    return '<tr><td class="k"><a href="' + esc(s.url) + '" target="_blank">' + esc(s.name) + '</a></td><td>'
-      + (s.created_at ? fmtDate(s.created_at) : '—') + '</td><td>'
-      + (a.last_access ? fmtDateTime(a.last_access) : t('never')) + '</td><td>' + (a.hits_today || 0) + '</td></tr>';
-  }).join('');
-  box.innerHTML = '<div class="card"><h2>' + esc(SELECTED_USER) + ' · ' + sites.length + ' ' + esc(t('sites_count')) + '</h2>'
-    + (rows ? '<table class="mini"><tr><td class="k">' + esc(t('tab_sites')) + '</td><td>' + esc(t('created')) + '</td><td>' + esc(t('last_visit')) + '</td><td>' + esc(t('visits_today')) + '</td></tr>' + rows + '</table>'
-        : '<p class="mut">' + t('no_sites') + '</p>')
-    + '</div>';
+async function loadUsers() {
+  try {
+    if (ME.role === 'admin' && (!PROFILES || !PROFILES.length)) { try { await loadProfiles(); } catch (e) {} }
+    USERS = await api('GET', '/users');
+    // peupler le filtre profils
+    const sel = $('uf-profile');
+    if (sel && !sel.dataset.bound) {
+      sel.dataset.bound = '1';
+      sel.innerHTML = '<option value="">' + esc(t('all_profiles')) + '</option>'
+        + PROFILES.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.is_default ? ' (' + esc(t('default_badge')) + ')' : '') + '</option>').join('');
+    }
+    bindUsersToolbar();
+    renderUsers();
+  } catch (e) {
+    $('users-table-wrap').innerHTML = '<p class="error" style="padding:16px">' + esc(e.message) + '</p>';
+  }
 }
+
+function bindUsersToolbar() {
+  if (USERS_BOUND) return;
+  USERS_BOUND = true;
+  $('uf-search').addEventListener('input', e => { UF.search = e.target.value.trim().toLowerCase(); renderUsers(); });
+  $('uf-role').addEventListener('change', e => { UF.role = e.target.value; renderUsers(); });
+  $('uf-profile').addEventListener('change', e => { UF.profile = e.target.value; renderUsers(); });
+  $('uf-sort').addEventListener('change', e => { UF.sort = e.target.value; renderUsers(); });
+  $('uf-refresh').addEventListener('click', () => { loadUsers(); loadProfiles(); });
+  const wrap = $('users-table-wrap');
+  wrap.addEventListener('click', async e => {
+    const row = e.target.closest('tr.urow');
+    const btn = e.target.closest('button[data-utok],button[data-revoke],button[data-rotate],button[data-ureset],button[data-u2fa],button[data-uquota],button[data-udel]');
+    if (btn) {
+      e.stopPropagation();
+      const name = btn.dataset.utok || btn.dataset.ureset || btn.dataset.u2fa || btn.dataset.uquota || btn.dataset.udel || btn.dataset.revoke.split('|')[0] || btn.dataset.rotate.split('|')[0];
+      const out = btn.closest('tr').nextElementSibling.querySelector('.user-out') || btn.closest('.udetail').querySelector('.user-out');
+      if (btn.dataset.utok) {
+        const tn = prompt(t('prompt_token_name', name), 'agent');
+        if (!tn) return;
+        try {
+          const tok = await api('POST', '/users/' + encodeURIComponent(name) + '/tokens', { name: tn.trim() });
+          out.innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
+        } catch (err) { toast(err.message, 'err'); }
+      } else if (btn.dataset.revoke) {
+        const parts = btn.dataset.revoke.split('|');
+        if (!confirm(t('confirm_revoke_token', parts[1], parts[0]))) return;
+        try { await api('DELETE', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1])); loadUsers(); }
+        catch (err) { toast(err.message, 'err'); }
+      } else if (btn.dataset.rotate) {
+        const parts = btn.dataset.rotate.split('|');
+        if (!confirm(t('confirm_rotate_token', parts[1], parts[0]))) return;
+        try {
+          const tok = await api('POST', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1]) + '/rotate');
+          out.innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
+        } catch (err) { toast(err.message, 'err'); }
+      } else if (btn.dataset.ureset) {
+        try {
+          const r = await api('POST', '/auth/resets', { name });
+          out.innerHTML = '<p class="ok-msg small">' + t('reset_sent', r.emailed_to) + '</p>';
+        } catch (err) { toast(err.message, 'err'); }
+      } else if (btn.dataset.u2fa) {
+        try { await api('PUT', '/users/' + encodeURIComponent(name) + '/require-totp', { required: btn.dataset.on !== '1' }); loadUsers(); }
+        catch (err) { toast(err.message, 'err'); }
+      } else if (btn.dataset.uquota) {
+        const n = prompt(t('quota_prompt', name), '');
+        if (n === null) return;
+        let body = { max_sites: null };
+        if (n.trim() !== '') {
+          const v = parseInt(n.trim(), 10);
+          if (isNaN(v) || v < 0) { toast(t('quota_prompt', name), 'err'); return; }
+          body.max_sites = v;
+        }
+        try { await api('PUT', '/users/' + encodeURIComponent(name) + '/max-sites', body); loadUsers(); }
+        catch (err) { toast(err.message, 'err'); }
+      } else if (btn.dataset.udel) {
+        if (!confirm(t('confirm_delete_user', name))) return;
+        try { await api('DELETE', '/users/' + encodeURIComponent(name)); if (SELECTED_USER === name) SELECTED_USER = null; loadUsers(); }
+        catch (err) { toast(err.message, 'err'); }
+      }
+      return;
+    }
+    if (row && !e.target.closest('button') && !e.target.closest('select') && !e.target.closest('input')) {
+      SELECTED_USER = SELECTED_USER === row.dataset.user ? null : row.dataset.user;
+      renderUsers();
+    }
+  });
+  wrap.addEventListener('change', async e => {
+    const sel = e.target.closest('[data-uprofile]');
+    if (!sel) return;
+    try {
+      await api('PUT', '/admin/users/' + encodeURIComponent(sel.dataset.uprofile) + '/profile', { profile: sel.value || null });
+      toast(t('profile_saved'), 'ok'); loadUsers();
+    } catch (err) { toast(err.message, 'err'); loadUsers(); }
+  });
+}
+
+function renderUsers() {
+  const wrap = $('users-table-wrap');
+  let rows = USERS.slice();
+  if (UF.search) rows = rows.filter(u => (u.name + ' ' + (u.email || '')).toLowerCase().includes(UF.search));
+  if (UF.role) rows = rows.filter(u => u.role === UF.role);
+  if (UF.profile) rows = rows.filter(u => profName(u) === UF.profile);
+  const sorters = {
+    name: (a, b) => a.name.localeCompare(b.name),
+    sites: (a, b) => b.sites_count - a.sites_count,
+    storage: (a, b) => (b.storage_used_bytes || 0) - (a.storage_used_bytes || 0),
+    sessions: (a, b) => b.sessions_count - a.sessions_count,
+  };
+  rows.sort(sorters[UF.sort] || sorters.name);
+
+  if (!rows.length) {
+    wrap.innerHTML = '<p class="mut" style="padding:16px">' + esc(t('no_users')) + '</p>';
+    return;
+  }
+  let html = '<table class="utable"><thead><tr>'
+    + '<th>' + esc(t('col_user')) + '</th><th>' + esc(t('col_profile')) + '</th><th>' + esc(t('col_role')) + '</th>'
+    + '<th>' + esc(t('col_sessions')) + '</th><th>' + esc(t('col_sites')) + '</th><th>' + esc(t('col_storage')) + '</th>'
+    + '<th>' + esc(t('col_tokens')) + '</th><th>' + esc(t('col_actions')) + '</th></tr></thead><tbody>';
+  for (const u of rows) {
+    const sel = SELECTED_USER === u.name;
+    const pname = profName(u);
+    const profileSel = '<select class="mini" data-uprofile="' + esc(u.name) + '" title="' + esc(t('profile_assign')) + '">'
+      + '<option value="">' + esc(t('default_badge')) + '</option>'
+      + PROFILES.map(p => '<option value="' + esc(p.name) + '"' + (p.name === pname ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('')
+      + '</select>';
+    html += '<tr class="urow' + (sel ? ' sel' : '') + '" data-user="' + esc(u.name) + '" style="cursor:pointer">'
+      + '<td><strong>' + esc(u.name) + '</strong>'
+      + (u.password_set ? ' <span class="badge ok">' + esc(t('pw_badge')) + '</span>' : ' <span class="badge wait">' + esc(t('no_password')) + '</span>')
+      + (u.totp_enabled ? ' <span class="badge ok">2FA</span>' : (u.required_totp ? ' <span class="badge wait">' + esc(t('totp_req_badge')) + '</span>' : ''))
+      + '<div class="mut small">' + esc(u.email || '—') + (u.invited_by ? ' · ' + esc(t('invited_by')) + ' ' + esc(u.invited_by) : '') + '</div></td>'
+      + '<td>' + profileSel + '<div class="mut small">' + esc(pname) + (u.max_sites_effective != null ? ' · ' + u.max_sites_effective + ' ' + esc(t('sites_count')) : '') + '</div></td>'
+      + '<td><span class="badge role">' + esc(u.role) + '</span></td>'
+      + '<td>' + u.sessions_count + '</td>'
+      + '<td>' + bar(u.sites_count, u.max_sites_effective) + '</td>'
+      + '<td>' + (u.storage_quota_bytes != null ? bar(u.storage_used_bytes || 0, u.storage_quota_bytes) : '<span class="mut small">—</span>') + '</td>'
+      + '<td>' + u.tokens.length + ' / ' + (ME.max_tokens || 10) + '</td>'
+      + '<td class="row-actions">'
+      + '<button class="ghost mini" data-utok="' + esc(u.name) + '">' + esc(t('add_token')) + '</button>'
+      + '<button class="warn mini" data-ureset="' + esc(u.name) + '">' + esc(t('reset_pw')) + '</button>'
+      + '<button class="ghost mini" data-uquota="' + esc(u.name) + '">' + esc(t('quota_btn')) + '</button>'
+      + '<button class="ghost mini" data-u2fa="' + esc(u.name) + '" data-on="' + (u.required_totp ? 1 : 0) + '">' + esc(u.required_totp ? t('totp_unrequire') : t('totp_require')) + '</button>'
+      + (u.name !== ME.name ? '<button class="danger mini" data-udel="' + esc(u.name) + '">' + esc(t('delete_user')) + '</button>' : '')
+      + '</td></tr>'
+      + '<tr class="udetail' + (sel ? '' : ' hidden') + '"><td colspan="8">' + (sel ? renderUserDetailHtml(u) : '') + '<div class="user-out"></div></td></tr>';
+  }
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+  if (SELECTED_USER) {
+    const u = USERS.find(x => x.name === SELECTED_USER);
+    if (u) loadUserDetailAsync(u);
+  }
+}
+
+function renderUserDetailHtml(u) {
+  const sites = SITES.filter(s => s.owner === u.name || s.user === u.name);
+  let rows = sites.map(s => '<tr><td class="k"><a href="' + esc(s.url) + '" target="_blank">' + esc(s.name) + '</a></td>'
+    + '<td>' + (s.kind === 'app' ? '<span class="badge role">app</span>' : '<span class="badge dim">static</span>') + '</td>'
+    + '<td>' + (s.public ? esc(t('public')) : esc(t('private'))) + '</td>'
+    + '<td class="st" data-st="' + esc(s.name) + '">…</td>'
+    + '<td>' + (s.created_at ? fmtDate(s.created_at) : '—') + '</td></tr>').join('');
+  return '<div class="udetail-inner"><h3>' + esc(u.name) + '</h3>'
+    + (rows ? '<table class="mini utable"><thead><tr><td class="k">' + esc(t('tab_sites')) + '</td><td>kind</td><td></td><td>' + esc(t('status')) + '</td><td>' + esc(t('created')) + '</td></tr></thead><tbody>' + rows + '</tbody></table>'
+           : '<p class="mut">' + esc(t('no_sites')) + '</p>')
+    + '<div class="tokens-chips" style="margin-top:8px">' + tokenChips(u) + '</div></div>';
+}
+
+async function loadUserDetailAsync(u) {
+  // statut live de chaque site (un appel par site, admin)
+  const cells = document.querySelectorAll('[data-st]');
+  await Promise.all([...cells].map(async c => {
+    try {
+      const st = await api('GET', '/sites/' + encodeURIComponent(c.dataset.st) + '?user=' + encodeURIComponent(u.name));
+      c.textContent = st.ready_replicas > 0 || st.replicas > 0 ? t('live') : t('down');
+      c.className = 'st ' + (st.ready_replicas > 0 || st.replicas > 0 ? 'ok' : 'danger');
+    } catch (e) { c.textContent = '—'; }
+  }));
+}
+
+function renderUserDetail() { renderUsers(); }
 
 // ---------- admin : hôtes ----------
 async function loadGit() {
@@ -1651,15 +1754,6 @@ $('btn-pf-add').onclick = async () => {
     loadProfiles(); loadUsers();
   } catch (e) { $('pf-err').textContent = e.message; }
 };
-document.addEventListener('change', async e => {
-  const sel = e.target.closest('[data-uprofile]');
-  if (!sel) return;
-  try {
-    await api('PUT', '/admin/users/' + encodeURIComponent(sel.dataset.uprofile) + '/profile', { profile: sel.value || null });
-    toast(t('profile_saved'), 'ok'); loadUsers();
-  } catch (err) { toast(err.message, 'err'); loadUsers(); }
-});
-
 async function loadHosts() {
   const box = $('hosts');
   try {
