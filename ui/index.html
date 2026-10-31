@@ -131,6 +131,14 @@
            border-radius:9px; cursor:pointer; font-size:.88rem; }
   #lang-menu .lopt:hover { background:rgba(118,118,128,.12); }
   #lang-menu .lopt.on { background:rgba(0,122,255,.12); color:var(--acc); font-weight:600; }
+  .invite-bar { position:relative; display:flex; justify-content:flex-end; }
+  .popmenu { position:absolute; top:calc(100% + 8px); right:0; z-index:30; background:var(--card);
+             border:1px solid var(--line); border-radius:14px; box-shadow:0 10px 34px rgba(0,0,0,.25);
+             padding:18px; width:min(360px, 92vw); }
+  .popmenu h2 { font-size:16px; margin-bottom:4px; }
+  .popmenu label { display:block; margin-top:10px; font-size:12px; color:var(--mut); }
+  .popmenu input, .popmenu select { width:100%; margin-top:4px; }
+  .popmenu #btn-invite { margin-top:14px; width:100%; }
   @media (max-width:600px) {
     body { padding:12px 12px 84px; font-size:14px; }
     header.top { padding:10px 10px; margin:0 -12px 6px; }
@@ -326,21 +334,24 @@
   </div>
 
   <div id="tab-users" class="hidden">
-    <div class="card">
-      <h2 data-i18n="invite_title"></h2>
-      <p class="mut" data-i18n="invite_hint"></p>
-      <label for="inv-name" data-i18n="name"></label>
-      <input id="inv-name" placeholder="clement">
-      <label for="inv-email" data-i18n="email"></label>
-      <input id="inv-email" placeholder="clement@…">
-      <label for="inv-role" data-i18n="role"></label>
-      <select id="inv-role">
-        <option value="user">user</option>
-        <option value="admin">admin</option>
-      </select>
-      <button id="btn-invite" data-i18n="invite_btn"></button>
-      <div id="invite-out"></div>
-      <div class="error" id="inv-err"></div>
+    <div class="invite-bar">
+      <button id="btn-invite-open" data-i18n="invite_btn"></button>
+      <div id="invite-menu" class="popmenu hidden">
+        <h2 data-i18n="invite_title"></h2>
+        <p class="mut" data-i18n="invite_hint"></p>
+        <label for="inv-name" data-i18n="name"></label>
+        <input id="inv-name" placeholder="clement">
+        <label for="inv-email" data-i18n="email"></label>
+        <input id="inv-email" placeholder="clement@…">
+        <label for="inv-role" data-i18n="role"></label>
+        <select id="inv-role">
+          <option value="user">user</option>
+          <option value="admin">admin</option>
+        </select>
+        <button id="btn-invite" data-i18n="invite_btn"></button>
+        <div id="invite-out"></div>
+        <div class="error" id="inv-err"></div>
+      </div>
     </div>
     <div class="card hidden" id="requests-card">
       <h2 data-i18n="requests_title"></h2>
@@ -549,6 +560,13 @@ function applyI18n() {
   };
   document.addEventListener('click', e => {
     if (!e.target.closest('#lang-menu') && !e.target.closest('#lang-btn')) $('lang-menu').classList.add('hidden');
+  });
+  $('btn-invite-open').onclick = e => {
+    e.stopPropagation();
+    $('invite-menu').classList.toggle('hidden');
+  };
+  document.addEventListener('click', e => {
+    if (!e.target.closest('#invite-menu') && !e.target.closest('#btn-invite-open')) $('invite-menu').classList.add('hidden');
   });
   refreshLangBtn();
 }
@@ -1287,6 +1305,7 @@ $('btn-invite').onclick = async () => {
       { name: $('inv-name').value.trim(), email: $('inv-email').value.trim(), role: $('inv-role').value });
     $('invite-out').innerHTML = '<p class="ok-msg">' + t('invite_sent', r.emailed_to) + '</p>';
     $('inv-name').value = ''; $('inv-email').value = '';
+    setTimeout(() => $('invite-menu').classList.add('hidden'), 1200);
     loadUsers();
   } catch (e) { $('inv-err').textContent = e.message; }
 };
