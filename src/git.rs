@@ -557,7 +557,7 @@ pub async fn restore_archived(
         return Err(anyhow!("accès refusé : archive appartenant à un autre utilisateur"));
     }
     crate::domain::validate_name(name)?;
-    crate::access::check_quota(&cfg, identity).await?;
+    crate::access::check_quota(&cfg, identity, crate::domain::KIND_STATIC).await?;
     // Méta d'archive (grants, visibilité) : restaurée si présente.
     let meta: Option<crate::providers::vps::VpsMeta> = std::fs::read_to_string(
         format!("{}/archive/{env}/{user}/{name}/meta.json", cfg.git.resolved_workdir()),
@@ -595,6 +595,8 @@ pub async fn restore_archived(
         meta.as_ref().map(|m| m.public),
         meta.as_ref().and_then(|m| m.icon.as_deref()),
         crate::storage::app_s3_env(state, user).await.as_deref(),
+        meta.as_ref().and_then(|m| m.expose_mcp),
+        meta.as_ref().and_then(|m| m.expose_api),
     )
     .await?;
     if let Some(m) = &meta {

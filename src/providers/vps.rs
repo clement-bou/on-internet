@@ -100,6 +100,14 @@ pub struct VpsMeta {
     /// App : port localhost alloué au conteneur (cap 127.0.0.1:<port>:8080).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_port: Option<u16>,
+    /// App : expose un endpoint MCP streamable-http sur /<site>/mcp (ADR-0013).
+    /// Auth : comme le reste du site (public = ouvert ; privé = session OU
+    /// bearer d'un user ayant accès au site).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expose_mcp: Option<bool>,
+    /// App : déclare que l'app sert une API sous son préfixe (ADR-0013).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expose_api: Option<bool>,
     /// Icône de site (emoji), facultative — affichée par les navigateurs
     /// comme favicon (ADR : l'agent propose, le user change/supprime).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +252,8 @@ pub struct VpsSite {
     pub public: bool,
     /// kind=app (ADR-0011) : None = static.
     pub kind: Option<String>,
+    pub expose_mcp: Option<bool>,
+    pub expose_api: Option<bool>,
     /// Empreinte disque du site (KiB) : page + méta (statique),
     /// sources + méta (app). Approximation d'un `du` — pour l'affichage
     /// et le suivi, pas pour la facturation.
@@ -256,7 +266,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let apps_root = shq(env.apps_root.trim_end_matches('/'));
     let remote = format!(
-        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); s=$(du -sk \"$d\" 2>/dev/null | cut -f1); if [ \"$k\" = \"1\" ] && [ -d {apps_root}/\"$u\"/\"$n\" ]; then s2=$(du -sk {apps_root}/\"$u\"/\"$n\" 2>/dev/null | cut -f1); s=$((s + s2)); fi; echo \"$u|$n|$o|$c|$p|$k|$s\"; done; done; fi"
+        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); em=$(grep -c '\"expose_mcp\":true' \"$d/.on-internet.json\" 2>/dev/null || true); ea=$(grep -c '\"expose_api\":true' \"$d/.on-internet.json\" 2>/dev/null || true); s=$(du -sk \"$d\" 2>/dev/null | cut -f1); if [ \"$k\" = \"1\" ] && [ -d {apps_root}/\"$u\"/\"$n\" ]; then s2=$(du -sk {apps_root}/\"$u\"/\"$n\" 2>/dev/null | cut -f1); s=$((s + s2)); fi; echo \"$u|$n|$o|$c|$p|$k|$em|$ea|$s\"; done; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -266,7 +276,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             if l.is_empty() {
                 return None;
             }
-            let mut it = l.splitn(7, '|');
+            let mut it = l.splitn(9, '|');
             let user = it.next()?.to_string();
             let name = it.next()?.to_string();
             if user.is_empty() || name.is_empty() {
@@ -280,11 +290,13 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
                 .map(|k| k.trim().parse::<u32>().unwrap_or(0) > 0)
                 .unwrap_or(false)
                 .then(|| crate::domain::KIND_APP.to_string());
+            let expose_mcp = it.next().map(|s| s.trim() == "1").unwrap_or(false).then_some(true);
+            let expose_api = it.next().map(|s| s.trim() == "1").unwrap_or(false).then_some(true);
             let size_kb = it
                 .next()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(0);
-            Some(VpsSite { user, name, owner, created_at, public: !private, kind, size_kb })
+            Some(VpsSite { user, name, owner, created_at, public: !private, kind, expose_mcp, expose_api, size_kb })
         })
         .collect())
 }
@@ -594,6 +606,8 @@ pub async fn create_app(
     owner: Option<&str>,
     public: bool,
     s3_env: Option<&[(String, String)]>,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
 ) -> Result<u16> {
     check_ns(user, name)?;
     // Un nom de page est unique dans le namespace, QUEL QUE SOIT le kind.
@@ -614,6 +628,8 @@ pub async fn create_app(
         public,
         kind: Some(crate::domain::KIND_APP.to_string()),
         app_port: Some(port),
+        expose_mcp,
+        expose_api,
         ..Default::default()
     };
     let json = serde_json::to_string(&meta)?;
@@ -662,6 +678,8 @@ pub async fn convert_static_to_app(
     name: &str,
     files: &std::collections::BTreeMap<String, String>,
     s3_env: Option<&[(String, String)]>,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
 ) -> Result<()> {
     check_ns(user, name)?;
     let d = shq(&site_dir(env, user, name));
@@ -683,6 +701,8 @@ pub async fn convert_static_to_app(
     let port = allocate_app_port(env).await?;
     meta.kind = Some(crate::domain::KIND_APP.to_string());
     meta.app_port = Some(port);
+    meta.expose_mcp = expose_mcp;
+    meta.expose_api = expose_api;
     write_meta(env, user, name, &meta).await?;
     write_app_files(env, user, name, files).await?;
     if let Err(e) = build_run_app(env, user, name, port, s3_env).await {
@@ -754,14 +774,19 @@ pub async fn update_app(
     name: &str,
     files: &std::collections::BTreeMap<String, String>,
     s3_env: Option<&[(String, String)]>,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
 ) -> Result<()> {
     check_ns(user, name)?;
-    let meta = site_meta(env, user, name)
+    let mut meta = site_meta(env, user, name)
         .await?
         .ok_or_else(|| anyhow!("site {name} introuvable"))?;
     let port = meta
         .app_port
         .ok_or_else(|| anyhow!("méta d'app sans port : recréez le site"))?;
+    if let Some(m) = expose_mcp { meta.expose_mcp = Some(m); }
+    if let Some(a) = expose_api { meta.expose_api = Some(a); }
+    let _ = write_meta(env, user, name, &meta).await;
     let ad = shq(&app_dir(env, user, name));
     run_ssh(env, &format!("rm -rf {ad}"), None).await?;
     write_app_files(env, user, name, files).await?;

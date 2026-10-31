@@ -78,6 +78,8 @@ fn tools_definition() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "html": { "type": "string", "description": "Full HTML content of the page" },
+                    "expose_mcp": { "type": "boolean" },
+                    "expose_api": { "type": "boolean" },
                     "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name", "html"]
@@ -93,6 +95,8 @@ fn tools_definition() -> Value {
                     "kind": { "type": "string", "enum": ["static", "app"], "description": "Target kind" },
                     "html": { "type": "string", "description": "Replacement static page (required for app -> static)" },
                     "files": { "type": "object", "description": "Project folder (required for static -> app): relative path -> file content, Dockerfile at the root", "additionalProperties": { "type": "string" } },
+                    "expose_mcp": { "type": "boolean" },
+                    "expose_api": { "type": "boolean" },
                     "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name", "kind"]
@@ -110,7 +114,7 @@ fn tools_definition() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "max_sites": { "type": "integer", "nullable": true },
+                    "max_sites_static": { "type": "integer", "nullable": true }, "max_apps": { "type": "integer", "nullable": true },
                     "storage_mb": { "type": "integer", "nullable": true }
                 },
                 "required": ["name"]
@@ -123,7 +127,7 @@ fn tools_definition() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "max_sites": { "type": "integer", "nullable": true },
+                    "max_sites_static": { "type": "integer", "nullable": true }, "max_apps": { "type": "integer", "nullable": true },
                     "storage_mb": { "type": "integer", "nullable": true }
                 },
                 "required": ["name"]
@@ -450,16 +454,16 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Ok(name) = arg_str("name") else {
                 return tool_error(format!("missing argument: name"));
             };
-            if let Err(e) = crate::access::check_quota(&cfg, identity).await {
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::domain::KIND_STATIC);
+            if let Err(e) = crate::access::check_quota(&cfg, identity, kind).await {
                 return tool_error(e.to_string());
             }
             let environment = env_arg();
             let public = args.get("public").and_then(|v| v.as_bool());
             let icon = args.get("icon").and_then(|v| v.as_str()).filter(|i| !i.trim().is_empty());
-            let kind = args
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or(crate::domain::KIND_STATIC);
             let html = args.get("html").and_then(|v| v.as_str()).unwrap_or("");
             // Dossier projet (kind=app) : { chemin: contenu }.
             let files: Option<std::collections::BTreeMap<String, String>> = args
@@ -471,7 +475,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .collect()
                 });
             // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
+            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
                 .await
                 .map(|s| {
                     crate::git::schedule_sync(state);
@@ -506,7 +510,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);
@@ -536,7 +540,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), crate::storage::app_s3_env(state, &identity.name).await.as_deref())
+                        crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), crate::storage::app_s3_env(state, &identity.name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
                             .await
                             .map(|info| {
                                 crate::git::schedule_sync(state);
@@ -555,7 +559,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let cfg = state.cfg.read().expect("lock config").clone();
             let profiles: Vec<serde_json::Value> = cfg.auth.profiles.iter().map(|p| serde_json::json!({
                 "name": p.name,
-                "max_sites": p.max_sites,
+                "max_sites_static": p.max_sites_static,
+                "max_apps": p.max_apps,
                 "storage_mb": p.storage_mb,
                 "is_default": p.name == cfg.auth.default_profile,
                 "users": cfg.auth.users.iter().filter(|u| u.profile.as_deref() == Some(p.name.as_str())).count(),
@@ -567,13 +572,14 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 return tool_error("admin role required".to_string());
             }
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
-            let max_sites = args.get("max_sites").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let max_sites = args.get("max_sites_static").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let max_apps = args.get("max_apps").and_then(|v| v.as_u64()).map(|v| v as usize);
             let storage_mb = args.get("storage_mb").and_then(|v| v.as_u64());
             let mut cfg = state.cfg.read().expect("lock config").clone();
             if cfg.auth.profile_of(&name).is_some() {
                 return tool_error("profile already exists".to_string());
             }
-            cfg.auth.profiles.push(crate::store::Profile { name: name.clone(), max_sites, storage_mb });
+            cfg.auth.profiles.push(crate::store::Profile { name: name.clone(), max_sites_static: max_sites, max_apps, storage_mb });
             if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
             Ok(serde_json::json!({ "created": name }))
         }
@@ -586,7 +592,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Some(p) = cfg.auth.profiles.iter_mut().find(|p| p.name == name) else {
                 return tool_error("profile not found".to_string());
             };
-            if let Some(v) = args.get("max_sites").and_then(|v| v.as_u64()) { p.max_sites = Some(v as usize); }
+            if let Some(v) = args.get("max_sites_static").and_then(|v| v.as_u64()) { p.max_sites_static = Some(v as usize); }
+            if let Some(v) = args.get("max_apps").and_then(|v| v.as_u64()) { p.max_apps = Some(v as usize); }
             if let Some(v) = args.get("storage_mb").and_then(|v| v.as_u64()) { p.storage_mb = Some(v); }
             if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
             Ok(serde_json::json!({ "updated": name }))
@@ -1130,7 +1137,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 })
                 .sum::<u64>();
             let rec = cfg.auth.users.iter().find(|u| u.name == identity.name);
-            let max = rec.and_then(|u| crate::store::effective_max_sites(&cfg, u));
+            let max = rec.and_then(|u| crate::store::effective_max_sites_static(&cfg, u));
+            let max_apps = rec.and_then(|u| crate::store::effective_max_apps(&cfg, u));
             let tokens_used = rec.map(|u| u.tokens.len()).unwrap_or(0);
             let max_tokens = cfg.auth.max_tokens_per_user;
             let profile_name = rec.and_then(|u| {
@@ -1148,7 +1156,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 "user": identity.name,
                 "role": identity.role,
                 "sites": owned,
-                "max_sites": max,
+                "max_sites_static": max,
+                "max_apps": max_apps,
                 "remaining": max.map(|m| m.saturating_sub(owned)),
                 "tokens_used": tokens_used,
                 "max_tokens": max_tokens,

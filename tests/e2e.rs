@@ -2094,7 +2094,8 @@ async fn ac16_profiles_quotas() {
     let v: Value = res.json().await.unwrap();
     assert_eq!(v["default_profile"], "basic");
     let basic = v["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "basic").unwrap().clone();
-    assert_eq!(basic["max_sites"], 5);
+    assert_eq!(basic["max_sites_static"], 5);
+    assert_eq!(basic["max_apps"], 2);
     assert_eq!(basic["storage_mb"], 50);
     assert_eq!(basic["is_default"], true);
 
@@ -2102,7 +2103,7 @@ async fn ac16_profiles_quotas() {
     let res = i
         .admin("POST", "/admin/profiles")
         .await
-        .json(&serde_json::json!({ "name": "pro", "max_sites": 2, "storage_mb": 10 }))
+        .json(&serde_json::json!({ "name": "pro", "max_sites_static": 2, "max_apps": 1, "storage_mb": 10 }))
         .send()
         .await
         .unwrap();
@@ -2122,7 +2123,8 @@ async fn ac16_profiles_quotas() {
     let users: Value = res.json().await.unwrap();
     let u = users.as_array().unwrap().iter().find(|u| u["name"] == "pro-user").unwrap();
     assert_eq!(u["profile"], "pro");
-    assert_eq!(u["max_sites_effective"], 2, "quota effectif = profil");
+    assert_eq!(u["max_sites_effective"], 2, "quota statique effectif = profil");
+    assert_eq!(u["max_apps_effective"], 1, "quota apps effectif = profil");
 
     // 3. Le quota du profil s'applique : 2 sites OK, le 3e refusé (403).
     for n in 1..=2 {
@@ -2178,4 +2180,79 @@ async fn ac16_profiles_quotas() {
         .await
         .unwrap();
     assert_eq!(res.status(), 403, "profils réservés aux admins");
+}
+
+/// ADR-0013 : quota d'APPS distinct du quota statique + flags
+/// expose_mcp/expose_api posés à la création et visibles en liste.
+#[tokio::test]
+async fn ac17_app_quota_and_exposure() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("appquota").await;
+
+    // Profil pro : 2 statiques / 1 app. Assigné à un user invité.
+    let res = i
+        .admin("POST", "/admin/profiles")
+        .await
+        .json(&serde_json::json!({ "name": "pro", "max_sites_static": 2, "max_apps": 1, "storage_mb": 10 }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let (_, _pw, cookie) = invited_user(&i, "app-user", "app@test.local").await;
+    let res = i
+        .admin("PUT", "/admin/users/app-user/profile")
+        .await
+        .json(&serde_json::json!({ "profile": "pro" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+
+    let files = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" });
+    // 1re app : passe le quota (puis échoue peut-être au build sans podman,
+    // mais PAS par le quota).
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&serde_json::json!({ "name": "app1", "kind": "app", "files": files, "expose_mcp": true, "expose_api": true }))
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "1re app dans le quota (pas 403)");
+
+    // 2e app : refusée par le quota apps (même si le build réussissait).
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&serde_json::json!({ "name": "app2", "kind": "app", "files": files }))
+        .send().await.unwrap();
+    if podman_ready() {
+        // app1 a été créée : le quota est atteint.
+        assert_eq!(res.status(), 403, "2e app refusée : quota apps");
+        let body = res.text().await.unwrap();
+        assert!(body.contains("apps"), "message explicite: {body}");
+        // Les flags d'exposition sont lus en liste.
+        let res = i.get(&i.admin_token, "/sites").await;
+        let sites: Value = res.json().await.unwrap();
+        let app1 = sites.as_array().unwrap().iter().find(|s| s["name"] == "app1").unwrap();
+        assert_eq!(app1["expose_mcp"], true);
+        assert_eq!(app1["expose_api"], true);
+    } else {
+        // Sans podman, app1 n'existe pas : app2 passe aussi le quota.
+        assert_ne!(res.status(), 403);
+    }
+
+    // Le quota statique reste indépendant : 2 statiques autorisés.
+    for n in 1..=2 {
+        let res = i
+            .req("POST", "/sites")
+            .await
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({ "name": format!("st{n}"), "html": "<h1>s</h1>" }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200, "statique {n} dans le quota");
+    }
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&serde_json::json!({ "name": "st3", "html": "<h1>s</h1>" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "3e statique refusée : quota statique indépendant");
 }

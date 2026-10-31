@@ -34,6 +34,12 @@ pub struct CreateSiteRequest {
     /// la change ou la supprime (update_site icon="").
     #[serde(default)]
     pub icon: Option<String>,
+    /// kind=app : expose un endpoint MCP sur /<site>/mcp (ADR-0013).
+    #[serde(default)]
+    pub expose_mcp: Option<bool>,
+    /// kind=app : déclare une API servie sous le préfixe du site (ADR-0013).
+    #[serde(default)]
+    pub expose_api: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +54,11 @@ pub struct UpdateSiteRequest {
     /// Icône (emoji) : change/supprime ("" = suppression).
     #[serde(default)]
     pub icon: Option<String>,
+    /// kind=app : expose MCP / API (ADR-0013).
+    #[serde(default)]
+    pub expose_mcp: Option<bool>,
+    #[serde(default)]
+    pub expose_api: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +72,11 @@ pub struct ConvertSiteRequest {
     /// Dossier projet complet (upgrade static -> app), Dockerfile requis.
     #[serde(default)]
     pub files: Option<std::collections::BTreeMap<String, String>>,
+    /// kind=app : expose MCP / API (ADR-0013).
+    #[serde(default)]
+    pub expose_mcp: Option<bool>,
+    #[serde(default)]
+    pub expose_api: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +131,7 @@ pub(crate) async fn create_site(
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    if let Err(e) = access::check_quota(&cfg, &identity).await {
+    if let Err(e) = access::check_quota(&cfg, &identity, req.kind.as_deref().unwrap_or("static")).await {
         return Err((StatusCode::FORBIDDEN, e.to_string()));
     }
     // v3 : le site naît dans le NAMESPACE de son créateur (ADR-0009).
@@ -132,6 +148,8 @@ pub(crate) async fn create_site(
         req.public,
         req.icon.as_deref(),
         crate::storage::app_s3_env(&state, &identity.name).await.as_deref(),
+        req.expose_mcp,
+        req.expose_api,
     )
     .await
     {
@@ -212,7 +230,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user).await.as_deref())
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user).await.as_deref())
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
@@ -248,6 +266,8 @@ pub(crate) async fn convert_site(
         req.html.as_deref().unwrap_or(""),
         req.files.as_ref(),
         crate::storage::app_s3_env(&state, &user).await.as_deref(),
+        req.expose_mcp,
+        req.expose_api,
     )
     .await
     {

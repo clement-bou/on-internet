@@ -110,6 +110,8 @@ pub async fn create_site(
     public: Option<bool>,
     icon: Option<&str>,
     s3_env: Option<&[(String, String)]>,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
     crate::domain::validate_name(ns_user)?;
@@ -156,6 +158,8 @@ pub async fn create_site(
                 owner,
                 public,
                 s3_env,
+                expose_mcp,
+                expose_api,
             )
             .await?;
             let mut info = SiteInfo {
@@ -167,6 +171,8 @@ pub async fn create_site(
                 created_at: Some(crate::authx::now_epoch()),
                 public,
                 kind: crate::domain::KIND_APP.to_string(),
+                expose_mcp: expose_mcp.filter(|_| true),
+                expose_api: expose_api.filter(|_| true),
                 size_bytes: None,
             };
             info.environment = target.name.to_string();
@@ -223,6 +229,8 @@ pub async fn create_site(
                 created_at: Some(crate::authx::now_epoch()),
                 public,
                 kind: crate::domain::KIND_STATIC.to_string(),
+                expose_mcp: None,
+                expose_api: None,
         size_bytes: None,
             }
         }
@@ -248,6 +256,8 @@ pub async fn convert_site(
     html: &str,
     files: Option<&std::collections::BTreeMap<String, String>>,
     s3_env: Option<&[(String, String)]>,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
 ) -> Result<SiteInfo> {
     crate::domain::validate_name(ns_user)?;
     crate::domain::validate_name(name)?;
@@ -263,6 +273,8 @@ pub async fn convert_site(
         created_at: status.created_at,
         public,
         kind: to_kind.to_string(),
+        expose_mcp: if to_kind == crate::domain::KIND_APP { expose_mcp } else { None },
+        expose_api: if to_kind == crate::domain::KIND_APP { expose_api } else { None },
         size_bytes: None,
     };
     match to_kind {
@@ -280,7 +292,7 @@ pub async fn convert_site(
             if env.host.is_empty() {
                 return Err(anyhow!("environnement {} : host non configuré", info.environment));
             }
-            crate::providers::vps::convert_static_to_app(env, ns_user, name, files, s3_env).await?;
+            crate::providers::vps::convert_static_to_app(env, ns_user, name, files, s3_env, expose_mcp, expose_api).await?;
         }
         crate::domain::KIND_STATIC => {
             if html.trim().is_empty() {
@@ -337,6 +349,8 @@ pub async fn update_site(
     user: &str,
     name: &str,
     html: &str,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
     files: Option<&std::collections::BTreeMap<String, String>>,
     icon: Option<&str>,
     s3_env: Option<&[(String, String)]>,
@@ -353,7 +367,7 @@ pub async fn update_site(
                     anyhow!("mise à jour d'une app : envoyez files (dossier projet complet), pas html")
                 })?;
                 crate::domain::validate_project_files(files)?;
-                return crate::providers::vps::update_app(env, user, name, files, s3_env).await;
+                return crate::providers::vps::update_app(env, user, name, files, s3_env, expose_mcp, expose_api).await;
             }
         }
     }
@@ -443,6 +457,8 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             kind: site
                                 .kind
                                 .unwrap_or_else(|| crate::domain::KIND_STATIC.to_string()),
+                            expose_mcp: site.expose_mcp,
+                            expose_api: site.expose_api,
                             size_bytes: Some(site.size_kb * 1024),
                         });
                     }
@@ -636,6 +652,8 @@ pub async fn rename_site(
         public,
         kind: crate::domain::KIND_STATIC.to_string(),
         size_bytes: None,
+        expose_mcp: None,
+        expose_api: None,
     })
 }
 
@@ -907,6 +925,8 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
                 created_at: meta.created_at,
                 public: meta.public,
                 kind: crate::domain::KIND_STATIC.to_string(),
+                expose_mcp: None,
+                expose_api: None,
         size_bytes: None,
             });
         }

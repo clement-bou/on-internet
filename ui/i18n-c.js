@@ -668,3 +668,12 @@ const I18N_C7 = {
 for (const [code, dict] of Object.entries(I18N_C7)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- ADR-0013 : apps, profils split ---
+const I18N_C8 = {
+  en: { apps: 'apps', col_static: 'Static', col_apps: 'Apps', prompt_profile_apps: 'Max apps for {0} (empty = unlimited):' },
+  fr: { apps: 'apps', col_static: 'Statiques', col_apps: 'Apps', prompt_profile_apps: 'Nb max d\'apps pour {0} (vide = illimité) :' }
+};
+for (const [code, dict] of Object.entries(I18N_C8)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

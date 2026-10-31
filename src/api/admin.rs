@@ -386,7 +386,8 @@ pub(crate) async fn list_profiles(
         .map(|p| {
             serde_json::json!({
                 "name": p.name,
-                "max_sites": p.max_sites,
+                "max_sites_static": p.max_sites_static,
+                "max_apps": p.max_apps,
                 "storage_mb": p.storage_mb,
                 "is_default": p.name == cfg.auth.default_profile,
                 "users": cfg.auth.users.iter().filter(|u| u.profile.as_deref() == Some(p.name.as_str())).count(),
@@ -402,7 +403,8 @@ pub(crate) async fn list_profiles(
 #[derive(Deserialize)]
 pub struct ProfileRequest {
     pub name: Option<String>,
-    pub max_sites: Option<usize>,
+    pub max_sites_static: Option<usize>,
+    pub max_apps: Option<usize>,
     pub storage_mb: Option<u64>,
 }
 
@@ -423,7 +425,8 @@ pub(crate) async fn create_profile(
     }
     cfg.auth.profiles.push(crate::store::Profile {
         name: name.clone(),
-        max_sites: req.max_sites,
+        max_sites_static: req.max_sites_static,
+        max_apps: req.max_apps,
         storage_mb: req.storage_mb,
     });
     persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
@@ -443,8 +446,11 @@ pub(crate) async fn update_profile(
         .iter_mut()
         .find(|p| p.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "profil introuvable".to_string()))?;
-    if let Some(m) = req.max_sites {
-        p.max_sites = Some(m);
+    if let Some(m) = req.max_sites_static {
+        p.max_sites_static = Some(m);
+    }
+    if let Some(m) = req.max_apps {
+        p.max_apps = Some(m);
     }
     if let Some(m) = req.storage_mb {
         p.storage_mb = Some(m);

@@ -247,9 +247,14 @@ pub struct KubernetesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
-    /// None = illimité.
+    /// Quota de sites STATIQUES. None = illimité.
+    /// (alias max_sites = profils v1 pré-ADR-0013)
+    #[serde(default, alias = "max_sites", skip_serializing_if = "Option::is_none")]
+    pub max_sites_static: Option<usize>,
+    /// Quota d'APPS (conteneurs stateful : web + API + MCP + stockage).
+    /// None = illimité. (ADR-0013)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_sites: Option<usize>,
+    pub max_apps: Option<usize>,
     /// Quota object storage agrégé du user, en Mo. None = illimité.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_mb: Option<u64>,
@@ -257,7 +262,8 @@ pub struct Profile {
 
 /// Profil par défaut « basic » : 5 sites, 50 Mo de stockage.
 pub const DEFAULT_PROFILE_NAME: &str = "basic";
-pub const DEFAULT_PROFILE_MAX_SITES: usize = 5;
+pub const DEFAULT_PROFILE_MAX_SITES_STATIC: usize = 5;
+pub const DEFAULT_PROFILE_MAX_APPS: usize = 2;
 pub const DEFAULT_PROFILE_STORAGE_MB: u64 = 50;
 
 pub fn default_profiles_pub() -> Vec<Profile> { default_profiles() }
@@ -265,7 +271,8 @@ pub fn default_profiles_pub() -> Vec<Profile> { default_profiles() }
 fn default_profiles() -> Vec<Profile> {
     vec![Profile {
         name: DEFAULT_PROFILE_NAME.to_string(),
-        max_sites: Some(DEFAULT_PROFILE_MAX_SITES),
+        max_sites_static: Some(DEFAULT_PROFILE_MAX_SITES_STATIC),
+        max_apps: Some(DEFAULT_PROFILE_MAX_APPS),
         storage_mb: Some(DEFAULT_PROFILE_STORAGE_MB),
     }]
 }
@@ -549,16 +556,21 @@ impl AuthConfig {
     }
 }
 
-/// Quota de sites effectif : l'override legacy par user gagne, sinon le
-/// profil (ADR-0012). None = illimité.
-pub fn effective_max_sites(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
+/// Quota de sites STATIQUES effectif : l'override legacy par user gagne,
+/// sinon le profil (ADR-0012/0013). None = illimité.
+pub fn effective_max_sites_static(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
     user.max_sites
-        .or_else(|| cfg.auth.profile_for_user(user).and_then(|p| p.max_sites))
+        .or_else(|| cfg.auth.profile_for_user(user).and_then(|p| p.max_sites_static))
         .or_else(|| {
-            // repli legacy uniquement si aucun profil n'existe (jamais
-            // après la migration boot qui crée « basic »)
             cfg.auth.profiles.is_empty().then_some(cfg.auth.default_max_sites)
         })
+}
+
+/// Quota d'APPS effectif (ADR-0013) : profil uniquement. None = illimité.
+pub fn effective_max_apps(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
+    cfg.auth
+        .profile_for_user(user)
+        .and_then(|p| p.max_apps)
 }
 
 /// Quota de stockage object agrégé, en octets. None = illimité ou store
@@ -606,19 +618,21 @@ mod profile_tests {
         let c = cfg();
         // défaut = basic (5 sites / 50 Mo)
         let u = user(None, None);
-        assert_eq!(effective_max_sites(&c, &u), Some(5));
+        assert_eq!(effective_max_sites_static(&c, &u), Some(5));
         assert_eq!(effective_storage_quota_bytes(&c, &u), Some(50 * 1024 * 1024));
         // override legacy max_sites prioritaire sur le profil
         let u2 = user(None, Some(42));
-        assert_eq!(effective_max_sites(&c, &u2), Some(42));
+        assert_eq!(effective_max_sites_static(&c, &u2), Some(42));
         // profil assigné
         let mut c2 = c.clone();
-        c2.auth.profiles.push(Profile { name: "pro".into(), max_sites: Some(2), storage_mb: Some(10) });
+        c2.auth.profiles.push(Profile { name: "pro".into(), max_sites_static: Some(2), max_apps: Some(1), storage_mb: Some(10) });
         let u3 = user(Some("pro"), None);
-        assert_eq!(effective_max_sites(&c2, &u3), Some(2));
+        assert_eq!(effective_max_sites_static(&c2, &u3), Some(2));
+        assert_eq!(effective_max_apps(&c2, &u3), Some(1));
         assert_eq!(effective_storage_quota_bytes(&c2, &u3), Some(10 * 1024 * 1024));
         // profil inconnu -> retombe sur le défaut
         let u4 = user(Some("nope"), None);
-        assert_eq!(effective_max_sites(&c2, &u4), Some(5));
+        assert_eq!(effective_max_sites_static(&c2, &u4), Some(5));
+        assert_eq!(effective_max_apps(&c, &u4), Some(2));
     }
 }

@@ -49,8 +49,9 @@ auth:
   default_profile: basic
   profiles:
     - name: basic
-      max_sites: 5
-      storage_mb: 50
+      max_sites_static: 5   # pages statiques (ADR-0013)
+      max_apps: 2           # conteneurs stateful : web + API + MCP
+      storage_mb: 50        # object storage agrégé (Mo)
   users:
   # token_hash = "sha256$" + sha256 hex du token :
   #   printf '%s' "$TOKEN" | sha256sum

@@ -60,6 +60,14 @@ async fn main() -> Result<()> {
             c.auth.profiles = store::default_profiles_pub();
             changed = true;
         }
+        // Migration ADR-0013 : un profil v1 (max_sites seul, lu via alias)
+        // reçoit le quota d'apps par défaut de « basic » s'il n'en a pas.
+        for p in &mut c.auth.profiles {
+            if p.max_apps.is_none() && p.max_sites_static.is_some() {
+                p.max_apps = Some(store::DEFAULT_PROFILE_MAX_APPS);
+                changed = true;
+            }
+        }
         if c.auth.profile_of(&c.auth.default_profile).is_none() {
             c.auth.default_profile = store::DEFAULT_PROFILE_NAME.to_string();
             changed = true;

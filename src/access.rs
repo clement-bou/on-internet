@@ -164,25 +164,36 @@ pub fn visible_sites(identity: &Identity, sites: Vec<SiteInfo>) -> Vec<SiteInfo>
 }
 
 /// Quota de création : err si l'utilisateur a atteint son maximum de sites.
-pub async fn check_quota(cfg: &Config, identity: &Identity) -> Result<()> {
+/// Quota par KIND (ADR-0013) : sites statiques et apps sont comptés
+/// séparément, chacun borné par le profil du user (override legacy
+/// max_sites = statiques). Admins exemptés.
+pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Result<()> {
     if identity.is_admin() {
         return Ok(());
     }
-    // Quota effectif = override legacy par user, sinon PROFIL (ADR-0012).
-    let max = cfg
-        .auth
-        .users
-        .iter()
-        .find(|u| u.name == identity.name)
-        .and_then(|u| crate::store::effective_max_sites(cfg, u));
+    let user = cfg.auth.users.iter().find(|u| u.name == identity.name);
+    let (max, label) = if kind == crate::domain::KIND_APP {
+        (
+            user.and_then(|u| crate::store::effective_max_apps(cfg, u)),
+            "apps",
+        )
+    } else {
+        (
+            user.and_then(|u| crate::store::effective_max_sites_static(cfg, u)),
+            "sites statiques",
+        )
+    };
     if let Some(max) = max {
         let owned = crate::deploy::list_sites(cfg)
             .await?
             .iter()
-            .filter(|s| s.user == identity.name || s.owner.as_deref() == Some(identity.name.as_str()))
+            .filter(|s| {
+                (s.user == identity.name || s.owner.as_deref() == Some(identity.name.as_str()))
+                    && s.kind == kind
+            })
             .count();
         if owned >= max {
-            return Err(anyhow!("quota atteint : {max} sites maximum"));
+            return Err(anyhow!("quota atteint : {max} {label} maximum"));
         }
     }
     Ok(())

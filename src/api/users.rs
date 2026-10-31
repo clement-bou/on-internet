@@ -59,9 +59,12 @@ pub struct PublicUser {
     /// Profil de quotas assigné (ADR-0012) — None = profil par défaut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Quota de sites effectif (override user, sinon profil). None = illimité.
+    /// Quota de sites statiques effectif. None = illimité.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sites_effective: Option<usize>,
+    /// Quota d'apps effectif (profil). None = illimité. (ADR-0013)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_apps_effective: Option<usize>,
     /// Sessions actives (cookies serveur valides).
     pub sessions_count: usize,
     /// Nombre de sites possédés.
@@ -138,7 +141,8 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                     .then(|| crate::store::effective_storage_quota_bytes(&cfg, u))
                     .flatten(),
                 profile: u.profile.clone(),
-                max_sites_effective: crate::store::effective_max_sites(&cfg, u),
+                max_sites_effective: crate::store::effective_max_sites_static(&cfg, u),
+                max_apps_effective: crate::store::effective_max_apps(&cfg, u),
                 sessions_count: crate::sessions::list_for(&state, &u.name).len(),
                 sites_count: all_sites
                     .iter()
