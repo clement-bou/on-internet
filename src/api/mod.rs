@@ -337,6 +337,7 @@ pub fn router(state: AppState) -> Router {
             "/sites/{name}/shares",
             get(sites::list_shares)
                 .post(sites::create_share)
+                .patch(sites::update_share)
                 .delete(sites::delete_share),
         )
         .route("/archive", get(sites::list_archive))

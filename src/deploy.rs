@@ -810,10 +810,31 @@ pub async fn site_shares(
     user: &str,
     name: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let (entries, pending) = site_share_entries(cfg, requested_env, user, name).await?;
+    Ok((entries.into_iter().map(|(e, _)| e).collect(), pending))
+}
+
+/// Grants d'un site AVEC leurs canaux (ui/api/mcp, ADR-0013) + pending.
+pub async fn site_share_entries(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+) -> Result<(Vec<(String, Vec<String>)>, Vec<String>)> {
     let (_, _, meta) = share_target(cfg, requested_env, user, name).await?;
     let mut pending = meta.pending_shares.keys().cloned().collect::<Vec<_>>();
     pending.sort();
-    Ok((meta.shares.clone(), pending))
+    let mut out = Vec::new();
+    for email in &meta.shares {
+        let channels = meta
+            .share_channels
+            .get(email)
+            .cloned()
+            .unwrap_or_else(|| vec!["ui".to_string()]);
+        out.push((email.clone(), channels));
+    }
+    out.sort();
+    Ok((out, pending))
 }
 
 /// Partage un site privé : génère le nonce + le lien one-shot (24 h) et
@@ -879,6 +900,57 @@ pub async fn unshare_site(
     meta.share_channels.remove(&email);
     if meta.shares.len() == before && !meta.pending_shares.contains_key(&email) {
         return Ok(()); // idempotent
+    }
+    crate::providers::vps::write_meta(env, user, name, &meta).await?;
+    crate::access::invalidate_meta(&env_name, user, name);
+    Ok(())
+}
+
+/// Canaux actuellement accordés à un email sur un site (actif ou pending).
+pub async fn share_channels_for(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+    email: &str,
+) -> Result<Vec<String>> {
+    let email = email.trim().to_lowercase();
+    let (_, _, meta) = share_target(cfg, requested_env, user, name).await?;
+    if let Some(c) = meta.share_channels.get(&email) {
+        return Ok(c.clone());
+    }
+    if let Some(c) = meta.pending_channels.get(&email) {
+        return Ok(c.clone());
+    }
+    if meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email)) {
+        return Ok(vec!["ui".to_string()]); // grant historique
+    }
+    Err(anyhow!("aucun partage pour {email}"))
+}
+
+/// Met à jour les CANAUX d'un grant existant (actif ou en attente) sans
+/// re-partager (ADR-0013) : la méta est réécrite, le cache invalidé. La
+/// partie tokens scopés (mint/deny) est gérée par l'appelant (sites.rs).
+pub async fn update_share_channels(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+    email: &str,
+    channels: Vec<String>,
+) -> Result<()> {
+    let email = email.trim().to_lowercase();
+    let (env_name, env, mut meta) = share_target(cfg, requested_env, user, name).await?;
+    let active = meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email));
+    let pending = meta.pending_shares.contains_key(&email);
+    if !active && !pending {
+        return Err(anyhow!("aucun partage existant pour {email} — utilisez share"));
+    }
+    if active {
+        meta.share_channels.insert(email.clone(), channels.clone());
+    }
+    if pending {
+        meta.pending_channels.insert(email.clone(), channels);
     }
     crate::providers::vps::write_meta(env, user, name, &meta).await?;
     crate::access::invalidate_meta(&env_name, user, name);

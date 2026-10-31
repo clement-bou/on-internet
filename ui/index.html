@@ -1336,14 +1336,35 @@ async function loadAccessInto(card, name, user) {
     let html = '';
     if (r.pending && r.pending.length) html += '<p class="mut small">' + esc(t('pending_shares')) + '</p>' + r.pending.map(e => '<div class="token-row"><code>' + esc(e) + '</code> <span class="badge dim">' + esc(t('pending_badge')) + '</span></div>').join('');
     html += '<p class="mut small">' + esc(t('shared_with')) + '</p>';
-    html += r.shares.length ? r.shares.map(e => '<div class="token-row"><code>' + esc(e) + '</code>'
-      + ' <button class="ghost mini" data-rollout="' + esc(e) + '">' + esc(t('rollout_token')) + '</button>'
-      + ' <button class="danger mini" data-unshare="' + esc(e) + '">' + esc(t('revoke')) + '</button></div>').join('')
+    html += r.shares.length ? r.shares.map(e => '<div class="token-row" data-share-row="' + esc(e.email) + '" data-channels="' + esc((e.channels || ['ui']).join(',')) + '"><code>' + esc(e.email) + '</code>'
+      + (e.channels || ['ui']).map(c => ' <span class="badge ' + (c === 'ui' ? 'dim' : 'wait') + '">' + esc(c) + '</span>').join('')
+      + ' <button class="ghost mini" data-rollout="' + esc(e.email) + '">' + esc(t('rollout_token')) + '</button>'
+      + ' <button class="ghost mini" data-redit="' + esc(e.email) + '">' + esc(t('edit_channels')) + '</button>'
+      + ' <button class="danger mini" data-unshare="' + esc(e.email) + '">' + esc(t('revoke')) + '</button>'
+      + '<div class="acc-edit hidden" data-editbox="' + esc(e.email) + '"></div></div>').join('')
       : '<p class="mut small">' + esc(t('no_shares')) + '</p>';
     list.innerHTML = html;
     list.querySelectorAll('[data-unshare]').forEach(b => b.onclick = async () => {
       try { await api('DELETE', '/sites/' + encodeURIComponent(name) + '/shares' + uq, { email: b.dataset.unshare }); loadAccessInto(card, name, user); }
       catch (e) { toast(e.message, 'err'); }
+    });
+    list.querySelectorAll('[data-redit]').forEach(b => b.onclick = () => {
+      const email = b.dataset.redit;
+      const box = list.querySelector('[data-editbox="' + email + '"]');
+      const row = list.querySelector('[data-share-row="' + email + '"]');
+      const cur = (row && row.dataset.channels) ? row.dataset.channels.split(',') : ['ui'];
+      box.innerHTML = ['ui', 'api', 'mcp'].map(c =>
+        '<label class="chip"><input type="checkbox" data-ch="' + c + '"' + (cur.includes(c) ? ' checked' : '') + '> ' + c + '</label>').join(' ')
+        + ' <button class="mini" data-chsave="' + esc(email) + '">' + esc(t('save')) + '</button>';
+      box.classList.remove('hidden');
+      box.querySelectorAll('[data-chsave]').forEach(s => s.onclick = async () => {
+        const channels = [...box.querySelectorAll('input[data-ch]:checked')].map(c => c.dataset.ch);
+        try {
+          await api('PATCH', '/sites/' + encodeURIComponent(name) + '/shares' + uq, { email, channels });
+          toast(t('channels_updated'), 'ok');
+          loadAccessInto(card, name, user);
+        } catch (e) { toast(e.message, 'err'); }
+      });
     });
     list.querySelectorAll('[data-rollout]').forEach(b => b.onclick = async () => {
       try {
@@ -1423,9 +1444,12 @@ async function loadShares(name, user) {
     }
     html += '<p class="mut small">' + t('shared_with') + '</p>';
     html += r.shares.length
-      ? r.shares.map(e => '<div class="token-row"><code>' + esc(e) + '</code>'
-          + ' <button class="ghost mini" data-rollout="' + esc(e) + '">' + t('rollout_token') + '</button>'
-          + ' <button class="danger mini" data-unshare="' + esc(e) + '">' + t('revoke') + '</button></div>').join('')
+      ? r.shares.map(e => '<div class="token-row" data-share-row="' + esc(e.email) + '" data-channels="' + esc((e.channels || ['ui']).join(',')) + '"><code>' + esc(e.email) + '</code>'
+          + (e.channels || ['ui']).map(c => ' <span class="badge ' + (c === 'ui' ? 'dim' : 'wait') + '">' + esc(c) + '</span>').join('')
+          + ' <button class="ghost mini" data-rollout="' + esc(e.email) + '">' + t('rollout_token') + '</button>'
+          + ' <button class="ghost mini" data-redit="' + esc(e.email) + '">' + t('edit_channels') + '</button>'
+          + ' <button class="danger mini" data-unshare="' + esc(e.email) + '">' + t('revoke') + '</button>'
+          + '<div class="acc-edit hidden" data-editbox="' + esc(e.email) + '"></div></div>').join('')
       : '<p class="mut small">' + t('no_shares') + '</p>';
     box.innerHTML = html;
     box.querySelectorAll('[data-rollout]').forEach(b => b.onclick = async () => {
@@ -1446,6 +1470,25 @@ async function loadShares(name, user) {
         toast(t('revoked_share', b.dataset.unshare), 'ok');
         loadShares(name, user);
       } catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-redit]').forEach(b => b.onclick = () => {
+      const email = b.dataset.redit;
+      const eb = box.querySelector('[data-editbox="' + email + '"]');
+      const row = box.querySelector('[data-share-row="' + email + '"]');
+      const cur = (row && row.dataset.channels) ? row.dataset.channels.split(',') : ['ui'];
+      eb.innerHTML = ['ui', 'api', 'mcp'].map(c =>
+        '<label class="chip"><input type="checkbox" data-ch="' + c + '"' + (cur.includes(c) ? ' checked' : '') + '> ' + c + '</label>').join(' ')
+        + ' <button class="mini" data-chsave="' + esc(email) + '">' + esc(t('save')) + '</button>';
+      eb.classList.remove('hidden');
+      eb.querySelectorAll('[data-chsave]').forEach(s => s.onclick = async () => {
+        const channels = [...eb.querySelectorAll('input[data-ch]:checked')].map(c => c.dataset.ch);
+        try {
+          const q = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
+          await api('PATCH', '/sites/' + encodeURIComponent(name) + '/shares' + q, { email, channels });
+          toast(t('channels_updated'), 'ok');
+          loadShares(name, user);
+        } catch (e) { toast(e.message, 'err'); }
+      });
     });
   } catch (e) { toast(e.message, 'err'); }
 }

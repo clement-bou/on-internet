@@ -358,6 +358,19 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "update_share",
+            "description": "Updates the access channels of an EXISTING share without re-inviting: channels is the new full list (ui|api|mcp). Added api/mcp channels on an exposed app mint scoped tokens; removed ones are revoked immediately. Returns an access-page link when relevant (tokens are never returned to agents).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Site name" },
+                    "email": { "type": "string", "description": "Email of the existing grantee" },
+                    "channels": { "type": "array", "items": { "type": "string", "enum": ["ui", "api", "mcp"] }, "description": "New full channel list. Omit = [\"ui\"]." }
+                },
+                "required": ["name", "email"]
+            }
+        },
+        {
             "name": "unshare_site",
             "description": "Revokes a share: the person immediately loses access to the private site.",
             "inputSchema": {
@@ -879,6 +892,34 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         serde_json::json!({ "shared": true, "emailed_to": emailed_to, "note": "if this is an app with API/MCP exposed, the recipient gets an access LINK in the email (platform page /share/access) — tokens are never returned to agents" })
                     })
                     .map_err(|e| e.to_string())
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "update_share" => match (arg_str("name"), arg_str("email")) {
+            (Ok(name), Ok(email)) => {
+                let channels: Vec<String> = args.get("channels").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_else(|| vec!["ui".to_string()]);
+                if let Err(e) = crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                    return tool_error(e.to_string());
+                }
+                let r = crate::api::sites::update_share(
+                    axum::extract::State(state.clone()),
+                    identity.clone(),
+                    axum::extract::Path(name.clone()),
+                    axum::extract::Query(crate::api::sites::SiteQuery { environment: None, user: None }),
+                    axum::Json(crate::api::sites::ShareRequest {
+                        email: email.clone(), channels: Some(channels), environment: None, user: None,
+                    }),
+                ).await;
+                match r {
+                    Ok(axum::Json(body)) => {
+                        crate::git::schedule_sync(state);
+                        serde_json::to_value(serde_json::json!({
+                            "updated": true, "email": body.emailed_to, "access_url": body.access_url,
+                            "note": "channels replaced; api/mcp tokens minted or revoked accordingly; tokens themselves are only revealed in the web panel"
+                        })).map_err(|e| e.to_string())
+                    }
+                    Err((_, msg)) => Err(msg),
+                }
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
         },

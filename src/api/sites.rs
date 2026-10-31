@@ -642,8 +642,15 @@ pub struct ShareRequest {
 }
 
 #[derive(serde::Serialize)]
+pub struct ShareEntryOut {
+    pub email: String,
+    /// Canaux accordés (ADR-0013) : ui/api/mcp.
+    pub channels: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
 pub struct SharesResponse {
-    pub shares: Vec<String>,
+    pub shares: Vec<ShareEntryOut>,
     /// Partages en attente de consommation du lien.
     pub pending: Vec<String>,
 }
@@ -682,9 +689,12 @@ pub(crate) async fn list_shares(
     access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
-    deploy::site_shares(&cfg, None, &user, &name)
+    deploy::site_share_entries(&cfg, None, &user, &name)
         .await
-        .map(|(shares, pending)| Json(SharesResponse { shares, pending }))
+        .map(|(shares, pending)| Json(SharesResponse {
+            shares: shares.into_iter().map(|(email, channels)| ShareEntryOut { email, channels }).collect(),
+            pending,
+        }))
         .map_err(|e| super::access_err(e))
 }
 
@@ -986,6 +996,73 @@ pub(crate) async fn shared_rollout(
         "note": "shown once; previous values revoked",
         "site_url": status.url,
     })))
+}
+
+/// Révoque le token scopé d'un canal (site#owner#site#email#channel).
+fn revoke_scoped_channel_token(state: &AppState, owner: &str, site: &str, email: &str, channel: &str) {
+    let scope = format!("site#{owner}#{site}#{email}#{channel}");
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == owner) {
+        u.tokens.retain(|t| t.scope.as_deref() != Some(scope.as_str()));
+    }
+    let _ = crate::store::persist(state, cfg);
+}
+
+/// Met à jour les CANAUX d'un grant existant sans re-partager (ADR-0013).
+/// Effets de bord : mint des tokens scopés des canaux api/mcp ajoutés,
+/// révocation de ceux retirés (perte d'accès immédiate), lien d'accès
+/// renvoyé si l'app est exposée et qu'un canal api/mcp est présent.
+pub(crate) async fn update_share(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+    Json(req): Json<ShareRequest>,
+) -> Result<Json<ShareSentResponse>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref().or(req.user.as_deref()))?;
+    access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    let email = req.email.trim().to_lowercase();
+    let channels: Vec<String> = req.channels.clone().unwrap_or_else(|| vec!["ui".to_string()]);
+    for c in &channels {
+        if !["ui", "api", "mcp"].contains(&c.as_str()) {
+            return Err((StatusCode::BAD_REQUEST, format!("canal inconnu: {c} (ui|api|mcp)")));
+        }
+    }
+    // Canaux précédents (pour le diff des tokens scopés).
+    let prev = deploy::share_channels_for(&cfg, req.environment.as_deref(), &user, &name, &email)
+        .await
+        .map_err(super::access_err)?;
+    deploy::update_share_channels(&cfg, req.environment.as_deref(), &user, &name, &email, channels.clone())
+        .await
+        .map_err(super::access_err)?;
+    crate::git::schedule_sync(&state);
+    let exposed = site_is_exposed_app(&cfg, &user, &name).await;
+    if exposed {
+        for c in channels.iter().filter(|c| c.as_str() != "ui") {
+            if !prev.contains(c) {
+                mint_scoped_site_token(&state, &user, &name, &email, Some(c)).map_err(|e| e)?;
+            }
+        }
+        for c in prev.iter().filter(|c| c.as_str() != "ui") {
+            if !channels.contains(c) {
+                revoke_scoped_channel_token(&state, &user, &name, &email, c);
+            }
+        }
+    }
+    let base = cfg
+        .server
+        .public_url
+        .clone()
+        .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+    let access_url = if exposed && channels.iter().any(|c| c != "ui") {
+        Some(access_url_for(&cfg, &user, &name, &email, &base))
+    } else {
+        None
+    };
+    Ok(Json(ShareSentResponse { emailed_to: email, access_url }))
 }
 
 // wrappers pub pour le MCP

@@ -2669,7 +2669,7 @@ async fn ac22_mcp_full_catalog() {
         "set_site_visibility", "share_site", "unshare_site", "restore_site",
         "list_archive", "account_info", "create_bucket", "list_buckets",
         "list_profiles", "create_profile", "update_profile", "delete_profile", "link_bucket",
-        "set_user_profile", "publish_preview", "discard_preview", "report_feedback",
+        "set_user_profile", "publish_preview", "discard_preview", "report_feedback", "update_share",
     ] {
         assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");
     }
@@ -2918,4 +2918,123 @@ async fn ac23_shared_channels_self_service() {
     assert!(text.contains("teamapp"), "account_info liste les partages reçus: {text}");
     assert!(text.contains("api") && text.contains("mcp"), "canaux visibles: {text}");
     assert!(!text.contains(&tok_api2), "AUCUN token scopé dans account_info (ADR-0013)");
+}
+
+/// AC-24 : update_share — éditer les canaux d'un grant existant sans
+/// re-partager (REST PATCH + MCP), persistance côté grantee, et diff des
+/// tokens scopés (mint api/mcp ajoutés, révocation retirés) sur app exposée.
+#[tokio::test]
+async fn ac24_update_share_channels() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("updshare").await;
+
+    // Site privé + grantee.
+    let res = create_site(&i, &i.admin_token, "doc", "<h1>doc</h1>", Some(false)).await;
+    assert_eq!(res.status(), 200);
+    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let res = i.admin("POST", "/sites/doc/shares").await
+        .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "share initial ui-only");
+    let link = i.smtp.wait_link("/auth/share?token=").await;
+    let token = pct_decode(link.split("token=").nth(1).unwrap());
+    let res = i.req("POST", "/auth/share-accept").await
+        .header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "token": token, "use_current_session": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Liste des shares : canaux présents.
+    let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let entry = body["shares"].as_array().unwrap().iter().find(|s| s["email"] == "mar@example.com").unwrap();
+    assert_eq!(entry["channels"].as_array().unwrap().len(), 1, "ui seul: {entry}");
+
+    // MCP update_share : ui -> ui+api+mcp.
+    let url = format!("{}/mcp", i.base);
+    let r = i.client.post(&url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "update_share", "arguments": { "name": "doc", "email": "mar@example.com", "channels": ["ui", "api", "mcp"] } } }))
+        .send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("updated"), "update_share MCP: {v}");
+
+    // Persistance : REST list + vue grantee.
+    let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let chans = body["shares"][0]["channels"].as_array().unwrap();
+    assert_eq!(chans.len(), 3, "3 canaux après update: {body}");
+    let res = i.req("GET", "/sites/shared").await.header("cookie", &mar_cookie).send().await.unwrap();
+    let list: Value = res.json().await.unwrap();
+    let e = list.as_array().unwrap().iter().find(|s| s["name"] == "doc").unwrap();
+    assert_eq!(e["channels"].as_array().unwrap().len(), 3, "vu par le grantee: {e}");
+
+    // Retour à ui seul via REST PATCH.
+    let res = i.admin("PATCH", "/sites/doc/shares").await
+        .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "PATCH update_share");
+    let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["shares"][0]["channels"].as_array().unwrap().len(), 1);
+
+    // Erreur : email non partagé.
+    let r = i.client.post(&url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "update_share", "arguments": { "name": "doc", "email": "ghost@example.com", "channels": ["ui"] } } }))
+        .send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "email inconnu = erreur: {v}");
+
+    // --- App exposée (podman) : diff des tokens scopés ---
+    if podman_ready() {
+        let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+            .json(&serde_json::json!({ "name": "apidoc", "kind": "app", "public": false,
+                "expose_mcp": true, "expose_api": true,
+                "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" } }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let res = i.admin("POST", "/sites/apidoc/shares").await
+            .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let link = i.smtp.wait_link("/auth/share?token=").await;
+        let token = pct_decode(link.split("token=").nth(1).unwrap());
+        let res = i.req("POST", "/auth/share-accept").await
+            .header("cookie", &mar_cookie)
+            .json(&serde_json::json!({ "token": token, "use_current_session": true }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200);
+
+        // Ajout du canal api -> token scopé minté (accepté en bearer).
+        let res = i.admin("PATCH", "/sites/apidoc/shares").await
+            .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui", "api"] }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let res = i.req("GET", "/auth/site-access?user=admin&site=apidoc").await
+            .header("X-OI-Internal-Auth", &i.internal_secret)
+            .header("Authorization", "Bearer placeholder").send().await.unwrap();
+        assert!(res.status() == 401 || res.status() == 403, "placeholder refusé: {}", res.status());
+        // Le token scopé a été minté : on le retrouve via le rollout du grantee.
+        let res = i.req("POST", "/sites/shared/admin/apidoc/rollout").await
+            .header("cookie", &mar_cookie).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let body: Value = res.json().await.unwrap();
+        let tok_api = body["tokens"]["api"].as_str().expect("token api minté par update_share").to_string();
+        let res = i.req("GET", "/auth/site-access?user=admin&site=apidoc").await
+            .header("X-OI-Internal-Auth", &i.internal_secret)
+            .bearer_auth(&tok_api).send().await.unwrap();
+        assert_eq!(res.status(), 200, "token api actif après ajout de canal");
+
+        // Retrait du canal api -> token révoqué.
+        let res = i.admin("PATCH", "/sites/apidoc/shares").await
+            .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let res = i.req("GET", "/auth/site-access?user=admin&site=apidoc").await
+            .header("X-OI-Internal-Auth", &i.internal_secret)
+            .bearer_auth(&tok_api).send().await.unwrap();
+        assert!(res.status() == 401 || res.status() == 403, "token api révoqué après retrait du canal: {}", res.status());
+    }
 }
