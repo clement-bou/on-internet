@@ -2406,22 +2406,35 @@ async fn ac19_scoped_share_tokens() {
     let html = res.text().await.unwrap();
     assert!(html.contains("API/MCP access"), "page d'accès rendue");
 
-    // Révélation UNIQUEMENT par rollout via la page (magic en body).
+    // Révélation UNIQUEMENT par rollout via la page (magic en body) :
+    // retourne une map canal -> token (jamais via l'API agent).
     let res = i.req("POST", "/share/access/rollout").await
         .json(&serde_json::json!({ "token": magic })).send().await.unwrap();
     assert_eq!(res.status(), 200, "rollout via la page publique");
-    let scoped = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let toks = res.json::<Value>().await.unwrap()["tokens"].clone();
+    let scoped = toks["mcp"].as_str().expect("token canal mcp").to_string();
+    let scoped_api = toks["api"].as_str().expect("token canal api").to_string();
 
     // Le token scopé ouvre le site en bearer (endpoint interne MCP).
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
     assert_eq!(res.status(), 200, "token scopé accepté sur /mcp");
-    // … et via l'endpoint générique (API du site privé).
+    // … mais PAS via l'endpoint générique (canal api séparé) :
     let res = i.req("GET", "/auth/site-access?user=admin&site=mcpapp").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
-    assert_eq!(res.status(), 200, "token scopé accepté sur le site (api)");
+    assert_eq!(res.status(), 403, "le token mcp ne ouvre pas le canal api");
+    // … et le token api ouvre le site en bearer :
+    let res = i.req("GET", "/auth/site-access?user=admin&site=mcpapp").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("Authorization", format!("Bearer {scoped_api}")).send().await.unwrap();
+    assert_eq!(res.status(), 200, "token scopé api accepté sur le site");
+    // … mais pas /mcp :
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("Authorization", format!("Bearer {scoped_api}")).send().await.unwrap();
+    assert_eq!(res.status(), 401, "le token api n'ouvre pas /mcp");
     // … mais sur un AUTRE site : refusé.
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=autre").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
@@ -2435,7 +2448,7 @@ async fn ac19_scoped_share_tokens() {
     let res = i.admin("POST", "/sites/mcpapp/shares/rollout").await
         .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 200);
-    let newtok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let newtok = res.json::<Value>().await.unwrap()["tokens"]["mcp"].as_str().unwrap().to_string();
     assert_ne!(newtok, scoped);
     async fn chk(i: &Instance, tok: &str) -> u16 {
         i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await

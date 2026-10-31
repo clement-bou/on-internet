@@ -211,6 +211,13 @@
   .udetail-inner h3 { font-size:15px; margin-bottom:8px; }
   #users-toolbar .row-actions { gap:8px; }
   .ucards { display:grid; grid-template-columns:1fr; gap:12px; }
+  .sect { margin:18px 0 8px; font-size:14px; color:var(--mut); font-weight:600; }
+  .dcard { border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:12px; background:var(--card); }
+  .dcard .meta { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+  .dcard .detail { margin-top:10px; border-top:1px dashed var(--line); padding-top:10px; display:none; }
+  .dcard.open .detail { display:block; }
+  .access-box { margin-top:10px; background:rgba(118,118,128,.06); border-radius:10px; padding:12px; }
+  .chips-row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:6px; }
   .ucard { border:1px solid var(--line); border-radius:14px; }
   .uname { font-size:16px; }
   .quota-line { display:flex; flex-wrap:wrap; gap:14px; margin-top:10px; padding-top:10px; border-top:1px solid var(--line); }
@@ -321,15 +328,14 @@
   <div id="tab-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
-    <div class="chips" id="kind-filter"></div>
     <div id="sites-list"></div>
+    <h3 class="sect" id="sect-apps"></h3>
+    <div id="apps-list"></div>
+    <h3 class="sect" id="sect-arch"></h3>
+    <div id="arch-list"></div>
     <div class="card hidden" id="shared-card">
       <h2 data-i18n="shared_title"></h2>
       <div id="shared-list"></div>
-    </div>
-    <div class="card hidden" id="archive-card">
-      <h2 data-i18n="archive_title"></h2>
-      <div id="archive-list"></div>
     </div>
   </div>
 
@@ -1012,44 +1018,10 @@ function badge(s) {
 function act(s) { return ACTIVITY[s.name + '|' + s.environment] || {}; }
 
 async function loadArchive() {
-  const box = $('archive-list');
-  const card = $('archive-card');
   try {
-    const arch = await api('GET', '/archive');
-    card.classList.toggle('hidden', !arch.length);
-    if (!arch.length) return;
-    box.innerHTML = arch.map(a =>
-      '<div class="urow"><div><strong>' + esc(a.name) + '</strong>'
-      + ' <span class="badge dim">' + esc(a.environment) + '</span>'
-      + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '')
-      + '<div class="mut small">' + esc(t('archived_on')) + ' ' + (a.archived_at ? fmtDateTime(a.archived_at) : '—') + '</div></div>'
-      + '<div style="display:flex;gap:6px">'
-      + '<button class="mini" data-arch="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '" data-archuser="' + esc(a.owner || '') + '">' + t('restore_btn') + '</button>'
-      + '<button class="danger mini" data-archdel="' + esc(a.name) + '" data-archenv="' + esc(a.environment) + '" data-archuser="' + esc(a.owner || '') + '">' + t('delete') + '</button>'
-      + '</div></div>').join('');
-    box.querySelectorAll('[data-arch]').forEach(b => b.onclick = () =>
-      busy(b, async () => {
-        try {
-          // v3/ADR-0009 : la restauration doit viser le NAMESPACE de
-          // l'owner de l'archive (sinon un admin restaure "dans le sien").
-          const body = { environment: b.dataset.archenv };
-          if (b.dataset.archuser && b.dataset.archuser !== ME.name) body.user = b.dataset.archuser;
-          const site = await api('POST', '/archive/' + encodeURIComponent(b.dataset.arch) + '/restore', body);
-          toast(t('deployed_toast', site.url), 'ok');
-          refresh();
-        } catch (e) { toast(e.message, 'err'); }
-      }));
-    box.querySelectorAll('[data-archdel]').forEach(b => b.onclick = async () => {
-      if (!confirm(t('confirm_purge_archive', b.dataset.archdel))) return;
-      try {
-        let q = '?environment=' + encodeURIComponent(b.dataset.archenv);
-        if (b.dataset.archuser && b.dataset.archuser !== ME.name) q += '&user=' + encodeURIComponent(b.dataset.archuser);
-        await api('DELETE', '/archive/' + encodeURIComponent(b.dataset.archdel) + q);
-        toast(t('purged_toast'), 'ok');
-        loadArchive();
-      } catch (e) { toast(e.message, 'err'); }
-    });
-  } catch (e) { card.classList.add('hidden'); }
+    ARCHIVE = await api('GET', '/archive');
+  } catch (e) { ARCHIVE = []; }
+  renderSites();
 }
 
 async function loadSites() {
@@ -1104,6 +1076,7 @@ function renderStats(hostm) {
 
 function renderKindFilter() {
   const box = $('kind-filter');
+  if (!box) return;
   box.innerHTML = [['all', t('filter_all_kinds')], ['static', t('kind_static')], ['app', t('kind_app')]]
     .map(([k, label]) =>
       '<span class="chip' + (KIND_FILTER === k ? ' on' : '') + '" data-kf="' + k + '">' + esc(label) + '</span>').join('');
@@ -1122,73 +1095,177 @@ function renderOwnerFilter() {
   box.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { OWNERS_FILTER = b.dataset.f; renderOwnerFilter(); renderKindFilter(); renderSites(); });
 }
 
+const OPEN_CARDS = new Set();
+
+function sectionHtml(titleKey, count, inner) {
+  return '<h3 class="sect">' + esc(t(titleKey)) + ' (' + count + ')</h3><div>' + inner + '</div>';
+}
+
+function siteCardHtml(s) {
+  const a = act(s);
+  const isApp = s.kind === 'app';
+  const exposed = isApp && (s.expose_mcp || s.expose_api);
+  const open = OPEN_CARDS.has(s.name + '|' + (s.user || ''));
+  const uq = s.user && s.user !== ME.name ? '?user=' + encodeURIComponent(s.user) : '';
+  const gl = gitLinkFor(s);
+  return '<div class="dcard' + (open ? ' open' : '') + '" data-card="' + esc(s.name) + '|' + esc(s.user || '') + '">'
+    + '<div class="meta"><div class="title"><strong>' + esc(s.name) + '</strong> <span data-stbadge="' + esc(s.name) + '" class="badge dim">…</span>'
+    + ' <span class="badge role">' + esc(s.environment) + '</span>'
+    + (isApp ? ' <span class="badge ok">app</span>' : ' <span class="badge dim">static</span>')
+    + (s.expose_mcp ? ' <span class="badge role">mcp</span>' : '') + (s.expose_api ? ' <span class="badge role">api</span>' : '')
+    + (s.owner ? ' <span class="badge dim">' + esc(s.owner) + '</span>' : '')
+    + (s.public ? ' <span class="badge ok">' + esc(t('public')) + '</span>' : ' <span class="badge wait">' + esc(t('private')) + '</span>')
+    + '</div>'
+    + '<a href="' + esc(s.url) + '" target="_blank" class="mut small">' + esc(s.url) + '</a></div>'
+    + '<div class="mut small" style="margin-top:5px">'
+    + (s.created_at ? esc(t('created')) + ' ' + fmtDate(s.created_at) : '')
+    + (s.size_bytes != null ? ' · ' + esc(t('disk_usage')) + ' ' + fmtBytes(s.size_bytes) : '')
+    + (ME.role === 'admin' && a.last_access ? ' · ' + esc(t('last_visit')) + ' ' + fmtDateTime(a.last_access) + ' · ' + (a.hits_today || 0) + ' ' + esc(t('visits_today')) : '')
+    + (gl ? ' · <a href="' + esc(gl) + '" target="_blank" class="mut small">git ↗</a>' : '')
+    + '</div>'
+    + '<div class="actions" style="margin-top:8px">'
+    + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-pub="' + (s.public ? '1' : '') + '">' + (s.public ? t('make_private') : t('make_public')) + '</button>'
+    + '<button class="ghost mini" data-edit="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('edit') + '</button>'
+    + '<button class="ghost mini" data-ren="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('rename') + '</button>'
+    + '<button class="ghost mini" data-acc="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('access_details') + ' ▾</button>'
+    + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>'
+    + '<div class="detail">' + accessBoxHtml(s, uq, exposed) + '</div>'
+    + '</div>';
+}
+
+function accessBoxHtml(s, uq, exposed) {
+  const isApp = s.kind === 'app';
+  let h = '<div class="access-box" data-accbox="' + esc(s.name) + '|' + esc(s.user || '') + '">';
+  if (s.public) {
+    h += '<p><span class="badge ok">' + esc(t('public')) + '</span> <span class="mut small">' + esc(t('public_hint')) + '</span></p>';
+    if (exposed) {
+      h += '<p class="mut small">' + esc(t('mcp_needs_token_public')) + '</p>'
+        + '<div class="chips-row"><input type="email" class="mini" data-accemail="' + esc(s.name) + '" placeholder="name@example.com" style="min-width:200px">'
+        + '<button class="ghost mini" data-acclink="' + esc(s.name) + '" data-user="' + esc(s.user || '') + '">' + esc(t('access_link_btn')) + '</button></div>'
+        + '<div class="acc-out"></div>';
+    }
+  } else {
+    h += '<p class="mut small">' + esc(t('private_hint')) + '</p>'
+      + '<div class="chips-row"><input type="email" class="mini" data-accemail="' + esc(s.name) + '" placeholder="name@example.com" style="min-width:200px">'
+      + (isApp ? '<label class="chk"><input type="checkbox" checked disabled> UI</label>' : '')
+      + (exposed ? '<label class="chk"><input type="checkbox" data-ch="api"> API</label><label class="chk"><input type="checkbox" data-ch="mcp"> MCP</label>' : '')
+      + '<button class="ghost mini" data-accsend="' + esc(s.name) + '" data-user="' + esc(s.user || '') + '">' + esc(t('share_send')) + '</button></div>'
+      + '<div class="acc-out"></div><div class="acc-list" style="margin-top:8px"></div>';
+  }
+  return h + '</div>';
+}
+
 function renderSites() {
   const list = $('sites-list');
+  const appsList = $('apps-list');
+  const archList = $('arch-list');
   let sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
-  sites = KIND_FILTER === 'all' ? sites : sites.filter(s => (s.kind || 'static') === KIND_FILTER);
-  if (!sites.length) { list.innerHTML = '<p class="mut">' + t('no_sites') + '</p>'; return; }
+  const statics = sites.filter(s => s.kind !== 'app');
+  const apps = sites.filter(s => s.kind === 'app');
+  const arch = (ARCHIVE || []).filter(a => OWNERS_FILTER === 'all' || (a.owner || a.user) === OWNERS_FILTER);
 
-  // Rendu immédiat : les cartes s'affichent tout de suite, les badges de
-  // statut (un appel par site, lent sur vps) sont patchés après résolution.
-  list.innerHTML = '';
-  sites.forEach(s => {
-    const a = act(s);
-    const div = document.createElement('div');
-    div.className = 'card hoverable site';
-    div.innerHTML = '<div class="meta">'
-      + '<div class="title"><strong>' + esc(s.name) + '</strong> <span data-stbadge="' + esc(s.name) + '" class="badge dim">\u2026</span>'
-      + ' <span class="badge role">' + esc(s.environment) + '</span>'
-      + (s.kind === 'app' ? ' <span class="badge ok">app</span>' : '')
-      + (s.owner ? ' <span class="badge dim">' + esc(s.owner) + '</span>' : '') + '</div>'
-      + '<a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a>'
-      + '<div class="mut small" style="margin-top:5px">'
-      + (s.created_at ? esc(t('created')) + ' ' + fmtDate(s.created_at) : '')
-      + (s.size_bytes != null ? ' \u00b7 ' + esc(t('disk_usage')) + ' ' + fmtBytes(s.size_bytes) : '')
-      + (ME.role === 'admin' && a.last_access ? ' \u00b7 ' + esc(t('last_visit')) + ' ' + fmtDateTime(a.last_access) + ' \u00b7 ' + (a.hits_today || 0) + ' ' + esc(t('visits_today')) : '')
-      + '</div></div>'
-      + '<div class="actions">'
-      + '<button class="ghost mini" data-vis="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-pub="' + (s.public !== false ? '1' : '') + '">' + (s.public !== false ? t('public') : t('private')) + '</button>'
-      + '<button class="ghost mini" data-edit="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('edit') + '</button>'
-      + '<button class="ghost mini" data-ren="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('rename') + '</button>'
-      + '<button class="ghost mini" data-share="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('share') + '</button>'
-      + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>';
-    list.appendChild(div);
-  });
+  list.innerHTML = statics.length ? statics.map(siteCardHtml).join('') : '<p class="mut">' + esc(t('no_sites')) + '</p>';
+  $('sect-apps').textContent = t('sec_apps') + ' (' + apps.length + ')';
+  appsList.innerHTML = apps.length ? apps.map(siteCardHtml).join('') : '<p class="mut">' + esc(t('no_apps')) + '</p>';
+  $('sect-arch').textContent = t('sec_archived') + ' (' + arch.length + ')';
+  archList.innerHTML = arch.length ? arch.map(a =>
+    '<div class="dcard"><div class="meta"><div class="title"><strong>' + esc(a.name) + '</strong> <span class="badge wait">' + esc(t('archived')) + '</span> <span class="badge dim">' + esc(a.environment) + '</span>' + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '') + '</div></div>'
+    + '<div class="mut small">' + esc(t('archived_on')) + ' ' + (a.archived_at ? fmtDateTime(a.archived_at) : '—') + '</div>'
+    + '<div class="actions" style="margin-top:8px"><button class="ghost mini" data-restore="' + esc(a.name) + '" data-user="' + esc(a.owner || a.user || '') + '">' + esc(t('restore')) + '</button></div></div>'
+  ).join('') : '<p class="mut">' + esc(t('no_archived')) + '</p>';
 
   const uq = n => n ? '?user=' + encodeURIComponent(n) : '';
-  list.querySelectorAll('[data-del]').forEach(b =>
-    b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
-  list.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit, b.dataset.user));
-  list.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren, b.dataset.user));
-  list.querySelectorAll('[data-share]').forEach(b => b.onclick = () => shareSite(b.dataset.share, b.dataset.user));
-  list.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
-    try {
-      await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility' + uq(b.dataset.user),
-        { public: b.dataset.pub !== '1' });
-      toast(t(b.dataset.pub === '1' ? 'now_private' : 'now_public', b.dataset.vis), 'ok');
-      loadSites();
-    } catch (e) { toast(e.message, 'err'); }
+  const all = [list, appsList, archList];
+  all.forEach(box => {
+    box.querySelectorAll('[data-del]').forEach(b =>
+      b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
+    box.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit, b.dataset.user));
+    box.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren, b.dataset.user));
+    box.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
+      try {
+        await api('PUT', '/sites/' + encodeURIComponent(b.dataset.vis) + '/visibility' + uq(b.dataset.user), { public: b.dataset.pub !== '1' });
+        toast(t(b.dataset.pub === '1' ? 'now_private' : 'now_public', b.dataset.vis), 'ok');
+        loadSites();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-acc]').forEach(b => b.onclick = () => {
+      const key = b.dataset.acc + '|' + (b.dataset.user || '');
+      OPEN_CARDS.has(key) ? OPEN_CARDS.delete(key) : OPEN_CARDS.add(key);
+      renderSites();
+      const card = document.querySelector('[data-card="' + key.replace(/"/g, '\\"') + '"]');
+      if (card && OPEN_CARDS.has(key)) loadAccessInto(card, b.dataset.acc, b.dataset.user);
+    });
+    box.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
+      try { await api('POST', '/archive/' + encodeURIComponent(b.dataset.restore) + '/restore' + uq(b.dataset.user)); toast(t('restored'), 'ok'); refresh(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-acclink]').forEach(b => b.onclick = async () => {
+      const email = (document.querySelector('[data-accemail="' + b.dataset.acclink + '"]') || {}).value?.trim();
+      if (!email) return;
+      try {
+        const r = await api('POST', '/sites/' + encodeURIComponent(b.dataset.acclink) + '/shares' + uq(b.dataset.user), { email, channels: ['ui', 'api', 'mcp'] });
+        const out = b.closest('.access-box').querySelector('.acc-out');
+        if (r.access_url) out.innerHTML = '<p class="ok-msg small">' + esc(t('share_sent', r.emailed_to)) + '</p><div class="token-row"><a href="' + esc(r.access_url) + '" target="_blank">' + esc(t('access_page_link')) + '</a></div>';
+        else out.innerHTML = '<p class="ok-msg small">' + esc(t('share_sent', r.emailed_to)) + '</p>';
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-accsend]').forEach(b => b.onclick = async () => {
+      const boxEl = b.closest('.access-box');
+      const email = boxEl.querySelector('input[type=email]').value.trim();
+      if (!email) return;
+      const channels = ['ui'].concat([...boxEl.querySelectorAll('input[data-ch]:checked')].map(c => c.dataset.ch));
+      try {
+        const r = await api('POST', '/sites/' + encodeURIComponent(b.dataset.accsend) + '/shares' + uq(b.dataset.user), { email, channels });
+        const out = boxEl.querySelector('.acc-out');
+        out.innerHTML = '<p class="ok-msg small">' + esc(t('share_sent', r.emailed_to)) + '</p>'
+          + (r.access_url ? '<div class="token-row"><a href="' + esc(r.access_url) + '" target="_blank">' + esc(t('access_page_link')) + '</a></div>' : '');
+        loadAccessInto(document.querySelector('[data-card="' + b.dataset.accsend + '|' + (b.dataset.user || '') + '"]'), b.dataset.accsend, b.dataset.user);
+      } catch (e) { toast(e.message, 'err'); }
+    });
   });
 
-  // Badges de statut : patch après résolution, sans bloquer l'affichage.
-  // Chaque résolution met aussi à jour la tuile « En ligne » (comptage
-  // des badges ok = ready_replicas >= 1), uniquement sans filtre actif —
-  // la tuile reste globale comme celle des sites.
+  // badges statut (patch async)
   const refreshLiveCount = () => {
     const lc = $('live-count');
-    if (lc && OWNERS_FILTER === 'all') lc.textContent = String(list.querySelectorAll('.badge.ok').length);
+    if (lc && OWNERS_FILTER === 'all') lc.textContent = String(document.querySelectorAll('[data-stbadge].badge.ok, [data-stbadge].ok').length);
   };
   sites.forEach(s => {
     api('GET', '/sites/' + encodeURIComponent(s.name) + (s.user && s.user !== ME.name ? '?user=' + encodeURIComponent(s.user) : '')).then(st => {
-      const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
-      if (el) el.outerHTML = badge(st);
+      document.querySelectorAll('[data-stbadge="' + s.name + '"]').forEach(el => el.outerHTML = badge(st));
       refreshLiveCount();
-    }).catch(() => {
-      const el = list.querySelector('[data-stbadge="' + esc(s.name) + '"]');
-      if (el) el.remove();
-      refreshLiveCount();
-    });
+    }).catch(() => {});
   });
+}
+
+async function loadAccessInto(card, name, user) {
+  const box = card.querySelector('[data-accbox]');
+  if (!box) return;
+  const list = box.querySelector('.acc-list');
+  if (!list) return;
+  const uq = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
+  try {
+    const r = await api('GET', '/sites/' + encodeURIComponent(name) + '/shares' + uq);
+    let html = '';
+    if (r.pending && r.pending.length) html += '<p class="mut small">' + esc(t('pending_shares')) + '</p>' + r.pending.map(e => '<div class="token-row"><code>' + esc(e) + '</code> <span class="badge dim">' + esc(t('pending_badge')) + '</span></div>').join('');
+    html += '<p class="mut small">' + esc(t('shared_with')) + '</p>';
+    html += r.shares.length ? r.shares.map(e => '<div class="token-row"><code>' + esc(e) + '</code>'
+      + ' <button class="ghost mini" data-rollout="' + esc(e) + '">' + esc(t('rollout_token')) + '</button>'
+      + ' <button class="danger mini" data-unshare="' + esc(e) + '">' + esc(t('revoke')) + '</button></div>').join('')
+      : '<p class="mut small">' + esc(t('no_shares')) + '</p>';
+    list.innerHTML = html;
+    list.querySelectorAll('[data-unshare]').forEach(b => b.onclick = async () => {
+      try { await api('DELETE', '/sites/' + encodeURIComponent(name) + '/shares' + uq, { email: b.dataset.unshare }); loadAccessInto(card, name, user); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    list.querySelectorAll('[data-rollout]').forEach(b => b.onclick = async () => {
+      try {
+        const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares/rollout' + uq, { email: b.dataset.rollout });
+        // Jamais de token brut affiché ici : on montre juste que le rollout est fait;
+        // les nouvelles valeurs sont révélées UNE fois sur la page d'accès (lien emailé).
+        toast(t('token_rollout'), 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  } catch (e) { list.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 
 async function shareSite(name, user) {

@@ -694,3 +694,18 @@ const I18N_C10 = {
 for (const [code, dict] of Object.entries(I18N_C10)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- onglet Deployments : sections + accès ---
+const I18N_C11 = {
+  en: { sec_apps: 'Apps', sec_archived: 'Archived', no_apps: 'No apps yet.', no_archived: 'Nothing archived.',
+    access_details: 'Details & access', public_hint: 'Anyone with the link can view it.', private_hint: 'Only the accounts you share with can access it.',
+    mcp_needs_token_public: 'MCP endpoint always requires a token, even on a public app: create a shareable access link.', access_link_btn: 'Create access link',
+    restored: 'Site restored', make_public: 'Make public', make_private: 'Make private' },
+  fr: { sec_apps: 'Apps', sec_archived: 'Archivés', no_apps: 'Aucune app pour le moment.', no_archived: 'Rien d\'archivé.',
+    access_details: 'Détails & accès', public_hint: 'Toute personne avec le lien peut la voir.', private_hint: 'Seuls les comptes avec qui vous partagez y ont accès.',
+    mcp_needs_token_public: 'Le endpoint MCP exige toujours un token, même sur une app publique : créez un lien d\'accès partageable.', access_link_btn: 'Créer un lien d\'accès',
+    restored: 'Site restauré', make_public: 'Rendre public', make_private: 'Rendre privé' }
+};
+for (const [code, dict] of Object.entries(I18N_C11)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

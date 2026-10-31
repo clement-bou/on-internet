@@ -377,6 +377,7 @@ pub fn scoped_site_token_allows(
     headers: &axum::http::HeaderMap,
     owner: &str,
     site: &str,
+    channel: &str,
 ) -> bool {
     let Some(value) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -387,11 +388,15 @@ pub fn scoped_site_token_allows(
     let hash = hash_token(token);
     let now = now_epoch();
     let prefix = format!("site#{owner}#{site}#");
+    let suffix = format!("#{channel}");
     let cfg = state.cfg.read().expect("lock config");
     cfg.auth.users.iter().flat_map(|u| &u.tokens).any(|t| {
         t.token_hash == hash
             && t.expires_at.map(|e| e > now).unwrap_or(false)
-            && t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false)
+            && t.scope
+                .as_deref()
+                .map(|s| s.starts_with(&prefix) && s.ends_with(&suffix))
+                .unwrap_or(false)
     })
 }
 

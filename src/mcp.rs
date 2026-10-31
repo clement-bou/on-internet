@@ -752,6 +752,22 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .public_url
                     .clone()
                     .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                // Canaux demandés (défaut ui). api/mcp => tokens scopés par canal,
+                // révélés UNIQUEMENT via le lien d'accès emailé — jamais ici.
+                let channels: Vec<String> = args.get("channels").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_else(|| vec!["ui".to_string()]);
+                for c in &channels {
+                    if !["ui", "api", "mcp"].contains(&c.as_str()) {
+                        return tool_error(format!("unknown channel: {c} (ui|api|mcp)"));
+                    }
+                }
+                let exposed = crate::api::sites::site_is_exposed_app_pub(&cfg, &identity.name, &name).await;
+                if exposed {
+                    for c in channels.iter().filter(|c| c.as_str() != "ui") {
+                        if let Err((_, msg)) = crate::api::sites::mint_scoped_site_token_pub_ch(&state, &identity.name, &name, &email, c) {
+                            return tool_error(msg);
+                        }
+                    }
+                }
                 // ADR-0013 : JAMAIS de token brut dans une réponse MCP (l'agent
                 // le verrait). On rend l'email + un LIEN vers la page d'accès
                 // plateforme /share/access (le token n'y est révélé que par rollout).

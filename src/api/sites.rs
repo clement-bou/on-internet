@@ -413,7 +413,7 @@ pub(crate) async fn site_access(
     let user = q.user.as_deref().unwrap_or("");
     // Token scopé « site#user#site#email » (ADR-0013) : ouvre le site en
     // bearer même sans compte (endpoints API/MCP exposés d'une app).
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site) {
+    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site, "api") {
         return StatusCode::OK;
     }
     match access::site_access_allowed(&cfg, identity.as_ref(), user, &q.site).await {
@@ -448,7 +448,7 @@ pub(crate) async fn site_access_bearer(
     }
     let user = q.user.as_deref().unwrap_or("");
     // Token scopé du site (partage API/MCP d'une app) accepté même sans compte.
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site) {
+    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site, "mcp") {
         return SC::OK;
     }
     let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
@@ -580,6 +580,10 @@ pub(crate) async fn purge_archive(
 #[derive(Deserialize)]
 pub struct ShareRequest {
     pub email: String,
+    /// Canaux accordés (ADR-0013) : "ui" (défaut, compte requis), "api",
+    /// "mcp" (tokens scopés par canal). Vide/absent = ["ui"].
+    #[serde(default)]
+    pub channels: Option<Vec<String>>,
     #[serde(default)]
     pub environment: Option<String>,
     /// Namespace visé (défaut : l'appelant ; admin seulement).
@@ -643,9 +647,13 @@ pub(crate) fn mint_scoped_site_token(
     owner: &str,
     site: &str,
     email: &str,
+    channel: Option<&str>,
 ) -> Result<String, (StatusCode, String)> {
     use crate::authx::AuthToken;
-    let scope = format!("site#{owner}#{site}#{email}");
+    let scope = match channel {
+        Some(c) => format!("site#{owner}#{site}#{email}#{c}"),
+        None => format!("site#{owner}#{site}#{email}"),
+    };
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let now = crate::authx::now_epoch();
     let ttl = cfg.auth.token_ttl_secs;
@@ -665,7 +673,7 @@ pub(crate) fn mint_scoped_site_token(
         }
         let short = &email[..email.len().min(12)];
         user.tokens.push(AuthToken {
-            name: format!("share-{site}-{short}"),
+            name: format!("share-{site}-{short}{}", channel.map(|c| format!("-{c}")).unwrap_or_default()),
             token_hash: crate::authx::hash_token(&token),
             created_at: Some(now),
             last_used_at: None,
@@ -733,6 +741,22 @@ pub(crate) async fn create_share(
     // App exposée (API/MCP) ? -> on rendra un LIEN vers la page d'accès,
     // jamais le token brut (ADR-0013 : un token n'est jamais exposé à un LLM).
     let exposed = site_is_exposed_app(&cfg, &user, &name).await;
+    // Canaux demandés (défaut : ui seul). api/mcp => un token scopé par canal.
+    let channels: Vec<String> = req
+        .channels
+        .clone()
+        .unwrap_or_else(|| vec!["ui".to_string()]);
+    for c in &channels {
+        if !["ui", "api", "mcp"].contains(&c.as_str()) {
+            return Err((StatusCode::BAD_REQUEST, format!("canal inconnu: {c} (ui|api|mcp)")));
+        }
+    }
+    if exposed {
+        for c in channels.iter().filter(|c| c.as_str() != "ui") {
+            mint_scoped_site_token(&state, &user, &name, &req.email, Some(c))
+                .map_err(|e| e)?;
+        }
+    }
     let emailed_to = deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base)
         .await
         .map_err(|e| super::access_err(e))?;
@@ -778,34 +802,46 @@ pub(crate) async fn rollout_share_token(
         .await
         .map_err(access_err)?;
     let email = req.email.trim().to_lowercase();
-    let scope = format!("site#{user}#{name}#{email}");
+    let prefix = format!("site#{user}#{name}#{email}#");
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let now = crate::authx::now_epoch();
     let ttl = cfg.auth.token_ttl_secs;
-    let token = crate::authx::generate_token();
     let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
-    if !owner.tokens.iter().any(|t| t.scope.as_deref() == Some(scope.as_str())) {
-        // Mint à la demande (premier rollout) : respecte le quota de tokens.
-        if owner.tokens.len() >= cfg.auth.max_tokens_per_user {
-            return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint — révoquez-en un".into()));
+    // Tous les tokens scopés de ce partage (un par canal) sont renouvelés.
+    let mut out = serde_json::Map::new();
+    let mut any = false;
+    for t in owner.tokens.iter_mut() {
+        if t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false) {
+            any = true;
+            let token = crate::authx::generate_token();
+            t.token_hash = crate::authx::hash_token(&token);
+            t.expires_at = Some(now + ttl);
+            let channel = t.scope.as_deref().unwrap().rsplit('#').next().unwrap_or("").to_string();
+            out.insert(channel, serde_json::Value::String(token));
         }
-        let short = &email[..email.len().min(12)];
-        owner.tokens.push(crate::authx::AuthToken {
-            name: format!("share-{name}-{short}"),
-            token_hash: crate::authx::hash_token(&token),
-            created_at: Some(now),
-            last_used_at: None,
-            refresh_hash: None,
-            expires_at: Some(now + ttl),
-            scope: Some(scope.clone()),
-        });
     }
-    let t = owner.tokens.iter_mut().find(|t| t.scope.as_deref() == Some(scope.as_str())).unwrap();
-    t.token_hash = crate::authx::hash_token(&token);
-    t.expires_at = Some(now + ttl);
-    let tok_name = t.name.clone();
+    if !any {
+        // Premier rollout : mint un token par canal demandé (défaut api+mcp si app exposée)
+        let short = &email[..email.len().min(12)];
+        for ch in ["api", "mcp"] {
+            if owner.tokens.len() >= cfg.auth.max_tokens_per_user {
+                return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint — révoquez-en un".into()));
+            }
+            let token = crate::authx::generate_token();
+            owner.tokens.push(crate::authx::AuthToken {
+                name: format!("share-{name}-{short}-{ch}"),
+                token_hash: crate::authx::hash_token(&token),
+                created_at: Some(now),
+                last_used_at: None,
+                refresh_hash: None,
+                expires_at: Some(now + ttl),
+                scope: Some(format!("{prefix}{ch}")),
+            });
+            out.insert(ch.to_string(), serde_json::Value::String(token));
+        }
+    }
     crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
-    Ok(Json(serde_json::json!({ "name": tok_name, "token": token, "note": "shown once; old value revoked" })))
+    Ok(Json(serde_json::json!({ "tokens": out, "note": "shown once; old values revoked" })))
 }
 
 /// Révoque un grant (owner/admin). Perte d'accès immédiate.
@@ -827,9 +863,9 @@ pub(crate) async fn delete_share(
     // Révoque le token scopé du partage (ADR-0013) : perte d'accès API/MCP immédiate.
     {
         let mut cfg2 = state.cfg.read().expect("lock config").clone();
-        let scope_prefix = format!("site#{user}#{name}#{}", req.email.trim().to_lowercase());
+        let scope_prefix = format!("site#{user}#{name}#{}#", req.email.trim().to_lowercase());
         if let Some(owner) = cfg2.auth.users.iter_mut().find(|u| u.name == user) {
-            owner.tokens.retain(|t| t.scope.as_deref() != Some(scope_prefix.as_str()));
+            owner.tokens.retain(|t| !t.scope.as_deref().map(|s| s.starts_with(&scope_prefix)).unwrap_or(false));
         }
         let _ = crate::store::persist(&state, cfg2);
     }
@@ -839,8 +875,12 @@ pub(crate) async fn delete_share(
 
 // wrappers pub pour le MCP
 pub fn mint_scoped_site_token_pub(state: &AppState, owner: &str, site: &str, email: &str) -> Result<String, (StatusCode, String)> {
-    mint_scoped_site_token(state, owner, site, email)
+    mint_scoped_site_token(state, owner, site, email, None)
 }
 pub async fn site_is_exposed_app_pub(cfg: &crate::store::Config, user: &str, name: &str) -> bool {
     site_is_exposed_app(cfg, user, name).await
+}
+
+pub fn mint_scoped_site_token_pub_ch(state: &AppState, owner: &str, site: &str, email: &str, channel: &str) -> Result<String, (StatusCode, String)> {
+    mint_scoped_site_token(state, owner, site, email, Some(channel))
 }

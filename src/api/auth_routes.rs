@@ -901,9 +901,47 @@ pub(crate) async fn share_access_rollout(
     if !crate::api::sites::site_is_exposed_app_pub(&cfg, &user, &site).await {
         return Err((StatusCode::BAD_REQUEST, "ce site n'expose pas d'API/MCP".into()));
     }
-    let token = crate::api::sites::mint_scoped_site_token_pub(&state, &user, &site, &email)
-        .map_err(|(_, m)| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
-    Ok(Json(serde_json::json!({ "token": token, "note": "shown once; previous value revoked" })))
+    // Renouvelle tous les tokens scopés de ce partage (un par canal) et les
+    // retourne UNE fois sous forme de map canal -> token (jamais via l'API agent).
+    let mut out = serde_json::Map::new();
+    {
+        let prefix = format!("site#{user}#{site}#{email}#");
+        let mut cfg = state.cfg.read().expect("lock config").clone();
+        let now = crate::authx::now_epoch();
+        let ttl = cfg.auth.token_ttl_secs;
+        let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
+        let mut any = false;
+        for t in owner.tokens.iter_mut() {
+            if t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false) {
+                any = true;
+                let tok = crate::authx::generate_token();
+                t.token_hash = crate::authx::hash_token(&tok);
+                t.expires_at = Some(now + ttl);
+                let ch = t.scope.as_deref().unwrap().rsplit('#').next().unwrap_or("").to_string();
+                out.insert(ch, serde_json::Value::String(tok));
+            }
+        }
+        if !any {
+            // Premier reveal : mint api + mcp.
+            let short = &email[..email.len().min(12)];
+            for ch in ["api", "mcp"] {
+                if owner.tokens.len() >= cfg.auth.max_tokens_per_user { break; }
+                let tok = crate::authx::generate_token();
+                owner.tokens.push(crate::authx::AuthToken {
+                    name: format!("share-{site}-{short}-{ch}"),
+                    token_hash: crate::authx::hash_token(&tok),
+                    created_at: Some(now),
+                    last_used_at: None,
+                    refresh_hash: None,
+                    expires_at: Some(now + ttl),
+                    scope: Some(format!("{prefix}{ch}")),
+                });
+                out.insert(ch.to_string(), serde_json::Value::String(tok));
+            }
+        }
+        crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    }
+    Ok(Json(serde_json::json!({ "tokens": out, "note": "shown once; previous values revoked" })))
 }
 
 /// Consommation d'un lien de partage (parcours 1 & 2 de l'ADR-0008) :
