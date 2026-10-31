@@ -88,3 +88,25 @@ the databases chantier will bring the right primitive.
   + network isolation + the S3 egress path only.
 - The object store becomes a new platform component with its own
   hardening surface (per-user credentials, bucket policies).
+
+## Kind conversion (decided 2026-10-30)
+
+Sites convert **in place** between kinds — no delete/recreate:
+
+- **static → app** (upgrade): requires `files` (Dockerfile contract);
+  the HTML is replaced by sources + container. Full rollback (original
+  page and meta restored) if the build fails.
+- **app → static** (downgrade): requires `html`; container, image and
+  sources are removed, the port is freed. **Buckets are kept** — data
+  belongs to the user, not the site.
+- URL, visibility, shares, icon and creation date survive: it is the
+  same site changing nature.
+
+Rationale: agents should right-size deployments. Static is the default
+(fast, cheap, no attack surface); apps only when logic/persistence is
+needed. A convert tool (REST + MCP) lets the agent upgrade or downgrade
+as requirements evolve instead of guessing upfront.
+
+Security note (same-session audit): build logs returned to the agent
+are framed as UNTRUSTED OUTPUT (prompt-injection defense); dangling
+images are pruned after each build.

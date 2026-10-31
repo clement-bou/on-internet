@@ -1969,3 +1969,113 @@ async fn ac14_token_ttl_enforced() {
     let res = i.get(&fresh, "/sites").await;
     assert_eq!(res.status(), 401, "token expiré refusé (fin de vie #11)");
 }
+
+/// ADR-0011 : conversion de kind IN PLACE. Upgrade static->app (files
+/// requis, rollback intégral si le build échoue), downgrade app->static
+/// (html requis, conteneur/sources supprimés, buckets conservés). L'URL
+/// et les méta survivent — c'est le même site.
+#[tokio::test]
+async fn ac15_site_kind_conversion() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("kindconv").await;
+
+    // 1. Site statique vivant.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "conv", "html": "<h1>Statique</h1>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "création statique");
+    let created: Value = res.json().await.unwrap();
+    // Contrat de sérialisation : "kind" est omis pour un statique.
+    assert!(created["kind"].is_null(), "kind omis pour un statique: {created}");
+
+    // 2. Upgrade SANS files : 400 (contrat).
+    let res = i
+        .req("POST", "/sites/conv/convert")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "kind": "app" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "upgrade exige files");
+
+    let files = serde_json::json!({
+        "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
+        "src/main.rs": "fn main() {}",
+    });
+    let res = i
+        .req("POST", "/sites/conv/convert")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "kind": "app", "files": files }))
+        .send()
+        .await
+        .unwrap();
+    if podman_ready() {
+        // Upgrade réussi : kind=app, plus d'index.html, sources vivantes.
+        assert_eq!(res.status(), 200, "upgrade vers app");
+        let up: Value = res.json().await.unwrap();
+        assert_eq!(up["kind"], "app");
+        assert!(!i.dir.join("www/admin/conv/index.html").exists(), "plus d'index.html");
+        assert!(i.dir.join("apps/admin/conv/Dockerfile").exists(), "sources présentes");
+
+        // Re-upgrade : 409 (déjà une app).
+        let res = i
+            .req("POST", "/sites/conv/convert")
+            .await
+            .bearer_auth(&i.admin_token)
+            .json(&serde_json::json!({ "kind": "app", "files": files }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 409, "double upgrade refusé");
+
+        // Downgrade SANS html : 400.
+        let res = i
+            .req("POST", "/sites/conv/convert")
+            .await
+            .bearer_auth(&i.admin_token)
+            .json(&serde_json::json!({ "kind": "static" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "downgrade exige html");
+
+        // Downgrade : kind=static, index.html de retour, sources envolées.
+        let res = i
+            .req("POST", "/sites/conv/convert")
+            .await
+            .bearer_auth(&i.admin_token)
+            .json(&serde_json::json!({ "kind": "static", "html": "<h1>Retour statique</h1>" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "downgrade vers statique");
+        let down: Value = res.json().await.unwrap();
+        assert!(down["kind"].is_null(), "kind omis pour un statique: {down}");
+        assert!(i.dir.join("www/admin/conv/index.html").exists(), "index.html restauré");
+        assert!(!i.dir.join("apps/admin/conv").exists(), "sources supprimées");
+
+        // L'URL ne bouge pas : le même site a changé de nature.
+        assert_eq!(up["url"], down["url"], "URL conservée");
+    } else {
+        // Pas de podman : échec PROPRE (422 actionnable) et ROLLBACK —
+        // le site statique est intact à l'identique.
+        assert_eq!(res.status(), 422, "échec de build : 422 avec logs, pas 500");
+        assert!(i.dir.join("www/admin/conv/index.html").exists(), "index.html intact (rollback)");
+        assert!(!i.dir.join("apps/admin/conv").exists(), "sources rollbackées");
+        let res = i.get(&i.admin_token, "/sites").await;
+        let sites: Value = res.json().await.unwrap();
+        let conv = sites.as_array().unwrap().iter().find(|s| s["name"] == "conv").unwrap();
+        assert!(conv["kind"].is_null(), "toujours statique après rollback: {conv}");
+    }
+
+    // Nettoyage.
+    let res = i.req("DELETE", "/sites/conv").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+}

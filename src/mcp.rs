@@ -84,6 +84,21 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "convert_site",
+            "description": "Converts an existing site between kinds IN PLACE (ADR-0011). static -> app (upgrade): provide files (Dockerfile required); the site gains a container and can use S3 state; deploys slower. app -> static (downgrade): provide html; the container and sources are removed, the port is freed, S3 buckets are KEPT. URL, visibility, shares, icon and creation date survive — no delete/recreate needed. RIGHT-SIZING: default to static; upgrade only when the user needs logic, data or persistence; downgrade when state is no longer needed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["static", "app"], "description": "Target kind" },
+                    "html": { "type": "string", "description": "Replacement static page (required for app -> static)" },
+                    "files": { "type": "object", "description": "Project folder (required for static -> app): relative path -> file content, Dockerfile at the root", "additionalProperties": { "type": "string" } },
+                    "environment": { "type": "string", "description": "Target environment (optional)" }
+                },
+                "required": ["name", "kind"]
+            }
+        },
+        {
             "name": "create_bucket",
             "description": "Creates an S3 storage bucket for the user (persistent object storage, ADR-0011). Quotas: limited number of buckets per user, each capped in size (default 100 MB, enforced by the S3 store). Bucket credentials are NOT delivered yet (secrets come later) — creating a bucket now reserves the storage.",
             "inputSchema": {
@@ -444,6 +459,36 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             .map(|_| {
                                 crate::git::schedule_sync(state);
                                 serde_json::to_value(st).unwrap()
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        },
+        "convert_site" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            let Ok(kind) = arg_str("kind") else {
+                return tool_error("missing argument: kind (static or app)".to_string());
+            };
+            let html = args.get("html").and_then(|v| v.as_str()).unwrap_or("");
+            let files: Option<std::collections::BTreeMap<String, String>> = args
+                .get("files")
+                .and_then(|v| v.as_object())
+                .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect());
+            let environment = env_arg();
+            match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                Ok(st) => {
+                    if environment.map_or(false, |e| e != st.environment) {
+                        Err(format!("invalid environment: the site lives on {}", st.environment))
+                    } else {
+                        crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), crate::storage::app_s3_env(state, &identity.name).await.as_deref())
+                            .await
+                            .map(|info| {
+                                crate::git::schedule_sync(state);
+                                serde_json::to_value(info).unwrap()
                             })
                             .map_err(|e| e.to_string())
                     }

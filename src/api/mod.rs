@@ -302,6 +302,7 @@ pub fn router(state: AppState) -> Router {
             get(sites::site_status).put(sites::update_site).delete(sites::delete_site),
         )
         .route("/sites/{name}/rename", post(sites::rename_site))
+        .route("/sites/{name}/convert", post(sites::convert_site))
         .route(
             "/sites/{name}/visibility",
             axum::routing::put(sites::set_site_visibility),

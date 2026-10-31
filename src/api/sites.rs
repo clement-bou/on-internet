@@ -51,6 +51,19 @@ pub struct UpdateSiteRequest {
 }
 
 #[derive(Deserialize)]
+pub struct ConvertSiteRequest {
+    /// Kind cible : "static" (downgrade) ou "app" (upgrade, ADR-0011).
+    pub kind: String,
+    pub environment: Option<String>,
+    /// HTML de la page de remplacement (downgrade app -> static).
+    #[serde(default)]
+    pub html: Option<String>,
+    /// Dossier projet complet (upgrade static -> app), Dockerfile requis.
+    #[serde(default)]
+    pub files: Option<std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
 pub struct SiteQuery {
     pub environment: Option<String>,
     /// Namespace visé (défaut : celui de l'appelant ; admin seulement).
@@ -206,6 +219,62 @@ pub(crate) async fn update_site(
             StatusCode::NO_CONTENT
         })
         .map_err(|e| super::internal_err("deploy", e))
+}
+
+pub(crate) async fn convert_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+    Json(req): Json<ConvertSiteRequest>,
+) -> Result<Json<SiteInfo>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    if req.environment.map_or(false, |e| e != st.environment) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("environnement invalide : le site vit sur {}", st.environment),
+        ));
+    }
+    match deploy::convert_site(
+        &cfg,
+        Some(&st.environment),
+        &user,
+        &name,
+        &req.kind,
+        req.html.as_deref().unwrap_or(""),
+        req.files.as_ref(),
+        crate::storage::app_s3_env(&state, &user).await.as_deref(),
+    )
+    .await
+    {
+        Ok(info) => {
+            crate::git::schedule_sync(&state);
+            Ok(Json(info))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("déjà une app") || msg.contains("déjà statique") {
+                Err((StatusCode::CONFLICT, msg))
+            } else if msg.starts_with("upgrade vers app")
+                || msg.starts_with("downgrade vers statique")
+                || msg.starts_with("kind inconnu")
+                || msg.starts_with("conversion : site introuvable")
+                || msg.starts_with("dossier projet")
+            {
+                Err((StatusCode::BAD_REQUEST, msg))
+            } else if msg.starts_with("conversion annulée") {
+                // 422 actionnable : le message embarque la queue des logs
+                // podman, cadrée comme sortie NON FIABLE (anti-injection).
+                Err((StatusCode::UNPROCESSABLE_ENTITY, msg))
+            } else {
+                Err(super::internal_err("convert_site", e))
+            }
+        }
+    }
 }
 
 pub(crate) async fn delete_site(

@@ -235,6 +235,81 @@ pub async fn create_site(
     Ok(info)
 }
 
+/// Conversion de kind (ADR-0011) : static -> app (upgrade, files requis)
+/// ou app -> static (downgrade, html requis). URL, visibilité, partages,
+/// icône, created_at et quotas survivent — c'est le MÊME site qui change
+/// de nature, pas une suppression/recréation.
+pub async fn convert_site(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    ns_user: &str,
+    name: &str,
+    to_kind: &str,
+    html: &str,
+    files: Option<&std::collections::BTreeMap<String, String>>,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<SiteInfo> {
+    crate::domain::validate_name(ns_user)?;
+    crate::domain::validate_name(name)?;
+    let env = resolve_site_env(cfg, requested_env, ns_user, name).await?;
+    let status = site_status(cfg, ns_user, name).await?;
+    let public = status.public;
+    let info = SiteInfo {
+        name: name.to_string(),
+        user: ns_user.to_string(),
+        url: env.url_for_user(ns_user, name),
+        environment: status.environment,
+        owner: status.owner,
+        created_at: status.created_at,
+        public,
+        kind: to_kind.to_string(),
+        size_bytes: None,
+    };
+    match to_kind {
+        crate::domain::KIND_APP => {
+            let files = files.ok_or_else(|| {
+                anyhow!("upgrade vers app : envoyez files (dossier projet complet avec Dockerfile)")
+            })?;
+            crate::domain::validate_project_files(files)?;
+            ensure_host_capacity(cfg, &info.environment, env).await?;
+            if env.type_ != ENV_VPS {
+                return Err(anyhow!(
+                    "kind=app n'est supporté que sur un environnement VPS (podman) pour l'instant (ADR-0011)"
+                ));
+            }
+            if env.host.is_empty() {
+                return Err(anyhow!("environnement {} : host non configuré", info.environment));
+            }
+            crate::providers::vps::convert_static_to_app(env, ns_user, name, files, s3_env).await?;
+        }
+        crate::domain::KIND_STATIC => {
+            if html.trim().is_empty() {
+                return Err(anyhow!(
+                    "downgrade vers statique : envoyez le html de la page qui remplace l'app"
+                ));
+            }
+            if html.len() > cfg.kubernetes.max_html_bytes {
+                return Err(anyhow!(
+                    "html trop volumineux (> {} octets)",
+                    cfg.kubernetes.max_html_bytes
+                ));
+            }
+            if env.type_ != ENV_VPS {
+                return Err(anyhow!(
+                    "conversion : seuls les sites VPS convertissent aujourd'hui (ADR-0011)"
+                ));
+            }
+            if env.host.is_empty() {
+                return Err(anyhow!("environnement {} : host non configuré", info.environment));
+            }
+            crate::providers::vps::convert_app_to_static(env, ns_user, name, html).await?;
+        }
+        other => return Err(anyhow!("kind inconnu: {other}")),
+    }
+    tracing::info!("site {ns_user}/{name} converti en kind={to_kind}");
+    Ok(info)
+}
+
 /// Environnement d'un site : explicite si demandé, sinon celui où le site vit.
 /// Sans environnement explicite, erreur si le site est introuvable.
 async fn resolve_site_env<'a>(
