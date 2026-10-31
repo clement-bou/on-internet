@@ -93,36 +93,35 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+/// L'UI n'est JAMAIS mise en cache navigateur (no-store) : les mises à
+/// jour du panel doivent être visibles immédiatement.
+async fn index() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store, must-revalidate")], Html(INDEX_HTML))
 }
 
 /// Favicon du panel admin : globe "world wide web" (SVG embarqué).
 pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="29" fill="#007aff"/><g fill="none" stroke="#fff" stroke-width="2.5"><circle cx="32" cy="32" r="20"/><ellipse cx="32" cy="32" rx="9" ry="20"/><path d="M12.6 24h38.8M12.6 40h38.8M32 12v40"/></g></svg>"##;
 
 async fn favicon() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-store, must-revalidate"),
+        ],
+        FAVICON_SVG,
+    )
 }
 
 async fn i18n_a() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        I18N_JS_A,
-    )
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, must-revalidate")], I18N_JS_A)
 }
 
 async fn i18n_b() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        I18N_JS_B,
-    )
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, must-revalidate")], I18N_JS_B)
 }
 
 async fn i18n_c() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        I18N_JS_C,
-    )
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, must-revalidate")], I18N_JS_C)
 }
 
 async fn whoami(
