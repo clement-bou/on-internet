@@ -43,6 +43,14 @@ Relevant points for vulnerability analysis:
   to verify codes) and live session identifiers in
   `<config>.sessions.json` (equivalent to bearer credentials). Keep the
   config directory accessible only to the service user.
+- **App runtime isolation** (ADR-0015): app containers run rootless
+  (podman) on per-app **internal** networks — no runtime internet egress,
+  no host access (no sshd/platform API reachability), and no
+  app-to-app traffic. Storage is reached through a containerized S3
+  backend on the app's own network (`http://oi-garage.dns.podman:3900`),
+  authenticated with the owner's S3 key; published app ports listen on a
+  dedicated `127.0.0.2` loopback alias proxied by nginx. Egress is
+  available **only during image build**.
 - The configuration file `config.yaml` (which holds these hashes and
   secrets) is **excluded from the Git repository** (`.gitignore`) and never
   committed; a sanitized template is provided as `config.yaml.example`.

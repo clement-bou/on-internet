@@ -16,3 +16,7 @@ Template: Status / Context / Decision / Consequences. Content is in English.
 | 0009 | v3 namespace model — user-owned namespaces, editable username | Accepted (retroactive) |
 | 0010 | OAuth 2.1 provider for hosted MCP clients (claude.ai et al.) | Accepted |
 | 0011 | Stateful artifacts — apps via podman + object storage; VPS first, K8s later | Accepted (VPS-first scope) |
+| 0012 | Quota profiles (site/app/storage per profile, admin-managed) | Accepted |
+| 0013 | Apps expose API/MCP endpoints; tokens revealed only in the panel, never to agents | Accepted |
+| 0014 | App preview slot (`/<name>-pv/`) for UI iteration without touching the live | Accepted |
+| 0015 | Per-app internal networks — zero runtime egress, containerized storage, no host loopback | Accepted (verified in prod) |

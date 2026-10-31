@@ -180,8 +180,9 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_keys: Vec<S3KeyEntry>,
     /// Endpoint S3 VU PAR LES CONTENEURS d'apps (mode VPS standalone) :
-    /// passerelle hôte slirp — 10.0.2.2 = loopback de l'hôte depuis un
-    /// conteneur rootless, pointe vers Garage (127.0.0.1:3900).
+    /// le conteneur de stockage `oi-garage`, connecté au réseau interne
+    /// de chaque app, résout par le DNS podman (F1+F2, audit 2026-10-30
+    /// — plus d'accès au loopback de l'hôte depuis les apps).
     #[serde(default = "default_app_s3_endpoint")]
     pub app_s3_endpoint: String,
 }
@@ -196,7 +197,7 @@ pub struct S3KeyEntry {
 }
 
 fn default_app_s3_endpoint() -> String {
-    "http://10.0.2.2:3900".to_string()
+    "http://oi-garage.dns.podman:3900".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
