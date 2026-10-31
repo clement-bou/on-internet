@@ -235,7 +235,7 @@ pub(crate) async fn home_page(
         .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
     let html = HOME_HTML
         .replace("/*__HOME_DATA__*/", &format!("window.__HOME_DATA__ = {json};"))
-        .replace("/*__API_BASE__*/", &api_base);
+        .replace("/*__API_BASE__*/", &format!("{}/", api_base.trim_end_matches('/')));
     Ok(Html(html))
 }
 

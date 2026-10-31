@@ -3085,6 +3085,8 @@ async fn ac25_home_dashboard() {
     assert!(html.contains("window.__HOME_DATA__"), "données embarquées");
     assert!(html.contains("\"user\""), "JSON présent");
     assert!(!html.contains("/*__HOME_DATA__*/"), "placeholder remplacé");
+    assert!(!html.contains("/*__API_BASE__*/"), "placeholder API base remplacé");
+    assert!(html.contains("/i18n-a.js"), "src i18n avec slash");
 
     // ns-access interne : avec le secret + identité owner => 200 ; sans identité => 403.
     let res = i.req("GET", "/auth/ns-access?user=admin").await
