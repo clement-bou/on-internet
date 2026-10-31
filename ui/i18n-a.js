@@ -1,6 +1,10 @@
 // on-internet UI translations — part A (en, fr, de, es, it, pt, nl, pl, sv, da, fi, nb)
 const I18N = {
   en: {
+    profiles_title: 'Quota profiles', profiles_hint: 'A profile bounds a user\'s resources: max sites and aggregate object storage (MB). Default profile: basic (5 sites / 50 MB). Assign a profile to each user from the Users tab.',
+    add_profile: 'Add profile', profile_name: 'Profile', col_sites: 'Max sites', col_storage: 'Storage', col_users: 'Users',
+    default_badge: 'default', profile_badge: 'profile', profile_assign: 'Assign profile', profile_saved: 'Profile saved',
+    confirm_delete_profile: 'Delete profile {0}?', prompt_profile_sites: 'Max sites for {0} (empty = unlimited):', prompt_profile_storage: 'Storage quota in MB for {0} (empty = unlimited):',
     tab_password: 'Password', tab_token: 'Token',
     login_id: 'Email or name', login_btn: 'Sign in',
     login_forgot: 'Forgot your password? Ask your administrator for a reset link.',
@@ -41,6 +45,10 @@ const I18N = {
     err_required: 'Authentication required'
   },
   fr: {
+    profiles_title: 'Profils de quotas', profiles_hint: 'Un profil borne les ressources d\'un utilisateur : nb max de sites et stockage object agr\u00e9g\u00e9 (Mo). Profil par d\u00e9faut : basic (5 sites / 50 Mo). Assignez un profil \u00e0 chaque utilisateur depuis l\'onglet Utilisateurs.',
+    add_profile: 'Ajouter un profil', profile_name: 'Profil', col_sites: 'Sites max', col_storage: 'Stockage', col_users: 'Users',
+    default_badge: 'd\u00e9faut', profile_badge: 'profil', profile_assign: 'Assigner un profil', profile_saved: 'Profil enregistr\u00e9',
+    confirm_delete_profile: 'Supprimer le profil {0} ?', prompt_profile_sites: 'Nb max de sites pour {0} (vide = illimit\u00e9) :', prompt_profile_storage: 'Quota de stockage en Mo pour {0} (vide = illimit\u00e9) :',
     tab_password: 'Mot de passe', tab_token: 'Token',
     login_id: 'Email ou nom', login_btn: 'Se connecter',
     login_forgot: 'Mot de passe oublié ? Demande un lien de reset à ton administrateur.',

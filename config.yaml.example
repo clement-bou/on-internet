@@ -43,6 +43,14 @@ auth:
   # Aucun token n'est permanent : à l'expiration, l'agent doit être
   # reconfiguré (rollout depuis la UI) ou repasser par le refresh OAuth.
   token_ttl_secs: 7776000
+  # Profils de quotas (ADR-0012) : nb max de sites + stockage object
+  # agrégé (Mo) PAR USER. Le profil par défaut s'applique aux users
+  # sans assignation explicite.
+  default_profile: basic
+  profiles:
+    - name: basic
+      max_sites: 5
+      storage_mb: 50
   users:
   # token_hash = "sha256$" + sha256 hex du token :
   #   printf '%s' "$TOKEN" | sha256sum

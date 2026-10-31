@@ -53,9 +53,15 @@ pub struct PublicUser {
     /// Usage de stockage S3 du user (octets) — None si store indisponible.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_used_bytes: Option<u64>,
-    /// Quota de stockage total du user (max_buckets * bucket_quota_mb).
+    /// Quota de stockage total du user, dérivé de son PROFIL (ADR-0012).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_quota_bytes: Option<u64>,
+    /// Profil de quotas assigné (ADR-0012) — None = profil par défaut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Quota de sites effectif (override user, sinon profil). None = illimité.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sites_effective: Option<usize>,
 }
 
 #[derive(serde::Serialize)]
@@ -98,7 +104,6 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                 *acc.entry(owner).or_insert(0) += used;
                 acc
             });
-    let quota = crate::storage::user_storage_quota(&cfg);
     let storage_on = crate::storage::storage_env(&cfg).is_ok();
     Json(
         cfg.auth
@@ -124,7 +129,11 @@ pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly)
                 required_totp: u.required_totp,
                 invited_by: u.invited_by.clone(),
                 storage_used_bytes: storage_on.then(|| usage.get(&u.name).copied().unwrap_or(0)),
-                storage_quota_bytes: storage_on.then_some(quota),
+                storage_quota_bytes: storage_on
+                    .then(|| crate::store::effective_storage_quota_bytes(&cfg, u))
+                    .flatten(),
+                profile: u.profile.clone(),
+                max_sites_effective: crate::store::effective_max_sites(&cfg, u),
             })
             .collect(),
     )
@@ -145,12 +154,6 @@ pub(crate) async fn create_user(
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
 
-    let default_quota = state
-        .cfg
-        .read()
-        .expect("lock config")
-        .auth
-        .default_max_sites;
     let token_ttl = state
         .cfg
         .read()
@@ -173,7 +176,8 @@ pub(crate) async fn create_user(
         }],
         token_hash: None,
         reset_token_hash: None,
-        max_sites: Some(default_quota),
+        max_sites: None, // le PROFIL décide (ADR-0012)
+        profile: None,
         totp_secret: None,
         totp_pending_secret: None,
         totp_recovery: vec![],

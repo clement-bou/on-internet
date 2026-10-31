@@ -370,3 +370,146 @@ pub(crate) async fn update_environment(
     persist(&state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(out))
 }
+
+// ---------- Profils de quotas (ADR-0012) ----------
+
+/// Liste les profils + nombre d'utilisateurs rattachés.
+pub(crate) async fn list_profiles(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let profiles: Vec<serde_json::Value> = cfg
+        .auth
+        .profiles
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "max_sites": p.max_sites,
+                "storage_mb": p.storage_mb,
+                "is_default": p.name == cfg.auth.default_profile,
+                "users": cfg.auth.users.iter().filter(|u| u.profile.as_deref() == Some(p.name.as_str())).count(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "profiles": profiles,
+        "default_profile": cfg.auth.default_profile,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct ProfileRequest {
+    pub name: Option<String>,
+    pub max_sites: Option<usize>,
+    pub storage_mb: Option<u64>,
+}
+
+fn validate_profile_name(name: &str) -> Result<(), (StatusCode, String)> {
+    crate::domain::validate_name(name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+pub(crate) async fn create_profile(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Json(req): Json<ProfileRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let name = req.name.unwrap_or_default();
+    validate_profile_name(&name)?;
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if cfg.auth.profile_of(&name).is_some() {
+        return Err((StatusCode::CONFLICT, "ce profil existe déjà".into()));
+    }
+    cfg.auth.profiles.push(crate::store::Profile {
+        name: name.clone(),
+        max_sites: req.max_sites,
+        storage_mb: req.storage_mb,
+    });
+    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(Json(serde_json::json!({ "created": name })))
+}
+
+pub(crate) async fn update_profile(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<ProfileRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let p = cfg
+        .auth
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "profil introuvable".to_string()))?;
+    if let Some(m) = req.max_sites {
+        p.max_sites = Some(m);
+    }
+    if let Some(m) = req.storage_mb {
+        p.storage_mb = Some(m);
+    }
+    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(Json(serde_json::json!({ "updated": name })))
+}
+
+pub(crate) async fn delete_profile(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if name == cfg.auth.default_profile {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "impossible de supprimer le profil par défaut".into(),
+        ));
+    }
+    let in_use = cfg
+        .auth
+        .users
+        .iter()
+        .any(|u| u.profile.as_deref() == Some(name.as_str()));
+    if in_use {
+        return Err((
+            StatusCode::CONFLICT,
+            "des utilisateurs utilisent ce profil — réassignez-les d'abord".into(),
+        ));
+    }
+    let before = cfg.auth.profiles.len();
+    cfg.auth.profiles.retain(|p| p.name != name);
+    if cfg.auth.profiles.len() == before {
+        return Err((StatusCode::NOT_FOUND, "profil introuvable".into()));
+    }
+    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct SetProfileRequest {
+    /// Nom du profil, ou null pour retomber sur le profil par défaut.
+    pub profile: Option<String>,
+}
+
+pub(crate) async fn set_user_profile(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<SetProfileRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if let Some(p) = &req.profile {
+        if cfg.auth.profile_of(p).is_none() {
+            return Err((StatusCode::BAD_REQUEST, "profil inconnu".into()));
+        }
+    }
+    let user = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    user.profile = req.profile;
+    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(StatusCode::NO_CONTENT)
+}

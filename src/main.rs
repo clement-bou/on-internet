@@ -54,6 +54,16 @@ async fn main() -> Result<()> {
         let mut c = cfg.write().expect("lock config");
         let mut changed = false;
         let token_ttl = c.auth.token_ttl_secs;
+        // Profils (ADR-0012) : un déploiement pré-profils retombe sur le
+        // profil par défaut « basic » (5 sites / 50 Mo).
+        if c.auth.profiles.is_empty() {
+            c.auth.profiles = store::default_profiles_pub();
+            changed = true;
+        }
+        if c.auth.profile_of(&c.auth.default_profile).is_none() {
+            c.auth.default_profile = store::DEFAULT_PROFILE_NAME.to_string();
+            changed = true;
+        }
         if c.auth.users.is_empty() {
             let token = authx::generate_token();
             // Connexion humaine dès la première minute (ADR-0003) : l'admin
@@ -84,7 +94,8 @@ async fn main() -> Result<()> {
                 token_hash: None,
                 reset_token_hash: None,
                 max_sites: None,
-                totp_secret: None,
+                profile: None,
+                        totp_secret: None,
                 totp_pending_secret: None,
                 totp_recovery: vec![],
                 required_totp: false,

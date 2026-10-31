@@ -168,12 +168,13 @@ pub async fn check_quota(cfg: &Config, identity: &Identity) -> Result<()> {
     if identity.is_admin() {
         return Ok(());
     }
+    // Quota effectif = override legacy par user, sinon PROFIL (ADR-0012).
     let max = cfg
         .auth
         .users
         .iter()
         .find(|u| u.name == identity.name)
-        .and_then(|u| u.max_sites);
+        .and_then(|u| crate::store::effective_max_sites(cfg, u));
     if let Some(max) = max {
         let owned = crate::deploy::list_sites(cfg)
             .await?

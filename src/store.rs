@@ -241,6 +241,39 @@ pub struct KubernetesConfig {
     pub max_html_bytes: usize,
 }
 
+/// Profil de quotas (ADR-0012) : un user est rattaché à un profil, qui
+/// borne ses ressources — nombre de sites et stockage object AGRÉGÉ.
+/// Le profil par défaut « basic » = 5 sites / 50 Mo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    /// None = illimité.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sites: Option<usize>,
+    /// Quota object storage agrégé du user, en Mo. None = illimité.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_mb: Option<u64>,
+}
+
+/// Profil par défaut « basic » : 5 sites, 50 Mo de stockage.
+pub const DEFAULT_PROFILE_NAME: &str = "basic";
+pub const DEFAULT_PROFILE_MAX_SITES: usize = 5;
+pub const DEFAULT_PROFILE_STORAGE_MB: u64 = 50;
+
+pub fn default_profiles_pub() -> Vec<Profile> { default_profiles() }
+
+fn default_profiles() -> Vec<Profile> {
+    vec![Profile {
+        name: DEFAULT_PROFILE_NAME.to_string(),
+        max_sites: Some(DEFAULT_PROFILE_MAX_SITES),
+        storage_mb: Some(DEFAULT_PROFILE_STORAGE_MB),
+    }]
+}
+
+fn default_profile_name() -> String {
+    DEFAULT_PROFILE_NAME.to_string()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthConfig {
     /// Méthode d'authentification. Seule implémentation actuelle : "local"
@@ -270,6 +303,12 @@ pub struct AuthConfig {
     /// boot selon leur âge réel.
     #[serde(default = "default_token_ttl")]
     pub token_ttl_secs: i64,
+    /// Profils de quotas (ADR-0012). Un user sans profil explicite retombe
+    /// sur `default_profile`.
+    #[serde(default = "default_profiles")]
+    pub profiles: Vec<Profile>,
+    #[serde(default = "default_profile_name")]
+    pub default_profile: String,
     /// Demandes d'invitation en attente (tracées : demandeur, date).
     /// Seul un admin peut inviter : un user non-admin qui veut partager
     /// avec un email sans compte demande ici, l'admin approuve.
@@ -492,4 +531,94 @@ pub fn persist(state: &AppState, cfg: Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     *state.cfg.write().expect("lock config") = cfg;
     Ok(())
+}
+
+
+impl AuthConfig {
+    pub fn profile_of(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// Profil effectif d'un user : son profil assigné, sinon le défaut.
+    pub fn profile_for_user<'a>(&'a self, user: &crate::authx::AuthUser) -> Option<&'a Profile> {
+        user.profile
+            .as_deref()
+            .and_then(|p| self.profile_of(p))
+            .or_else(|| self.profile_of(&self.default_profile))
+            .or_else(|| self.profiles.first())
+    }
+}
+
+/// Quota de sites effectif : l'override legacy par user gagne, sinon le
+/// profil (ADR-0012). None = illimité.
+pub fn effective_max_sites(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
+    user.max_sites
+        .or_else(|| cfg.auth.profile_for_user(user).and_then(|p| p.max_sites))
+        .or_else(|| {
+            // repli legacy uniquement si aucun profil n'existe (jamais
+            // après la migration boot qui crée « basic »)
+            cfg.auth.profiles.is_empty().then_some(cfg.auth.default_max_sites)
+        })
+}
+
+/// Quota de stockage object agrégé, en octets. None = illimité ou store
+/// non configuré.
+pub fn effective_storage_quota_bytes(cfg: &Config, user: &crate::authx::AuthUser) -> Option<u64> {
+    cfg.auth
+        .profile_for_user(user)
+        .and_then(|p| p.storage_mb)
+        .map(|mb| mb * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::authx::AuthUser;
+
+    fn user(profile: Option<&str>, max_sites: Option<usize>) -> AuthUser {
+        AuthUser {
+            name: "u".into(),
+            email: None,
+            role: "user".into(),
+            password_hash: None,
+            tokens: vec![],
+            token_hash: None,
+            reset_token_hash: None,
+            max_sites,
+            profile: profile.map(|s| s.to_string()),
+            totp_secret: None,
+            totp_pending_secret: None,
+            totp_recovery: vec![],
+            required_totp: false,
+            totp_last_counter: None,
+            invited_by: None,
+            default_public: false,
+        }
+    }
+
+    fn cfg() -> Config {
+        // Config minimale : profiles par défaut via serde defaults.
+        serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap()
+    }
+
+    #[test]
+    fn profile_resolution_and_effective_quotas() {
+        let c = cfg();
+        // défaut = basic (5 sites / 50 Mo)
+        let u = user(None, None);
+        assert_eq!(effective_max_sites(&c, &u), Some(5));
+        assert_eq!(effective_storage_quota_bytes(&c, &u), Some(50 * 1024 * 1024));
+        // override legacy max_sites prioritaire sur le profil
+        let u2 = user(None, Some(42));
+        assert_eq!(effective_max_sites(&c, &u2), Some(42));
+        // profil assigné
+        let mut c2 = c.clone();
+        c2.auth.profiles.push(Profile { name: "pro".into(), max_sites: Some(2), storage_mb: Some(10) });
+        let u3 = user(Some("pro"), None);
+        assert_eq!(effective_max_sites(&c2, &u3), Some(2));
+        assert_eq!(effective_storage_quota_bytes(&c2, &u3), Some(10 * 1024 * 1024));
+        // profil inconnu -> retombe sur le défaut
+        let u4 = user(Some("nope"), None);
+        assert_eq!(effective_max_sites(&c2, &u4), Some(5));
+    }
 }

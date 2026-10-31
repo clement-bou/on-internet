@@ -289,6 +289,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/admin/git/sync", post(admin::sync_git))
         .route("/admin/smtp", get(admin::get_smtp).put(admin::update_smtp))
+        .route("/admin/profiles", get(admin::list_profiles).post(admin::create_profile))
+        .route(
+            "/admin/profiles/{name}",
+            axum::routing::put(admin::update_profile).delete(admin::delete_profile),
+        )
+        .route("/admin/users/{name}/profile", axum::routing::put(admin::set_user_profile))
         .route("/admin/smtp/test", post(admin::test_smtp))
         .route("/admin/git/test", post(admin::test_git))
         .route("/metrics/host", get(metrics::metrics_host))

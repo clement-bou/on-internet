@@ -392,7 +392,8 @@ pub(crate) async fn create_invite(
         tokens: vec![],
         token_hash: None,
         reset_token_hash: None,
-        max_sites: Some(cfg.auth.default_max_sites),
+        max_sites: None, // le PROFIL décide (ADR-0012)
+        profile: None,
         totp_secret: None,
         totp_pending_secret: None,
         totp_recovery: vec![],
@@ -890,7 +891,8 @@ pub(crate) async fn share_accept(
                 tokens: vec![],
                 token_hash: None,
                 reset_token_hash: None,
-                max_sites: Some(cfg.auth.default_max_sites),
+                max_sites: None, // le PROFIL décide (ADR-0012)
+                profile: None,
                 totp_secret: None,
                 totp_pending_secret: None,
                 totp_recovery: vec![],
@@ -1142,7 +1144,8 @@ pub(crate) async fn approve_invite_core(
         tokens: vec![],
         token_hash: None,
         reset_token_hash: None,
-        max_sites: Some(cfg.auth.default_max_sites),
+        max_sites: None, // le PROFIL décide (ADR-0012)
+        profile: None,
         totp_secret: None,
         totp_pending_secret: None,
         totp_recovery: vec![],

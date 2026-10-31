@@ -99,6 +99,58 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "list_profiles",
+            "description": "Lists the quota profiles (ADR-0012) with their limits and how many users are assigned. Admin only.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "create_profile",
+            "description": "Creates a quota profile (ADR-0012): name plus max_sites (null = unlimited) and storage_mb (aggregate object-storage quota per user in MB, null = unlimited). Admin only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "max_sites": { "type": "integer", "nullable": true },
+                    "storage_mb": { "type": "integer", "nullable": true }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "update_profile",
+            "description": "Updates a quota profile's limits. Admin only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "max_sites": { "type": "integer", "nullable": true },
+                    "storage_mb": { "type": "integer", "nullable": true }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "delete_profile",
+            "description": "Deletes a quota profile. Refused if it is the default or still assigned to users. Admin only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "set_user_profile",
+            "description": "Assigns a quota profile to a user (null = default profile). The user's site and storage quotas change accordingly. Admin only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "user": { "type": "string" },
+                    "profile": { "type": "string", "nullable": true }
+                },
+                "required": ["user"]
+            }
+        },
+        {
             "name": "create_bucket",
             "description": "Creates an S3 storage bucket for the user (persistent object storage, ADR-0011). Quotas: limited number of buckets per user, each capped in size (default 100 MB, enforced by the S3 store). Bucket credentials are NOT delivered yet (secrets come later) — creating a bucket now reserves the storage.",
             "inputSchema": {
@@ -496,6 +548,89 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Err(e) => Err(e.to_string()),
             }
         },
+        "list_profiles" => {
+            if !identity.is_admin() {
+                return tool_error("admin role required".to_string());
+            }
+            let cfg = state.cfg.read().expect("lock config").clone();
+            let profiles: Vec<serde_json::Value> = cfg.auth.profiles.iter().map(|p| serde_json::json!({
+                "name": p.name,
+                "max_sites": p.max_sites,
+                "storage_mb": p.storage_mb,
+                "is_default": p.name == cfg.auth.default_profile,
+                "users": cfg.auth.users.iter().filter(|u| u.profile.as_deref() == Some(p.name.as_str())).count(),
+            })).collect();
+            Ok(serde_json::json!({ "profiles": profiles, "default_profile": cfg.auth.default_profile }))
+        }
+        "create_profile" => {
+            if !identity.is_admin() {
+                return tool_error("admin role required".to_string());
+            }
+            let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
+            let max_sites = args.get("max_sites").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let storage_mb = args.get("storage_mb").and_then(|v| v.as_u64());
+            let mut cfg = state.cfg.read().expect("lock config").clone();
+            if cfg.auth.profile_of(&name).is_some() {
+                return tool_error("profile already exists".to_string());
+            }
+            cfg.auth.profiles.push(crate::store::Profile { name: name.clone(), max_sites, storage_mb });
+            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
+            Ok(serde_json::json!({ "created": name }))
+        }
+        "update_profile" => {
+            if !identity.is_admin() {
+                return tool_error("admin role required".to_string());
+            }
+            let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
+            let mut cfg = state.cfg.read().expect("lock config").clone();
+            let Some(p) = cfg.auth.profiles.iter_mut().find(|p| p.name == name) else {
+                return tool_error("profile not found".to_string());
+            };
+            if let Some(v) = args.get("max_sites").and_then(|v| v.as_u64()) { p.max_sites = Some(v as usize); }
+            if let Some(v) = args.get("storage_mb").and_then(|v| v.as_u64()) { p.storage_mb = Some(v); }
+            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
+            Ok(serde_json::json!({ "updated": name }))
+        }
+        "delete_profile" => {
+            if !identity.is_admin() {
+                return tool_error("admin role required".to_string());
+            }
+            let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
+            let mut cfg = state.cfg.read().expect("lock config").clone();
+            if name == cfg.auth.default_profile {
+                return tool_error("cannot delete the default profile".to_string());
+            }
+            if cfg.auth.users.iter().any(|u| u.profile.as_deref() == Some(name.as_str())) {
+                return tool_error("users still assigned to this profile".to_string());
+            }
+            let before = cfg.auth.profiles.len();
+            cfg.auth.profiles.retain(|p| p.name != name);
+            if cfg.auth.profiles.len() == before {
+                return tool_error("profile not found".to_string());
+            }
+            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
+            Ok(serde_json::json!({ "deleted": name }))
+        }
+        "set_user_profile" => {
+            if !identity.is_admin() {
+                return tool_error("admin role required".to_string());
+            }
+            let Ok(user) = arg_str("user") else { return tool_error("missing argument: user".to_string()); };
+            let profile = args.get("profile").and_then(|v| v.as_str()).map(|s| s.to_string());
+            if let Some(p) = &profile {
+                let cfg = state.cfg.read().expect("lock config").clone();
+                if cfg.auth.profile_of(p).is_none() {
+                    return tool_error("unknown profile".to_string());
+                }
+            }
+            let mut cfg = state.cfg.read().expect("lock config").clone();
+            let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user) else {
+                return tool_error("user not found".to_string());
+            };
+            u.profile = profile.clone();
+            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
+            Ok(serde_json::json!({ "user": user, "profile": profile }))
+        }
         "create_bucket" => {
             let Ok(name) = arg_str("name") else {
                 return tool_error("missing argument: name".to_string());
@@ -783,6 +918,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     token_hash: None,
                     reset_token_hash: None,
                     max_sites: Some(cfg.auth.default_max_sites),
+                    profile: None,
                     totp_secret: None,
                     totp_pending_secret: None,
                     totp_recovery: vec![],
@@ -993,13 +1129,16 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .map(|_| *used)
                 })
                 .sum::<u64>();
-            let (max, tokens_used, max_tokens) = cfg
-                .auth
-                .users
-                .iter()
-                .find(|u| u.name == identity.name)
-                .map(|u| (u.max_sites, u.tokens.len(), cfg.auth.max_tokens_per_user))
-                .unwrap_or((None, 0, cfg.auth.max_tokens_per_user));
+            let rec = cfg.auth.users.iter().find(|u| u.name == identity.name);
+            let max = rec.and_then(|u| crate::store::effective_max_sites(&cfg, u));
+            let tokens_used = rec.map(|u| u.tokens.len()).unwrap_or(0);
+            let max_tokens = cfg.auth.max_tokens_per_user;
+            let profile_name = rec.and_then(|u| {
+                u.profile
+                    .clone()
+                    .or_else(|| Some(cfg.auth.default_profile.clone()))
+            });
+            let profile_quota = rec.and_then(|u| crate::store::effective_storage_quota_bytes(&cfg, u));
             let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
             let owned = sites
                 .iter()
@@ -1016,7 +1155,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 "buckets_used": cfg.storage.buckets.iter().filter(|b| b.owner == identity.name).count(),
                 "max_buckets": cfg.storage.max_buckets_per_user,
                 "storage_used_bytes": used_storage,
-                "storage_quota_bytes": crate::storage::user_storage_quota(&cfg),
+                "storage_quota_bytes": profile_quota.or_else(|| Some(crate::storage::user_storage_quota(&cfg))),
+                "profile": profile_name,
             }))
         }
         "list_archive" => {

@@ -339,6 +339,18 @@
     <div id="hosts"></div>
     <div id="env-setup"></div>
     <div class="card">
+      <h2 data-i18n="profiles_title"></h2>
+      <p class="mut" data-i18n="profiles_hint"></p>
+      <div id="profiles-list"></div>
+      <div class="row-actions" style="margin-top:10px">
+        <input id="pf-name" placeholder="pro" style="width:120px">
+        <input id="pf-sites" inputmode="numeric" placeholder="10" title="max sites" style="width:90px">
+        <input id="pf-storage" inputmode="numeric" placeholder="200" title="Mo stockage" style="width:90px">
+        <button id="btn-pf-add" class="ghost mini" data-i18n="add_profile"></button>
+      </div>
+      <div class="error" id="pf-err"></div>
+    </div>
+    <div class="card">
       <h2 data-i18n="git_sync"></h2>
       <p class="mut" data-i18n="git_help"></p>
       <label for="git-remote" data-i18n="git_remote"></label>
@@ -594,7 +606,7 @@ function enterApp() {
 async function refresh() {
   await Promise.all([loadSites(),
     ME.role === 'admin' ? loadUsers() : Promise.resolve(),
-    ME.role === 'admin' ? loadHosts() : Promise.resolve(),
+    ME.role === 'admin' ? Promise.all([loadHosts(), loadProfiles()]) : Promise.resolve(),
     ME.role === 'admin' ? loadGit() : Promise.resolve(),
     ME.role === 'admin' ? loadSmtp() : Promise.resolve(),
     ME.role === 'admin' ? loadEnvironments() : Promise.resolve(),
@@ -1273,7 +1285,8 @@ async function loadUsers() {
         + '</div></div>'
         + '<div class="mut small" style="margin-top:6px">'
         + owned + ' ' + esc(t('sites_count')) + ' · ' + u.tokens.length + ' ' + esc(t('tokens_count'))
-        + (u.max_sites != null ? ' · ' + esc(t('quota_btn')) + ' ' + u.max_sites : '')
+        + (u.profile ? ' · <span class="badge dim">' + esc(t('profile_badge')) + ' ' + esc(u.profile) + '</span>' : '')
+        + (u.max_sites_effective != null ? ' · ' + esc(t('quota_btn')) + ' ' + u.max_sites_effective : '')
         + (u.storage_quota_bytes != null ? ' · ' + esc(t('storage')) + ' ' + fmtBytes(u.storage_used_bytes) + ' / ' + fmtBytes(u.storage_quota_bytes)
            + ' (' + (u.storage_quota_bytes ? Math.round(100 * (u.storage_used_bytes || 0) / u.storage_quota_bytes) : 0) + '%)' : '')
         + (u.totp_enabled ? ' · <span class="badge ok">2FA</span>' : '')
@@ -1283,6 +1296,7 @@ async function loadUsers() {
         + '<button class="ghost mini" data-utok="' + esc(u.name) + '">' + t('add_token') + '</button>'
         + '<button class="warn mini" data-ureset="' + esc(u.name) + '">' + t('reset_pw') + '</button>'
         + '<button class="ghost mini" data-uquota="' + esc(u.name) + '">' + t('quota_btn') + '</button>'
+        + '<select class="mini" data-uprofile="' + esc(u.name) + '" data-cur="' + esc(u.profile || '') + '" title="' + esc(t('profile_assign')) + '"></select>'
         + '<button class="ghost mini" data-u2fa="' + esc(u.name) + '" data-on="' + (u.required_totp ? 1 : 0) + '">' + (u.required_totp ? t('totp_unrequire') : t('totp_require')) + '</button>'
         + (u.name !== ME.name ? '<button class="danger mini" data-udel="' + esc(u.name) + '">' + t('delete_user') + '</button>' : '')
         + '</div><div class="user-out"></div>';
@@ -1588,6 +1602,64 @@ async function loadEnvironments() {
   } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 
+let PROFILES = [];
+async function loadProfiles() {
+  const box = $('profiles-list');
+  try {
+    const r = await api('GET', '/admin/profiles');
+    PROFILES = r.profiles || [];
+    box.innerHTML = '<table class="ptable"><tr><th>' + esc(t('profile_name')) + '</th><th>' + esc(t('col_sites')) + '</th><th>' + esc(t('col_storage')) + '</th><th>' + esc(t('col_users')) + '</th><th></th></tr>'
+      + PROFILES.map(p => '<tr><td><strong>' + esc(p.name) + '</strong>' + (p.is_default ? ' <span class="badge ok">' + esc(t('default_badge')) + '</span>' : '') + '</td><td>' + (p.max_sites == null ? '&infin;' : p.max_sites) + '</td><td>' + (p.storage_mb == null ? '&infin;' : p.storage_mb + ' Mo') + '</td><td>' + p.users + '</td>'
+        + '<td><button class="ghost mini" data-pfedit="' + esc(p.name) + '">' + esc(t('edit')) + '</button> '
+        + (p.is_default ? '' : '<button class="danger mini" data-pfdel="' + esc(p.name) + '">' + esc(t('delete')) + '</button>') + '</td></tr>').join('') + '</table>';
+    box.querySelectorAll('[data-pfedit]').forEach(b => b.onclick = async () => {
+      const p = PROFILES.find(x => x.name === b.dataset.pfedit);
+      const ms = prompt(t('prompt_profile_sites', p.name), String(p.max_sites == null ? '' : p.max_sites));
+      if (ms === null) return;
+      const st = prompt(t('prompt_profile_storage', p.name), String(p.storage_mb == null ? '' : p.storage_mb));
+      if (st === null) return;
+      try {
+        await api('PUT', '/admin/profiles/' + encodeURIComponent(p.name), {
+          max_sites: ms === '' ? null : parseInt(ms, 10),
+          storage_mb: st === '' ? null : parseInt(st, 10),
+        });
+        loadProfiles(); loadUsers();
+      } catch (e) { $('pf-err').textContent = e.message; }
+    });
+    box.querySelectorAll('[data-pfdel]').forEach(b => b.onclick = async () => {
+      if (!confirm(t('confirm_delete_profile', b.dataset.pfdel))) return;
+      try { await api('DELETE', '/admin/profiles/' + encodeURIComponent(b.dataset.pfdel)); loadProfiles(); loadUsers(); }
+      catch (e) { $('pf-err').textContent = e.message; }
+    });
+    document.querySelectorAll('[data-uprofile]').forEach(sel => {
+      const cur = sel.dataset.cur || '';
+      sel.innerHTML = '<option value="">' + esc(t('default_badge')) + '</option>' + PROFILES.map(p => '<option value="' + esc(p.name) + '"' + (p.name === cur ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
+    });
+  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+}
+$('btn-pf-add').onclick = async () => {
+  $('pf-err').textContent = '';
+  const name = $('pf-name').value.trim();
+  if (!name) return;
+  try {
+    await api('POST', '/admin/profiles', {
+      name,
+      max_sites: $('pf-sites').value === '' ? null : parseInt($('pf-sites').value, 10),
+      storage_mb: $('pf-storage').value === '' ? null : parseInt($('pf-storage').value, 10),
+    });
+    $('pf-name').value = ''; $('pf-sites').value = ''; $('pf-storage').value = '';
+    loadProfiles(); loadUsers();
+  } catch (e) { $('pf-err').textContent = e.message; }
+};
+document.addEventListener('change', async e => {
+  const sel = e.target.closest('[data-uprofile]');
+  if (!sel) return;
+  try {
+    await api('PUT', '/admin/users/' + encodeURIComponent(sel.dataset.uprofile) + '/profile', { profile: sel.value || null });
+    toast(t('profile_saved'), 'ok'); loadUsers();
+  } catch (err) { toast(err.message, 'err'); loadUsers(); }
+});
+
 async function loadHosts() {
   const box = $('hosts');
   try {
@@ -1665,7 +1737,7 @@ $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
   b.classList.add('active');
   ['sites','users','admin','account'].forEach(tabname =>
     $('tab-' + tabname).classList.toggle('hidden', b.dataset.tab !== tabname));
-  if (b.dataset.tab === 'admin') loadHosts();
+  if (b.dataset.tab === 'admin') { loadHosts(); loadProfiles(); }
 });
 
 // ---------- boot ----------

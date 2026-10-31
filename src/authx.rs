@@ -100,6 +100,9 @@ pub struct AuthUser {
     /// Quota : nombre maximum de sites (None = illimité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sites: Option<usize>,
+    /// Profil de quotas assigné (ADR-0012) — None = profil par défaut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Secret TOTP activé (base32) — None = 2FA désactivée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_secret: Option<String>,

@@ -2079,3 +2079,103 @@ async fn ac15_site_kind_conversion() {
     let res = i.req("DELETE", "/sites/conv").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 204);
 }
+
+/// ADR-0012 : profils de quotas. Le profil par défaut « basic » (5 sites /
+/// 50 Mo) existe au boot ; un admin crée des profils, les assigne aux
+/// users, et le quota de SITES du profil s'applique à la création.
+#[tokio::test]
+async fn ac16_profiles_quotas() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("profiles").await;
+
+    // 1. Profil par défaut « basic » : 5 sites / 50 Mo.
+    let res = i.admin("GET", "/admin/profiles").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["default_profile"], "basic");
+    let basic = v["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "basic").unwrap().clone();
+    assert_eq!(basic["max_sites"], 5);
+    assert_eq!(basic["storage_mb"], 50);
+    assert_eq!(basic["is_default"], true);
+
+    // 2. Créer un profil « pro » et l'assigner à un user invité.
+    let res = i
+        .admin("POST", "/admin/profiles")
+        .await
+        .json(&serde_json::json!({ "name": "pro", "max_sites": 2, "storage_mb": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "création du profil pro");
+    let (_, _pw, cookie) = invited_user(&i, "pro-user", "pro@test.local").await;
+    let res = i
+        .admin("PUT", "/admin/users/pro-user/profile")
+        .await
+        .json(&serde_json::json!({ "profile": "pro" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 204, "assignation du profil");
+
+    // Lisible dans la liste des users, avec quota effectif.
+    let res = i.admin("GET", "/users").await.send().await.unwrap();
+    let users: Value = res.json().await.unwrap();
+    let u = users.as_array().unwrap().iter().find(|u| u["name"] == "pro-user").unwrap();
+    assert_eq!(u["profile"], "pro");
+    assert_eq!(u["max_sites_effective"], 2, "quota effectif = profil");
+
+    // 3. Le quota du profil s'applique : 2 sites OK, le 3e refusé (403).
+    for n in 1..=2 {
+        let res = i
+            .req("POST", "/sites")
+            .await
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({ "name": format!("s{n}"), "html": "<h1>ok</h1>" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "site {n} dans le quota");
+    }
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&serde_json::json!({ "name": "s3", "html": "<h1>ko</h1>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "3e site refusé : quota du profil atteint");
+
+    // 4. Suppression : profil par défaut → 400 ; profil en cours d'usage → 409.
+    let res = i.admin("DELETE", "/admin/profiles/basic").await.send().await.unwrap();
+    assert_eq!(res.status(), 400, "profil par défaut protégé");
+    let res = i.admin("DELETE", "/admin/profiles/pro").await.send().await.unwrap();
+    assert_eq!(res.status(), 409, "profil assigné protégé");
+
+    // 5. Désassignation (null) → retombe sur basic ; profil supprimable ensuite.
+    let res = i
+        .admin("PUT", "/admin/users/pro-user/profile")
+        .await
+        .json(&serde_json::json!({ "profile": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i.admin("GET", "/users").await.send().await.unwrap();
+    let users: Value = res.json().await.unwrap();
+    let u = users.as_array().unwrap().iter().find(|u| u["name"] == "pro-user").unwrap();
+    assert!(u["profile"].is_null(), "retour au profil par défaut");
+    assert_eq!(u["max_sites_effective"], 5, "quota basic effectif");
+    let res = i.admin("DELETE", "/admin/profiles/pro").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "profil libre supprimable");
+
+    // 6. Un non-admin ne peut pas gérer les profils.
+    let res = i
+        .req("GET", "/admin/profiles")
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "profils réservés aux admins");
+}

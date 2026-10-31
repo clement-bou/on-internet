@@ -97,7 +97,35 @@ pub async fn create_bucket(
     if cfg0.storage.buckets.iter().any(|b| b.full_name == full_name) {
         return Err(anyhow!("ce bucket existe déjà"));
     }
-    let quota_bytes = cfg0.storage.bucket_quota_mb * 1024 * 1024;
+    // Quota AGRÉGÉ par user dérivé du PROFIL (ADR-0012) : chaque bucket
+    // reçoit min(cap par bucket, espace restant du user) — la somme des
+    // écritures est donc bornée durement par le quota du profil.
+    let cap_bytes = cfg0.storage.bucket_quota_mb * 1024 * 1024;
+    let mut quota_bytes = cap_bytes;
+    if let Some(user_quota) = cfg0
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == owner)
+        .and_then(|u| crate::store::effective_storage_quota_bytes(&cfg0, u))
+    {
+        let usage = buckets_usage(&cfg0).await.unwrap_or_default();
+        let used: u64 = cfg0
+            .storage
+            .buckets
+            .iter()
+            .filter(|b| b.owner == owner)
+            .filter_map(|b| usage.get(&b.full_name).copied())
+            .sum();
+        if used >= user_quota {
+            return Err(anyhow!(
+                "quota de stockage atteint ({} / {} Mo, profil) — libérez de l'espace ou changez de profil",
+                used / (1024 * 1024),
+                user_quota / (1024 * 1024)
+            ));
+        }
+        quota_bytes = quota_bytes.min(user_quota - used);
+    }
     garage(env, &cfg0, &format!("bucket create {}", crate::providers::vps::shq(&full_name))).await?;
     // #14 : la clé S3 du user (créée à la demande) accède à SON bucket.
     ensure_user_key(state, owner).await?;
