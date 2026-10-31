@@ -420,6 +420,24 @@ git:
     }
 }
 
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut k = 0;
+    while k < bytes.len() {
+        if bytes[k] == b'%' && k + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&bytes[k + 1..k + 3]).unwrap_or("00"), 16) {
+                out.push(v as char);
+                k += 3;
+                continue;
+            }
+        }
+        out.push(bytes[k] as char);
+        k += 1;
+    }
+    out
+}
+
 fn session_cookie(res: &reqwest::Response) -> Option<String> {
     res.headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -2542,4 +2560,76 @@ async fn ac20_app_preview_workflow() {
         .send().await.unwrap();
     assert_eq!(res.status(), 204, "discard ok");
     assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot vidé après discard");
+}
+
+/// ADR-0008/0009 : un lien de partage propose TOUJOURS les deux choix —
+/// créer un compte avec l'email du lien, OU se connecter avec un compte
+/// existant (use_current_session) — le grant couvre alors aussi l'email
+/// du compte connecté.
+#[tokio::test]
+async fn ac21_share_login_with_existing_account() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sharelogin").await;
+
+    let (_, pw, _c) = invited_user(&i, "alice", "alice@test.local").await;
+    let res = i
+        .req("POST", "/auth/login")
+        .await
+        .json(&serde_json::json!({ "login": "alice@test.local", "password": pw }))
+        .send().await.unwrap();
+    let alice_cookie = session_cookie(&res).expect("cookie alice");
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .header("cookie", &alice_cookie)
+        .json(&serde_json::json!({ "name": "prive", "html": "<h1>privé</h1>", "public": false }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Partage vers un email SANS compte.
+    let res = i
+        .admin("POST", "/sites/prive/shares?user=alice")
+        .await
+        .json(&serde_json::json!({ "email": "bob@external.example" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let link = i.smtp.wait_link("/auth/share?token=").await;
+    let token = pct_decode(link.split("token=").nth(1).unwrap());
+
+    let res = i.req("GET", &format!("/auth/share-info?token={}", token.replace('#', "%23"))).await.send().await.unwrap();
+    let info: Value = res.json().await.unwrap();
+    assert_eq!(info["existing_account"], false);
+
+    // « Se connecter avec mon compte » : session alice + use_current_session.
+    let res = i
+        .req("POST", "/auth/share-accept")
+        .await
+        .header("cookie", &alice_cookie)
+        .json(&serde_json::json!({ "token": token, "use_current_session": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "accept avec session courante");
+    let body: Value = res.json().await.unwrap();
+    assert!(body["redirect"].as_str().unwrap().contains("prive"), "redirect vers la page: {body}");
+
+    // Le grant couvre l'email du compte connecté : alice a accès au site privé.
+    let res = i
+        .req("GET", "/auth/site-access?user=alice&site=prive")
+        .await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("cookie", &alice_cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "alice a accès via son compte connecté");
+
+    // use_current_session SANS session -> 401.
+    let res = i.admin("POST", "/sites/prive/shares?user=alice").await
+        .json(&serde_json::json!({ "email": "bob2@external.example" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let link2 = i.smtp.wait_link("/auth/share?token=").await;
+    let token2 = pct_decode(link2.split("token=").nth(1).unwrap());
+    let res = i
+        .req("POST", "/auth/share-accept")
+        .await
+        .json(&serde_json::json!({ "token": token2, "use_current_session": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "sans session, use_current_session refusé");
 }

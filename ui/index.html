@@ -874,13 +874,51 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
   show('landing');
   document.querySelector('#ob-steps')?.classList.add('hidden');
   document.querySelector('.hero')?.classList.add('hidden');
+  // Le landing propose TOUJOURS les deux choix : créer un compte avec
+  // l'email du lien, OU se connecter (compte existant — même un autre email).
   api('GET', '/auth/share-info?token=' + encodeURIComponent(MAGIC)).then(info => {
     const sf = $('acc-form');
-    if (info.existing_account) {
+    const loginBlock = () =>
+      '<div class="chips-row" style="margin-top:14px"><button class="ghost mini" id="btn-share-login">' + esc(t('share_login_btn')) + '</button></div>'
+      + '<div id="share-login-box" class="hidden" style="margin-top:10px">'
+      + '<label>' + esc(t('login_id')) + '</label><input id="share-login-id" autocomplete="username" value="' + esc(info.email || '') + '">'
+      + '<label>' + esc(t('password')) + '</label><input id="share-login-pw" type="password" autocomplete="current-password">'
+      + '<button id="btn-share-dologin">' + esc(t('login_btn')) + '</button>'
+      + '<div class="error" id="share-login-err"></div></div>';
+    const wireLogin = () => {
+      const lb = $('share-login-box');
+      $('btn-share-login').onclick = () => lb.classList.toggle('hidden');
+      $('btn-share-dologin').onclick = async () => {
+        $('share-login-err').textContent = '';
+        try {
+          await api('POST', '/auth/login', { login: $('share-login-id').value.trim(), password: $('share-login-pw').value });
+          const r = await api('POST', '/auth/share-accept', { token: MAGIC, use_current_session: true });
+          location.href = r.redirect;
+        } catch (e) { $('share-login-err').textContent = e.message; }
+      };
+    };
+    if (info.current_user) {
+      // Déjà connecté : proposer l'ouverture avec le compte courant.
+      sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
+        + '<p class="mut">' + t('share_landing_intro') + '</p>'
+        + (info.current_user.email && !info.current_user.email.toLowerCase().includes(info.email.toLowerCase())
+            ? '<p class="mut small">' + esc(t('share_account_mismatch', info.current_user.name, info.email)) + '</p>' : '')
+        + '<button id="btn-open-share">' + t('open_with_account', info.current_user.name) + '</button>'
+        + loginBlock()
+        + '<div class="error" id="share-err"></div>';
+      $('btn-open-share').onclick = () => busy('btn-open-share', async () => {
+        try {
+          const r = await api('POST', '/auth/share-accept', { token: MAGIC, use_current_session: true });
+          location.href = r.redirect;
+        } catch (e) { $('share-err').textContent = e.message; }
+      });
+      wireLogin();
+    } else if (info.existing_account) {
       // Parcours 1 : un clic, session + page.
       sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
         + '<p class="mut">' + t('share_landing_intro') + '</p>'
         + '<button id="btn-open-share">' + t('open_page') + '</button>'
+        + loginBlock()
         + '<div class="error" id="share-err"></div>';
       $('btn-open-share').onclick = () => busy('btn-open-share', async () => {
         try {
@@ -888,8 +926,10 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
           location.href = r.redirect;
         } catch (e) { $('share-err').textContent = e.message; }
       });
+      wireLogin();
     } else {
-      // Parcours 2 : création de compte (username éditable, email prouvé).
+      // Parcours 2 : création de compte (username éditable, email prouvé),
+      // OU connexion avec un compte existant.
       sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
         + '<p class="mut">' + t('share_landing_new') + '</p>'
         + '<label for="share-name">' + t('share_username') + '</label>'
@@ -898,7 +938,8 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
         + '<input id="share-pw" name="new-password" type="password" autocomplete="new-password" minlength="8">'
         + '<label for="share-pw2">' + t('confirm_pw') + '</label>'
         + '<input id="share-pw2" name="new-password-confirm" type="password" autocomplete="new-password" minlength="8">'
-        + '<button id="btn-open-share">' + t('open_page') + '</button>'
+        + '<button id="btn-open-share">' + t('create_account_btn', info.email) + '</button>'
+        + loginBlock()
         + '<div class="error" id="share-err"></div>';
       $('btn-open-share').onclick = () => busy('btn-open-share', async () => {
         if ($('share-pw').value !== $('share-pw2').value) { $('share-err').textContent = t('err_pw_mismatch'); return; }
@@ -911,6 +952,7 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
           location.href = r.redirect;
         } catch (e) { $('share-err').textContent = e.message; }
       });
+      wireLogin();
     }
   }).catch(() => {
     $('acc-form').innerHTML = '<h2>' + t('err_share_link_title') + '</h2>'

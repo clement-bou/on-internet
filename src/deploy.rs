@@ -881,6 +881,7 @@ pub async fn accept_share(
     name: &str,
     email: &str,
     nonce: &str,
+    also_grant: Option<&str>,
 ) -> Result<(String, String)> {
     let email = email.to_lowercase();
     let status = site_status(cfg, user, name).await?;
@@ -903,6 +904,14 @@ pub async fn accept_share(
     meta.pending_shares.remove(&email);
     if !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email)) {
         meta.shares.push(email);
+    }
+    // « Se connecter » avec un compte existant dont l'email diffère :
+    // on grant aussi cet email (le lien reste la preuve de livraison).
+    if let Some(extra) = also_grant {
+        let extra = extra.to_lowercase();
+        if !extra.is_empty() && !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&extra)) {
+            meta.shares.push(extra);
+        }
     }
     crate::providers::vps::write_meta(env, user, name, &meta).await?;
     crate::access::invalidate_meta(&env_name, user, name);

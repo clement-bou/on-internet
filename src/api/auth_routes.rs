@@ -759,6 +759,11 @@ pub struct ShareAcceptRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// "Se connecter" : une session valide existe déjà — on applique le
+    /// grant au compte de la session (et à l'email du lien), sans créer
+    /// de compte.
+    #[serde(default)]
+    pub use_current_session: Option<bool>,
 }
 
 /// Username suggéré depuis la partie locale de l'email (charset
@@ -967,14 +972,46 @@ pub(crate) async fn share_accept(
     if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
         return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
     }
+    // « Se connecter avec mon compte » : session courante prioritaire.
+    let session_identity = if req.use_current_session.unwrap_or(false) {
+        let cookie = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let sid = cookie
+            .split(';')
+            .map(|c| c.trim())
+            .find_map(|c| c.strip_prefix("on-internet_session="))
+            .map(str::to_string);
+        sid.and_then(|id| crate::sessions::lookup(&state, &id))
+    } else {
+        None
+    };
+    if req.use_current_session.unwrap_or(false) && session_identity.is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "session requise pour ce choix".into()));
+    }
     // Compte existant (match email) ou création.
-    let user_name = match cfg
+    let user_name = if let Some(id) = &session_identity {
+        // Grant aussi à l'email du compte connecté (s'il diffère du lien).
+        let account_email = cfg
+            .auth
+            .users
+            .iter()
+            .find(|u| u.name == id.user)
+            .and_then(|u| u.email.clone());
+        Some((id.user.clone(), account_email))
+    } else {
+        None
+    };
+    let (user_name, extra_grant) = match user_name {
+        Some((n, e)) => (n, e),
+        None => (match cfg
         .auth
         .users
         .iter()
         .find(|u| u.email.as_deref().map(|e| e.eq_ignore_ascii_case(&email)).unwrap_or(false))
     {
-        Some(u) => u.name.clone(),
+        Some(u) => (u.name.clone(), None),
         None => {
             let password = req
                 .password
@@ -1016,13 +1053,14 @@ pub(crate) async fn share_accept(
                 default_public: false,
             });
             persist(&state, cfg.clone())?;
-            name
+            (name, None)
         }
+        })
     };
     // Consomme le lien (nonce one-shot) et applique le grant.
     // NB : cloner la config — jamais de garde RwLock à travers un await.
     let cfg2 = state.cfg.read().expect("lock config").clone();
-    let (_env, url) = crate::deploy::accept_share(&cfg2, &user, &site, &email, &nonce)
+    let (_env, url) = crate::deploy::accept_share(&cfg2, &user, &site, &email, &nonce, extra_grant.as_deref())
         .await
         .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
     crate::git::schedule_sync(&state);

@@ -717,3 +717,11 @@ const I18N_C12 = {
 for (const [code, dict] of Object.entries(I18N_C12)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+const I18N_C13 = {
+  en: { share_login_btn: 'I already have an account — log in', create_account_btn: 'Create an account with {0}', open_with_account: 'Open with my account ({0})', share_account_mismatch: 'You are logged in as {0}, but this link was sent to {1} — opening will grant access to your account too.' },
+  fr: { share_login_btn: 'J\'ai déjà un compte — me connecter', create_account_btn: 'Créer un compte avec {0}', open_with_account: 'Ouvrir avec mon compte ({0})', share_account_mismatch: 'Vous êtes connecté en tant que {0}, mais ce lien a été envoyé à {1} — l\'ouverture donnera aussi accès à votre compte.' }
+};
+for (const [code, dict] of Object.entries(I18N_C13)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
