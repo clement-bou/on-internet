@@ -87,3 +87,17 @@ bearer token** (`scope = "site#<owner>#<site>#<email>"`):
 - Grant model: `ui` = account-based share (session, existing flow);
   `api`/`mcp` = the scoped bearer token. An owner can thus invite Mar to
   the UI only, or UI + MCP + API.
+
+## Never expose tokens to agents (LLM) — 2026-10-31 refinement
+
+A token must NEVER appear in an MCP tool result (the agent would read it)
+nor in a REST response. Delivery model:
+
+- `share_site` (REST + MCP) returns `access_url` — a signed one-shot link
+  to the platform page `GET /share/access?token=…` — never the token.
+- The share email contains that link (not the token).
+- The access page reveals the scoped token ONLY via an explicit rollout
+  button (`POST /share/access/rollout`), shown once; each reveal rotates
+  (previous value revoked). Tokens stay hashed at rest.
+- Owner-side rollout: `POST /sites/{name}/shares/rollout` (session);
+  unshare revokes the scoped token immediately.

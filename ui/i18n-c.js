@@ -686,3 +686,11 @@ const I18N_C9 = {
 for (const [code, dict] of Object.entries(I18N_C9)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+const I18N_C10 = {
+  en: { access_page_link: 'API/MCP access page (token revealed there, never in clear)' },
+  fr: { access_page_link: 'Page d\'accès API/MCP (le token y est révélé, jamais en clair)' }
+};
+for (const [code, dict] of Object.entries(I18N_C10)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

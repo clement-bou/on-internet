@@ -779,7 +779,6 @@ pub async fn share_site(
     name: &str,
     email: &str,
     public_base: &str,
-    access_token: Option<&str>,
 ) -> Result<String> {
     let email = email.trim().to_lowercase();
     if !crate::authx::validate_email(&email) {
@@ -803,7 +802,10 @@ pub async fn share_site(
         })
         .collect();
     let url = format!("{}/auth/share?token={encoded}", public_base.trim_end_matches('/'));
-    crate::mail::send_share(cfg, &email, name, &url, access_token).await?;
+    // ADR-0013 : jamais de token brut dans un lien email/API — un LIEN vers
+    // la page plateforme, qui ne révèle le token que par rollout.
+    let access_url = format!("{}/share/access?token={encoded}", public_base.trim_end_matches('/'));
+    crate::mail::send_share(cfg, &email, name, &url, &access_url).await?;
     Ok(email)
 }
 

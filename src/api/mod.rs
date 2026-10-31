@@ -265,6 +265,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/share", get(index))
         .route("/auth/share-info", get(auth_routes::share_info))
         .route("/auth/share-accept", post(auth_routes::share_accept))
+        .route("/share/access", get(auth_routes::share_access_page))
+        .route("/share/access/rollout", post(auth_routes::share_access_rollout))
         .route("/auth/private-landing", get(auth_routes::private_landing))
         .route("/users", get(users::list_users).post(users::create_user))
         .route("/users/{name}", axum::routing::delete(users::delete_user))

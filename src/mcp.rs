@@ -752,21 +752,14 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .public_url
                     .clone()
                     .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
-                // App exposée (API/MCP) : mint d'un token scopé, retourné
-                // une fois à l'agent pour le transmettre au destinataire.
-                let access_token = if crate::api::sites::site_is_exposed_app_pub(&cfg, &identity.name, &name).await {
-                    match crate::api::sites::mint_scoped_site_token_pub(state, &identity.name, &name, &email) {
-                        Ok(t) => Some(t),
-                        Err((_, msg)) => return tool_error(msg),
-                    }
-                } else {
-                    None
-                };
-                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base, access_token.as_deref())
+                // ADR-0013 : JAMAIS de token brut dans une réponse MCP (l'agent
+                // le verrait). On rend l'email + un LIEN vers la page d'accès
+                // plateforme /share/access (le token n'y est révélé que par rollout).
+                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base)
                     .await
                     .map(|emailed_to| {
                         crate::git::schedule_sync(state);
-                        serde_json::json!({ "shared": true, "emailed_to": emailed_to, "access_token": access_token })
+                        serde_json::json!({ "shared": true, "emailed_to": emailed_to, "note": "if this is an app with API/MCP exposed, the recipient gets an access LINK in the email (platform page /share/access) — tokens are never returned to agents" })
                     })
                     .map_err(|e| e.to_string())
             }

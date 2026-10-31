@@ -598,10 +598,10 @@ pub struct SharesResponse {
 pub struct ShareSentResponse {
     /// Le lien n'est JAMAIS retourné : il vit uniquement dans l'email.
     pub emailed_to: String,
-    /// Token scopé du site (ADR-0013), uniquement si le site est une app
-    /// exposée (API/MCP) : à copier UNE FOIS (également envoyé par email).
+    /// Lien vers la page plateforme qui révèle le token scopé du site
+    /// (ADR-0013) — JAMAIS le token brut dans une réponse API/MCP.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub access_token: Option<String>,
+    pub access_url: Option<String>,
 }
 
 /// Pages partagées avec l'utilisateur courant (via son email).
@@ -730,17 +730,37 @@ pub(crate) async fn create_share(
         }
     }
     let base = super::base_url(&headers, &cfg);
-    // App exposée (API/MCP) : on mint un token scopé pour ce partage,
-    // envoyé dans l'email ET retourné une fois à l'UI (ADR-0013).
-    let access_token = if site_is_exposed_app(&cfg, &user, &name).await {
-        Some(mint_scoped_site_token(&state, &user, &name, &req.email).map_err(|e| e)?)
+    // App exposée (API/MCP) ? -> on rendra un LIEN vers la page d'accès,
+    // jamais le token brut (ADR-0013 : un token n'est jamais exposé à un LLM).
+    let exposed = site_is_exposed_app(&cfg, &user, &name).await;
+    let emailed_to = deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base)
+        .await
+        .map_err(|e| super::access_err(e))?;
+    let access_url = if exposed {
+        Some(access_url_for(&cfg, &user, &name, &req.email, &base))
     } else {
         None
     };
-    deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base, access_token.as_deref())
-        .await
-        .map_err(|e| super::access_err(e))
-        .map(|emailed_to| (StatusCode::OK, Json(ShareSentResponse { emailed_to, access_token })))
+    Ok((StatusCode::OK, Json(ShareSentResponse { emailed_to, access_url })))
+}
+
+/// URL signée (one-shot, même magie que le lien emailé) vers la page
+/// /share/access : le token scopé n'y est révélé QUE par rollout.
+pub(crate) fn access_url_for(
+    cfg: &crate::store::Config,
+    user: &str,
+    name: &str,
+    email: &str,
+    base: &str,
+) -> String {
+    let secret = crate::authx::session_secret(cfg).unwrap_or_default();
+    let nonce = crate::authx::generate_token();
+    let tok = crate::authx::sign_share(&secret, user, name, &email.trim().to_lowercase(), &nonce);
+    let encoded: String = tok.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect();
+    format!("{}/share/access?token={encoded}", base.trim_end_matches('/'))
 }
 
 /// Rollout du token scopé d'un partage app (ADR-0013) : nouvelle valeur,
@@ -764,9 +784,23 @@ pub(crate) async fn rollout_share_token(
     let ttl = cfg.auth.token_ttl_secs;
     let token = crate::authx::generate_token();
     let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
-    let Some(t) = owner.tokens.iter_mut().find(|t| t.scope.as_deref() == Some(scope.as_str())) else {
-        return Err((StatusCode::NOT_FOUND, "pas de token scopé pour ce partage".into()));
-    };
+    if !owner.tokens.iter().any(|t| t.scope.as_deref() == Some(scope.as_str())) {
+        // Mint à la demande (premier rollout) : respecte le quota de tokens.
+        if owner.tokens.len() >= cfg.auth.max_tokens_per_user {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint — révoquez-en un".into()));
+        }
+        let short = &email[..email.len().min(12)];
+        owner.tokens.push(crate::authx::AuthToken {
+            name: format!("share-{name}-{short}"),
+            token_hash: crate::authx::hash_token(&token),
+            created_at: Some(now),
+            last_used_at: None,
+            refresh_hash: None,
+            expires_at: Some(now + ttl),
+            scope: Some(scope.clone()),
+        });
+    }
+    let t = owner.tokens.iter_mut().find(|t| t.scope.as_deref() == Some(scope.as_str())).unwrap();
     t.token_hash = crate::authx::hash_token(&token);
     t.expires_at = Some(now + ttl);
     let tok_name = t.name.clone();

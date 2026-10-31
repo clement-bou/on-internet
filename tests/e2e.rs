@@ -2353,7 +2353,8 @@ async fn ac19_scoped_share_tokens() {
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "app créée");
 
-    // Partage par email (admin) : la réponse contient le token scopé UNE fois.
+    // Partage par email (admin) : la réponse REST ne contient JAMAIS le
+    // token brut — seulement un lien vers la page d'accès (ADR-0013).
     let res = i
         .admin("POST", "/sites/mcpapp/shares")
         .await
@@ -2361,7 +2362,55 @@ async fn ac19_scoped_share_tokens() {
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
-    let scoped = body["access_token"].as_str().expect("access_token pour app exposée").to_string();
+    assert!(body.get("access_token").is_none(), "jamais de token brut dans la réponse API");
+    let access_url = body["access_url"].as_str().expect("access_url pour app exposée").to_string();
+    assert!(access_url.contains("/share/access?token="), "lien page d'accès: {access_url}");
+    // Le lien est aussi dans l'email envoyé (extraction dédiée : le marqueur
+    // est au milieu de l'URL, extract_link cherche "http" après le marqueur).
+    let mut emailed = String::new();
+    for _ in 0..100 {
+        for body in i.smtp.bodies() {
+            let decoded = qp_decode(&body);
+            if let Some(idx) = decoded.find("/share/access?token=") {
+                let before = &decoded[..idx];
+                if let Some(h) = before.rfind("http") {
+                    let url: String = decoded[h..].chars()
+                        .take_while(|c| !c.is_whitespace() && *c != '<' && *c != '>' && *c != '"')
+                        .collect();
+                    emailed = url;
+                    break;
+                }
+            }
+        }
+        if !emailed.is_empty() { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(emailed.contains("/share/access?token="), "lien d'accès dans l'email");
+
+    // La page publique s'ouvre (200 HTML) avec le magic link.
+    let raw_magic = emailed.split("token=").nth(1).unwrap().to_string();
+    // percent-decode (le token signé contient des # encodés %23 dans l'URL)
+    let mut magic = String::new();
+    let bytes = raw_magic.as_bytes();
+    let mut k = 0;
+    while k < bytes.len() {
+        if bytes[k] == b'%' && k + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[k + 1..k + 3]).unwrap_or("00");
+            if let Ok(v) = u8::from_str_radix(hex, 16) { magic.push(v as char); k += 3; continue; }
+        }
+        magic.push(bytes[k] as char);
+        k += 1;
+    }
+    let res = i.req("GET", &format!("/share/access?token={}", magic.replace('#', "%23"))).await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "page /share/access ouverte");
+    let html = res.text().await.unwrap();
+    assert!(html.contains("API/MCP access"), "page d'accès rendue");
+
+    // Révélation UNIQUEMENT par rollout via la page (magic en body).
+    let res = i.req("POST", "/share/access/rollout").await
+        .json(&serde_json::json!({ "token": magic })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "rollout via la page publique");
+    let scoped = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
 
     // Le token scopé ouvre le site en bearer (endpoint interne MCP).
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await

@@ -1217,9 +1217,10 @@ async function shareSite(name, user) {
       const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares' + uq,
         { email: $('share-email').value.trim() });
       $('share-ok').textContent = t('share_sent', r.emailed_to);
-      if (r.access_token) {
-        $('share-ok').innerHTML += '<div class="token-row" style="margin-top:8px"><code>' + esc(r.access_token) + '</code>' + copyBtn(r.access_token)
-          + '<p class="mut small">' + esc(t('access_token_once')) + '</p></div>';
+      if (r.access_url) {
+        // ADR-0013 : jamais de token brut dans l'UI/API — un lien vers la
+        // page plateforme qui révèle le token par rollout.
+        $('share-ok').innerHTML += '<div class="token-row" style="margin-top:8px"><a href="' + esc(r.access_url) + '" target="_blank">' + esc(t('access_page_link')) + '</a></div>';
       }
       $('share-email').value = '';
       loadShares(name, user);

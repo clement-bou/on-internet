@@ -116,19 +116,15 @@ pub async fn send_invite(cfg: &Config, to: &str, url: &str) -> Result<()> {
 }
 
 /// Email de partage (grants, ADR-0008) : « on t'a partagé une page ».
-pub async fn send_share(cfg: &Config, to: &str, site_name: &str, url: &str, access_token: Option<&str>) -> Result<()> {
+pub async fn send_share(cfg: &Config, to: &str, site_name: &str, url: &str, access_url: &str) -> Result<()> {
     let subject = format!("A page has been shared with you: {site_name}");
-    let token_section = match access_token {
-        Some(t) => format!("\n\nThis site also exposes an API/MCP endpoint. Call it with this bearer token (scoped to this site only, revocable by the owner):\n\nAuthorization: Bearer {t}\n\nExample: curl -H \"Authorization: Bearer {t}\" https://<owner>.on-internet.cloud/{site_name}/mcp\n"),
-        None => String::new(),
-    };
+    // Le token d'accès API/MCP n'est JAMAIS dans l'email ni dans une API :
+    // un lien vers la page plateforme, qui le révèle par rollout (ADR-0013).
+    let token_section = format!("\n\nThis site also exposes an API/MCP endpoint. Get its access token on the platform (never shared in clear):\n\n<{access_url}>\n\nThe page lets you reveal/renew a token scoped to this site only. Example once you have it: curl -H \"Authorization: Bearer <token>\" https://<owner>.on-internet.cloud/{site_name}/mcp\n");
     let text = format!(
         "A private page \"{site_name}\" has been shared with you on on-internet.\n\nOpen this link to view it (valid for 24 hours, single use — it will sign you in or let you create your account):\n\n<{url}>\n{token_section}\nIf you did not expect this, ignore this email.\n"
     );
-    let extra_html = match access_token {
-        Some(t) => format!("<p style=\"margin-top:16px\">This site also exposes an <strong>API/MCP endpoint</strong>. Call it with this bearer token (scoped to this site only):</p><pre style=\"background:#f4f4f5;padding:10px;border-radius:8px;overflow:auto\">Authorization: Bearer {t}</pre>"),
-        None => String::new(),
-    };
+    let extra_html = format!("<p style=\"margin-top:16px\">This site also exposes an <strong>API/MCP endpoint</strong>. Get its access token on the platform (scoped to this site only):</p><p><a href=\"{access_url}\">{access_url}</a></p>");
     let html = email_html(
         &format!("\u{201c}{site_name}\u{201d} has been shared with you"),
         &format!("Someone shared the private page \u{201c}{site_name}\u{201d} with you."),

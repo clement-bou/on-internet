@@ -829,6 +829,83 @@ pub(crate) async fn share_info(
     })))
 }
 
+/// Page publique /share/access?token=<magic> (ADR-0013) : le destinataire
+/// d'un partage d'app exposée y récupère son token d'accès API/MCP.
+/// Le token n'est JAMAIS renvoyé par l'API/MCP : il est révélé UNIQUEMENT
+/// ici, par rollout (bouton), et affiché une fois. Le magic link est validé
+/// SANS consommer le grant UI (la consommation reste sur /auth/share-accept).
+pub(crate) async fn share_access_page(
+    State(state): State<AppState>,
+    Query(q): Query<ShareTokenQuery>,
+) -> Result<axum::response::Html<String>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret absent".to_string()))?;
+    let Some((user, site, email, _nonce)) = authx::verify_share(&secret, &q.token) else {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+    };
+    let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
+        .await
+        .map_err(|_| (StatusCode::GONE, "lien invalide".to_string()))?;
+    if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
+        return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
+    }
+    let exposed = crate::api::sites::site_is_exposed_app_pub(&cfg, &user, &site).await;
+    let html = format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>API/MCP access — {site}</title>
+<style>body{{font-family:-apple-system,'Segoe UI',sans-serif;background:#f5f5f7;color:#1d1d1f;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}
+.card{{max-width:460px;background:#fff;border-radius:16px;padding:32px;box-shadow:0 2px 12px rgba(0,0,0,.08)}}
+code{{background:#f4f4f5;padding:2px 6px;border-radius:6px;word-break:break-all}}
+button{{background:#0071e3;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:15px;cursor:pointer}}
+.mut{{color:#86868b;font-size:13px}}pre{{background:#f4f4f5;padding:10px;border-radius:8px;overflow:auto;font-size:12px}}</style>
+</head><body><div class="card">
+<h1>API/MCP access</h1>
+<p>Site <strong>{site}</strong> shared with <code>{email}</code> by <code>{user}</code>.</p>
+<p class="mut">This site exposes an API/MCP endpoint. The access token is never sent in clear — reveal it here (each reveal renews it; the previous value is revoked immediately):</p>
+<button id="b">Reveal / renew access token</button>
+<div id="out" style="margin-top:14px"></div>
+<p class="mut" id="hint"></p>
+</div>
+<script>
+const TOK = new URLSearchParams(location.search).get('token');
+document.getElementById('b').onclick = async () => {{
+  const r = await fetch('/share/access/rollout', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{ token: TOK }}) }});
+  const j = await r.json();
+  if (!r.ok) {{ document.getElementById('hint').textContent = j.error || 'error'; return; }}
+  document.getElementById('out').innerHTML = '<p>Bearer token (shown once — copy now):</p><pre id="t"></pre><p class="mut">Use it as: Authorization: Bearer &lt;token&gt; on https://{user}.on-internet.cloud/{site}/mcp</p>';
+  document.getElementById('t').textContent = j.token;
+}};
+</script></body></html>"#, site = site, email = email, user = user);
+    let _ = exposed;
+    Ok(axum::response::Html(html))
+}
+
+/// Rollout du token scopé via la page publique (magic link en body) :
+/// mint/rotate le token « site#user#site#email », retourné UNE fois.
+pub(crate) async fn share_access_rollout(
+    State(state): State<AppState>,
+    Json(req): Json<ShareAcceptRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret absent".to_string()))?;
+    let Some((user, site, email, _nonce)) = authx::verify_share(&secret, &req.token) else {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+    };
+    let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
+        .await
+        .map_err(|_| (StatusCode::GONE, "lien invalide".to_string()))?;
+    if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
+        return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
+    }
+    if !crate::api::sites::site_is_exposed_app_pub(&cfg, &user, &site).await {
+        return Err((StatusCode::BAD_REQUEST, "ce site n'expose pas d'API/MCP".into()));
+    }
+    let token = crate::api::sites::mint_scoped_site_token_pub(&state, &user, &site, &email)
+        .map_err(|(_, m)| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(Json(serde_json::json!({ "token": token, "note": "shown once; previous value revoked" })))
+}
+
 /// Consommation d'un lien de partage (parcours 1 & 2 de l'ADR-0008) :
 /// compte existant -> session + grant + redirect ; pas de compte ->
 /// création (le lien EST l'invitation, email prouvé par le token) puis
