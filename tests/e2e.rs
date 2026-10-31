@@ -2464,3 +2464,82 @@ async fn ac19_scoped_share_tokens() {
     assert_eq!(res.status(), 204);
     assert_eq!(chk(&i, &newtok).await, 401, "unshare révoque le token scopé");
 }
+
+/// ADR-0014 : slot preview d'une app. update_site(preview:true) build sur
+/// /<name>-pv/ sans toucher au live ; publish_preview promeut ; discard vide.
+#[tokio::test]
+async fn ac20_app_preview_workflow() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        eprintln!("skip: podman requis");
+        return;
+    }
+    let i = Instance::start("preview").await;
+
+    let files_v1 = serde_json::json!({
+        "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n",
+        "src/main.rs": "fn main() { println!(\"v1\"); }",
+    });
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "pvapp", "kind": "app", "files": files_v1 }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "app live créée");
+    assert!(i.dir.join("apps/admin/pvapp/Dockerfile").exists());
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "pas de slot preview au départ");
+
+    // Itération sur le preview : le live ne bouge pas.
+    let files_v2 = serde_json::json!({
+        "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n",
+        "src/main.rs": "fn main() { println!(\"v2-preview\"); }",
+    });
+    let res = i
+        .req("PUT", "/sites/pvapp")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "preview": true, "files": files_v2 }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "preview déployé");
+    assert!(i.dir.join("apps/admin/pvapp-pv/Dockerfile").exists(), "sources preview à part");
+    let live_src = std::fs::read_to_string(i.dir.join("apps/admin/pvapp/src/main.rs")).unwrap();
+    assert!(live_src.contains("v1"), "le live est intact: {live_src}");
+    // Le flag preview est visible en liste.
+    let res = i.get(&i.admin_token, "/sites").await;
+    let sites: Value = res.json().await.unwrap();
+    let s = sites.as_array().unwrap().iter().find(|s| s["name"] == "pvapp").unwrap();
+    assert_eq!(s["preview"], true, "preview visible dans /sites");
+
+    // Publish : le live prend les sources preview, le slot est vidé.
+    let res = i
+        .req("POST", "/sites/pvapp/publish-preview")
+        .await
+        .bearer_auth(&i.admin_token)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "publish ok");
+    let live_src = std::fs::read_to_string(i.dir.join("apps/admin/pvapp/src/main.rs")).unwrap();
+    assert!(live_src.contains("v2-preview"), "live = sources preview: {live_src}");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot preview vidé");
+    let res = i.get(&i.admin_token, "/sites").await;
+    let sites: Value = res.json().await.unwrap();
+    let s = sites.as_array().unwrap().iter().find(|s| s["name"] == "pvapp").unwrap();
+    assert!(!s["preview"].as_bool().unwrap_or(false), "plus de preview après publish");
+
+    // Discard : nouveau preview puis discard.
+    let res = i
+        .req("PUT", "/sites/pvapp")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "preview": true, "files": files_v2 }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    assert!(i.dir.join("apps/admin/pvapp-pv").exists());
+    let res = i
+        .req("POST", "/sites/pvapp/discard-preview")
+        .await
+        .bearer_auth(&i.admin_token)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "discard ok");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot vidé après discard");
+}

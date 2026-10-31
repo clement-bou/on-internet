@@ -1114,6 +1114,7 @@ function siteCardHtml(s) {
     + ' <span class="badge role">' + esc(s.environment) + '</span>'
     + (isApp ? ' <span class="badge ok">app</span>' : ' <span class="badge dim">static</span>')
     + (s.expose_mcp ? ' <span class="badge role">mcp</span>' : '') + (s.expose_api ? ' <span class="badge role">api</span>' : '')
+    + (s.preview ? ' <span class="badge warn">preview ↗</span>' : '')
     + (s.owner ? ' <span class="badge dim">' + esc(s.owner) + '</span>' : '')
     + (s.public ? ' <span class="badge ok">' + esc(t('public')) + '</span>' : ' <span class="badge wait">' + esc(t('private')) + '</span>')
     + '</div>'
@@ -1129,6 +1130,7 @@ function siteCardHtml(s) {
     + '<button class="ghost mini" data-edit="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('edit') + '</button>'
     + '<button class="ghost mini" data-ren="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('rename') + '</button>'
     + '<button class="ghost mini" data-acc="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('access_details') + ' ▾</button>'
+    + (isApp && s.preview ? '<button class="ghost mini" data-pubpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('publish_preview') + '</button><button class="danger mini" data-discpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('discard_preview') + '</button>' : '')
     + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>'
     + '<div class="detail">' + accessBoxHtml(s, uq, exposed) + '</div>'
     + '</div>';
@@ -1195,6 +1197,15 @@ function renderSites() {
       renderSites();
       const card = document.querySelector('[data-card="' + key.replace(/"/g, '\\"') + '"]');
       if (card && OPEN_CARDS.has(key)) loadAccessInto(card, b.dataset.acc, b.dataset.user);
+    });
+    box.querySelectorAll('[data-pubpv]').forEach(b => b.onclick = async () => {
+      try { await api('POST', '/sites/' + encodeURIComponent(b.dataset.pubpv) + '/publish-preview' + uq(b.dataset.user)); toast(t('published_preview'), 'ok'); refresh(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-discpv]').forEach(b => b.onclick = async () => {
+      if (!confirm(t('confirm_discard_preview', b.dataset.discpv))) return;
+      try { await api('POST', '/sites/' + encodeURIComponent(b.dataset.discpv) + '/discard-preview' + uq(b.dataset.user)); toast(t('discarded_preview'), 'ok'); refresh(); }
+      catch (e) { toast(e.message, 'err'); }
     });
     box.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
       try { await api('POST', '/archive/' + encodeURIComponent(b.dataset.restore) + '/restore' + uq(b.dataset.user)); toast(t('restored'), 'ok'); refresh(); }

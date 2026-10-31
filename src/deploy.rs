@@ -173,6 +173,7 @@ pub async fn create_site(
                 kind: crate::domain::KIND_APP.to_string(),
                 expose_mcp: expose_mcp.filter(|_| true),
                 expose_api: expose_api.filter(|_| true),
+                preview: false,
                 size_bytes: None,
             };
             info.environment = target.name.to_string();
@@ -231,6 +232,7 @@ pub async fn create_site(
                 kind: crate::domain::KIND_STATIC.to_string(),
                 expose_mcp: None,
                 expose_api: None,
+                preview: false,
         size_bytes: None,
             }
         }
@@ -241,6 +243,30 @@ pub async fn create_site(
         let _ = set_site_icon(cfg, Some(target.name), ns_user, name, Some(icon)).await;
     }
     Ok(info)
+}
+
+/// Publie le slot preview d'une app (devient le live), puis vide le slot.
+pub async fn publish_preview(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
+    let env_name = site_status(cfg, user, name).await?.environment;
+    let env = resolve_site_env(cfg, requested_env, user, name).await?;
+    if env.type_ != ENV_VPS || env.host.is_empty() {
+        return Err(anyhow!("publish preview : environnement VPS requis"));
+    }
+    crate::providers::vps::publish_preview(env, user, name).await?;
+    crate::access::invalidate_meta(&env_name, user, name);
+    Ok(())
+}
+
+/// Vide le slot preview d'une app (conteneur + sources + entrée nginx).
+pub async fn discard_preview(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
+    let env_name = site_status(cfg, user, name).await?.environment;
+    let env = resolve_site_env(cfg, requested_env, user, name).await?;
+    if env.type_ != ENV_VPS || env.host.is_empty() {
+        return Err(anyhow!("discard preview : environnement VPS requis"));
+    }
+    crate::providers::vps::discard_preview(env, user, name).await?;
+    crate::access::invalidate_meta(&env_name, user, name);
+    Ok(())
 }
 
 /// Conversion de kind (ADR-0011) : static -> app (upgrade, files requis)
@@ -275,6 +301,7 @@ pub async fn convert_site(
         kind: to_kind.to_string(),
         expose_mcp: if to_kind == crate::domain::KIND_APP { expose_mcp } else { None },
         expose_api: if to_kind == crate::domain::KIND_APP { expose_api } else { None },
+        preview: false,
         size_bytes: None,
     };
     match to_kind {
@@ -351,18 +378,31 @@ pub async fn update_site(
     html: &str,
     expose_mcp: Option<bool>,
     expose_api: Option<bool>,
+    preview: bool,
     files: Option<&std::collections::BTreeMap<String, String>>,
     icon: Option<&str>,
     s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
     validate_name(name)?;
     crate::domain::validate_name(user)?;
+    let env_name = site_status(cfg, user, name).await?.environment;
     let env = resolve_site_env(cfg, requested_env, user, name).await?;
     // kind=app (ADR-0011) : la mise à jour remplace les SOURCES puis
     // rebuild le conteneur — pas de « html » pour une app.
     if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
         if let Some(meta) = crate::providers::vps::site_meta(env, user, name).await? {
             if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
+                // Preview : itération UI sur /<name>-pv/ sans toucher au live.
+                if preview {
+                    let files = files.ok_or_else(|| {
+                        anyhow!("preview d'une app : envoyez files (dossier projet complet)")
+                    })?;
+                    crate::domain::validate_project_files(files)?;
+                    let port = crate::providers::vps::update_app_preview(env, user, name, files, s3_env).await?;
+                    crate::access::invalidate_meta(&env_name, user, name);
+                    tracing::info!("preview {user}/{name} sur port {port}");
+                    return Ok(());
+                }
                 // Sans files : simple mise à jour des flags d'exposition
                 // (expose_mcp/expose_api) dans la méta — pas de rebuild.
                 if files.is_none() && (expose_mcp.is_some() || expose_api.is_some()) {
@@ -464,6 +504,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                                 .unwrap_or_else(|| crate::domain::KIND_STATIC.to_string()),
                             expose_mcp: site.expose_mcp,
                             expose_api: site.expose_api,
+                            preview: site.preview,
                             size_bytes: Some(site.size_kb * 1024),
                         });
                     }
@@ -659,6 +700,7 @@ pub async fn rename_site(
         size_bytes: None,
         expose_mcp: None,
         expose_api: None,
+        preview: false,
     })
 }
 
@@ -935,6 +977,7 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
                 kind: crate::domain::KIND_STATIC.to_string(),
                 expose_mcp: None,
                 expose_api: None,
+                preview: false,
         size_bytes: None,
             });
         }

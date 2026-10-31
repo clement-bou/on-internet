@@ -224,6 +224,7 @@ pub async fn create_site(
         public: true,
         expose_mcp: None,
         expose_api: None,
+        preview: false,
         kind: crate::domain::KIND_STATIC.to_string(),
         size_bytes: None,
     })
@@ -266,6 +267,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
             public: true,
             expose_mcp: None,
         expose_api: None,
+        preview: false,
         kind: crate::domain::KIND_STATIC.to_string(),
         size_bytes: None,
         });

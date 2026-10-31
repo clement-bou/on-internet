@@ -100,6 +100,10 @@ pub struct VpsMeta {
     /// App : port localhost alloué au conteneur (cap 127.0.0.1:<port>:8080).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_port: Option<u16>,
+    /// App : port du slot PREVIEW (itération UI sans toucher au live) —
+    /// servi sur /<name>-pv/. None = pas de preview en cours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_port: Option<u16>,
     /// App : expose un endpoint MCP streamable-http sur /<site>/mcp (ADR-0013).
     /// Auth : comme le reste du site (public = ouvert ; privé = session OU
     /// bearer d'un user ayant accès au site).
@@ -254,6 +258,7 @@ pub struct VpsSite {
     pub kind: Option<String>,
     pub expose_mcp: Option<bool>,
     pub expose_api: Option<bool>,
+    pub preview: bool,
     /// Empreinte disque du site (KiB) : page + méta (statique),
     /// sources + méta (app). Approximation d'un `du` — pour l'affichage
     /// et le suivi, pas pour la facturation.
@@ -266,7 +271,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let apps_root = shq(env.apps_root.trim_end_matches('/'));
     let remote = format!(
-        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); em=$(grep -c '\"expose_mcp\":true' \"$d/.on-internet.json\" 2>/dev/null || true); ea=$(grep -c '\"expose_api\":true' \"$d/.on-internet.json\" 2>/dev/null || true); s=$(du -sk \"$d\" 2>/dev/null | cut -f1); if [ \"$k\" = \"1\" ] && [ -d {apps_root}/\"$u\"/\"$n\" ]; then s2=$(du -sk {apps_root}/\"$u\"/\"$n\" 2>/dev/null | cut -f1); s=$((s + s2)); fi; echo \"$u|$n|$o|$c|$p|$k|$em|$ea|$s\"; done; done; fi"
+        "if [ -d {root} ]; then for ud in '{root}'/*/; do [ -d \"$ud\" ] || continue; u=$(basename \"$ud\"); for d in \"$ud\"*/; do [ -d \"$d\" ] || continue; n=$(basename \"$d\"); [ -f \"$d/index.html\" ] || grep -q '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || continue; o=$(grep -o '\"owner\":\"[^\"]*\"' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d'\"' -f4); c=$(grep -o '\"created_at\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | head -1 | cut -d: -f2); p=$(grep -c '\"public\":false' \"$d/.on-internet.json\" 2>/dev/null || true); k=$(grep -c '\"kind\":\"app\"' \"$d/.on-internet.json\" 2>/dev/null || true); em=$(grep -c '\"expose_mcp\":true' \"$d/.on-internet.json\" 2>/dev/null || true); ea=$(grep -c '\"expose_api\":true' \"$d/.on-internet.json\" 2>/dev/null || true); s=$(du -sk \"$d\" 2>/dev/null | cut -f1); if [ \"$k\" = \"1\" ] && [ -d {apps_root}/\"$u\"/\"$n\" ]; then s2=$(du -sk {apps_root}/\"$u\"/\"$n\" 2>/dev/null | cut -f1); s=$((s + s2)); fi; pvp=$(grep -o '\"preview_port\":[0-9]*' \"$d/.on-internet.json\" 2>/dev/null | cut -d: -f2); if [ -z \"$pvp\" ]; then pvp=0; fi; echo \"$u|$n|$o|$c|$p|$k|$em|$ea|$pvp|$s\"; done; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out
@@ -276,7 +281,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
             if l.is_empty() {
                 return None;
             }
-            let mut it = l.splitn(9, '|');
+            let mut it = l.splitn(10, '|');
             let user = it.next()?.to_string();
             let name = it.next()?.to_string();
             if user.is_empty() || name.is_empty() {
@@ -292,11 +297,12 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
                 .then(|| crate::domain::KIND_APP.to_string());
             let expose_mcp = it.next().map(|s| s.trim() == "1").unwrap_or(false).then_some(true);
             let expose_api = it.next().map(|s| s.trim() == "1").unwrap_or(false).then_some(true);
+            let preview = it.next().map(|s| s.trim().parse::<u16>().map(|p| p > 0).unwrap_or(false)).unwrap_or(false);
             let size_kb = it
                 .next()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(0);
-            Some(VpsSite { user, name, owner, created_at, public: !private, kind, expose_mcp, expose_api, size_kb })
+            Some(VpsSite { user, name, owner, created_at, public: !private, kind, expose_mcp, expose_api, preview, size_kb })
         })
         .collect())
 }
@@ -444,6 +450,16 @@ fn app_container_name(env: &Environment, user: &str, name: &str) -> String {
     format!("oi-app-{:08x}-{user}-{name}", env_salt(env))
 }
 
+/// Slot preview : suffixe -pv sur le dossier sources, le conteneur, l'URL.
+/// Le preview hérite de la visibilité du site (auth sur le nom de base).
+fn pv_name(name: &str) -> String { format!("{name}-pv") }
+fn pv_app_dir(env: &Environment, user: &str, name: &str) -> String {
+    app_dir(env, user, &pv_name(name))
+}
+fn pv_container(env: &Environment, user: &str, name: &str) -> String {
+    format!("{}-pv", app_container_name(env, user, name))
+}
+
 /// Préfixe podman : SSH non interactif n'a pas XDG_RUNTIME_DIR, requis
 /// pour le socket rootless de l'utilisateur.
 const PODMAN_PREFIX: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
@@ -556,9 +572,10 @@ async fn build_run_app(
     name: &str,
     port: u16,
     s3_env: Option<&[(String, String)]>,
+    preview: bool,
 ) -> Result<()> {
-    let d = shq(&app_dir(env, user, name));
-    let ctr = app_container_name(env, user, name);
+    let d = shq(&if preview { pv_app_dir(env, user, name) } else { app_dir(env, user, name) });
+    let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
     // #14 : credentials S3 du owner injectés comme env du conteneur
     // (option du mode VPS standalone — absent si stockage non configuré).
     // Clé/valeurs échappées pour le shell : jamais de -e HOSTILE=1.
@@ -643,7 +660,7 @@ pub async fn create_app(
     let _ = &s3_env; // voir build_run_app ci-dessous
     // Rollback intégral si le build/run échoue : JAMAIS de site à moitié
     // créé (méta sans conteneur, ou conteneur cassé).
-    if let Err(e) = build_run_app(env, user, name, port, s3_env).await {
+    if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
         let cleanup = format!(
             "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {d} {ad}",
             ctr = app_container_name(env, user, name),
@@ -694,6 +711,109 @@ pub async fn set_app_expose(
     Ok(())
 }
 
+/// PREVIEW (itération UI sans toucher au live) : build+run du slot -pv.
+/// Rollback propre si le build échoue (rien n'est publié).
+pub async fn update_app_preview(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    files: &std::collections::BTreeMap<String, String>,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<u16> {
+    check_ns(user, name)?;
+    let mut meta = site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("le preview ne s'applique qu'aux apps (kind=app)"));
+    }
+    let port = match meta.preview_port {
+        Some(p) if p > 0 => p,
+        _ => allocate_app_port(env).await?,
+    };
+    meta.preview_port = Some(port);
+    write_meta(env, user, name, &meta).await?;
+    let pd = shq(&pv_app_dir(env, user, name));
+    run_ssh(env, &format!("rm -rf {pd} && mkdir -p {pd}"), None).await?;
+    // écrit les sources dans le dossier preview
+    crate::domain::validate_project_files(files)?;
+    for (path, content) in files {
+        let dest = format!("{}/{}", pv_app_dir(env, user, name), path);
+        let parent = dest.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let remote = format!(
+            "mkdir -p {pp} && cat > {d}",
+            pp = shq(parent),
+            d = shq(&dest)
+        );
+        run_ssh(env, &remote, Some(content.as_str())).await?;
+    }
+    if let Err(e) = build_run_app(env, user, name, port, s3_env, true).await {
+        let ctr = pv_container(env, user, name);
+        let cleanup = format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {pd}");
+        let _ = run_ssh(env, &cleanup, None).await;
+        let mut m2 = site_meta(env, user, name).await?.unwrap_or(meta);
+        m2.preview_port = None;
+        let _ = write_meta(env, user, name, &m2).await;
+        let _ = regen_app_map(env).await;
+        return Err(e);
+    }
+    regen_app_map(env).await?;
+    Ok(port)
+}
+
+/// PUBLISH : le contenu du slot preview devient le live (rebuild du
+/// conteneur live depuis les sources preview), puis le slot est vidé.
+pub async fn publish_preview(env: &Environment, user: &str, name: &str) -> Result<()> {
+    check_ns(user, name)?;
+    let mut meta = site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("pas une app"));
+    }
+    if meta.preview_port.is_none() {
+        return Err(anyhow!("pas de preview en cours"));
+    }
+    // Lit les sources preview et met à jour le live avec.
+    let pd = pv_app_dir(env, user, name);
+    let out = run_ssh(env, &format!("cd {pd} && find . -type f | sort"), None).await?;
+    let mut files = std::collections::BTreeMap::new();
+    for rel in out.lines().filter(|l| !l.trim().is_empty()) {
+        let rel = rel.trim().trim_start_matches("./");
+        let content = run_ssh(env, &format!("cat {}", shq(&format!("{pd}/{rel}"))), None).await?;
+        files.insert(rel.to_string(), content);
+    }
+    if !files.contains_key("Dockerfile") {
+        return Err(anyhow!("preview sans Dockerfile — rien à publier"));
+    }
+    let port = meta.app_port.ok_or_else(|| anyhow!("méta d'app sans port"))?;
+    let s3 = None::<&[(String, String)]>;
+    write_app_files(env, user, name, &files).await?;
+    build_run_app(env, user, name, port, s3, false).await?;
+    // Vide le slot preview.
+    discard_preview(env, user, name).await?;
+    Ok(())
+}
+
+/// DISCARD : vide le slot preview (conteneur + sources + entrée nginx).
+pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Result<()> {
+    check_ns(user, name)?;
+    let ctr = pv_container(env, user, name);
+    let pd = shq(&pv_app_dir(env, user, name));
+    run_ssh(
+        env,
+        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {pd}"),
+        None,
+    )
+    .await?;
+    if let Ok(Some(mut meta)) = site_meta(env, user, name).await {
+        meta.preview_port = None;
+        let _ = write_meta(env, user, name, &meta).await;
+    }
+    regen_app_map(env).await?;
+    Ok(())
+}
+
 /// Conversion static -> app (ADR-0011) : le HTML statique est remplacé par
 /// les sources + conteneur de l'app. Méta conservées (owner, public,
 /// shares, created_at, icon) — URL et partages ne bougent pas. Rollback
@@ -731,7 +851,7 @@ pub async fn convert_static_to_app(
     meta.expose_api = expose_api;
     write_meta(env, user, name, &meta).await?;
     write_app_files(env, user, name, files).await?;
-    if let Err(e) = build_run_app(env, user, name, port, s3_env).await {
+    if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
         // Rollback : retour au site statique à l'identique.
         let cleanup = format!(
             "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {ad}"
@@ -816,7 +936,7 @@ pub async fn update_app(
     let ad = shq(&app_dir(env, user, name));
     run_ssh(env, &format!("rm -rf {ad}"), None).await?;
     write_app_files(env, user, name, files).await?;
-    build_run_app(env, user, name, port, s3_env).await?;
+    build_run_app(env, user, name, port, s3_env, false).await?;
     Ok(())
 }
 
@@ -850,7 +970,7 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
     };
     let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "grep -rl '\"kind\":\"app\"' {root} --include=.on-internet.json 2>/dev/null | sort | while IFS= read -r f; do port=$(grep -o '\"app_port\":[0-9]*' \"$f\" | cut -d: -f2); printf '%s|%s\\n' \"$f\" \"$port\"; done"
+        "grep -rl '\"kind\":\"app\"' {root} --include=.on-internet.json 2>/dev/null | sort | while IFS= read -r f; do port=$(grep -o '\"app_port\":[0-9]*' \"$f\" | cut -d: -f2); pv=$(grep -o '\"preview_port\":[0-9]*' \"$f\" | cut -d: -f2); printf '%s|%s|%s\\n' \"$f\" \"$port\" \"$pv\"; done"
     );
     let out = run_ssh(env, &remote, None).await?;
     let mut map = String::from(
@@ -858,9 +978,10 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
     );
     let webroot = env.webroot.trim_end_matches('/');
     for line in out.lines().filter(|l| !l.trim().is_empty()) {
-        let Some((path, port)) = line.split_once('|') else {
-            continue;
-        };
+        let mut parts = line.splitn(3, '|');
+        let Some(path) = parts.next() else { continue };
+        let port = parts.next().unwrap_or("");
+        let pv = parts.next().unwrap_or("");
         let rel = path.trim().strip_prefix(webroot).unwrap_or("").trim_start_matches('/');
         let mut it = rel.split('/');
         let (Some(user), Some(page)) = (it.next(), it.next()) else {
@@ -876,6 +997,14 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
         map.push_str(&format!(
             "    \"{user}.{domain}|{page}\" \"127.0.0.1:{port}\";\n"
         ));
+        // Slot preview : servi sur /<page>-pv/
+        if let Ok(pvp) = pv.trim().parse::<u16>() {
+            if pvp > 0 {
+                map.push_str(&format!(
+                    "    \"{user}.{domain}|{page}-pv\" \"127.0.0.1:{pvp}\";\n"
+                ));
+            }
+        }
     }
     map.push_str("}\n");
     run_ssh(env, &format!("sudo -n tee {m} > /dev/null", m = shq(map_path)), Some(&map)).await?;

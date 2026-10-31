@@ -41,7 +41,7 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data and serve dynamic content — slower to deploy (image build). When the instance has storage configured, the app container automatically receives S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_REGION in its environment: use any S3 client to read/write the user's buckets (persistent state). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. FAVICON: always set an icon unless the user says no — default = a themed emoji matching the artifact (cake for a birthday page, etc.); if the user gave their own icon (emoji or https:// image URL), use it. Browser favicon; changeable/removable anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/.",
+            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data and serve dynamic content — slower to deploy (image build). WHILE ITERATING ON THE UI of an app, use update_site with preview:true to build to /<name>-pv/ (the live site stays untouched), then publish_preview when happy — avoids redeploying the live site every few minutes. When the instance has storage configured, the app container automatically receives S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_REGION in its environment: use any S3 client to read/write the user's buckets (persistent state). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. FAVICON: always set an icon unless the user says no — default = a themed emoji matching the artifact (cake for a birthday page, etc.); if the user gave their own icon (emoji or https:// image URL), use it. Browser favicon; changeable/removable anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -80,6 +80,7 @@ fn tools_definition() -> Value {
                     "html": { "type": "string", "description": "Full HTML content of the page" },
                     "expose_mcp": { "type": "boolean" },
                     "expose_api": { "type": "boolean" },
+                    "preview": { "type": "boolean", "description": "kind=app: deploy to the PREVIEW slot at /<name>-pv/ instead of the live site — iterate on the UI there as much as needed, then publish_preview. The live site is untouched." },
                     "environment": { "type": "string", "description": "Target environment (optional)" }
                 },
                 "required": ["name", "html"]
@@ -152,6 +153,24 @@ fn tools_definition() -> Value {
                     "profile": { "type": "string", "nullable": true }
                 },
                 "required": ["user"]
+            }
+        },
+        {
+            "name": "publish_preview",
+            "description": "Promotes the preview slot of an app to the live site (rebuild from the preview sources, then clears the preview). Use after iterating with update_site(preview: true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "environment": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "discard_preview",
+            "description": "Discards the preview slot of an app (container + sources + preview URL). The live site is untouched.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "environment": { "type": "string" } },
+                "required": ["name"]
             }
         },
         {
@@ -510,7 +529,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()), args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);
@@ -637,6 +656,26 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             u.profile = profile.clone();
             if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
             Ok(serde_json::json!({ "user": user, "profile": profile }))
+        }
+        "publish_preview" => {
+            let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
+            match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                Ok(st) => crate::deploy::publish_preview(&cfg, Some(&st.environment), &identity.name, &name)
+                    .await
+                    .map(|_| { crate::git::schedule_sync(state); serde_json::json!({ "published": name }) })
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "discard_preview" => {
+            let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
+            match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                Ok(st) => crate::deploy::discard_preview(&cfg, Some(&st.environment), &identity.name, &name)
+                    .await
+                    .map(|_| serde_json::json!({ "discarded": name }))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
         }
         "create_bucket" => {
             let Ok(name) = arg_str("name") else {

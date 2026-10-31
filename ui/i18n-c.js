@@ -709,3 +709,11 @@ const I18N_C11 = {
 for (const [code, dict] of Object.entries(I18N_C11)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+const I18N_C12 = {
+  en: { publish_preview: 'Publish preview', discard_preview: 'Discard preview', published_preview: 'Preview published to the live site', discarded_preview: 'Preview discarded', confirm_discard_preview: 'Discard the preview of {0}? The live site is untouched.' },
+  fr: { publish_preview: 'Publier la preview', discard_preview: 'Jeter la preview', published_preview: 'Preview publiée sur le site live', discarded_preview: 'Preview jetée', confirm_discard_preview: 'Jeter la preview de {0} ? Le site live est intact.' }
+};
+for (const [code, dict] of Object.entries(I18N_C12)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

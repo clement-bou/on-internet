@@ -88,6 +88,9 @@ pub struct SiteInfo {
     pub expose_mcp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose_api: Option<bool>,
+    /// App : un slot preview tourne sur /<name>-pv/.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
     /// Empreinte disque (octets, approx KiB) : page pour un statique,
     /// sources + méta pour une app. None = inconnu (k8s).
     #[serde(skip_serializing_if = "Option::is_none")]

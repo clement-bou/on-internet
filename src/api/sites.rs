@@ -59,6 +59,9 @@ pub struct UpdateSiteRequest {
     pub expose_mcp: Option<bool>,
     #[serde(default)]
     pub expose_api: Option<bool>,
+    /// kind=app : déployer sur le slot PREVIEW /<name>-pv/ (sans toucher au live).
+    #[serde(default)]
+    pub preview: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +80,9 @@ pub struct ConvertSiteRequest {
     pub expose_mcp: Option<bool>,
     #[serde(default)]
     pub expose_api: Option<bool>,
+    /// kind=app : déployer sur le slot PREVIEW /<name>-pv/ (sans toucher au live).
+    #[serde(default)]
+    pub preview: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -230,7 +236,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user).await.as_deref())
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.preview.unwrap_or(false), req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user).await.as_deref())
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
@@ -295,6 +301,39 @@ pub(crate) async fn convert_site(
             }
         }
     }
+}
+
+pub(crate) async fn publish_preview_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    access::require_site_access(&cfg, &identity, &user, &name).await.map_err(access_err)?;
+    deploy::publish_preview(&cfg, q.environment.as_deref().or(Some(&{
+        let st = access::require_site_access(&cfg, &identity, &user, &name).await.map_err(access_err)?;
+        st.environment
+    })), &user, &name)
+        .await
+        .map(|_| { crate::git::schedule_sync(&state); StatusCode::NO_CONTENT })
+        .map_err(|e| super::internal_err("publish_preview", e))
+}
+
+pub(crate) async fn discard_preview_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name).await.map_err(access_err)?;
+    deploy::discard_preview(&cfg, Some(&st.environment), &user, &name)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| super::internal_err("discard_preview", e))
 }
 
 pub(crate) async fn delete_site(
@@ -411,12 +450,14 @@ pub(crate) async fn site_access(
         }
     }
     let user = q.user.as_deref().unwrap_or("");
+    // Le slot preview /<name>-pv/ hérite de la visibilité du site de base.
+    let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
     // Token scopé « site#user#site#email » (ADR-0013) : ouvre le site en
     // bearer même sans compte (endpoints API/MCP exposés d'une app).
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site, "api") {
+    if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "api") {
         return StatusCode::OK;
     }
-    match access::site_access_allowed(&cfg, identity.as_ref(), user, &q.site).await {
+    match access::site_access_allowed(&cfg, identity.as_ref(), user, site).await {
         Ok(true) => StatusCode::OK,
         Ok(false) => StatusCode::FORBIDDEN,
         Err(e) => {
@@ -447,14 +488,15 @@ pub(crate) async fn site_access_bearer(
         }
     }
     let user = q.user.as_deref().unwrap_or("");
+    let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
     // Token scopé du site (partage API/MCP d'une app) accepté même sans compte.
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, &q.site, "mcp") {
+    if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "mcp") {
         return SC::OK;
     }
     let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
         return SC::UNAUTHORIZED;
     };
-    match access::site_access_allowed(&cfg, Some(&identity), user, &q.site).await {
+    match access::site_access_allowed(&cfg, Some(&identity), user, site).await {
         Ok(true) => SC::OK,
         _ => SC::UNAUTHORIZED,
     }
