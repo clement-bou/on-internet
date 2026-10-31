@@ -21,3 +21,4 @@ Template: Status / Context / Decision / Consequences. Content is in English.
 | 0014 | App preview slot (`/<name>-pv/`) for UI iteration without touching the live | Accepted |
 | 0015 | Per-app internal networks — zero runtime egress, containerized storage, no host loopback | Accepted (verified in prod) |
 | 0016 | User home dashboard at `<user>.<domain>/` — consolidated personal overview, liquid-glass UI | Proposed |
+| 0017 | Per-site rollback from git history (path-scoped commits only) | Proposed |
