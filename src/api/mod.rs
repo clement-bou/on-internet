@@ -313,7 +313,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sites", post(sites::create_site).get(sites::list_sites))
         // Buckets S3 (ADR-0011 phase 3) : stockage par user, hors sites.
         .route("/buckets", post(buckets::create_bucket).get(buckets::list_buckets))
-        .route("/buckets/{name}", axum::routing::delete(buckets::delete_bucket))
+        .route("/buckets/{name}", axum::routing::delete(buckets::delete_bucket).patch(buckets::link_bucket))
         .route(
             "/sites/{name}",
             get(sites::site_status).put(sites::update_site).delete(sites::delete_site),

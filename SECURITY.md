@@ -48,9 +48,13 @@ Relevant points for vulnerability analysis:
   no host access (no sshd/platform API reachability), and no
   app-to-app traffic. Storage is reached through a containerized S3
   backend on the app's own network (`http://oi-garage.dns.podman:3900`),
-  authenticated with the owner's S3 key; published app ports listen on a
-  dedicated `127.0.0.2` loopback alias proxied by nginx. Egress is
-  available **only during image build**.
+  published app ports listen on a dedicated `127.0.0.2` loopback alias
+  proxied by nginx. Egress is available **only during image build**.
+- **Per-app S3 keys** (F3, ADR-0015): each app receives its own garage
+  key (`oi-app-<owner>-<site>`) granted only on the buckets linked to
+  that site — a hostile app cannot read another app's or the user's
+  other buckets. The user's master key is never injected into a
+  container. Keys are revoked on app deletion or downgrade to static.
 - The configuration file `config.yaml` (which holds these hashes and
   secrets) is **excluded from the Git repository** (`.gitignore`) and never
   committed; a sanitized template is provided as `config.yaml.example`.

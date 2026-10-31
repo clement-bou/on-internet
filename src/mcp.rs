@@ -188,11 +188,12 @@ fn tools_definition() -> Value {
         },
         {
             "name": "create_bucket",
-            "description": "Creates an S3 storage bucket for the user (persistent object storage, ADR-0011). Quotas: limited number of buckets per user, each capped in size (default 100 MB, enforced by the S3 store). Bucket credentials are NOT delivered yet (secrets come later) — creating a bucket now reserves the storage.",
+            "description": "Creates an S3 storage bucket for the user (persistent object storage, ADR-0011). Quotas: limited number of buckets per user, each capped in size (default 100 MB, enforced by the S3 store). IMPORTANT: the app's S3 key only opens buckets LINKED to that app — pass site=<app name> when the bucket backs a specific app, or the app cannot access it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Bucket name (3-40 chars, lowercase, digits, hyphens)" }
+                    "name": { "type": "string", "description": "Bucket name (3-40 chars, lowercase, digits, hyphens)" },
+                    "site": { "type": "string", "description": "Name of the app this bucket belongs to (links the bucket: only this app's S3 key can access it). Omit only for user-level storage not used by any app." }
                 },
                 "required": ["name"]
             }
@@ -507,7 +508,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .collect()
                 });
             // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
+            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
                 .await
                 .map(|s| {
                     crate::git::schedule_sync(state);
@@ -542,7 +543,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()), args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name).await.as_deref())
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()), args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref())
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);
@@ -572,10 +573,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), crate::storage::app_s3_env(state, &identity.name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
+                        crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
                             .await
                             .map(|info| {
                                 crate::git::schedule_sync(state);
+                                if kind == crate::domain::KIND_STATIC {
+                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name);
+                                }
                                 serde_json::to_value(info).unwrap()
                             })
                             .map_err(|e| e.to_string())
@@ -703,12 +707,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Ok(name) = arg_str("name") else {
                 return tool_error("missing argument: name".to_string());
             };
-            match crate::storage::create_bucket(state, &identity.name, name.trim()).await {
+            let site: Option<String> = args.get("site").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            match crate::storage::create_bucket(state, &identity.name, name.trim(), site.as_deref()).await {
                 Ok(e) => {
                     let cfg = state.cfg.read().expect("lock config");
                     serde_json::to_value(
                         serde_json::json!({ "name": e.name, "full_name": e.full_name, "owner": e.owner,
-                                            "quota_mb": cfg.storage.bucket_quota_mb })
+                                            "site": e.site, "quota_mb": cfg.storage.bucket_quota_mb })
                     ).map_err(|e| e.to_string())
                 }
                 Err(e) => Err(e.to_string()),
@@ -775,6 +780,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                 .await
                                 .map(|_| {
                                     crate::git::schedule_sync(state);
+                                    // F3 : la clé S3 par app meurt avec le site.
+                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name);
                                     json!({ "deleted": name })
                                 })
                                 .map_err(|e| e.to_string())

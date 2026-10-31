@@ -153,7 +153,7 @@ pub(crate) async fn create_site(
         req.files.as_ref(),
         req.public,
         req.icon.as_deref(),
-        crate::storage::app_s3_env(&state, &identity.name).await.as_deref(),
+        crate::storage::app_s3_env(&state, &identity.name, &req.name).await.as_deref(),
         req.expose_mcp,
         req.expose_api,
     )
@@ -236,7 +236,7 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.preview.unwrap_or(false), req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user).await.as_deref())
+    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.preview.unwrap_or(false), req.files.as_ref(), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user, &name).await.as_deref())
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
@@ -271,7 +271,7 @@ pub(crate) async fn convert_site(
         &req.kind,
         req.html.as_deref().unwrap_or(""),
         req.files.as_ref(),
-        crate::storage::app_s3_env(&state, &user).await.as_deref(),
+        crate::storage::app_s3_env(&state, &user, &name).await.as_deref(),
         req.expose_mcp,
         req.expose_api,
     )
@@ -279,6 +279,11 @@ pub(crate) async fn convert_site(
     {
         Ok(info) => {
             crate::git::schedule_sync(&state);
+            // F3 : downgrade app -> static — la clé par app n'a plus de
+            // conteneur à servir : révoquée (best effort, no-op sinon).
+            if req.kind == crate::domain::KIND_STATIC {
+                let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+            }
             Ok(Json(info))
         }
         Err(e) => {
@@ -353,13 +358,16 @@ pub(crate) async fn delete_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::delete_site(&cfg, Some(&st.environment), &user, &name)
-        .await
-        .map(|_| {
+    match deploy::delete_site(&cfg, Some(&st.environment), &user, &name).await {
+        Ok(()) => {
             crate::git::schedule_sync(&state);
-            StatusCode::NO_CONTENT
-        })
-        .map_err(|e| super::internal_err("deploy", e))
+            // F3 (ADR-0015) : la clé S3 par app meurt avec le site
+            // (no-op pour un statique — pas de clé). Best effort.
+            let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(e) => Err(super::internal_err("deploy", e)),
+    }
 }
 
 pub(crate) async fn rename_site(

@@ -594,7 +594,7 @@ pub async fn restore_archived(
         files.as_ref(),
         meta.as_ref().map(|m| m.public),
         meta.as_ref().and_then(|m| m.icon.as_deref()),
-        crate::storage::app_s3_env(state, user).await.as_deref(),
+        crate::storage::app_s3_env(state, user, name).await.as_deref(),
         meta.as_ref().and_then(|m| m.expose_mcp),
         meta.as_ref().and_then(|m| m.expose_api),
     )

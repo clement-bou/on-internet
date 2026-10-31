@@ -727,8 +727,9 @@ async function loadStorage() {
     $('storage-bar').style.width = pct + '%';
     box.innerHTML = r.buckets.length ? r.buckets.map(b =>
       '<div class="urow"><div><code>' + esc(b.full_name) + '</code>'
-      + ' <span class="badge dim">' + esc(b.owner) + '</span></div>'
-      + '<div class="mut small">' + fmtBytes(b.used_bytes) + ' / ' + fmtBytes(b.quota_mb * 1000 * 1000) + '</div></div>').join('') : '';
+      + ' <span class="badge dim">' + esc(b.owner) + '</span>'
+      + (b.site ? ' <span class="badge ok">' + esc(b.site) + '</span>' : '')
+      + '</div><div class="mut small">' + fmtBytes(b.used_bytes) + ' / ' + fmtBytes(b.quota_mb * 1000 * 1000) + '</div></div>').join('') : '';
   } catch (e) { card.classList.add('hidden'); }
 }
 

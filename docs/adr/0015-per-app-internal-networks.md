@@ -67,6 +67,11 @@ assume hostile tenants.
   redeployed or re-run; the migration is a one-off ops task.
 - `app_s3_endpoint` in the config becomes
   `http://oi-garage.dns.podman:3900` (rootless podman DNS domain).
-- F3 (per-app S3 keys instead of per-user keys) remains open and is the
-  natural next step: with per-app networks, a key scoped to one app and
-  its buckets closes the last storage lateral-move path.
+- F3 (per-app S3 keys instead of per-user keys) is the natural next
+  step: with per-app networks, a key scoped to one app and its buckets
+  closes the last storage lateral-move path. **Implemented 2026-10-31:**
+  buckets carry a `site` link (create/patch), each app gets a garage key
+  `oi-app-<owner>-<site>` granted only on its site's buckets, injected as
+  `S3_*` env; the user keeps a master key for management. App deletion
+  or app->static conversion revokes the key (with retry: `podman network
+  rm -f` flaps the garage rootlessport for ~5 s).

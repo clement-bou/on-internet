@@ -185,11 +185,29 @@ pub struct StorageConfig {
     /// — plus d'accès au loopback de l'hôte depuis les apps).
     #[serde(default = "default_app_s3_endpoint")]
     pub app_s3_endpoint: String,
+    /// Clés S3 par app (F3, ADR-0015) : scoping bucket par site.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_keys: Vec<AppS3KeyEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S3KeyEntry {
     pub owner: String,
+    pub access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key: Option<String>,
+    pub created_at: i64,
+}
+
+/// Clé S3 PAR APP (F3, audit 2026-10-30 / ADR-0015) : une app ne voit
+/// que les buckets liés à SON site — plus de clé user qui ouvre tout.
+/// Le user garde sa clé maître (user_keys) pour la gestion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppS3KeyEntry {
+    pub owner: String,
+    /// Nom du site/app : la clé n'ouvre que les buckets
+    /// `site == Some(site)` du même owner.
+    pub site: String,
     pub access_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key: Option<String>,
@@ -208,6 +226,11 @@ pub struct BucketEntry {
     pub name: String,
     pub owner: String,
     pub created_at: i64,
+    /// Site/app auquel le bucket est LIÉ (F3, ADR-0015) : la clé par app
+    /// n'ouvre que les buckets liés à son site. None = gestion par la clé
+    /// maître du user uniquement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 fn default_garage_bin() -> String {

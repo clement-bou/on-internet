@@ -77,14 +77,20 @@ async fn garage(
 
 /// Crée un bucket pour un user : quota de NOMBRE d'abord, puis le bucket
 /// S3 avec sa QUOTA DE TAILLE (hard limit côté store, défaut 100 Mo).
+/// `site` lie le bucket à une app : la clé par app (F3, ADR-0015) n'ouvre
+/// que les buckets liés à son site ; la clé maître du user garde l'accès.
 pub async fn create_bucket(
     state: &AppState,
     owner: &str,
     name: &str,
+    site: Option<&str>,
 ) -> Result<BucketEntry> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let env = storage_env(&cfg0)?;
     validate_bucket_name(name)?;
+    if let Some(s) = site {
+        crate::domain::validate_name(s)?;
+    }
     let owned = cfg0.storage.buckets.iter().filter(|b| b.owner == owner).count();
     if owned >= cfg0.storage.max_buckets_per_user {
         return Err(anyhow!(
@@ -127,9 +133,14 @@ pub async fn create_bucket(
         quota_bytes = quota_bytes.min(user_quota - used);
     }
     garage(env, &cfg0, &format!("bucket create {}", crate::providers::vps::shq(&full_name))).await?;
-    // #14 : la clé S3 du user (créée à la demande) accède à SON bucket.
+    // #14 : la clé S3 maître du user (créée à la demande) accède à SON
+    // bucket ; la clé par app aussi, si le bucket est lié à son site et
+    // que la clé existe déjà (sinon ce sera fait à sa création, F3).
     ensure_user_key(state, owner).await?;
     allow_key_on_bucket(state, owner, &full_name).await?;
+    if let Some(s) = site {
+        let _ = allow_app_key_on_bucket(state, owner, s, &full_name).await;
+    }
     garage(
         env,
         &cfg0,
@@ -144,6 +155,7 @@ pub async fn create_bucket(
         name: name.to_string(),
         owner: owner.to_string(),
         created_at: crate::authx::now_epoch(),
+        site: site.map(str::to_string),
     };
     let mut cfg = cfg0;
     cfg.storage.buckets.push(entry.clone());
@@ -159,6 +171,82 @@ pub fn list_buckets(cfg: &Config, owner: Option<&str>) -> Vec<BucketEntry> {
         .filter(|b| owner.map_or(true, |o| b.owner == o))
         .cloned()
         .collect()
+}
+
+/// Lie (ou délie) un bucket à un site/app (F3, ADR-0015) : registre +
+/// grant/deny de la clé par app côté garage. `site = None` délie ET
+/// révoque l'accès de la clé par app (deny explicite).
+pub async fn link_bucket_site(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    site: Option<&str>,
+) -> Result<BucketEntry> {
+    let cfg0 = state.cfg.read().expect("lock config").clone();
+    let env = storage_env(&cfg0)?;
+    if let Some(s) = site {
+        crate::domain::validate_name(s)?;
+    }
+    let full_name = format!("{owner}-{name}");
+    let Some(entry) = cfg0
+        .storage
+        .buckets
+        .iter()
+        .find(|b| b.full_name == full_name)
+        .cloned()
+    else {
+        return Err(anyhow!("bucket introuvable"));
+    };
+    if entry.owner != owner {
+        return Err(anyhow!("accès refusé : bucket d'un autre utilisateur"));
+    }
+    let old_site = entry.site.clone();
+    // Révoque l'ancienne liaison (deny explicite : la clé par app de
+    // l'ancien site ne doit plus ouvrir ce bucket).
+    if let Some(old) = old_site.as_deref() {
+        if old != site.unwrap_or("") {
+            if let Some(k) = cfg0
+                .storage
+                .app_keys
+                .iter()
+                .find(|k| k.owner == owner && k.site == old)
+            {
+                let _ = garage(
+                    env,
+                    &cfg0,
+                    &format!(
+                        "bucket deny --read --write {} --key {}",
+                        crate::providers::vps::shq(&full_name),
+                        crate::providers::vps::shq(&k.access_key)
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+    let mut cfg = cfg0;
+    if let Some(b) = cfg
+        .storage
+        .buckets
+        .iter_mut()
+        .find(|b| b.full_name == full_name)
+    {
+        b.site = site.map(str::to_string);
+    }
+    let entry = cfg
+        .storage
+        .buckets
+        .iter()
+        .find(|b| b.full_name == full_name)
+        .cloned()
+        .ok_or_else(|| anyhow!("bucket introuvable"))?;
+    crate::store::persist(state, cfg).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // Nouvelle liaison : grant la clé par app si elle existe déjà (sinon
+    // ce sera fait à sa création).
+    if let Some(s) = site {
+        let _ = allow_app_key_on_bucket(state, owner, s, &full_name).await;
+    }
+    Ok(entry)
 }
 
 /// Supprime un bucket : le store d'abord (données), puis le registre.
@@ -198,6 +286,34 @@ pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_key_names_are_deterministic_and_dnn_safe() {
+        assert_eq!(app_key_name("clement", "todo"), "oi-app-clement-todo");
+        // owner/site sont validés DNS-safe avant l'appel : un nom hostile
+        // ne peut pas injecter d'arguments CLI garage.
+        assert!(crate::domain::validate_name("bad name").is_err());
+        assert!(crate::domain::validate_name("../x").is_err());
+    }
+
+    #[test]
+    fn legacy_config_without_app_keys_deserializes() {
+        // F3 : les configs pré-existantes (sans app_keys) restent lisibles.
+        let cfg: crate::store::Config =
+            serde_yaml::from_str(include_str!("../config.yaml.example")).unwrap();
+        assert!(cfg.storage.app_keys.is_empty());
+    }
+
+    #[test]
+    fn legacy_bucket_entry_without_site_deserializes() {
+        // F3 : un bucket pré-F3 n'a pas de champ site -> None (gestion
+        // par la clé maître uniquement).
+        let e: crate::store::BucketEntry = serde_yaml::from_str(
+            "full_name: clement-todo-data\nname: todo-data\nowner: clement\ncreated_at: 1\n",
+        )
+        .unwrap();
+        assert_eq!(e.site, None);
+    }
 
     #[test]
     fn bucket_names_validated() {
@@ -384,15 +500,144 @@ pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str)
     Ok(())
 }
 
-/// Variables d'environnement S3 à injecter dans le conteneur d'une app
+// ---------- Clés S3 PAR APP (F3, audit 2026-10-30 / ADR-0015) ----------
+//
+// Une app ne doit ouvrir que les buckets LIÉS à son site. Chaque app
+// reçoit sa propre clé garage `oi-app-<owner>-<site>`, granted read/write
+// sur les buckets `site == Some(site)` du owner. La clé maître du user
+// (user_keys) reste pour la gestion (panel, autres buckets). Les deux
+// chemins de grant se recouvrent sans course :
+// - clé créée APRÈS des buckets : grant sur les buckets du site existants ;
+// - bucket créé APRÈS la clé : grant dans create_bucket.
+
+/// Nom garage de la clé d'une app.
+pub fn app_key_name(owner: &str, site: &str) -> String {
+    format!("oi-app-{owner}-{site}")
+}
+
+/// La clé S3 d'une app (réutilisée), créée à la première demande.
+fn parse_key_output(out: &str) -> Result<(String, String)> {
+    let access = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Key ID:").map(str::trim))
+        .ok_or_else(|| anyhow!("garage key create : Key ID introuvable"))?
+        .to_string();
+    let secret = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Secret key:").map(str::trim))
+        .ok_or_else(|| anyhow!("garage key create : Secret key introuvable"))?
+        .to_string();
+    Ok((access, secret))
+}
+
+pub async fn ensure_app_key(
+    state: &AppState,
+    owner: &str,
+    site: &str,
+) -> Result<crate::store::AppS3KeyEntry> {
+    crate::domain::validate_name(owner)?;
+    crate::domain::validate_name(site)?;
+    let cfg0 = state.cfg.read().expect("lock config").clone();
+    if let Some(entry) = cfg0
+        .storage
+        .app_keys
+        .iter()
+        .find(|k| k.owner == owner && k.site == site)
+    {
+        return Ok(entry.clone());
+    }
+    let env = storage_env(&cfg0)?;
+    let out = garage(
+        env,
+        &cfg0,
+        &format!(
+            "key create {}",
+            crate::providers::vps::shq(&app_key_name(owner, site))
+        ),
+    )
+    .await?;
+    let (access, secret) = parse_key_output(&out)?;
+    // La clé est NOUVELLE : grant sur les buckets du site déjà existants.
+    let linked: Vec<String> = cfg0
+        .storage
+        .buckets
+        .iter()
+        .filter(|b| b.owner == owner && b.site.as_deref() == Some(site))
+        .map(|b| b.full_name.clone())
+        .collect();
+    for full_name in linked {
+        garage(
+            env,
+            &cfg0,
+            &format!(
+                "bucket allow --read --write {} --key {}",
+                crate::providers::vps::shq(&full_name),
+                crate::providers::vps::shq(&access)
+            ),
+        )
+        .await?;
+    }
+    let entry = crate::store::AppS3KeyEntry {
+        owner: owner.to_string(),
+        site: site.to_string(),
+        access_key: access,
+        secret_key: Some(secret),
+        created_at: crate::authx::now_epoch(),
+    };
+    let mut cfg = cfg0;
+    cfg.storage.app_keys.push(entry.clone());
+    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    tracing::info!("clé S3 par app créée pour {owner}/{site}");
+    Ok(entry)
+}
+
+/// Grant la clé d'une app sur un bucket lié (si la clé existe déjà).
+/// Best effort : la clé sera créée (et granted) au prochain déploiement
+/// de l'app si elle n'existe pas encore.
+pub async fn allow_app_key_on_bucket(
+    state: &AppState,
+    owner: &str,
+    site: &str,
+    full_name: &str,
+) -> Result<()> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let Some(entry) = cfg
+        .storage
+        .app_keys
+        .iter()
+        .find(|k| k.owner == owner && k.site == site)
+    else {
+        return Ok(()); // pas encore de clé : rien à faire
+    };
+    let env = storage_env(&cfg)?;
+    garage(
+        env,
+        &cfg,
+        &format!(
+            "bucket allow --read --write {} --key {}",
+            crate::providers::vps::shq(full_name),
+            crate::providers::vps::shq(&entry.access_key)
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Variables d'environnement S3 à injecter dans le conteneur d'une APP
 /// (mode VPS standalone + stockage configuré). None = option OFF.
-/// La clé S3 n'est JAMAIS exposée ailleurs que dans le conteneur.
-pub async fn app_s3_env(state: &AppState, owner: &str) -> Option<Vec<(String, String)>> {
+/// F3 : la clé est celle de l'APP (scope : buckets liés à `site`),
+/// jamais la clé maître du user. La clé n'est JAMAIS exposée ailleurs
+/// que dans le conteneur.
+pub async fn app_s3_env(
+    state: &AppState,
+    owner: &str,
+    site: &str,
+) -> Option<Vec<(String, String)>> {
     let cfg = state.cfg.read().expect("lock config").clone();
     if storage_env(&cfg).is_err() {
         return None;
     }
-    let entry = ensure_user_key(state, owner).await.ok()?;
+    let entry = ensure_app_key(state, owner, site).await.ok()?;
     let secret = entry.secret_key.clone()?;
     Some(vec![
         ("S3_ENDPOINT".into(), cfg.storage.app_s3_endpoint.clone()),
@@ -402,8 +647,61 @@ pub async fn app_s3_env(state: &AppState, owner: &str) -> Option<Vec<(String, St
     ])
 }
 
+/// Révoque la clé S3 d'une app (suppression du site, conversion en
+/// statique) : le store puis le registre. Idempotent. Best effort — la
+/// clé garage perdue du store sera purgée par réconciliation manuelle.
+pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result<()> {
+    let cfg0 = state.cfg.read().expect("lock config").clone();
+    let Some(entry) = cfg0
+        .storage
+        .app_keys
+        .iter()
+        .find(|k| k.owner == owner && k.site == site)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    if let Ok(env) = storage_env(&cfg0) {
+        // `podman network rm -f` (exécuté juste avant, à la suppression du
+        // site) fait flapper le port publié rootlessport de oi-garage ~5 s :
+        // on réessaie avec backoff au lieu de laisser une clé orpheline.
+        let mut last_err = None;
+        for attempt in 0..4u32 {
+            match garage(
+                env,
+                &cfg0,
+                &format!(
+                    "key delete --yes {}",
+                    crate::providers::vps::shq(&entry.access_key)
+                ),
+            )
+            .await
+            {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("key delete garage tentative {attempt} échouée ({owner}/{site}) : {e:#}");
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+            }
+        }
+        if last_err.is_some() {
+            tracing::warn!("key delete garage définitivement échoué ({owner}/{site}) — clé orpheline à purger manuellement");
+        }
+    }
+    let mut cfg = cfg0;
+    cfg.storage
+        .app_keys
+        .retain(|k| !(k.owner == owner && k.site == site));
+    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    Ok(())
+}
+
 /// Supprime la clé S3 d'un user (suppression du compte) : le store puis
-/// le registre. Idempotent.
+/// le registre — clé maître ET clés par app. Idempotent.
 pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let Some(entry) = cfg0.storage.user_keys.iter().find(|k| k.owner == owner).cloned() else {
@@ -411,9 +709,13 @@ pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
     };
     if let Ok(env) = storage_env(&cfg0) {
         let _ = garage(env, &cfg0, &format!("key delete --yes {}", crate::providers::vps::shq(&entry.access_key))).await;
+        for app_key in cfg0.storage.app_keys.iter().filter(|k| k.owner == owner) {
+            let _ = garage(env, &cfg0, &format!("key delete --yes {}", crate::providers::vps::shq(&app_key.access_key))).await;
+        }
     }
     let mut cfg = cfg0;
     cfg.storage.user_keys.retain(|k| k.owner != owner);
+    cfg.storage.app_keys.retain(|k| k.owner != owner);
     crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
     Ok(())
 }

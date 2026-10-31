@@ -13,6 +13,17 @@ use crate::store::{AppState, BucketEntry};
 #[derive(Deserialize)]
 pub struct CreateBucketRequest {
     pub name: String,
+    /// Site/app à laquelle lier le bucket (F3, ADR-0015) : la clé par app
+    /// n'ouvre que les buckets liés à son site.
+    #[serde(default)]
+    pub site: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct LinkBucketRequest {
+    /// Site/app à lier ; null/absent = déliaison (révoque la clé par app).
+    #[serde(default)]
+    pub site: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -26,6 +37,10 @@ pub struct BucketOut {
     /// Usage réel du bucket (octets), lu dans le store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used_bytes: Option<u64>,
+    /// Site/app liée (F3, ADR-0015) : la clé par app n'ouvre que ses
+    /// buckets liés. None = clé maître du user uniquement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +61,7 @@ fn out(e: &BucketEntry, quota_mb: u64, used: Option<u64>) -> BucketOut {
         created_at: e.created_at,
         quota_mb,
         used_bytes: used,
+        site: e.site.clone(),
     }
 }
 
@@ -59,7 +75,7 @@ pub(crate) async fn create_bucket(
     Json(req): Json<CreateBucketRequest>,
 ) -> Result<(StatusCode, Json<BucketOut>), (StatusCode, String)> {
     let quota = state.cfg.read().expect("lock config").storage.bucket_quota_mb;
-    match crate::storage::create_bucket(&state, &identity.name, req.name.trim()).await {
+    match crate::storage::create_bucket(&state, &identity.name, req.name.trim(), req.site.as_deref().map(str::trim).filter(|s| !s.is_empty())).await {
         Ok(e) => Ok((StatusCode::CREATED, Json(out(&e, quota, Some(0))))),
         Err(e) => {
             let msg = e.to_string();
@@ -71,6 +87,34 @@ pub(crate) async fn create_bucket(
                 Err(err(StatusCode::NOT_FOUND, msg))
             } else {
                 tracing::warn!("create_bucket: {e:#}");
+                Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()))
+            }
+        }
+    }
+}
+
+/// Lie/délie un bucket à un site (F3, ADR-0015) : la clé par app de ce
+/// site (et elle seule) ouvre le bucket.
+pub(crate) async fn link_bucket(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Json(req): Json<LinkBucketRequest>,
+) -> Result<Json<BucketOut>, (StatusCode, String)> {
+    let site = req.site.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match crate::storage::link_bucket_site(&state, &identity.name, name.trim(), site).await {
+        Ok(e) => {
+            let quota = state.cfg.read().expect("lock config").storage.bucket_quota_mb;
+            Ok(Json(out(&e, quota, None)))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("introuvable") || msg.contains("invalide") {
+                Err(err(StatusCode::NOT_FOUND, msg))
+            } else if msg.contains("accès refusé") {
+                Err(err(StatusCode::FORBIDDEN, msg))
+            } else {
+                tracing::warn!("link_bucket: {e:#}");
                 Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()))
             }
         }
