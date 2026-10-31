@@ -52,3 +52,21 @@ forcing users to choose "site vs service" upfront is artificial. Keeping
 the product surface at two kinds (static/app) preserves simplicity while
 the quotas stay honest about what an app costs (compute) vs a static
 page (disk).
+
+## Auth model for exposed endpoints (refined 2026-10-31)
+
+- **Web UI + API (`expose_api`)** follow the SITE's visibility:
+  public = open to anyone; private = session cookie OR bearer token of a
+  user with access (owner, admin, or shared email).
+- **MCP endpoint `/<site>/mcp` ALWAYS requires a valid bearer token**
+  of a user with access — even on a PUBLIC site. A tool endpoint is a
+  machine control plane (tool calls can mutate state); it is never
+  anonymous. Anonymous callers get `401` with a JSON hint.
+
+Implementation: nginx `location ~ ^/[a-z0-9-]+/mcp/?$` (only matches app
+sites via the upstream map, else 404) with `auth_request
+/_site_auth_bearer` → platform endpoint `/auth/site-access-bearer`
+(internal secret + bearer-only resolution via
+`authx::identity_from_bearer`, no cookie fallback). 401 is rendered as
+JSON via `error_page 401 = @mcp_401`. `proxy_buffering off` + long
+timeouts for streamable-http/SSE.

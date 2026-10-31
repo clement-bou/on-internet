@@ -2256,3 +2256,73 @@ async fn ac17_app_quota_and_exposure() {
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "3e statique refusée : quota statique indépendant");
 }
+
+/// ADR-0013 : l'endpoint interne /auth/site-access-bearer (utilisé par
+/// nginx pour /<site>/mcp) exige un bearer token valide d'un user ayant
+/// accès au site — même site public. Jamais de fallback cookie.
+#[tokio::test]
+async fn ac18_mcp_endpoint_requires_bearer() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("mcpauth").await;
+
+    // Site privé de admin.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "prive", "html": "<h1>p</h1>", "public": false }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    // Site public de admin.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "pub", "html": "<h1>p</h1>", "public": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    async fn auth(i: &Instance, site: &str, tok: Option<&str>) -> reqwest::RequestBuilder {
+        let mut r = i.req("GET", &format!("/auth/site-access-bearer?user=admin&site={site}")).await;
+        r = r.header("X-OI-Internal-Auth", &i.internal_secret);
+        if let Some(t) = tok {
+            r = r.header("Authorization", format!("Bearer {t}"));
+        }
+        r
+    }
+
+    // Sans secret interne -> 403.
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=prive").await.send().await.unwrap();
+    assert_eq!(res.status(), 403, "secret interne requis");
+    // Secret OK, sans bearer -> 401.
+    let res = auth(&i, "prive", None).await.send().await.unwrap();
+    assert_eq!(res.status(), 401, "bearer requis, pas de fallback cookie");
+    // Bearer admin (owner) -> 200.
+    let res = auth(&i, "prive", Some(&i.admin_token)).await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "owner autorisé");
+    // Bearer invalide -> 401.
+    let res = auth(&i, "prive", Some("deadbeef")).await.send().await.unwrap();
+    assert_eq!(res.status(), 401);
+
+    // Site PUBLIC : un bearer valide suffit (tout user authentifié),
+    // mais toujours PAS d'anonyme.
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=pub").await
+        .header("X-OI-Internal-Auth", &i.internal_secret).send().await.unwrap();
+    assert_eq!(res.status(), 401, "même site public : anonyme refusé sur /mcp");
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=pub").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .header("Authorization", format!("Bearer {}", i.admin_token)).send().await.unwrap();
+    assert_eq!(res.status(), 200, "bearer valide accepté sur site public");
+
+    // User invité (compte avec email) non partagé -> 401 sur le site privé.
+    let (_, _pw, cookie) = invited_user(&i, "stranger", "stranger@test.local").await;
+    let stranger_token = {
+        // login pour récupérer... plus simple : créer un token via admin
+        let res = i.admin("POST", "/users/stranger/tokens").await
+            .json(&serde_json::json!({ "name": "t" })).send().await.unwrap();
+        res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+    };
+    let _ = cookie;
+    let res = auth(&i, "prive", Some(&stranger_token)).await.send().await.unwrap();
+    assert_eq!(res.status(), 401, "étranger refusé sur site privé");
+}

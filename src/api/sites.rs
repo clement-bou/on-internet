@@ -420,6 +420,35 @@ pub(crate) async fn site_access(
     }
 }
 
+/// Endpoint interne nginx (auth_request) pour les endpoints MCP des apps
+/// (ADR-0013) : /<site>/mcp exige TOUJOURS un bearer token valide d'un
+/// user ayant accès au site — même si le site est public. 200 si OK,
+/// 401 sinon (jamais de fallback cookie : interface machine).
+pub(crate) async fn site_access_bearer(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SiteAccessQuery>,
+) -> StatusCode {
+    use axum::http::StatusCode as SC;
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if let Some(secret) = &cfg.auth_request_secret {
+        let provided = headers
+            .get("x-oi-internal-auth")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !crate::authx::ct_eq(provided, secret) {
+            return SC::FORBIDDEN;
+        }
+    }
+    let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
+        return SC::UNAUTHORIZED;
+    };
+    match access::site_access_allowed(&cfg, Some(&identity), q.user.as_deref().unwrap_or(""), &q.site).await {
+        Ok(true) => SC::OK,
+        _ => SC::UNAUTHORIZED,
+    }
+}
+
 /// Change la visibilité d'un site (owner ou admin).
 pub(crate) async fn set_site_visibility(
     State(state): State<AppState>,

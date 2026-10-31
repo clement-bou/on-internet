@@ -260,6 +260,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/auth/accept", post(auth_routes::accept_invite).get(index))
         .route("/auth/site-access", get(sites::site_access))
+        .route("/auth/site-access-bearer", get(sites::site_access_bearer))
         // Grants (ADR-0008) : liens de partage + interstitial page privée.
         .route("/auth/share", get(index))
         .route("/auth/share-info", get(auth_routes::share_info))

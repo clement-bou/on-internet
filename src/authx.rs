@@ -332,6 +332,35 @@ impl Identity {
     }
 }
 
+/// Résout UNIQUEMENT un header `Authorization: Bearer <token>` en
+/// Identity (sans fallback cookie). Utilisé par l'endpoint interne
+/// /auth/site-access-bearer : les endpoints MCP des apps exigent un
+/// token, jamais une session navigateur (ADR-0013).
+pub fn identity_from_bearer(
+    state: &crate::store::AppState,
+    headers: &axum::http::HeaderMap,
+) -> Option<Identity> {
+    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ")?;
+    let hash = hash_token(token);
+    let now = now_epoch();
+    let mut cfg = state.cfg.write().expect("lock config");
+    for user in &mut cfg.auth.users {
+        if let Some(tok) = user.tokens.iter_mut().find(|t| {
+            t.token_hash == hash && t.expires_at.map(|e| e > now).unwrap_or(false)
+        }) {
+            if tok.last_used_at.map(|t| now - t > 3600).unwrap_or(true) {
+                tok.last_used_at = Some(now);
+            }
+            return Some(Identity {
+                name: user.name.clone(),
+                role: user.role.clone(),
+            });
+        }
+    }
+    None
+}
+
 impl FromRequestParts<crate::store::AppState> for Identity {
     type Rejection = (StatusCode, String);
 
