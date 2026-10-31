@@ -363,6 +363,11 @@ pub async fn update_site(
     if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
         if let Some(meta) = crate::providers::vps::site_meta(env, user, name).await? {
             if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
+                // Sans files : simple mise à jour des flags d'exposition
+                // (expose_mcp/expose_api) dans la méta — pas de rebuild.
+                if files.is_none() && (expose_mcp.is_some() || expose_api.is_some()) {
+                    return crate::providers::vps::set_app_expose(env, user, name, expose_mcp, expose_api).await;
+                }
                 let files = files.ok_or_else(|| {
                     anyhow!("mise à jour d'une app : envoyez files (dossier projet complet), pas html")
                 })?;

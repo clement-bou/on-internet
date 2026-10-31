@@ -668,6 +668,32 @@ pub async fn create_app(
     Ok(port)
 }
 
+/// Met à jour les flags d'exposition (expose_mcp/expose_api) d'une app
+/// SANS rebuild (ADR-0013) : simple réécriture de la méta.
+pub async fn set_app_expose(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
+) -> Result<()> {
+    check_ns(user, name)?;
+    let mut meta = site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("pas une app : les flags d'exposition ne s'appliquent qu'aux apps"));
+    }
+    if let Some(m) = expose_mcp {
+        meta.expose_mcp = Some(m);
+    }
+    if let Some(a) = expose_api {
+        meta.expose_api = Some(a);
+    }
+    write_meta(env, user, name, &meta).await?;
+    Ok(())
+}
+
 /// Conversion static -> app (ADR-0011) : le HTML statique est remplacé par
 /// les sources + conteneur de l'app. Méta conservées (owner, public,
 /// shares, created_at, icon) — URL et partages ne bougent pas. Rollback
