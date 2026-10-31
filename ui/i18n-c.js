@@ -659,3 +659,12 @@ const I18N_C6 = {
 for (const [code, dict] of Object.entries(I18N_C6)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- cards users : statuts de sites ---
+const I18N_C7 = {
+  en: { archived: 'archived', shared: 'shared' },
+  fr: { archived: 'archivé', shared: 'partagé' }
+};
+for (const [code, dict] of Object.entries(I18N_C7)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
