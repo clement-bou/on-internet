@@ -44,8 +44,8 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
         run: |
-          ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -p "${VPS_SSH_PORT:-22}" "$VPS_USER@$VPS_HOST" \
-            'SECRET=$(sudo grep -oP "auth_request_secret: \K.*" /opt/on-internet/config.yaml); sed "s/__INTERNAL_AUTH_SECRET__/$SECRET/" deploy/nginx/on-internet-subdomains.conf > /tmp/subdomains.conf && sudo install -m 644 /tmp/subdomains.conf /etc/nginx/sites-enabled/on-internet-subdomains && sudo nginx -t && sudo systemctl reload nginx'
+          cat deploy/nginx/on-internet-subdomains.conf | ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -p "${VPS_SSH_PORT:-22}" "$VPS_USER@$VPS_HOST" \
+            'SECRET=$(sudo grep -oP "auth_request_secret: \K.*" /opt/on-internet/config.yaml); sed "s/__INTERNAL_AUTH_SECRET__/$SECRET/" > /tmp/subdomains.conf && sudo install -m 644 /tmp/subdomains.conf /etc/nginx/sites-enabled/on-internet-subdomains && sudo nginx -t && sudo systemctl reload nginx'
       - name: Install and restart
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
