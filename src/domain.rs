@@ -188,6 +188,22 @@ pub fn inject_icon(html: &str, icon: Option<&str>) -> String {
     let Some(icon) = icon.map(str::trim).filter(|i| !i.is_empty()) else {
         return html.to_string();
     };
+    // URL d'icône (https ou chemin relatif) : injectée telle quelle dans un
+    // href — charset strict, jamais de balise/script.
+    if icon.starts_with("https://") || icon.starts_with("/") {
+        if icon.chars().any(|c| !c.is_ascii_alphanumeric() && !"-_.~/:?#[]@!$&'()*+,;=%".contains(c)) {
+            return html.to_string();
+        }
+        let tag = format!(
+            "<link rel=\"icon\" href=\"{icon}\"><!--oi-icon-->"
+        );
+        if let Some(start) = html.find("<!--oi-icon-->") {
+            let line_start = html[..start].rfind("<link rel=\"icon\"").unwrap_or(start);
+            let end = html[start..].find('>').map(|e| start + e + 1).unwrap_or(start);
+            return format!("{}{}{}", &html[..line_start], tag, &html[end..]);
+        }
+        return format!("<head>{tag}</head>{html}");
+    }
     // Un seul caractère raisonnable (emoji, éventuellement avec
     // variation selector) : jamais de balise ou de script ici.
     let icon: String = icon.chars().take(2).collect();
@@ -224,4 +240,29 @@ pub fn inject_icon(html: &str, icon: Option<&str>) -> String {
         }
     }
     format!("{tag}{html}")
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::inject_icon;
+
+    #[test]
+    fn icon_url_is_injected_as_link() {
+        let out = inject_icon("<html><head><title>x</title></head><body></body></html>", Some("https://cdn.example.com/logo.png"));
+        assert!(out.contains("<link rel=\"icon\" href=\"https://cdn.example.com/logo.png\">"), "{out}");
+    }
+
+    #[test]
+    fn icon_emoji_still_works() {
+        let out = inject_icon("<html><head></head><body></body></html>", Some("\u{1F382}"));
+        assert!(out.contains("data:image/svg+xml"), "{out}");
+        assert!(out.contains("%F0%9F%8E%82"), "{out}");
+    }
+
+    #[test]
+    fn icon_url_rejects_injection() {
+        let evil = "https://x/<script>alert(1)</script>";
+        let out = inject_icon("<html><head></head></html>", Some(evil));
+        assert!(!out.contains("<script>"), "{out}");
+    }
 }
