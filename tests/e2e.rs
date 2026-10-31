@@ -2633,3 +2633,289 @@ async fn ac21_share_login_with_existing_account() {
         .send().await.unwrap();
     assert_eq!(res.status(), 401, "sans session, use_current_session refusé");
 }
+
+/// E2E MCP EXHAUSTIF : tout le catalogue d'outils piloté via le protocole
+/// JSON-RPC sur /mcp (le chemin réel des agents), avec ses contrats :
+/// catalogue complet, quotas/profils/preview/conversion/partage par
+/// canaux (JAMAIS de token en retour), feedback, isolations.
+#[tokio::test]
+async fn ac22_mcp_full_catalog() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("mcpcat").await;
+    let url = format!("{}/mcp", i.base);
+    let tok = i.admin_token.clone();
+    let client = i.client.clone();
+    async fn call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: Value) -> Value {
+        let r = client
+            .post(url)
+            .bearer_auth(tok)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .send().await.unwrap();
+        r.json().await.unwrap()
+    }
+    let text = |v: &Value| v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+    // ---- 1. tools/list : catalogue complet (les nouveaux outils inclus).
+    let tools: Value = client.post(&url).bearer_auth(&tok)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send().await.unwrap().json().await.unwrap();
+    let names: Vec<String> = tools["result"]["tools"].as_array().unwrap()
+        .iter().map(|t| t["name"].as_str().unwrap_or("").to_string()).collect();
+    for expected in [
+        "create_site", "update_site", "convert_site", "delete_site", "rename_site",
+        "set_site_visibility", "share_site", "unshare_site", "restore_site",
+        "list_archive", "account_info", "create_bucket", "list_buckets",
+        "list_profiles", "create_profile", "update_profile", "delete_profile",
+        "set_user_profile", "publish_preview", "discard_preview", "report_feedback",
+    ] {
+        assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");
+    }
+
+    // ---- 2. create_site static via MCP (icône auto + privé par défaut).
+    let r = call(&client, &url, &tok, "create_site", serde_json::json!({
+        "name": "mcp-static", "html": "<h1>via mcp</h1>", "icon": "\u{1F310}", "public": true
+    })).await;
+    assert!(!text(&r).contains("isError"), "create_site static: {r}");
+    assert!(text(&r).contains("mcp-static"));
+
+    // ---- 3. account_info : profil basic + quotas splittés.
+    let r = call(&client, &url, &tok, "account_info", serde_json::json!({})).await;
+    let t = text(&r);
+    assert!(t.contains("\"profile\""), "account_info avec profil: {t}");
+    assert!(t.contains("max_sites_static") && t.contains("max_apps"), "quotas splittés: {t}");
+
+    // ---- 4. profils admin via MCP : create/list/update/set_user_profile.
+    let r = call(&client, &url, &tok, "create_profile", serde_json::json!({ "name": "pro-mcp", "max_sites_static": 3, "max_apps": 1, "storage_mb": 20 })).await;
+    assert!(!text(&r).contains("isError"), "create_profile: {r}");
+    let r = call(&client, &url, &tok, "list_profiles", serde_json::json!({})).await;
+    assert!(text(&r).contains("pro-mcp"), "list_profiles: {r}");
+    let r = call(&client, &url, &tok, "update_profile", serde_json::json!({ "name": "pro-mcp", "max_apps": 2 })).await;
+    assert!(!text(&r).contains("isError"), "update_profile: {r}");
+    let r = call(&client, &url, &tok, "set_user_profile", serde_json::json!({ "user": "admin", "profile": "pro-mcp" })).await;
+    assert!(!text(&r).contains("isError"), "set_user_profile: {r}");
+    // et retour au défaut.
+    let _ = call(&client, &url, &tok, "set_user_profile", serde_json::json!({ "user": "admin", "profile": null })).await;
+    let _ = call(&client, &url, &tok, "delete_profile", serde_json::json!({ "name": "pro-mcp" })).await;
+
+    // ---- 5. app kind=app via MCP + preview + publish + delete.
+    if podman_ready() {
+        let files = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" });
+        let r = call(&client, &url, &tok, "create_site", serde_json::json!({
+            "name": "mcp-app", "kind": "app", "files": files,
+            "expose_mcp": true, "expose_api": true, "public": false
+        })).await;
+        assert!(!text(&r).contains("isError"), "create_site app: {r}");
+        // Preview via MCP : le live reste intact.
+        let files2 = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n", "v.txt": "v2" });
+        let r = call(&client, &url, &tok, "update_site", serde_json::json!({ "name": "mcp-app", "files": files2, "preview": true })).await;
+        assert!(!text(&r).contains("isError"), "update_site preview: {r}");
+        assert!(i.dir.join("apps/admin/mcp-app-pv/v.txt").exists(), "slot preview créé");
+        let r = call(&client, &url, &tok, "publish_preview", serde_json::json!({ "name": "mcp-app" })).await;
+        assert!(!text(&r).contains("isError"), "publish_preview: {r}");
+        assert!(i.dir.join("apps/admin/mcp-app/v.txt").exists(), "live = preview");
+        assert!(!i.dir.join("apps/admin/mcp-app-pv").exists(), "slot vidé");
+        // delete via MCP.
+        let r = call(&client, &url, &tok, "delete_site", serde_json::json!({ "name": "mcp-app" })).await;
+        assert!(!text(&r).contains("isError"), "delete_site: {r}");
+    }
+
+    // ---- 6. share_site par canaux : JAMAIS de token en retour, un lien.
+    let r = call(&client, &url, &tok, "share_site", serde_json::json!({ "name": "mcp-static", "email": "mar@example.com", "channels": ["ui", "api", "mcp"] })).await;
+    let t = text(&r);
+    assert!(!t.contains("isError"), "share_site: {t}");
+    assert!(t.contains("emailed_to"), "retour share: {t}");
+    assert!(!t.contains("access_token") || !t.contains("\"token\": \""),
+        "AUCUN token brut dans une réponse MCP (ADR-0013): {t}");
+    let _ = call(&client, &url, &tok, "unshare_site", serde_json::json!({ "name": "mcp-static", "email": "mar@example.com" })).await;
+
+    // ---- 7. convert_site via MCP (statique -> app) puis retour.
+    if podman_ready() {
+        let files = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" });
+        let r = call(&client, &url, &tok, "convert_site", serde_json::json!({ "name": "mcp-static", "kind": "app", "files": files })).await;
+        assert!(!text(&r).contains("isError"), "convert_site: {r}");
+        let r = call(&client, &url, &tok, "convert_site", serde_json::json!({ "name": "mcp-static", "kind": "static", "html": "<h1>retour</h1>" })).await;
+        assert!(!text(&r).contains("isError"), "convert_site retour: {r}");
+    }
+
+    // ---- 8. report_feedback : erreur propre tant que non configuré.
+    let r = call(&client, &url, &tok, "report_feedback", serde_json::json!({
+        "kind": "feature", "title": "QR code share", "details": "partager via QR"
+    })).await;
+    assert!(text(&r).contains("feedback non configuré") || text(&r).contains("isError"),
+        "report_feedback non configuré = erreur propre: {r}");
+
+    // ---- 9. rapport aux admin tools : un non-admin est refusé.
+    let (_, _pw, cookie) = invited_user(&i, "plain", "plain@test.local").await;
+    let r = i.client.post(&url).header("cookie", &cookie)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "create_profile", "arguments": { "name": "x" } }
+        })).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(text(&v).contains("isError") || text(&v).contains("admin"), "outils admin refusés aux non-admin: {v}");
+}
+
+/// AC-23 : canaux de partage persistés + self-service du granté.
+/// Après consommation du lien email, le granté voit ses canaux (ui/api/mcp)
+/// dans /sites/shared, peut révéler ses tokens scopés depuis le panel
+/// (POST /sites/shared/{owner}/{name}/rollout — jamais via une réponse
+/// agent), et account_info (MCP) liste ses partages reçus SANS token.
+#[tokio::test]
+async fn ac23_shared_channels_self_service() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        eprintln!("skip: podman requis pour créer une app");
+        return;
+    }
+    let i = Instance::start("sharedself").await;
+
+    // App privée exposée API+MCP.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({
+            "name": "teamapp", "kind": "app", "public": false,
+            "expose_mcp": true, "expose_api": true,
+            "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" }
+        }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "app créée");
+
+    // Grantee avec un compte existant.
+    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
+
+    // Partage avec canaux ui+api+mcp (REST).
+    let res = i
+        .admin("POST", "/sites/teamapp/shares")
+        .await
+        .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui", "api", "mcp"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "share avec canaux");
+    let link = i.smtp.wait_link("/auth/share?token=").await;
+    let token = pct_decode(link.split("token=").nth(1).unwrap());
+    let res = i
+        .req("POST", "/auth/share-accept")
+        .await
+        .header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "token": token, "use_current_session": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "accept avec session mar");
+
+    // /sites/shared : canaux persistés + kind RÉEL (pas static par défaut).
+    let res = i.req("GET", "/sites/shared").await.header("cookie", &mar_cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let list: Value = res.json().await.unwrap();
+    let entry = list.as_array().unwrap().iter().find(|s| s["name"] == "teamapp").expect("teamapp partagé").clone();
+    assert_eq!(entry["kind"], "app", "kind réel: {entry}");
+    let chans = entry["channels"].as_array().unwrap();
+    for c in ["ui", "api", "mcp"] {
+        assert!(chans.iter().any(|x| x == c), "canal {c} accordé: {entry}");
+    }
+
+    // Self-service : rollout par le GRANTÉ (panel only, ADR-0013).
+    let res = i
+        .req("POST", "/sites/shared/admin/teamapp/rollout")
+        .await
+        .header("cookie", &mar_cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "rollout granté");
+    let body: Value = res.json().await.unwrap();
+    let tok_api = body["tokens"]["api"].as_str().expect("token api").to_string();
+    let tok_mcp = body["tokens"]["mcp"].as_str().expect("token mcp").to_string();
+    assert!(tok_api.len() > 20 && tok_mcp.len() > 20, "tokens révélés: {body}");
+
+    // Les tokens scopés ouvrent les endpoints internes.
+    let res = i
+        .req("GET", "/auth/site-access?user=admin&site=teamapp")
+        .await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .bearer_auth(&tok_api)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "token api ouvre le site");
+    let res = i
+        .req("GET", "/auth/site-access-bearer?user=admin&site=teamapp")
+        .await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .bearer_auth(&tok_mcp)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "token mcp accepté");
+
+    // Rotation : un second rollout révoque l'ancienne valeur.
+    let res = i
+        .req("POST", "/sites/shared/admin/teamapp/rollout")
+        .await
+        .header("cookie", &mar_cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "rollout #2");
+    let body2: Value = res.json().await.unwrap();
+    let tok_api2 = body2["tokens"]["api"].as_str().unwrap().to_string();
+    assert_ne!(tok_api2, tok_api, "rotation effective");
+    let res = i
+        .req("GET", "/auth/site-access?user=admin&site=teamapp")
+        .await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .bearer_auth(&tok_api)
+        .send().await.unwrap();
+    assert!(res.status() == 401 || res.status() == 403, "ancien token révoqué (reçu {})", res.status());
+
+    // Isolation : un autre user sans grant -> 403.
+    let (_, _pw, nemo_cookie) = invited_user(&i, "nemo", "nemo@example.com").await;
+    let res = i
+        .req("POST", "/sites/shared/admin/teamapp/rollout")
+        .await
+        .header("cookie", &nemo_cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-granté refusé");
+
+    // Site statique partagé ui seul : rien à révéler.
+    let res = i
+        .req("POST", "/sites")
+        .await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "pageweb", "html": "<h1>doc</h1>", "public": false }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let res = i
+        .admin("POST", "/sites/pageweb/shares")
+        .await
+        .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let link = i.smtp.wait_link("/auth/share?token=").await;
+    let token = pct_decode(link.split("token=").nth(1).unwrap());
+    let res = i
+        .req("POST", "/auth/share-accept")
+        .await
+        .header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "token": token, "use_current_session": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let res = i
+        .req("POST", "/sites/shared/admin/pageweb/rollout")
+        .await
+        .header("cookie", &mar_cookie)
+        .send().await.unwrap();
+    assert!(res.status() == 400 || res.status() == 403, "statique ui-only : pas de tokens");
+
+    // MCP account_info (session cookie) : partages reçus avec canaux,
+    // et AUCUN token scopé dans la réponse.
+    let res = i
+        .req("POST", "/mcp")
+        .await
+        .header("cookie", &mar_cookie)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "account_info", "arguments": {} }
+        }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "account_info via session");
+    let v: Value = res.json().await.unwrap();
+    let text = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("teamapp"), "account_info liste les partages reçus: {text}");
+    assert!(text.contains("api") && text.contains("mcp"), "canaux visibles: {text}");
+    assert!(!text.contains(&tok_api2), "AUCUN token scopé dans account_info (ADR-0013)");
+}

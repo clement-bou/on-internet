@@ -738,12 +738,45 @@ async function loadShared() {
     const sites = await api('GET', '/sites/shared');
     card.classList.toggle('hidden', !sites.length);
     if (!sites.length) return;
-    box.innerHTML = sites.map(s =>
-      '<div class="urow"><div><strong>' + esc(s.name) + '</strong>'
-      + ' <span class="badge dim">' + esc(s.owner || '') + '</span>'
-      + '</div><a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a></div>').join('');
+    box.innerHTML = sites.map(s => {
+      const ch = (s.channels && s.channels.length) ? s.channels : ['ui'];
+      const isApp = s.kind === 'app';
+      const tok = ch.filter(c => c !== 'ui' && isApp);
+      const rid = 'sh' + esc(s.user) + '/' + esc(s.name);
+      return '<div class="urow"><div><strong>' + esc(s.name) + '</strong>'
+        + ' <span class="badge dim">' + esc(s.owner || '') + '</span>'
+        + (isApp ? ' <span class="badge ok">' + t('kind_app') + '</span>' : '')
+        + ch.map(c => ' <span class="badge ' + (c === 'ui' ? 'dim' : 'wait') + '">' + esc(c) + '</span>').join('')
+        + '</div><a href="' + esc(s.url) + '" target="_blank">' + esc(s.url) + '</a>'
+        + (tok.length ? '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+            + '<button class="copyb" data-sharedroll="' + rid + '" data-target="roll-' + esc(s.user) + '-' + esc(s.name) + '">' + ICO.rotate + '<span>' + t('reveal_tokens') + '</span></button>'
+            + '<span id="roll-' + esc(s.user) + '-' + esc(s.name) + '" class="small" style="flex:1 1 100%"></span></div>' : '')
+        + '</div>';
+    }).join('');
   } catch (e) { card.classList.add('hidden'); }
 }
+
+// Rollout self-service des tokens d'un partage app (ADR-0013) : la
+// révélation n'existe QUE dans le panel — jamais dans une réponse agent.
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-sharedroll]');
+  if (!b) return;
+  const out = $(b.dataset.target);
+  b.disabled = true;
+  try {
+    const parts = b.dataset.sharedroll.split('/');
+    const r = await api('POST', '/sites/shared/' + encodeURIComponent(parts[0]) + '/' + encodeURIComponent(parts[1]) + '/rollout');
+    let html = '<span class="mut">' + t('tokens_note') + '</span>';
+    for (const [ch, tok] of Object.entries(r.tokens || {})) {
+      html += '<div style="margin-top:6px"><strong>' + esc(ch) + '</strong> ' + copyBtn(tok, ch) + '</div>';
+    }
+    if (r.site_url) html += '<div class="mut" style="margin-top:6px">MCP/API: <code>' + esc(String(r.site_url).replace(/\/+$/, '') + '/mcp') + '</code></div>';
+    out.innerHTML = html;
+  } catch (err) {
+    out.innerHTML = '<span class="badge down">' + esc(String(err.message || 'error')) + '</span>';
+  }
+  b.disabled = false;
+});
 
 // ---------- login ----------
 let LOGIN_2FA = false;

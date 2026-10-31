@@ -175,6 +175,7 @@ pub async fn create_site(
                 expose_api: expose_api.filter(|_| true),
                 preview: false,
                 size_bytes: None,
+                channels: None,
             };
             info.environment = target.name.to_string();
             if let Some(icon) = icon.filter(|i| !i.is_empty()) {
@@ -234,6 +235,7 @@ pub async fn create_site(
                 expose_api: None,
                 preview: false,
         size_bytes: None,
+                channels: None,
             }
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
@@ -303,6 +305,7 @@ pub async fn convert_site(
         expose_api: if to_kind == crate::domain::KIND_APP { expose_api } else { None },
         preview: false,
         size_bytes: None,
+                channels: None,
     };
     match to_kind {
         crate::domain::KIND_APP => {
@@ -506,6 +509,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             expose_api: site.expose_api,
                             preview: site.preview,
                             size_bytes: Some(site.size_kb * 1024),
+                            channels: None,
                         });
                     }
                 }
@@ -698,6 +702,7 @@ pub async fn rename_site(
         public,
         kind: crate::domain::KIND_STATIC.to_string(),
         size_bytes: None,
+                channels: None,
         expose_mcp: None,
         expose_api: None,
         preview: false,
@@ -814,6 +819,8 @@ pub async fn site_shares(
 /// Partage un site privé : génère le nonce + le lien one-shot (24 h) et
 /// envoie l'email. Retourne l'adresse destinataire. Le grant N'EST PAS
 /// appliqué ici — il le sera à la consommation du lien (ADR-0008).
+/// Les canaux demandés (ui/api/mcp, ADR-0013) sont stockés en attente et
+/// deviennent actifs à la consommation.
 pub async fn share_site(
     cfg: &Config,
     requested_env: Option<&str>,
@@ -821,6 +828,7 @@ pub async fn share_site(
     name: &str,
     email: &str,
     public_base: &str,
+    channels: &[String],
 ) -> Result<String> {
     let email = email.trim().to_lowercase();
     if !crate::authx::validate_email(&email) {
@@ -829,6 +837,8 @@ pub async fn share_site(
     let (env_name, env, mut meta) = share_target(cfg, requested_env, user, name).await?;
     let nonce = crate::authx::generate_token();
     meta.pending_shares.insert(email.clone(), nonce.clone());
+    meta.pending_channels
+        .insert(email.clone(), channels.to_vec());
     crate::providers::vps::write_meta(env, user, name, &meta).await?;
     crate::access::invalidate_meta(&env_name, user, name);
     let secret = crate::authx::session_secret(cfg)
@@ -865,6 +875,8 @@ pub async fn unshare_site(
     let before = meta.shares.len();
     meta.shares.retain(|s| !s.eq_ignore_ascii_case(&email));
     meta.pending_shares.remove(&email);
+    meta.pending_channels.remove(&email);
+    meta.share_channels.remove(&email);
     if meta.shares.len() == before && !meta.pending_shares.contains_key(&email) {
         return Ok(()); // idempotent
     }
@@ -903,14 +915,23 @@ pub async fn accept_share(
     }
     meta.pending_shares.remove(&email);
     if !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email)) {
-        meta.shares.push(email);
+        meta.shares.push(email.clone());
     }
+    // Canaux du partage (ADR-0013) : pending -> actifs. Délivré via REST/MCP
+    // avec channels=["ui","api",...] ; défaut historique : ["ui"].
+    let granted_channels = meta
+        .pending_channels
+        .remove(&email)
+        .unwrap_or_else(|| vec!["ui".to_string()]);
+    meta.share_channels
+        .insert(email.clone(), granted_channels.clone());
     // « Se connecter » avec un compte existant dont l'email diffère :
     // on grant aussi cet email (le lien reste la preuve de livraison).
     if let Some(extra) = also_grant {
         let extra = extra.to_lowercase();
         if !extra.is_empty() && !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&extra)) {
-            meta.shares.push(extra);
+            meta.shares.push(extra.clone());
+            meta.share_channels.insert(extra, granted_channels);
         }
     }
     crate::providers::vps::write_meta(env, user, name, &meta).await?;
@@ -939,6 +960,13 @@ pub async fn set_site_shares(
         .await?
         .ok_or_else(|| anyhow!("site {user}/{name} introuvable"))?;
     meta.shares = shares;
+    // Cohérence des canaux (ADR-0013) : on ne garde que les emails grantés.
+    let granted: Vec<String> = meta
+        .shares
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    meta.share_channels.retain(|e, _| granted.contains(e));
     crate::providers::vps::write_meta(env, user, name, &meta).await?;
     crate::access::invalidate_meta(env_name, user, name);
     Ok(())
@@ -975,6 +1003,13 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
             if !meta.shares.iter().any(|s| s.eq_ignore_ascii_case(&email)) {
                 continue;
             }
+            // Canaux grantés à CETTE adresse (ADR-0013) ; grant historique
+            // sans canaux stockés = ui seul.
+            let channels = meta
+                .share_channels
+                .get(&email)
+                .cloned()
+                .unwrap_or_else(|| vec!["ui".to_string()]);
             out.push(SiteInfo {
                 name: name.clone(),
                 user: user.clone(),
@@ -983,11 +1018,15 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
                 owner: meta.owner,
                 created_at: meta.created_at,
                 public: meta.public,
-                kind: crate::domain::KIND_STATIC.to_string(),
-                expose_mcp: None,
-                expose_api: None,
+                kind: meta
+                    .kind
+                    .clone()
+                    .unwrap_or_else(|| crate::domain::KIND_STATIC.to_string()),
+                expose_mcp: meta.expose_mcp,
+                expose_api: meta.expose_api,
                 preview: false,
-        size_bytes: None,
+                size_bytes: None,
+                channels: Some(channels),
             });
         }
     }

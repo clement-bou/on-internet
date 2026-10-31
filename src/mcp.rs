@@ -312,7 +312,7 @@ fn tools_definition() -> Value {
         },
         {
             "name": "account_info",
-            "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots. Use this to answer 'how many sites do I have' or 'how much quota is left'.",
+            "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots, and sites shared WITH the caller (with their access channels ui/api/mcp). Use this to answer 'how many sites do I have', 'how much quota is left' or 'what has been shared with me'. Access tokens for api/mcp shares are revealed only in the web panel, never here.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -832,7 +832,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 // ADR-0013 : JAMAIS de token brut dans une réponse MCP (l'agent
                 // le verrait). On rend l'email + un LIEN vers la page d'accès
                 // plateforme /share/access (le token n'y est révélé que par rollout).
-                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base)
+                crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base, &channels)
                     .await
                     .map(|emailed_to| {
                         crate::git::schedule_sync(state);
@@ -1232,6 +1232,26 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .iter()
                 .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
                 .count();
+            // Partages reçus (ADR-0013) : canaux inclus, tokens JAMAIS —
+            // un token api/mcp ne se révèle que dans le panel web.
+            let shared = crate::deploy::shared_sites(&cfg, identity).await.unwrap_or_default();
+            let shared_json: Vec<serde_json::Value> = shared
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.name,
+                        "owner": s.user,
+                        "url": s.url,
+                        "kind": s.kind,
+                        "channels": s.channels.clone().unwrap_or_else(|| vec!["ui".to_string()]),
+                    })
+                })
+                .collect();
+            let panel = cfg
+                .server
+                .public_url
+                .clone()
+                .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
             Ok(serde_json::json!({
                 "user": identity.name,
                 "role": identity.role,
@@ -1246,6 +1266,9 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 "storage_used_bytes": used_storage,
                 "storage_quota_bytes": profile_quota.or_else(|| Some(crate::storage::user_storage_quota(&cfg))),
                 "profile": profile_name,
+                "shared_with_me": shared_json,
+                "note": "for shares with api/mcp channels, access tokens are revealed ONLY in the web panel (Sites tab → Shared with me → Reveal API/MCP tokens), never through this MCP",
+                "panel_url": panel,
             }))
         }
         "list_archive" => {

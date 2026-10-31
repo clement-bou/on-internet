@@ -95,6 +95,10 @@ pub struct SiteInfo {
     /// sources + méta pour une app. None = inconnu (k8s).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// Uniquement dans /sites/shared (ADR-0013) : canaux grantés à
+    /// l'utilisateur courant pour ce site (ui/api/mcp). None ailleurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<String>>,
 }
 
 fn is_static_kind(k: &str) -> bool {

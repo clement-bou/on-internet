@@ -119,6 +119,14 @@ pub struct VpsMeta {
     /// Partages en attente de consommation : email -> nonce (ADR-0008).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_shares: std::collections::BTreeMap<String, String>,
+    /// Canaux demandés pendant le partage en attente : email -> [ui|api|mcp]
+    /// (ADR-0013). Consommés avec le nonce, déplacés vers share_channels.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_channels: std::collections::BTreeMap<String, Vec<String>>,
+    /// Canaux grantés (grant consommé) : email -> [ui|api|mcp] (ADR-0013).
+    /// Absent = grant historique, équivalent à ["ui"].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub share_channels: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn default_public() -> bool {

@@ -1,0 +1,79 @@
+//! Lint de la conf nginx template (deploy/nginx/on-internet-subdomains.conf).
+//!
+//! Raison d'être : le bug du 2026-10-31 — deux régressions de la couche
+//! nginx (Content-Length vide → 400 hyper ; include/pbloc proxy des apps
+//! perdus) sont passées au travers de TOUTE la suite e2e parce qu'elle
+//! teste la plateforme, jamais nginx. Ces assertions verrouillent les
+//! invariants critiques du template au niveau du CI.
+
+const CONF: &str = include_str!("../deploy/nginx/on-internet-subdomains.conf");
+
+#[test]
+fn no_empty_content_length_in_auth_subrequests() {
+    // hyper (>= récent) rejette « Content-Length: » avec valeur vide par 400 :
+    // la sous-requête d'auth échoue → TOUT est refusé (même public).
+    assert!(
+        !CONF.contains("proxy_set_header Content-Length \"\";"),
+        "Content-Length vide interdit : utiliser \"0\""
+    );
+    assert_eq!(
+        CONF.matches("proxy_set_header Content-Length \"0\";").count(),
+        3,
+        "3 sous-requêtes internes (_site_auth, _site_auth_bearer, __oi_denied) attendues avec Content-Length \"0\""
+    );
+}
+
+#[test]
+fn apps_map_include_present() {
+    // Sans cet include, $app_upstream est inconnu → nginx -t échoue, ou
+    // (si retiré avec le bloc) les apps ne sont plus proxifiées.
+    assert!(
+        CONF.contains("include /etc/nginx/on-internet-apps.map;"),
+        "l'include de la map des upstreams d'apps est requis"
+    );
+}
+
+#[test]
+fn app_proxy_block_present_in_root_location() {
+    // Le bloc if($app_upstream) dans location / proxifie les kind=app.
+    // 2e occurrence : le bloc :80 (redirect) précède celui du serveur 443.
+    let root = CONF
+        .split("location / {")
+        .nth(2)
+        .expect("location / du serveur 443 présent");
+    let root = root.split("location = /__oi_denied").next().unwrap();
+    assert!(
+        root.contains("if ($app_upstream != \"\")"),
+        "le bloc proxy des apps doit exister dans location /"
+    );
+    assert!(
+        root.contains("proxy_pass http://$app_upstream;"),
+        "proxy_pass vers l'upstream d'app requis"
+    );
+    assert!(
+        root.contains("auth_request /_site_auth;"),
+        "auth_request requis dans location /"
+    );
+    assert!(
+        root.contains("error_page 403 = /__oi_denied;"),
+        "error_page 403 → interstitial requis"
+    );
+}
+
+#[test]
+fn mcp_bearer_endpoint_wired() {
+    // /<site>/mcp exige un bearer (ADR-0013) via _site_auth_bearer,
+    // et le 401 est rendu en JSON (@mcp_401).
+    assert!(CONF.contains("location = /_site_auth_bearer"));
+    assert!(CONF.contains("auth_request /_site_auth_bearer;"));
+    assert!(CONF.contains("location @mcp_401"));
+    assert!(CONF.contains("location ~ ^/[a-z0-9-]+/mcp/?$"));
+}
+
+#[test]
+fn internal_secret_placeholder() {
+    // install.sh substitue le secret ; le template ne doit JAMAIS le
+    // contenir en dur.
+    assert!(CONF.contains("__INTERNAL_AUTH_SECRET__"));
+    assert!(!CONF.contains("X-OI-Internal-Auth \"6929"));
+}

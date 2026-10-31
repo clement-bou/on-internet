@@ -227,6 +227,7 @@ pub async fn create_site(
         preview: false,
         kind: crate::domain::KIND_STATIC.to_string(),
         size_bytes: None,
+                channels: None,
     })
 }
 
@@ -270,6 +271,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
         preview: false,
         kind: crate::domain::KIND_STATIC.to_string(),
         size_bytes: None,
+                channels: None,
         });
     }
     Ok(sites)

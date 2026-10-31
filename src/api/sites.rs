@@ -799,7 +799,7 @@ pub(crate) async fn create_share(
                 .map_err(|e| e)?;
         }
     }
-    let emailed_to = deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base)
+    let emailed_to = deploy::share_site(&cfg, req.environment.as_deref(), &user, &name, &req.email, &base, &channels)
         .await
         .map_err(|e| super::access_err(e))?;
     let access_url = if exposed {
@@ -913,6 +913,71 @@ pub(crate) async fn delete_share(
     }
     crate::git::schedule_sync(&state);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Rollout SELF-SERVICE (ADR-0013) : le granté renvoie lui-même les tokens
+/// scopés d'un partage api/mcp. Après consommation du lien email, plus
+/// aucun magic link n'existe — le panel reste le seul endroit où un token
+/// est révélé (jamais via une réponse API agent ni MCP). Portée : les
+/// canaux qui lui ont été accordés (share_channels), rien de plus.
+pub(crate) async fn shared_rollout(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let email = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == identity.name)
+        .and_then(|u| u.email.clone())
+        .map(|e| e.to_lowercase())
+        .ok_or((StatusCode::FORBIDDEN, "ce compte n'a pas d'email".into()))?;
+    // L'email du compte doit être granté sur ce site.
+    let status = deploy::site_status(&cfg, &owner, &name)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("site introuvable: {e}")))?;
+    let env = cfg
+        .environments
+        .get(&status.environment)
+        .ok_or((StatusCode::NOT_FOUND, "environnement inconnu".into()))?;
+    let meta = crate::providers::vps::site_meta(env, &owner, &name)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?
+        .ok_or((StatusCode::NOT_FOUND, "site introuvable".into()))?;
+    if !meta
+        .shares
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&email))
+    {
+        return Err((StatusCode::FORBIDDEN, "ce site n'est pas partagé avec vous".into()));
+    }
+    if !site_is_exposed_app(&cfg, &owner, &name).await {
+        return Err((StatusCode::BAD_REQUEST, "ce site n'expose pas d'API/MCP".into()));
+    }
+    // Canaux accordés (défaut historique : ui seul) — seuls api/mcp donnent un token.
+    let channels: Vec<String> = meta
+        .share_channels
+        .get(&email)
+        .cloned()
+        .unwrap_or_else(|| vec!["ui".to_string()])
+        .into_iter()
+        .filter(|c| c != "ui")
+        .collect();
+    if channels.is_empty() {
+        return Err((StatusCode::FORBIDDEN, "aucun canal api/mcp ne vous a été accordé".into()));
+    }
+    let mut out = serde_json::Map::new();
+    for c in &channels {
+        let token = mint_scoped_site_token(&state, &owner, &name, &email, Some(c))?;
+        out.insert(c.clone(), serde_json::Value::String(token));
+    }
+    Ok(Json(serde_json::json!({
+        "tokens": out,
+        "note": "shown once; previous values revoked",
+        "site_url": status.url,
+    })))
 }
 
 // wrappers pub pour le MCP
