@@ -16,18 +16,18 @@
   .hidden { display:none; }
   body { margin:0; min-height:100vh; font-family:-apple-system,'Segoe UI',Roboto,sans-serif; color:var(--txt);
          background:
-           radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.38), transparent 60%),
-           radial-gradient(800px 600px at 95% 8%, rgba(191,90,242,.34), transparent 60%),
-           radial-gradient(900px 700px at 85% 95%, rgba(255,45,150,.30), transparent 60%),
-           radial-gradient(700px 500px at 5% 90%, rgba(64,200,255,.26), transparent 60%),
+           radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.52), transparent 62%),
+           radial-gradient(800px 600px at 95% 8%, rgba(191,90,242,.48), transparent 62%),
+           radial-gradient(900px 700px at 85% 95%, rgba(255,45,150,.44), transparent 62%),
+           radial-gradient(700px 500px at 5% 90%, rgba(64,200,255,.40), transparent 62%),
            linear-gradient(160deg,#dbe7ff 0%,#efe4ff 45%,#ffe6f0 100%);
          background-attachment:fixed; }
   [data-theme="dark"] body, body.dark { background:
-           radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.50), transparent 60%),
-           radial-gradient(800px 600px at 95% 8%, rgba(191,90,242,.44), transparent 60%),
-           radial-gradient(900px 700px at 85% 95%, rgba(255,45,150,.38), transparent 60%),
-           radial-gradient(700px 500px at 5% 90%, rgba(64,200,255,.40), transparent 60%),
-           linear-gradient(160deg,#0b1220 0%,#1a1230 45%,#2a1220 100%); }
+           radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.66), transparent 62%),
+           radial-gradient(800px 600px at 95% 8%, rgba(191,90,242,.60), transparent 62%),
+           radial-gradient(900px 700px at 85% 95%, rgba(255,45,150,.54), transparent 62%),
+           radial-gradient(700px 500px at 5% 90%, rgba(64,200,255,.56), transparent 62%),
+           linear-gradient(160deg,#0b1220 0%,#1a1230 45%,#2a1220 100%); background-attachment:fixed; }
   header.top { display:flex; align-items:center; gap:12px; padding:18px 28px; }
   header.top h1 { font-size:1.25rem; margin:0; flex:1; }
   main { max-width:1080px; margin:0 auto; padding:0 20px 60px; display:grid; gap:18px; }
@@ -172,11 +172,9 @@ const r = D.resources || {};
 document.getElementById('resources').innerHTML =
   '<p class="mut" style="margin:0 0 12px">'+t('profile_label')+' : <strong>'+esc(D.user?.profile||'default')+'</strong> \u00b7 '+t('role_label')+' : '+esc(D.user?.role||'')+'</p>'
   + [
-  [t('sites_static'), r.sites_static_used, r.sites_static_max],
-  [t('apps'), r.apps_used, r.apps_max],
-  [t('storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '\u221e'],
-  [t('buckets'), r.buckets_used, r.buckets_max],
-  [t('tokens'), r.tokens_used, r.tokens_max],
+  [t('usage_sites'), r.sites_static_used, r.sites_static_max],
+  [t('usage_apps'), r.apps_used, r.apps_max],
+  [t('usage_storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '\u221e'],
 ].map(([l,u,m]) => '<div style="margin-bottom:10px"><div class="row"><span>'+l+'</span><span class="mut" style="margin-left:auto">'+u+' / '+m+'</span></div><div class="bar"><i style="width:'+Math.min(100, m? Math.round(100*u/m):0)+'%"></i></div></div>').join('')
   + '<div id="buckets"></div>';
 document.getElementById('buckets').innerHTML = (D.buckets||[]).map(b =>
