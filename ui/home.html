@@ -52,7 +52,7 @@
   <h1 id="home-title">on-internet</h1>
   <button class="ghost" id="theme-btn">◐</button>
   <button class="ghost" id="lang-btn">EN ▾</button>
-  <a class="ghost" style="border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:.85rem" id="panel-link" href="/">Panel ↗</a>
+  <a class="ghost" style="border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:.85rem" id="panel-link" href="/panel">Panel ↗</a>
 </header>
 <main id="main">
   <section class="glass" id="sec-sites"><h2 data-i18n="sec_sites_apps"></h2><div class="grid" id="sites-grid"></div></section>
@@ -69,7 +69,6 @@
 <script>
 /*__HOME_DATA__*/
 const D = window.__HOME_DATA__ || {};
-const API = "/*__API_BASE__*/";
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtB = n => !n ? "0 B" : n < 1e6 ? (n/1e3).toFixed(1)+" kB" : (n/1e6).toFixed(1)+" MB";
 const fmtD = ts => ts ? new Date(ts*1000).toLocaleString() : "—";
@@ -96,13 +95,13 @@ const card = s => '<div class="item"><div class="row"><strong>'+esc(s.name)+'</s
   + (s.expose_mcp?' <span class="badge">mcp</span>':'') + (s.expose_api?' <span class="badge">api</span>':'')
   + (s.preview?' <span class="badge wait">preview</span>':'') + '</div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div>'
-  + '<div class="mut" style="margin-top:4px">'+fmtD(s.created_at)+' · <a href="'+API+'?site='+encodeURIComponent(s.name)+'">'+t('open_in_panel')+'</a></div></div>';
+  + '<div class="mut" style="margin-top:4px">'+fmtD(s.created_at)+' · <a href="/panel?site='+encodeURIComponent(s.name)+'">'+t('open_in_panel')+'</a></div></div>';
 document.getElementById('sites-grid').innerHTML = (statics.concat(apps)).map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
 document.getElementById('prev-grid').innerHTML = prev.map(card).join('');
 document.getElementById('grants').innerHTML = (D.grants_given||[]).map(g =>
   '<div class="item" style="margin-bottom:8px"><code>'+esc(g.email)+'</code> → <strong>'+esc(g.site)+'</strong> '
   + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
-  + ' <span class="mut">· <a href="'+API+'?site='+encodeURIComponent(g.site)+'">'+t('open_in_panel')+'</a></span></div>').join('') || '<p class="mut">'+t('no_shares')+'</p>';
+  + ' <span class="mut">· <a href="/panel?site='+encodeURIComponent(g.site)+'">'+t('open_in_panel')+'</a></span></div>').join('') || '<p class="mut">'+t('no_shares')+'</p>';
 document.getElementById('received').innerHTML = (D.shares_received||[]).map(s =>
   '<div class="item" style="margin-bottom:8px"><strong>'+esc(s.name)+'</strong> <span class="badge">'+esc(s.owner||'')+'</span> '
   + (s.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')

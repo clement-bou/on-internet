@@ -338,14 +338,12 @@
   </header>
 
   <div class="tabs" id="tabs">
-    <button data-tab="home" data-i18n="tab_home"></button>
     <button data-tab="sites" class="active" data-i18n="tab_sites"></button>
     <button data-tab="users" id="tab-users-btn" data-i18n="tab_users"></button>
     <button data-tab="admin" id="tab-admin-btn" class="hidden" data-i18n="admin_tab"></button>
     <button data-tab="account" data-i18n="tab_account"></button>
   </div>
 
-  <div id="tab-home" class="hidden"><iframe id="home-frame" style="width:100%;min-height:70vh;border:none;border-radius:14px;background:transparent"></iframe></div>
   <div id="tab-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
@@ -687,13 +685,12 @@ function enterApp() {
   api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; initDefaults(); }).catch(() => {});
   $('whoami').textContent = ME.name + ' · ' + ME.role;
   // Split user/admin : la page user (<user>.<domain>/) ne montre QUE le scope
-  // user (Home/Sites/Mon compte) — même pour un admin. Les onglets Users/Admin
-  // n'existent que sur la page admin (api.<domain>), réservée aux admins.
+  // user (Sites/Mon compte) — même pour un admin. Les onglets Users/Admin
+  // n'existent que sur la page admin (admin.<domain>), réservée aux admins.
   const isUserPanel = window.__PANEL_KIND__ === 'user';
   $('tab-users-btn').classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
   $('tab-admin-btn').classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
-  document.querySelector('[data-tab="home"]').classList.toggle('hidden', !isUserPanel);
-  const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', ME.role !== 'admin');
+  const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
   refresh();
 }
 async function refresh() {
@@ -2290,12 +2287,8 @@ $('btn-tok').onclick = async () => {
 $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
   $('tabs').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
-  ['home','sites','users','admin','account'].forEach(tabname =>
+  ['sites','users','admin','account'].forEach(tabname =>
     $('tab-' + tabname).classList.toggle('hidden', b.dataset.tab !== tabname));
-  if (b.dataset.tab === 'home') {
-    const f = $('home-frame');
-    if (f && !f.src) f.src = (window.__API_BASE__ || '') + '/home';
-  }
   if (b.dataset.tab === 'admin') { loadHosts(); loadProfiles(); }
 });
 

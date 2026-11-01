@@ -80,9 +80,11 @@ fn internal_secret_placeholder() {
 
 #[test]
 fn home_dashboard_root_wired() {
-    // ADR-0016 : location = / sert le dashboard via l'API, guardée par /_ns_auth.
-    assert!(CONF.contains("location = / {"));
-    assert!(CONF.contains("auth_request /_ns_auth;"));
+    // ADR-0016 (révisé 2026-11-01) : la racine du namespace sert le
+    // DASHBOARD /home en page entière, guardé par /_ns_auth. Le panel à
+    // onglets reste sur /panel (page de login + gestion user-scope).
+    assert!(CONF.contains("location = / {\n        auth_request /_ns_auth;\n        error_page 403 = /__oi_denied;\n        proxy_pass http://127.0.0.1:8180/home?user=$ns_user;"));
+    assert!(CONF.contains("location = /panel {"));
     assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/panel?user=$ns_user;"));
     assert!(CONF.contains("location = /home {"));
     assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/home?user=$ns_user;"));

@@ -3197,7 +3197,7 @@ async fn ac27_user_panel_split() {
     assert!(html.contains("window.__API_BASE__ = \"http"), "base API injectée: {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
     assert!(!html.contains("/*__API_BASE__*/"));
     assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "panel user kind injecté");
-    assert!(html.contains("data-tab=\"home\""), "onglet Home présent (user panel)");
+    assert!(!html.contains("data-tab=\"home\""), "plus d'onglet Home : le dashboard est servi en page entière à <user>.<domain>/");
     assert!(html.contains("data-prev"), "aperçu live dans les cards");
 
     // /panel ANONYME : 200 (page de login du sous-domaine user — nginx sert
