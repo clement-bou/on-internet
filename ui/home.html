@@ -141,7 +141,7 @@ const card = s => '<div class="item click" data-site="'+esc(s.name)+'"><div clas
   + (s.kind==='app'?' <span class="badge">app</span>':'')
   + (s.expose_mcp?' <span class="badge">mcp</span>':'') + (s.expose_api?' <span class="badge">api</span>':'')
   + (s.preview?' <span class="badge wait">preview</span>':'') + '</div>'
-  + '<div class="pv" style="background:'+gradOf(s.name)+'"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
+  + '<div class="pv" data-url="'+esc(s.url)+'" data-name="'+esc(s.name)+'" style="background:'+gradOf(s.name)+'"></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div>'
   + '<div class="mut" style="margin-top:4px">'+t('created_label')+' '+fmtD(s.created_at)+'</div></div>';
 document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
@@ -151,7 +151,7 @@ const sharedCard = s => '<div class="item click" data-shared="'+esc(s.name)+'"><
   + (s.kind==='app'?' <span class="badge">app</span>':' <span class="badge">site</span>')
   + (s.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
   + '</div>'
-  + '<div class="pv" style="background:'+gradOf(s.name)+'"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
+  + '<div class="pv" data-url="'+esc(s.url)+'" data-name="'+esc(s.name)+'" style="background:'+gradOf(s.name)+'"></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div></div>';
 document.getElementById('shared-grid').innerHTML = shared.map(sharedCard).join('');
 // usage : ressources vs profil/quota
@@ -277,11 +277,23 @@ function bindCards() {
     const a = (window.__HOME_DATA__.archive||[]).find(x => x.name === el.dataset.arch) || { name: el.dataset.arch };
     openMenu(archMenu(a), e.clientX, e.clientY);
   });
-  // Preview sans réponse : on retire l'iframe, le gradient du nom reste visible.
-  document.querySelectorAll('.pv iframe').forEach(f => {
-    let ok = false;
-    f.addEventListener('load', () => { ok = true; });
-    setTimeout(() => { if (!ok) f.remove(); }, 3500);
+  // Preview : on SONDE l'URL (cookies inclus). Si elle répond du HTML, on
+  // insère l'aperçu live ; sinon la boîte garde son gradient comme fond —
+  // pas d'iframe cassée, pas de détection au doigt mouillé sur load.
+  document.querySelectorAll('.pv[data-url]').forEach(box => {
+    const url = box.dataset.url;
+    if (!url || box.dataset.probed === '1') return;
+    box.dataset.probed = '1';
+    const ctl = new AbortController();
+    setTimeout(() => ctl.abort(), 4500);
+    fetch(url, { credentials: 'include', signal: ctl.signal }).then(r => {
+      if (!r.ok) throw 0;
+      const ct = r.headers.get('content-type') || '';
+      if (!ct.includes('text/html')) throw 0;
+      const f = document.createElement('iframe');
+      f.src = url; f.title = box.dataset.name || '';
+      box.textContent = ''; box.appendChild(f);
+    }).catch(() => { /* pas de preview : le gradient reste le fond */ });
   });
 }
 bindCards();

@@ -1238,7 +1238,7 @@ function siteCardHtml(s) {
     + '<button class="ghost mini" data-prev="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-url="' + esc(s.url) + '">' + t('preview_btn') + ' ▾</button>'
     + (isApp && s.preview ? '<button class="ghost mini" data-pubpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('publish_preview') + '</button><button class="danger mini" data-discpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('discard_preview') + '</button>' : '')
     + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>'
-    + '<div class="site-preview hidden" data-prevbox="' + esc(s.name) + '"><div class="pv-frame-wrap"><iframe loading="lazy" src="' + esc(s.url) + '"></iframe></div></div>'
+    + '<div class="site-preview hidden" data-prevbox="' + esc(s.name) + '"><div class="pv-frame-wrap"><iframe src="' + esc(s.url) + '"></iframe></div></div>'
     + '<div class="detail">' + accessBoxHtml(s, uq, exposed) + '</div>'
     + '</div>';
 }
