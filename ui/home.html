@@ -125,6 +125,13 @@ const translate = () => {
 };
 translate();
 document.getElementById('home-title').textContent = (D.user?.name || '') + ' — on-internet';
+// Panel admin : bouton visible UNIQUEMENT pour les admins, vers admin.<domaine>.
+if ((D.user?.role) === 'admin') {
+  const reg0 = location.hostname.split('.').slice(-2).join('.');
+  const adminHost = /[a-z]/i.test(reg0) && !/^\d+(\.\d+)+$/.test(reg0) ? 'https://admin.'+reg0+'/' : '/';
+  const al = document.getElementById('admin-link');
+  al.href = adminHost; al.classList.remove('hidden');
+}
 // thème
 const th = localStorage.getItem('on-internet_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = th; document.body.classList.toggle('dark', th==='dark');
