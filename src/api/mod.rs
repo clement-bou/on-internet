@@ -107,14 +107,15 @@ async fn index() -> impl IntoResponse {
 /// User panel servi à la racine <user>.<domain>/ (split user/admin panel) :
 /// le panel complet, avec __API_BASE__ = URL publique de l'API pour que les
 /// appels partent vers l'hôte API même en étant servi depuis le sous-domaine.
-/// Owner du namespace ou admin uniquement.
+/// Owner du namespace ou admin uniquement. ANONYME : la page est servie
+/// quand même (kind=user + API_BASE) — c'est la PAGE DE LOGIN du sous-domaine
+/// (nginx sert /panel sans auth_request) ; l'UI retombe sur son écran de
+/// login (whoami 401) et POSTe vers l'hôte API en CORS same-site.
 async fn panel(
     State(state): State<AppState>,
-    identity: Identity,
+    identity: crate::authx::OptionalIdentity,
     axum::extract::Query(q): axum::extract::Query<crate::api::home::MeQuery>,
 ) -> impl IntoResponse {
-    let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
-    let ok = user == identity.name || identity.is_admin();
     let cfg = state.cfg.read().expect("lock config").clone();
     let api_base = cfg
         .server
@@ -126,12 +127,18 @@ async fn panel(
     let html = INDEX_HTML
         .replace("/*__API_BASE__*/", &api_base)
         .replace("/*__PANEL_KIND__*/", "user");
-    let body = if ok {
-        html
-    } else {
-        INDEX_HTML
-            .replace("/*__API_BASE__*/", "")
-            .replace("/*__PANEL_KIND__*/", "admin")
+    let body = match &identity.0 {
+        None => html,
+        Some(id) => {
+            let user = q.user.as_deref().unwrap_or(&id.name);
+            if user == id.name || id.is_admin() {
+                html
+            } else {
+                INDEX_HTML
+                    .replace("/*__API_BASE__*/", "")
+                    .replace("/*__PANEL_KIND__*/", "admin")
+            }
+        }
     };
     (
         [

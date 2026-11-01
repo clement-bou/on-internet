@@ -679,6 +679,10 @@ function enterApp() {
     } catch (e) { /* URL invalide : ignorée */ }
   }
   if (nextSafe) { location.href = nextSafe; return; }
+  // User panel : après login, retour à la racine du namespace — c'est là
+  // que nginx applique le gate owner (auth_request) ; /panel ne sert que
+  // le shell (login page), pas les données.
+  if (window.__PANEL_KIND__ === 'user' && location.pathname === '/panel') { location.href = '/'; return; }
   show('app');
   api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; initDefaults(); }).catch(() => {});
   $('whoami').textContent = ME.name + ' · ' + ME.role;

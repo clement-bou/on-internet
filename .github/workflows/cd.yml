@@ -53,7 +53,7 @@ jobs:
           VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
         run: |
           cat deploy/nginx/on-internet-api.conf | ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -p "${VPS_SSH_PORT:-22}" "$VPS_USER@$VPS_HOST" \
-            'sudo install -m 644 /dev/stdin /etc/nginx/sites-enabled/on-internet-api && sudo nginx -t && sudo systemctl reload nginx'
+            'cat > /tmp/on-internet-api.conf && sudo install -m 644 /tmp/on-internet-api.conf /etc/nginx/sites-enabled/on-internet-api && sudo nginx -t && sudo systemctl reload nginx'
       - name: Install and restart
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}

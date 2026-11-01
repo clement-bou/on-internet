@@ -3200,6 +3200,15 @@ async fn ac27_user_panel_split() {
     assert!(html.contains("data-tab=\"home\""), "onglet Home présent (user panel)");
     assert!(html.contains("data-prev"), "aperçu live dans les cards");
 
+    // /panel ANONYME : 200 (page de login du sous-domaine user — nginx sert
+    // /panel SANS auth_request, donc le shell doit être servi sans session ;
+    // l'UI retombe sur son écran de login, les appels API restent 401).
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "panel anonyme = page de login, pas 401");
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonyme: kind user (page de login)");
+    assert!(html.contains("window.__API_BASE__ = \"http"), "anonyme: base API injectée (login POST vers l'hôte API)");
+
     // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let res = i.req("GET", "/panel?user=admin").await.header("cookie", &mar_cookie).send().await.unwrap();
