@@ -388,24 +388,42 @@ pub(crate) async fn rename_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::rename_site(&cfg, Some(&st.environment), &user, &name, &req.new_name)
-        .await
-        .map(|info| {
+    // App (kind=app) : on minte la clé S3 du NOUVEAU nom et on re-linke
+    // les buckets avant le déplacement (F3/ADR-0015).
+    let new_s3 = crate::storage::app_s3_env(&state, &user, &req.new_name).await;
+    {
+        let mut cfg2 = state.cfg.read().expect("lock config").clone();
+        let mut relinked = false;
+        for b in cfg2.storage.buckets.iter_mut() {
+            if b.owner == user && b.site.as_deref() == Some(name.as_str()) {
+                b.site = Some(req.new_name.clone());
+                relinked = true;
+            }
+        }
+        if relinked {
+            let _ = crate::store::persist(&state, cfg2);
+        }
+    }
+    match deploy::rename_site(&cfg, Some(&st.environment), &user, &name, &req.new_name, new_s3.as_deref()).await {
+        Ok(info) => {
             crate::git::schedule_sync(&state);
-            Json(info)
-        })
-        .map_err(|e| {
+            // Renommage OK : l'ancienne clé par app est révoquée.
+            let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+            Ok(Json(info))
+        }
+        Err(e) => {
             let msg = e.to_string();
             if msg.contains("existe déjà") {
-                (StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string())
+                Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
             } else if msg.contains("introuvable") {
-                (StatusCode::NOT_FOUND, msg)
+                Err((StatusCode::NOT_FOUND, msg))
             } else if msg.starts_with("nom invalide") {
-                (StatusCode::BAD_REQUEST, msg)
+                Err((StatusCode::BAD_REQUEST, msg))
             } else {
-                super::internal_err("rename_site", e)
+                Err(super::internal_err("rename_site", e))
             }
-        })
+        }
+    }
 }
 
 /// QR code (SVG) de l'URL publique du site — pour partager hors email

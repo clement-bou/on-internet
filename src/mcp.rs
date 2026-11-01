@@ -805,13 +805,28 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            crate::deploy::rename_site(&cfg, Some(&st.environment), &identity.name, &name, &new_name)
-                                .await
-                                .map(|s| {
+                            // App : minte la clé S3 du nouveau nom + re-linke les buckets (F3).
+                            let new_s3 = crate::storage::app_s3_env(state, &identity.name, &new_name).await;
+                            {
+                                let mut cfg2 = state.cfg.read().expect("lock config").clone();
+                                let mut relinked = false;
+                                for b in cfg2.storage.buckets.iter_mut() {
+                                    if b.owner == identity.name && b.site.as_deref() == Some(name.as_str()) {
+                                        b.site = Some(new_name.clone());
+                                        relinked = true;
+                                    }
+                                }
+                                if relinked { let _ = crate::store::persist(state, cfg2); }
+                            }
+                            let renamed = crate::deploy::rename_site(&cfg, Some(&st.environment), &identity.name, &name, &new_name, new_s3.as_deref()).await;
+                            match renamed {
+                                Ok(s) => {
                                     crate::git::schedule_sync(state);
-                                    serde_json::to_value(s).unwrap()
-                                })
-                                .map_err(|e| e.to_string())
+                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                                    Ok(serde_json::to_value(s).unwrap())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
                         }
                     }
                     Err(e) => Err(e.to_string()),

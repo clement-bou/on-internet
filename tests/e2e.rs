@@ -3111,3 +3111,56 @@ async fn ac25_home_dashboard() {
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(txt.contains("\"user\"") && txt.contains("\"resources\""), "me_overview structuré: {txt}");
 }
+
+/// AC-26 : rename d'app (#22) — conteneur recréé sous le nouveau nom,
+/// nouveau réseau interne, ancien nom libéré ; le rename statique marche toujours.
+#[tokio::test]
+async fn ac26_app_rename() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("apprename").await;
+
+    // Rename statique (régression) via REST.
+    let res = create_site(&i, &i.admin_token, "page1", "<h1>p1</h1>", Some(true)).await;
+    assert_eq!(res.status(), 200);
+    let res = i.admin("POST", "/sites/page1/rename").await
+        .json(&serde_json::json!({ "new_name": "page2" })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "rename statique: {res:?}");
+    let v: Value = res.json().await.unwrap();
+    assert!(v["url"].as_str().unwrap().contains("page2"), "url maj: {v}");
+
+    if !podman_ready() {
+        eprintln!("skip: podman requis pour le rename d'app");
+        return;
+    }
+    // App + rename via MCP.
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "oldapp", "kind": "app", "public": true,
+            "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" } }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "app créée");
+    let url = format!("{}/mcp", i.base);
+    let r = i.client.post(&url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "rename_site", "arguments": { "name": "oldapp", "new_name": "newapp" } } }))
+        .send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "rename app MCP: {v}");
+    assert!(txt.contains("newapp"), "réponse contient le nouveau nom: {txt}");
+
+    // Le nouveau nom existe, l'ancien est parti.
+    let res = i.req("GET", "/sites/newapp").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "nouveau nom dispo");
+    let res = i.req("GET", "/sites/oldapp").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert!(res.status() == 404 || res.status() == 403, "ancien nom parti: {}", res.status());
+
+    // Conflit de nom.
+    let res = create_site(&i, &i.admin_token, "taken", "<h1>t</h1>", Some(true)).await;
+    assert_eq!(res.status(), 200);
+    let r = i.client.post(&url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "rename_site", "arguments": { "name": "newapp", "new_name": "taken" } } }))
+        .send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "conflit = erreur: {v}");
+}

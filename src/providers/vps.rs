@@ -371,6 +371,43 @@ pub async fn rename_site(env: &Environment, user: &str, from: &str, to: &str) ->
     Ok(())
 }
 
+/// Rename d'une APP (kind=app) : déplace webroot + sources (+pv), recrée
+/// le conteneur sous le nouveau nom sur un nouveau réseau interne (mêmes
+/// ports/caps), supprime l'ancien réseau. `s3_env` = env du NOUVEAU nom
+/// (clé par app mintée par l'appelant avant l'appel).
+pub async fn rename_app(
+    env: &Environment,
+    user: &str,
+    from: &str,
+    to: &str,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<()> {
+    check_ns(user, from)?;
+    check_ns(user, to)?;
+    let from_dir = site_dir(env, user, from);
+    let to_dir = site_dir(env, user, to);
+    let from_app = app_dir(env, user, from);
+    let to_app = app_dir(env, user, to);
+    let from_pv = pv_app_dir(env, user, from);
+    let to_pv = pv_app_dir(env, user, to);
+    let old_ctr = app_container_name(env, user, from);
+    let new_ctr = app_container_name(env, user, to);
+    let old_net = app_network_name(user, from);
+    let new_net = app_network_name(user, to);
+    let env_flags = s3_env
+        .map(|vars| vars.iter().map(|(k, v)| format!("--env {}={}", shq(k), shq(v))).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let remote = format!(
+        "set -e;          [ -d {fa} ] || {{ echo 'app {from} introuvable' >&2; exit 1; }};          [ ! -e {td} ] || {{ echo 'le nom {to} existe déjà' >&2; exit 1; }};          port=$(grep -o '\"app_port\":[0-9]*' {fd}/.on-internet.json | cut -d: -f2);          [ -n \"$port\" ] || {{ echo 'pas de port alloué' >&2; exit 1; }};          mv {fd} {td} && mv {fa} {ta};          [ -d {fpv} ] && mv {fpv} {tpv} || true;          (podman network inspect {nn} >/dev/null 2>&1 || podman network create --internal {nn});          (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage && podman network connect {nn} oi-garage) 2>/dev/null || true;          (podman rm -f {oc} 2>/dev/null || true);          podman run -d --name {nc} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {nn} {env_flags} -p {APP_LOOPBACK}:$port:{APP_CONTAINER_PORT} {oc} &&          (podman network rm -f {on} 2>/dev/null || true)",
+        fd = shq(&from_dir), td = shq(&to_dir), fa = shq(&from_app), ta = shq(&to_app),
+        fpv = shq(&from_pv), tpv = shq(&to_pv),
+        oc = old_ctr, nc = new_ctr, on = old_net, nn = new_net, env_flags = env_flags,
+    );
+    run_ssh(env, &remote, None).await?;
+    regen_app_map(env).await?;
+    Ok(())
+}
+
 /// Ancien username : charset relâché (les comptes legacy peuvent avoir
 /// des majuscules) mais SÉCURISÉ comme segment de chemin : pas de / ni
 /// de .. — le nom vient potentiellement d'une requête admin.

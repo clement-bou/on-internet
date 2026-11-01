@@ -640,6 +640,7 @@ pub async fn rename_site(
     user: &str,
     from: &str,
     to: &str,
+    s3_env: Option<&[(String, String)]>,
 ) -> Result<SiteInfo> {
     validate_name(from)?;
     validate_name(to)?;
@@ -652,19 +653,14 @@ pub async fn rename_site(
         .environments
         .get(&env_name)
         .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    // kind=app : le nom vit dans l'image, le conteneur et la map nginx —
-    // le rename est une recréation complète, pas encore supporté (ADR-0011).
-    if env.type_.as_str() == ENV_VPS
+    // kind=app : rename complet (dirs + conteneur + réseau + map nginx),
+    // supporté depuis #22 — voir providers::vps::rename_app.
+    let is_app = env.type_.as_str() == ENV_VPS
         && !env.host.is_empty()
         && matches!(
             crate::providers::vps::site_meta(env, user, from).await,
             Ok(Some(ref m)) if m.kind.as_deref() == Some(crate::domain::KIND_APP)
-        )
-    {
-        return Err(anyhow!(
-            "renommer une application (kind=app) n'est pas encore supporté — supprimez et recréez-la"
-        ));
-    }
+        );
     let (owner, created_at, public) = match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
@@ -686,8 +682,13 @@ pub async fn rename_site(
             let meta = crate::providers::vps::site_meta(env, user, from)
                 .await?
                 .unwrap_or_default();
-            crate::providers::vps::rename_site(env, user, from, to).await?;
+            if is_app {
+                crate::providers::vps::rename_app(env, user, from, to, s3_env).await?;
+            } else {
+                crate::providers::vps::rename_site(env, user, from, to).await?;
+            }
             crate::access::invalidate_meta(&env_name, user, from);
+            crate::access::invalidate_meta(&env_name, user, to);
             (meta.owner, meta.created_at, meta.public)
         }
         other => return Err(anyhow!("type d'environnement inconnu: {other}")),
