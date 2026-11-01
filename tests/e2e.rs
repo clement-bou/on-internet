@@ -3359,3 +3359,57 @@ async fn ac30_reserved_namespaces_role_and_self_tokens() {
     let v = mcp_call(&i.client, &url, &mar_tok, "revoke_user_token", serde_json::json!({ "name": "admin", "token_name": "x" })).await;
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "revoke autrui refusé: {v}");
 }
+
+/// AC-31 : changement d'email self-service (PUT /auth/email) — les grants
+/// des sites partagés à l'ancienne adresse sont re-pointés vers la
+/// nouvelle : le user ne perd pas ses accès.
+#[tokio::test]
+async fn ac31_self_email_change() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("email").await;
+    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
+
+    // Email invalide -> 400 ; email inchangé -> 204 (no-op).
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "email": "pas-un-email" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "email invalide rejeté");
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "email identique = no-op");
+
+    // Site privé partagé à mar@example.com, accepté dans la session mar.
+    let res = create_site(&i, &i.admin_token, "doc", "<h1>doc</h1>", Some(false)).await;
+    assert_eq!(res.status(), 200);
+    let res = i.admin("POST", "/sites/doc/shares").await
+        .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "share initial");
+    let link = i.smtp.wait_link("/auth/share?token=").await;
+    let token = pct_decode(link.split("token=").nth(1).unwrap());
+    let res = i.req("POST", "/auth/share-accept").await.header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "token": token, "use_current_session": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "grant appliqué");
+
+    // Changement d'email : mar -> mar2@example.com.
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "email": "mar2@example.com" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "changement d'email 204");
+
+    // Le grant de doc est re-pointé vers la nouvelle adresse...
+    let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let emails: Vec<&str> = body["shares"].as_array().unwrap().iter().map(|s| s["email"].as_str().unwrap()).collect();
+    assert!(emails.contains(&"mar2@example.com"), "grant re-pointé: {emails:?}");
+    assert!(!emails.contains(&"mar@example.com"), "ancienne adresse absente: {emails:?}");
+    // ... et mar voit toujours le site dans ses shares reçus.
+    let res = i.req("GET", "/sites/shared").await.header("cookie", &mar_cookie).send().await.unwrap();
+    let list: Value = res.json().await.unwrap();
+    assert!(list.as_array().unwrap().iter().any(|s| s["name"] == "doc"), "accès conservé après email change: {list}");
+
+    // Un autre user possède déjà cette adresse -> 409.
+    let (_, _pw, _nemo_cookie) = invited_user(&i, "nemo", "nemo@example.com").await;
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+        .json(&serde_json::json!({ "email": "nemo@example.com" })).send().await.unwrap();
+    assert_eq!(res.status(), 409, "email déjà pris par un autre compte");
+}

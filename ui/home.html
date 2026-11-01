@@ -73,6 +73,12 @@
            background:rgba(30,30,34,.85); color:#f5f5f7; font-size:.85rem; backdrop-filter:blur(10px); }
   #toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
   #toast.err { background:rgba(140,30,20,.9); }
+  /* Mon compte : lignes label + champ + bouton */
+  .acc-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .acc-row label { min-width:150px; font-weight:600; font-size:.85rem; }
+  .acc-row input { flex:1; min-width:180px; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--txt); padding:8px 10px; font-size:.85rem; }
+  .acc-row button { border:1px solid var(--line); background:var(--acc); color:#fff; border-radius:10px; padding:8px 14px; cursor:pointer; font-size:.85rem; }
+  .acc-sub { font-size:.72rem; color:var(--mut); margin:-6px 0 10px 158px; }
 </style>
 </head>
 <body>
@@ -83,14 +89,12 @@
   <a class="ghost" style="border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:.85rem" id="panel-link" href="/panel" data-i18n="manage_link"></a>
 </header>
 <main id="main">
-  <section class="glass" id="sec-sites"><h2 data-i18n="sec_sites_apps"></h2><div class="grid" id="sites-grid"></div></section>
-  <section class="glass" id="sec-access"><h2 data-i18n="sec_access"></h2>
-    <h3 class="mut" data-i18n="grants_given"></h3><div id="grants"></div>
-    <h3 class="mut" data-i18n="shares_received"></h3><div id="received"></div>
-  </section>
-  <section class="glass" id="sec-res"><h2 data-i18n="sec_resources"></h2><div id="resources"></div></section>
-  <section class="glass" id="sec-secrets"><h2 data-i18n="sec_secrets"></h2><div id="secrets" class="mut"></div></section>
-  <section class="glass" id="sec-sess"><h2 data-i18n="sec_sessions_tokens"></h2><div id="sessions"></div></section>
+  <section class="glass" id="sec-sites"><h2 data-i18n="sec_my_sites"></h2><div class="grid" id="sites-grid"></div></section>
+  <section class="glass" id="sec-apps"><h2 data-i18n="sec_my_apps"></h2><div class="grid" id="apps-grid"></div></section>
+  <section class="glass" id="sec-shared"><h2 data-i18n="sec_shared_with_me"></h2><div class="grid" id="shared-grid"></div></section>
+  <section class="glass" id="sec-usage"><h2 data-i18n="sec_usage"></h2><div id="resources"></div></section>
+  <section class="glass" id="sec-sessions"><h2 data-i18n="sec_sessions"></h2><div id="sessions"></div></section>
+  <section class="glass" id="sec-account"><h2 data-i18n="sec_my_account"></h2><div id="account"></div></section>
   <section class="glass hidden" id="sec-arch"><h2 data-i18n="sec_archive"></h2><div class="grid" id="arch-grid"></div></section>
 </main>
 <div id="ctx-menu" class="ctx hidden"></div>
@@ -104,7 +108,11 @@ const fmtD = ts => ts ? new Date(ts*1000).toLocaleString() : "—";
 const t = (k, ...a) => { let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k; a.forEach((v,i)=>{ s = s.split('{'+i+'}').join(esc(v)); }); return s; };
 const LANG = localStorage.getItem('on-internet_lang') || (navigator.language||'en').slice(0,2);
 document.documentElement.lang = LANG;
-document.querySelectorAll('[data-i18n]').forEach(el => el.textContent = t(el.dataset.i18n));
+const translate = () => {
+  document.querySelectorAll('[data-i18n]').forEach(el => el.textContent = t(el.dataset.i18n));
+  document.querySelectorAll('[data-i18n-ph]').forEach(el => el.placeholder = t(el.dataset.i18nPh));
+};
+translate();
 document.getElementById('home-title').textContent = (D.user?.name || '') + ' — on-internet';
 // thème
 const th = localStorage.getItem('on-internet_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -115,7 +123,9 @@ document.getElementById('lang-btn').onclick = () => { const n = LANG==='en'?'fr'
 // sections
 const sites = D.sites || [];
 const apps = sites.filter(s => s.kind === 'app'), statics = sites.filter(s => s.kind !== 'app');
+const shared = D.shares_received || [];
 document.getElementById('sec-arch').classList.toggle('hidden', !(D.archive||[]).length);
+document.getElementById('sec-shared').classList.toggle('hidden', !shared.length);
 const card = s => '<div class="item click" data-site="'+esc(s.name)+'"><div class="row"><strong>'+esc(s.name)+'</strong>'
   + ' <span class="badge '+(s.public?'ok':'wait')+'">'+(s.public?t('public_badge'):t('private_badge'))+'</span>'
   + (s.kind==='app'?' <span class="badge">app</span>':'')
@@ -123,32 +133,48 @@ const card = s => '<div class="item click" data-site="'+esc(s.name)+'"><div clas
   + (s.preview?' <span class="badge wait">preview</span>':'') + '</div>'
   + '<div class="pv"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div>'
-  + '<div class="mut" style="margin-top:4px">'+fmtD(s.created_at)+' · <a href="/panel?site='+encodeURIComponent(s.name)+'">'+t('open_in_panel')+'</a></div></div>';
-document.getElementById('sites-grid').innerHTML = (statics.concat(apps)).map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
-document.getElementById('grants').innerHTML = (D.grants_given||[]).map(g =>
-  '<div class="item" style="margin-bottom:8px"><code>'+esc(g.email)+'</code> → <strong>'+esc(g.site)+'</strong> '
-  + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
-  + ' <span class="mut">· <a href="/panel?site='+encodeURIComponent(g.site)+'">'+t('open_in_panel')+'</a></span></div>').join('') || '<p class="mut">'+t('no_shares')+'</p>';
-document.getElementById('received').innerHTML = (D.shares_received||[]).map(s =>
-  '<div class="item" style="margin-bottom:8px"><strong>'+esc(s.name)+'</strong> <span class="badge">'+esc(s.owner||'')+'</span> '
+  + '<div class="mut" style="margin-top:4px">'+t('created_label')+' '+fmtD(s.created_at)+'</div></div>';
+document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
+document.getElementById('apps-grid').innerHTML = apps.map(card).join('') || '<p class="mut">'+t('no_apps')+'</p>';
+const sharedCard = s => '<div class="item click" data-shared="'+esc(s.name)+'"><div class="row"><strong>'+esc(s.name)+'</strong>'
+  + ' <span class="badge">'+esc(s.owner||'')+'</span>'
+  + (s.kind==='app'?' <span class="badge">app</span>':' <span class="badge">site</span>')
   + (s.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
-  + ' <a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div>').join('') || '<p class="mut">—</p>';
+  + '</div>'
+  + '<div class="pv"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
+  + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div></div>';
+document.getElementById('shared-grid').innerHTML = shared.map(sharedCard).join('');
+// usage : ressources vs profil/quota
 const r = D.resources || {};
 document.getElementById('resources').innerHTML = [
   [t('sites_static'), r.sites_static_used, r.sites_static_max],
   [t('apps'), r.apps_used, r.apps_max],
-  [t('storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '∞'],
+  [t('storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '\u221e'],
   [t('buckets'), r.buckets_used, r.buckets_max],
   [t('tokens'), r.tokens_used, r.tokens_max],
 ].map(([l,u,m]) => '<div style="margin-bottom:10px"><div class="row"><span>'+l+'</span><span class="mut" style="margin-left:auto">'+u+' / '+m+'</span></div><div class="bar"><i style="width:'+Math.min(100, m? Math.round(100*u/m):0)+'%"></i></div></div>').join('')
   + '<div id="buckets"></div>';
 document.getElementById('buckets').innerHTML = (D.buckets||[]).map(b =>
   '<div class="mut" style="margin-top:6px"><code>'+esc(b.full_name)+'</code> '+fmtB(b.used_bytes||0)+(b.site?' <span class="badge ok">'+esc(b.site)+'</span>':'')+'</div>').join('');
-document.getElementById('secrets').textContent = (D.secrets||[]).length ? '' : t('secrets_empty');
-document.getElementById('sessions').innerHTML = '<p class="mut">'+t('sessions_active')+': '+esc(r.sessions_active||0)+'</p><div id="toks"></div>';
+// sessions
+document.getElementById('sessions').innerHTML = '<p class="mut">'+t('sessions_active')+': '+esc(r.sessions_active||0)+' \u00b7 <a href="/panel">'+t('manage_link')+'</a></p><div id="toks"></div>';
 document.getElementById('toks').innerHTML = (D.tokens||[]).map(tk =>
   '<div class="item" style="margin-bottom:6px"><code>'+esc(tk.name)+'</code> '+(tk.scoped?'<span class="badge wait">scoped</span>':'')
-  + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' · '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>').join('') || '<p class="mut">—</p>';
+  + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' \u00b7 '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>').join('') || '<p class="mut">\u2014</p>';
+// mon compte : username / email / password
+document.getElementById('account').innerHTML =
+  '<div class="acc-row"><label data-i18n="acc_username"></label>'
+  + '<input id="acc-username" autocorrect="off" spellcheck="false" value="'+esc(D.user?.name||'')+'">'
+  + '<button id="acc-username-save" data-i18n="save_btn"></button></div>'
+  + '<div class="acc-row"><label data-i18n="acc_email"></label>'
+  + '<input id="acc-email" type="email" value="'+esc(D.user?.email||'')+'">'
+  + '<button id="acc-email-save" data-i18n="save_btn"></button></div>'
+  + '<div class="acc-row"><label data-i18n="acc_password"></label>'
+  + '<input id="acc-pw-cur" type="password" data-i18n-ph="acc_current_pw_ph" style="max-width:200px">'
+  + '<input id="acc-pw-new" type="password" data-i18n-ph="acc_new_pw_ph" style="max-width:200px">'
+  + '<button id="acc-pw-save" data-i18n="acc_change_pw"></button></div>';
+translate();
+// archives (restauration)
 document.getElementById('arch-grid').innerHTML = (D.archive||[]).map(a =>
   '<div class="item click" data-arch="'+esc(a.name)+'"><strong>'+esc(a.name)+'</strong> <span class="badge wait">'+t('archived')+'</span><div class="mut">'+fmtD(a.archived_at)+'</div></div>').join('');
 </script>
@@ -172,8 +198,9 @@ const MENU = document.getElementById('ctx-menu');
 const SITES = window.__HOME_DATA__.sites || [];
 const byName = n => SITES.find(s => s.name === n);
 function closeMenu() { MENU.classList.add('hidden'); MENU.innerHTML = ''; }
-function openMenu(html, x, y) {
+function openMenu(html, x, y, url) {
   MENU.innerHTML = html; MENU.classList.remove('hidden');
+  if (url) MENU.dataset.url = url; else delete MENU.dataset.url;
   const r = MENU.getBoundingClientRect();
   MENU.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + 'px';
   MENU.style.top = Math.max(8, Math.min(y, innerHeight - Math.min(r.height, innerHeight * .78) - 8)) + 'px';
@@ -202,23 +229,35 @@ function siteMenu(s) {
     + '<button data-act="arch" class="danger">'+t('deactivate')+'</button>'
     + '</div>';
 }
+function sharedMenu(s) {
+  return '<div class="row"><strong>'+esc(s.name)+'</strong><span class="badge">'+esc(s.owner||'')+'</span>'
+    + (s.kind==='app'?' <span class="badge">app</span>':' <span class="badge">site</span>')+'</div>'
+    + '<div class="mut" style="margin-top:6px">'+t('shared_by')+' '+esc(s.owner||'')+' · '
+    + (s.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')+'</div>'
+    + '<div class="ctx-actions">'
+    + '<button data-act="open">'+t('open_site')+'</button>'
+    + '<button data-act="copy">'+t('copy_url')+'</button>'
+    + '</div>';
+}
 function archMenu(a) {
   return '<div class="row"><strong>'+esc(a.name)+'</strong><span class="badge wait">'+t('archived')+'</span></div>'
     + '<div class="mut" style="margin-top:6px">'+t('created_label')+' '+fmtD(a.archived_at)+'</div>'
-    + '<div class="ctx-actions"><button data-act="restore">'+t('restore_btn')+'</button></div>';
-}
-function renderGrants() {
-  document.getElementById('grants').innerHTML = (window.__HOME_DATA__.grants_given||[]).map(g =>
-    '<div class="item" style="margin-bottom:8px"><code>'+esc(g.email)+'</code> → <strong>'+esc(g.site)+'</strong> '
-    + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
-    + ' <span class="mut">· <a href="/panel?site='+encodeURIComponent(g.site)+'">'+t('open_in_panel')+'</a></span></div>').join('') || '<p class="mut">'+t('no_shares')+'</p>';
+    + '<div class="ctx-actions"><button data-act="restore">'+t('restore_btn')+'</button>'
+    + '<button data-act="purge" class="danger">'+t('purge_archive')+'</button></div>';
 }
 function bindCards() {
   document.querySelectorAll('[data-site]').forEach(el => el.onclick = e => {
     if (e.target.closest('a')) return;
     e.stopPropagation();
     const s = byName(el.dataset.site); if (!s) return;
-    openMenu(siteMenu(s), e.clientX, e.clientY);
+    openMenu(siteMenu(s), e.clientX, e.clientY, s.url);
+  });
+  document.querySelectorAll('[data-shared]').forEach(el => el.onclick = e => {
+    if (e.target.closest('a')) return;
+    e.stopPropagation();
+    const sh = (window.__HOME_DATA__.shares_received||[]).find(x => x.name === el.dataset.shared);
+    if (!sh) return;
+    openMenu(sharedMenu(sh), e.clientX, e.clientY, sh.url);
   });
   document.querySelectorAll('[data-arch]').forEach(el => el.onclick = e => {
     e.stopPropagation();
@@ -234,12 +273,13 @@ MENU.onclick = async e => {
   const nameEl = MENU.querySelector('.row strong'); const name = nameEl ? nameEl.textContent : '';
   const s = byName(name);
   try {
-    if (act === 'open') { window.open(s.url, '_blank'); closeMenu(); }
-    else if (act === 'copy') { await navigator.clipboard.writeText(s.url); toast(t('copied')); closeMenu(); }
+    if (act === 'open') { window.open(MENU.dataset.url, '_blank'); closeMenu(); }
+    else if (act === 'copy') { await navigator.clipboard.writeText(MENU.dataset.url); toast(t('copied')); closeMenu(); }
     else if (act === 'vis') {
       await api('PUT', 'sites/'+encodeURIComponent(s.name)+'/visibility', { public: !s.public });
       s.public = !s.public;
-      document.getElementById('sites-grid').innerHTML = (statics.concat(apps)).map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
+      document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
+      document.getElementById('apps-grid').innerHTML = apps.map(card).join('') || '<p class="mut">'+t('no_apps')+'</p>';
       bindCards();
       openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
       toast(t('updated_ok'));
@@ -249,16 +289,14 @@ MENU.onclick = async e => {
       if (!em) return;
       await api('POST', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em, channels: ['ui'] });
       window.__HOME_DATA__.grants_given = (window.__HOME_DATA__.grants_given||[]).concat([{ site: s.name, email: em, channels: ['ui'] }]);
-      renderGrants();
-      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }
     else if (act === 'revoke') {
       const em = b.closest('.grant').dataset.email;
       await api('DELETE', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em });
       window.__HOME_DATA__.grants_given = (window.__HOME_DATA__.grants_given||[]).filter(g => !(g.site === s.name && g.email === em));
-      renderGrants();
-      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }
     else if (act === 'arch') {
@@ -270,7 +308,44 @@ MENU.onclick = async e => {
       await api('POST', 'archive/'+encodeURIComponent(name)+'/restore');
       closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
     }
+    else if (act === 'purge') {
+      if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = t('confirm_purge_archive', name); return; }
+      await api('DELETE', 'archive/'+encodeURIComponent(name));
+      closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
+    }
   } catch (err) { toast(t('err_generic') + (err.message ? ' — ' + String(err.message).slice(0,80) : ''), true); }
+};
+// ---------- mon compte : username / email / mot de passe ----------
+document.getElementById('acc-username-save').onclick = async () => {
+  const v = document.getElementById('acc-username').value.trim();
+  const cur = (window.__HOME_DATA__.user||{}).name || '';
+  if (!v || v === cur) return;
+  try {
+    await api('PUT', 'auth/rename-username', { new_name: v });
+    toast(t('acc_renamed_redirect'));
+    const host = location.hostname, base = host.split('.').slice(-2).join('.');
+    const target = (host.split('.')[0] === cur) ? 'https://'+v+'.'+base+'/' : '/';
+    setTimeout(() => location.href = target, 1100);
+  } catch (e) { toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
+};
+document.getElementById('acc-email-save').onclick = async () => {
+  const v = document.getElementById('acc-email').value.trim();
+  const cur = (window.__HOME_DATA__.user||{}).email || '';
+  if (!v || v === cur) return;
+  try {
+    await api('PUT', 'auth/email', { email: v });
+    window.__HOME_DATA__.user.email = v;
+    toast(t('acc_updated'));
+  } catch (e) { toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
+};
+document.getElementById('acc-pw-save').onclick = async () => {
+  const cur = document.getElementById('acc-pw-cur').value, nw = document.getElementById('acc-pw-new').value;
+  if (nw.length < 8) { toast(t('err_generic'), true); return; }
+  try {
+    await api('POST', 'auth/set-password', { current_password: cur, new_password: nw });
+    document.getElementById('acc-pw-cur').value = ''; document.getElementById('acc-pw-new').value = '';
+    toast(t('acc_updated'));
+  } catch (e) { toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
 };
 </script>
 </body>

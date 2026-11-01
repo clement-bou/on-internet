@@ -299,12 +299,125 @@ fn current_session_ids(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
+#[derive(serde::Deserialize)]
+pub struct SetEmailRequest {
+    pub email: String,
+}
+
+/// Change l'email de SON PROPRE compte (self-service). Les grants des sites
+/// (shares[] dans les méta .on-internet.json) qui désignaient l'ancienne
+/// adresse sont re-pointés vers la nouvelle — sinon l'utilisateur perdrait
+/// l'accès aux sites qu'on lui a partagés.
+pub(crate) async fn set_email(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<SetEmailRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let email = req.email.trim().to_lowercase();
+    if !crate::authx::validate_email(&email) {
+        return Err((StatusCode::BAD_REQUEST, "adresse email invalide".into()));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let rec = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == identity.name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".into()))?;
+    let old = rec.email.clone();
+    if old.as_deref() == Some(email.as_str()) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if cfg
+        .auth
+        .users
+        .iter()
+        .any(|u| u.name != identity.name
+            && u.email.as_deref().map(|e| e.eq_ignore_ascii_case(&email)).unwrap_or(false))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "cette adresse email est déjà utilisée par un autre compte".into(),
+        ));
+    }
+    cfg.auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == identity.name)
+        .expect("user vérifié ci-dessus")
+        .email = Some(email.clone());
+    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+
+    // Re-point des grants : chaque méta mentionnant l'ancienne adresse.
+    // Les partages en attente (pending_shares) et les canaux suivent aussi.
+    if let Some(old) = old {
+        let cfg = state.cfg.read().expect("lock config").clone();
+        for (env_name, env) in &cfg.environments {
+            if env.type_.as_str() != crate::store::ENV_VPS || env.host.is_empty() {
+                continue;
+            }
+            let mentions = match crate::providers::vps::metas_mentioning_email(env, &old).await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            for (owner, site) in mentions {
+                let Ok(Some(mut meta)) =
+                    crate::providers::vps::site_meta(env, &owner, &site).await
+                else {
+                    continue;
+                };
+                let mut changed = false;
+                let swap = |s: &String| {
+                    if s.eq_ignore_ascii_case(&old) {
+                        Some(email.clone())
+                    } else {
+                        None
+                    }
+                };
+                for s in meta.shares.iter_mut() {
+                    if let Some(n) = swap(s) {
+                        *s = n;
+                        changed = true;
+                    }
+                }
+                let pend_keys: Vec<String> = meta.pending_shares.keys().cloned().collect();
+                for k in pend_keys.into_iter().filter(|k| k.eq_ignore_ascii_case(&old)) {
+                    if let Some(v) = meta.pending_shares.remove(&k) {
+                        meta.pending_shares.insert(email.clone(), v);
+                        changed = true;
+                    }
+                }
+                let chan_keys: Vec<String> = meta
+                    .share_channels
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(&old))
+                    .cloned()
+                    .collect();
+                for k in chan_keys {
+                    if let Some(v) = meta.share_channels.remove(&k) {
+                        meta.share_channels.insert(email.clone(), v);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if crate::providers::vps::write_meta(env, &owner, &site, &meta)
+                        .await
+                        .is_ok()
+                    {
+                        crate::access::invalidate_meta(env_name, &owner, &site);
+                    }
+                }
+            }
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn set_password(
     State(state): State<AppState>,
     identity: Identity,
     Json(req): Json<SetPasswordRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    if req.new_password.len() < 8 {
+) -> Result<StatusCode, (StatusCode, String)> {    if req.new_password.len() < 8 {
         return Err((
             StatusCode::BAD_REQUEST,
             "mot de passe trop court (8 caractères minimum)".into(),

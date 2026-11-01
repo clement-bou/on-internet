@@ -306,6 +306,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(users::set_required_totp),
         )
         .route("/auth/set-password", post(auth_routes::set_password))
+        .route("/auth/email", axum::routing::put(auth_routes::set_email))
         .route("/auth/invites", post(auth_routes::create_invite))
         .route("/auth/resets", post(auth_routes::create_reset))
         .route(
