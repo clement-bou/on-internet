@@ -3241,3 +3241,33 @@ async fn ac28_cors_same_site() {
     let res = i.req("GET", "/auth/whoami").await.header("Origin", "https://evil.example.com").send().await.unwrap();
     assert!(res.headers().get("access-control-allow-origin").is_none(), "pas de CORS pour un domaine étranger");
 }
+
+/// AC-29 : le user panel (<user>.<domain>/) appelle l'API en same-site :
+/// le garde CSRF accepte Sec-Fetch-Site: same-site + Origin sous-domaine
+/// (sinon aucun POST ne passe depuis la page user -> "rien ne se passe").
+#[tokio::test]
+async fn ac29_csrf_same_site_allowed() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("csrf").await;
+    let (_, _pw, cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let origin = i.base.clone();
+    // POST mutante avec cookie + same-site -> PAS bloqué par le CSRF guard
+    // (401/400/422 acceptables selon la route, 403 "cross-site" non).
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", &origin)
+        .header("Sec-Fetch-Site", "same-site")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "pas de blocage CSRF same-site: {}", res.status());
+    // cross-site -> toujours bloqué
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", "https://evil.example.com")
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "cross-site toujours bloqué");
+}

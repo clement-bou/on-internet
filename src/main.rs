@@ -374,7 +374,11 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let same_origin = matches!(sec_fetch_site.as_str(), "same-origin" | "none" | "");
+        // Le user panel est servi sur <user>.<domain>/ et appelle l'API en
+        // cross-origin same-site (PANEL_KIND=user, CORS same-site) : accepter
+        // « same-site » (les sous-domaines partagent le site). Le cross-SITE
+        // reste bloqué (les cookies SameSite=Lax ne partent pas cross-site).
+        let same_origin = matches!(sec_fetch_site.as_str(), "same-origin" | "same-site" | "none" | "");
 
         let origin = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
         let origin_ok = match origin {
@@ -388,8 +392,15 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
                     .headers()
                     .get(axum::http::header::HOST)
                     .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
                     .unwrap_or("");
-                !host.is_empty() && authx::ct_eq(o, &format!("{scheme}://{host}"))
+                !host.is_empty() && {
+                    let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+                    let reg = |h: &str| { let p: Vec<&str> = h.split('.').collect(); if p.len() >= 2 { p[p.len()-2..].join(".") } else { h.to_string() } };
+                    authx::ct_eq(o, &format!("{scheme}://{host}")) || reg(o_host) == reg(host)
+                }
             }
             None => true,
         };
