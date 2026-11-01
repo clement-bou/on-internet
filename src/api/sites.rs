@@ -1100,7 +1100,7 @@ pub(crate) async fn update_share(
         .server
         .public_url
         .clone()
-        .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+        .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
     let access_url = if exposed && channels.iter().any(|c| c != "ui") {
         Some(access_url_for(&cfg, &user, &name, &email, &base))
     } else {

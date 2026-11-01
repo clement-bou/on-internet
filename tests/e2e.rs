@@ -3208,6 +3208,11 @@ async fn ac27_user_panel_split() {
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonyme: kind user (page de login)");
     assert!(html.contains("window.__API_BASE__ = \"http"), "anonyme: base API injectée (login POST vers l'hôte API)");
+    // Les assets statiques (i18n, favicon) doivent être préfixés par la base
+    // API : sur <user>.<domain>/ les chemins relatifs 404 (nginx ne proxie
+    // pas /i18n-*.js sur les sous-domaines user) → labels/boutons vides.
+    assert!(html.contains("src=\"http") && html.contains("/i18n-a.js"), "i18n chargé depuis l'hôte API");
+    assert!(html.contains("href=\"http") && html.contains("/favicon.svg"), "favicon depuis l'hôte API");
 
     // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;

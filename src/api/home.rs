@@ -232,7 +232,7 @@ pub(crate) async fn home_page(
         .server
         .public_url
         .clone()
-        .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+        .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
     let html = HOME_HTML
         .replace("/*__HOME_DATA__*/", &format!("window.__HOME_DATA__ = {json};"))
         .replace("/*__API_BASE__*/", &format!("{}/", api_base.trim_end_matches('/')));

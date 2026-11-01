@@ -909,7 +909,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .server
                     .public_url
                     .clone()
-                    .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                    .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
                 // Canaux demandés (défaut ui). api/mcp => tokens scopés par canal,
                 // révélés UNIQUEMENT via le lien d'accès emailé — jamais ici.
                 let channels: Vec<String> = args.get("channels").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_else(|| vec!["ui".to_string()]);
@@ -1016,7 +1016,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .server
                     .public_url
                     .clone()
-                    .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                    .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
                 match crate::api::auth_routes::approve_invite_core(state, &id, name, None, &base).await {
                     Ok(out) => Ok(serde_json::json!({
                         "approved": true,
@@ -1150,7 +1150,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if let Err(e) = crate::store::persist(state, cfg.clone()) {
                     return tool_error(e);
                 }
-                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
                 let invite_url = format!("{base}/auth/accept?token={token}");
                 let to = email.clone();
                 tokio::spawn(async move {
@@ -1280,7 +1280,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if let Err(e) = crate::store::persist(state, cfg.clone()) {
                     return tool_error(e);
                 }
-                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
                 let reset_url = format!("{base}/auth/accept?token={token}");
                 let sent_to = to.clone();
                 tokio::spawn(async move {
@@ -1428,7 +1428,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .server
                 .public_url
                 .clone()
-                .unwrap_or_else(|| "https://api.on-internet.cloud".to_string());
+                .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
             Ok(serde_json::json!({
                 "user": identity.name,
                 "role": identity.role,
