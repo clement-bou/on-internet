@@ -1114,15 +1114,18 @@ pub(crate) async fn private_landing(
     };
     let (title, body, action) = if identity.is_none() {
         // Anonyme : page privée, bouton login avec retour (next).
-        let login = match &site_url {
-            Some(url) => format!(
-                "<a class=\"btn\" href=\"{}?login=1&amp;next={}\">{}</a>",
-                crate::api::base_url(&headers, &cfg),
-                esc(&urlencoding_compat(&url)),
-                if lang_fr { "Se connecter" } else { "Sign in" }
-            ),
-            None => String::new(),
-        };
+        // Lien RELATIF ("/") : jamais de redirection vers l'hôte admin —
+        // le panel est servi aussi bien sur api.<domain> que sur <user>.<domain>/.
+        let next = site_url.clone().unwrap_or_else(|| {
+            // racine du namespace : retour sur la racine elle-même
+            let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+            format!("https://{}", host)
+        });
+        let login = format!(
+            "<a class=\"btn\" href=\"/?login=1&amp;next={}\">{}</a>",
+            esc(&urlencoding_compat(&next)),
+            if lang_fr { "Se connecter" } else { "Sign in" }
+        );
         if lang_fr {
             ("Page privée", format!("La page « {} » est privée. Connecte-toi pour la voir si tu y as accès.", esc(&site)), login)
         } else {

@@ -220,8 +220,38 @@ async fn main() -> Result<()> {
 
 /// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    if path == "/home" {
+        // Le dashboard est embarqué en iframe dans l'onglet Home du panel,
+        // servi sur api.<domaine> ET <user>.<domaine> : autoriser le same-site.
+        // frame-ancestors (CSP) prime sur X-Frame-Options dans les navigateurs
+        // modernes ; on retire XFO ici car il ne sait pas faire de wildcard.
+        let registrable = host
+            .rsplitn(3, '.')
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(".");
+        let fa = format!("frame-ancestors 'self' https://*.{registrable}");
+        h.remove(axum::http::header::X_FRAME_OPTIONS);
+        h.insert(
+            axum::http::header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_str(&fa).unwrap_or(axum::http::HeaderValue::from_static("frame-ancestors 'none'")),
+        );
+        h.insert(axum::http::header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff"));
+        h.insert(axum::http::header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
+        return res;
+    }
     h.insert(axum::http::header::X_FRAME_OPTIONS, axum::http::HeaderValue::from_static("DENY"));
     h.insert(axum::http::header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff"));
     h.insert(

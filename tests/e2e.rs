@@ -3081,6 +3081,12 @@ async fn ac25_home_dashboard() {
     let res = i.req("GET", "/home").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
+    // /home doit être embarquable en iframe (onglet Home du panel) :
+    // pas de X-Frame-Options DENY, CSP frame-ancestors same-site wildcard.
+    let hdrs = res.headers().clone();
+    assert!(hdrs.get("x-frame-options").is_none(), "pas de XFO DENY sur /home");
+    let csp = hdrs.get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(csp.contains("frame-ancestors") && csp.contains("*."), "CSP frame-ancestors wildcard: {csp}");
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__HOME_DATA__"), "données embarquées");
     assert!(html.contains("\"user\""), "JSON présent");
