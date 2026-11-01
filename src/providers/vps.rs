@@ -730,6 +730,27 @@ async fn build_run_app(
 }
 
 /// Le conteneur d'une app tourne-t-il ?
+/// Logs d'une app : `podman logs --tail N` sur son conteneur (stderr
+/// incluse) — l'outil de debug des crashs de démarrage.
+pub async fn app_container_logs(env: &Environment, user: &str, name: &str, tail: usize) -> Result<String> {
+    let ctr = app_container_name(env, user, name);
+    let remote = format!(
+        "{PODMAN_PREFIX}podman logs --tail {tail} {ctr} 2>&1 || true"
+    );
+    run_ssh(env, &remote, None).await
+}
+
+/// Le port loopback de l'app accepte-t-il des connexions ? (sonde TCP,
+/// indépendante du protocole de l'app : un crash loop ne répond jamais
+/// de façon stable.)
+pub async fn app_port_open(env: &Environment, port: u16) -> Result<bool> {
+    let remote = format!(
+        "timeout 3 bash -c '</dev/tcp/127.0.0.2/{port}' 2>/dev/null && echo up || echo down"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out.trim() == "up")
+}
+
 pub async fn app_running(env: &Environment, user: &str, name: &str) -> Result<bool> {
     let ctr = app_container_name(env, user, name);
     let remote = format!(

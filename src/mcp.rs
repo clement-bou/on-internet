@@ -72,7 +72,7 @@ fn tools_definition() -> Value {
         },
         {
             "name": "update_site",
-            "description": "Updates the HTML of an existing site in place. Without environment, targets the environment where the site lives. PATH CONTRACT: apps receive their site-prefixed paths (/<name>/..., MCP at /<name>/mcp).",
+            "description": "Updates the HTML of an existing site in place. Without environment, targets the environment where the site lives. PATH CONTRACT: apps receive their site-prefixed paths (/<name>/..., MCP at /<name>/mcp). DEPLOY COST: an app redeploy builds the image, restarts the container and waits for a startup health check - tens of seconds at best, minutes on first builds. ITERATE LOCALLY FIRST: run and test the app in your own sandbox before deploying (start the server, curl the routes, catch import errors). While iterating on the UI, use preview:true (builds to /<name>-pv/, live untouched), then publish_preview when satisfied. A deploy that crashes at startup FAILS with the container logs attached - read them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -360,6 +360,18 @@ fn tools_definition() -> Value {
                 "properties": {
                     "next": { "type": "string", "description": "Optional destination after login: /path or a platform https URL" }
                 }
+            }
+        },
+        {
+            "name": "app_logs",
+            "description": "Returns the last container logs of an app (podman logs --tail, stderr included) - THE debugging tool when an app crashes at startup or misbehaves. Use it when a deploy reports a crash or a site answers 502/404 unexpectedly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "App (site) name" },
+                    "tail": { "type": "number", "description": "Lines to return (default 50, max 200)" }
+                },
+                "required": ["name"]
             }
         },
         {
@@ -1472,6 +1484,21 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Err(e) => Err(e),
             }
         }
+        "app_logs" => match arg_str("name") {
+            Ok(name) => {
+                let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                    Ok(_) => {
+                        match crate::deploy::app_logs(&cfg, None, &identity.name, &name, tail).await {
+                            Ok(v) => Ok(v),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e),
+        },
         "app_tools" => match arg_str("name") {
             Ok(name) => {
                 match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {

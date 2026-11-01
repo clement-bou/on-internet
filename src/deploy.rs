@@ -166,6 +166,9 @@ pub async fn create_site(
                 expose_api,
             )
             .await?;
+            // Santé post-déploiement : un crash au démarrage échoue AVEC
+            // les logs — jamais de faux succès suivi d'un 502 mystérieux.
+            app_healthcheck_or_logs(target.env, ns_user, name, port).await?;
             let mut info = SiteInfo {
                 name: name.to_string(),
                 user: ns_user.to_string(),
@@ -419,7 +422,15 @@ pub async fn update_site(
                     anyhow!("mise à jour d'une app : envoyez files (dossier projet complet), pas html")
                 })?;
                 crate::domain::validate_project_files(files)?;
-                return crate::providers::vps::update_app(env, user, name, files, s3_env, expose_mcp, expose_api).await;
+                crate::providers::vps::update_app(env, user, name, files, s3_env, expose_mcp, expose_api).await?;
+                // Santé post-déploiement : crash au démarrage -> erreur AVEC les logs.
+                if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
+                    if let Some(port) = m.app_port {
+                        app_healthcheck_or_logs(env, user, name, port).await?;
+                    }
+                }
+                return Ok(());
+
             }
         }
     }
@@ -823,6 +834,53 @@ pub async fn app_mcp_tools(
         })
         .collect();
     Ok(serde_json::json!({ "tools": tools, "count": tools.len() }))
+}
+
+
+/// Logs d'une app (debug des crashs) : kind=app requis, `podman logs
+/// --tail N`. Le complément d'app_tools pour diagnostiquer une app qui
+/// ne démarre pas.
+pub async fn app_logs(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+    tail: usize,
+) -> Result<serde_json::Value> {
+    let env = resolve_site_env(cfg, requested_env, user, name).await?;
+    let meta = crate::providers::vps::site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("app {user}/{name} introuvable"))?;
+    if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("{name} n'est pas une app"));
+    }
+    let tail = tail.clamp(1, 200);
+    let logs = crate::providers::vps::app_container_logs(env, user, name, tail).await?;
+    Ok(serde_json::json!({ "logs": logs, "tail": tail }))
+}
+
+/// Santé post-déploiement : l'app doit accepter des connexions sur son
+/// port sous quelques secondes. Sinon on ÉCHOUE AVEC LES LOGS — l'agent
+/// voit le crash au démarrage immédiatement au lieu d'un succès faux
+/// suivi d'un 502 mystérieux.
+pub async fn app_healthcheck_or_logs(
+    env: &crate::store::Environment,
+    user: &str,
+    name: &str,
+    port: u16,
+) -> Result<()> {
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if crate::providers::vps::app_port_open(env, port).await.unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    let logs = crate::providers::vps::app_container_logs(env, user, name, 20)
+        .await
+        .unwrap_or_default();
+    Err(anyhow!(
+        "l'app ne repond pas sur son port apres le deploiement (crash au demarrage ?) - logs du conteneur :\n{logs}"
+    ))
 }
 
 // ---------- Partage / grants (ADR-0008) ----------

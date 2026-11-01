@@ -592,6 +592,25 @@ pub(crate) async fn site_tools(
         .map_err(|e| super::access_err(e))
 }
 
+
+/// Logs d'une app (debug des crashs de démarrage) : `podman logs --tail N`.
+pub(crate) async fn site_logs(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::app_logs(&cfg, q.environment.as_deref().or(Some(&st.environment)), &user, &name, 50)
+        .await
+        .map(Json)
+        .map_err(|e| super::access_err(e))
+}
+
 /// Change la visibilité d'un site (owner ou admin).
 pub(crate) async fn set_site_visibility(
     State(state): State<AppState>,

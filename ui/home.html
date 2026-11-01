@@ -273,6 +273,7 @@ function siteMenu(s) {
     + '<button data-act="copy">'+t('copy_url')+'</button>'
     + (s.expose_mcp ? '<button data-act="copymcp">'+t('copy_mcp')+'</button>'
       + '<button data-act="apptools">'+t('view_mcp_tools')+'</button>' : '')
+    + (s.kind==='app' ? '<button data-act="applogs">'+t('view_logs')+'</button>' : '')
     + '<button data-act="vis">'+(s.public?t('make_private'):t('make_public'))+'</button>'
     + '<button data-act="arch" class="danger">'+t('deactivate')+'</button>'
     + '</div>';
@@ -413,6 +414,15 @@ MENU.onclick = async e => {
       openMenu('<div class="row"><strong>'+esc(s.name)+'</strong> <span class="badge bllm">MCP</span></div>'
         + '<div class="ctx-sec">'+t('mcp_tools_title')+' ('+(r.count||0)+')</div>'
         + (items || '<p class="mut">'+t('mcp_tools_empty')+'</p>')
+        + '<div class="ctx-actions"><button data-act="open">'+t('open_site')+'</button></div>',
+        parseInt(MENU.style.left,10), parseInt(MENU.style.top,10), s.url);
+      return;
+    }
+    else if (act === 'applogs') {
+      const r = await api('GET', 'sites/'+encodeURIComponent(s.name)+'/logs');
+      openMenu('<div class="row"><strong>'+esc(s.name)+'</strong> <span class="badge bllm">logs</span></div>'
+        + '<div class="ctx-sec">'+t('logs_title')+'</div>'
+        + '<pre style="max-height:200px;overflow:auto;font-size:.68rem;background:rgba(118,118,128,.10);border-radius:8px;padding:8px;white-space:pre-wrap">'+esc(r.logs||'—')+'</pre>'
         + '<div class="ctx-actions"><button data-act="open">'+t('open_site')+'</button></div>',
         parseInt(MENU.style.left,10), parseInt(MENU.style.top,10), s.url);
       return;
