@@ -3200,4 +3200,17 @@ async fn ac27_user_panel_split() {
     let res = i.req("GET", "/panel?user=admin").await.header("cookie", &mar_cookie).send().await.unwrap();
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__API_BASE__ = \"\""), "non-owner: pas de base injectée (403 géré par nginx)");
+
+    // Un admin connecté voit le panel de N'IMPORTE QUEL user sans re-login
+    // (même session, admin = user aussi).
+    let res = i.req("GET", "/panel?user=mar").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__API_BASE__ = \"http"), "admin -> panel user: base injectée");
+    // et ns-access autorise l'admin sur le namespace d'autrui
+    let res = i.req("GET", "/auth/ns-access?user=mar").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "admin autorisé sur le namespace d'un user");
 }
