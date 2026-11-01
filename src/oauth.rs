@@ -22,7 +22,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::api::auth_routes::{login_core, urlencoding_compat, LoginRequest};
-use crate::api::{base_url, persist};
+use crate::api::persist;
 use crate::authx::{self, OptionalIdentity};
 use crate::store::{AppState, Config, OAuthClient};
 
@@ -91,7 +91,7 @@ pub(crate) async fn protected_resource(
     headers: HeaderMap,
 ) -> Json<serde_json::Value> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let base = base_url(&headers, &cfg);
+    let base = crate::api::auth_routes::apex_base(&cfg);
     Json(serde_json::json!({
         "resource": format!("{base}/mcp"),
         "authorization_servers": [base],
@@ -103,7 +103,7 @@ pub(crate) async fn authorization_server(
     headers: HeaderMap,
 ) -> Json<serde_json::Value> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let base = base_url(&headers, &cfg);
+    let base = crate::api::auth_routes::apex_base(&cfg);
     Json(serde_json::json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/oauth/authorize"),

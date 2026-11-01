@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use crate::authx::{self, AdminOnly, AuthUser, Identity, OptionalIdentity, ROLE_ADMIN, ROLE_USER};
 use crate::store::AppState;
 
-use super::{base_url, cookie_domain, persist, secure_request};
+use super::{cookie_domain, persist, secure_request};
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
