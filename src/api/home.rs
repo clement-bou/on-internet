@@ -204,7 +204,7 @@ pub(crate) async fn home_page(
     State(state): State<AppState>,
     identity: Identity,
     Query(q): Query<MeQuery>,
-) -> Result<Html<String>, (StatusCode, String)> {
+) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
     let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
     if user != identity.name && !identity.is_admin() {
         return Err((StatusCode::FORBIDDEN, "réservé au propriétaire".into()));
@@ -236,7 +236,12 @@ pub(crate) async fn home_page(
     let html = HOME_HTML
         .replace("/*__HOME_DATA__*/", &format!("window.__HOME_DATA__ = {json};"))
         .replace("/*__API_BASE__*/", &format!("{}/", api_base.trim_end_matches('/')));
-    Ok(Html(html))
+    // Comme le panel (index/panel) : JAMAIS de cache navigateur — sinon les
+    // mises à jour du dashboard ne se voient pas (stale "Manage" etc.).
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store, must-revalidate")],
+        Html(html),
+    ))
 }
 
 #[cfg(test)]
