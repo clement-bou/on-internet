@@ -227,6 +227,9 @@
   .ucards { display:grid; grid-template-columns:1fr; gap:12px; }
   .sect { margin:18px 0 8px; font-size:14px; color:var(--mut); font-weight:600; }
   .dcard { border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:12px; background:var(--card); }
+  .site-preview { margin-top:10px; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--bg); }
+  .pv-frame-wrap { height:280px; overflow:hidden; }
+  .pv-frame-wrap iframe { width:1280px; height:900px; border:none; transform:scale(.21875); transform-origin:top left; pointer-events:none; }
   .dcard .meta { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
   .dcard .detail { margin-top:10px; border-top:1px dashed var(--line); padding-top:10px; display:none; }
   .dcard.open .detail { display:block; }
@@ -333,12 +336,14 @@
   </header>
 
   <div class="tabs" id="tabs">
+    <button data-tab="home" data-i18n="tab_home"></button>
     <button data-tab="sites" class="active" data-i18n="tab_sites"></button>
     <button data-tab="users" id="tab-users-btn" data-i18n="tab_users"></button>
     <button data-tab="admin" id="tab-admin-btn" class="hidden" data-i18n="admin_tab"></button>
     <button data-tab="account" data-i18n="tab_account"></button>
   </div>
 
+  <div id="tab-home" class="hidden"><iframe id="home-frame" style="width:100%;min-height:70vh;border:none;border-radius:14px;background:transparent"></iframe></div>
   <div id="tab-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
@@ -599,12 +604,13 @@ let OWNERS_FILTER = 'all';
 let KIND_FILTER = 'all';   // 'all' | 'static' | 'app'
 let SELECTED_USER = null;
 
+window.__API_BASE__ = "/*__API_BASE__*/";
 async function api(method, path, body) {
   // Auth humaine : cookie de session uniquement (#11 — le token n'est
   // PAS un moyen de connexion à la UI, il vit dans les agents/MCP).
   const opts = { method, headers: {} };
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
-  const res = await fetch(path, opts);
+  const res = await fetch((window.__API_BASE__ || "") + path, opts);
   if (res.status === 401) throw new Error(t('err_required'));
   if (!res.ok) throw new Error((await res.text()) || res.status);
   return res.status === 204 ? null : res.json();
@@ -1220,8 +1226,10 @@ function siteCardHtml(s) {
     + '<button class="ghost mini" data-ren="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('rename') + '</button>'
     + '<button class="ghost mini" data-acc="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('access_details') + ' ▾</button>'
     + '<button class="ghost mini" data-qr="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('qr_code') + '</button>'
+    + '<button class="ghost mini" data-prev="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-url="' + esc(s.url) + '">' + t('preview_btn') + ' ▾</button>'
     + (isApp && s.preview ? '<button class="ghost mini" data-pubpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('publish_preview') + '</button><button class="danger mini" data-discpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('discard_preview') + '</button>' : '')
     + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>'
+    + '<div class="site-preview hidden" data-prevbox="' + esc(s.name) + '"><div class="pv-frame-wrap"><iframe loading="lazy" src="' + esc(s.url) + '"></iframe></div></div>'
     + '<div class="detail">' + accessBoxHtml(s, uq, exposed) + '</div>'
     + '</div>';
 }
@@ -1296,6 +1304,10 @@ function renderSites() {
       if (!confirm(t('confirm_discard_preview', b.dataset.discpv))) return;
       try { await api('POST', '/sites/' + encodeURIComponent(b.dataset.discpv) + '/discard-preview' + uq(b.dataset.user)); toast(t('discarded_preview'), 'ok'); refresh(); }
       catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-prev]').forEach(b => b.onclick = () => {
+      const boxEl = document.querySelector('[data-prevbox="' + b.dataset.prev + '"]');
+      if (boxEl) boxEl.classList.toggle('hidden');
     });
     box.querySelectorAll('[data-qr]').forEach(b => b.onclick = () => {
       const uq = n => n ? '?user=' + encodeURIComponent(n) : '';
@@ -2266,8 +2278,12 @@ $('btn-tok').onclick = async () => {
 $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
   $('tabs').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
-  ['sites','users','admin','account'].forEach(tabname =>
+  ['home','sites','users','admin','account'].forEach(tabname =>
     $('tab-' + tabname).classList.toggle('hidden', b.dataset.tab !== tabname));
+  if (b.dataset.tab === 'home') {
+    const f = $('home-frame');
+    if (f && !f.src) f.src = (window.__API_BASE__ || '') + '/home';
+  }
   if (b.dataset.tab === 'admin') { loadHosts(); loadProfiles(); }
 });
 

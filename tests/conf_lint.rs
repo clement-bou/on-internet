@@ -83,6 +83,8 @@ fn home_dashboard_root_wired() {
     // ADR-0016 : location = / sert le dashboard via l'API, guardée par /_ns_auth.
     assert!(CONF.contains("location = / {"));
     assert!(CONF.contains("auth_request /_ns_auth;"));
+    assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/panel?user=$ns_user;"));
+    assert!(CONF.contains("location = /home {"));
     assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/home?user=$ns_user;"));
     assert!(CONF.contains("location = /_ns_auth"));
     assert!(CONF.contains("/auth/ns-access?user=$ns_user"));

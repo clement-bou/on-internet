@@ -97,7 +97,39 @@ async fn healthz() -> &'static str {
 /// L'UI n'est JAMAIS mise en cache navigateur (no-store) : les mises à
 /// jour du panel doivent être visibles immédiatement.
 async fn index() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-store, must-revalidate")], Html(INDEX_HTML))
+    // Sur l'hôte API, les appels restent relatifs : __API_BASE__ = "".
+    let html = INDEX_HTML.replace("/*__API_BASE__*/", "");
+    ([(header::CACHE_CONTROL, "no-store, must-revalidate")], Html(html))
+}
+
+/// User panel servi à la racine <user>.<domain>/ (split user/admin panel) :
+/// le panel complet, avec __API_BASE__ = URL publique de l'API pour que les
+/// appels partent vers l'hôte API même en étant servi depuis le sous-domaine.
+/// Owner du namespace ou admin uniquement.
+async fn panel(
+    State(state): State<AppState>,
+    identity: Identity,
+    axum::extract::Query(q): axum::extract::Query<crate::api::home::MeQuery>,
+) -> impl IntoResponse {
+    let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
+    let ok = user == identity.name || identity.is_admin();
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let api_base = cfg
+        .server
+        .public_url
+        .clone()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_string();
+    let html = INDEX_HTML.replace("/*__API_BASE__*/", &api_base);
+    let body = if ok { html } else { INDEX_HTML.replace("/*__API_BASE__*/", "") };
+    (
+        [
+            (header::CACHE_CONTROL, "no-store, must-revalidate"),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        ],
+        Html(body),
+    )
 }
 
 /// Favicon du panel admin : globe "world wide web" (SVG embarqué).
@@ -230,6 +262,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me/overview", get(home::me_overview))
         .route("/auth/ns-access", get(home::ns_access))
         .route("/home", get(home::home_page))
+        .route("/panel", get(panel))
         .route("/auth/preferences", axum::routing::put(set_preferences))
         .route("/auth/rename-username", axum::routing::put(users::rename_self_username))
         .route("/mcp", post(crate::mcp::post_mcp))

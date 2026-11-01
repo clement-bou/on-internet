@@ -3164,3 +3164,34 @@ async fn ac26_app_rename() {
     let v: Value = r.json().await.unwrap();
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "conflit = erreur: {v}");
 }
+
+/// AC-27 : split user panel / admin panel — /panel sert le panel avec
+/// __API_BASE__ injecté (owner/admin only), / reste le panel relatif,
+/// les cards ont un aperçu live (data-prev), l'onglet Home existe.
+#[tokio::test]
+async fn ac27_user_panel_split() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("panel").await;
+
+    // / : panel avec base vide (pas de placeholder restant).
+    let res = i.req("GET", "/").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(!html.contains("/*__API_BASE__*/"), "placeholder remplacé sur /");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "base vide sur /");
+
+    // /panel en owner : base = public_url.
+    let res = i.req("GET", "/panel").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__API_BASE__ = \"http"), "base API injectée: {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
+    assert!(!html.contains("/*__API_BASE__*/"));
+    assert!(html.contains("data-tab=\"home\""), "onglet Home présent");
+    assert!(html.contains("data-prev"), "aperçu live dans les cards");
+
+    // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
+    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let res = i.req("GET", "/panel?user=admin").await.header("cookie", &mar_cookie).send().await.unwrap();
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__API_BASE__ = \"\""), "non-owner: pas de base injectée (403 géré par nginx)");
+}
