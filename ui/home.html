@@ -35,6 +35,8 @@
   section.glass h2 { margin:0 0 12px; font-size:1.02rem; }
   .grid { display:grid; gap:10px; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); }
   .item { border:1px solid var(--line); border-radius:14px; padding:12px 14px; background:rgba(255,255,255,.35); }
+  .pv { margin-top:10px; border:1px solid var(--line); border-radius:10px; overflow:hidden; height:180px; background:var(--bg); }
+  .pv iframe { width:1280px; height:900px; border:none; transform:scale(.2); transform-origin:top left; pointer-events:none; }
   [data-theme="dark"] .item { background:rgba(255,255,255,.04); }
   .badge { display:inline-block; padding:2px 9px; border-radius:99px; font-size:.7rem; font-weight:600; background:rgba(118,118,128,.14); color:var(--mut); }
   .badge.ok { background:rgba(52,199,89,.16); color:#1e9e43; } .badge.wait { background:rgba(255,149,0,.16); color:#b36800; }
@@ -52,11 +54,10 @@
   <h1 id="home-title">on-internet</h1>
   <button class="ghost" id="theme-btn">◐</button>
   <button class="ghost" id="lang-btn">EN ▾</button>
-  <a class="ghost" style="border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:.85rem" id="panel-link" href="/panel">Panel ↗</a>
+  <a class="ghost" style="border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:.85rem" id="panel-link" href="/panel" data-i18n="manage_link"></a>
 </header>
 <main id="main">
   <section class="glass" id="sec-sites"><h2 data-i18n="sec_sites_apps"></h2><div class="grid" id="sites-grid"></div></section>
-  <section class="glass hidden" id="sec-prev"><h2 data-i18n="sec_previews"></h2><div class="grid" id="prev-grid"></div></section>
   <section class="glass" id="sec-access"><h2 data-i18n="sec_access"></h2>
     <h3 class="mut" data-i18n="grants_given"></h3><div id="grants"></div>
     <h3 class="mut" data-i18n="shares_received"></h3><div id="received"></div>
@@ -86,18 +87,16 @@ document.getElementById('lang-btn').onclick = () => { const n = LANG==='en'?'fr'
 // sections
 const sites = D.sites || [];
 const apps = sites.filter(s => s.kind === 'app'), statics = sites.filter(s => s.kind !== 'app');
-const prev = sites.filter(s => s.preview);
-document.getElementById('sec-prev').classList.toggle('hidden', !prev.length);
 document.getElementById('sec-arch').classList.toggle('hidden', !(D.archive||[]).length);
 const card = s => '<div class="item"><div class="row"><strong>'+esc(s.name)+'</strong>'
   + ' <span class="badge '+(s.public?'ok':'wait')+'">'+(s.public?t('public_badge'):t('private_badge'))+'</span>'
   + (s.kind==='app'?' <span class="badge">app</span>':'')
   + (s.expose_mcp?' <span class="badge">mcp</span>':'') + (s.expose_api?' <span class="badge">api</span>':'')
   + (s.preview?' <span class="badge wait">preview</span>':'') + '</div>'
+  + '<div class="pv"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div>'
   + '<div class="mut" style="margin-top:4px">'+fmtD(s.created_at)+' · <a href="/panel?site='+encodeURIComponent(s.name)+'">'+t('open_in_panel')+'</a></div></div>';
 document.getElementById('sites-grid').innerHTML = (statics.concat(apps)).map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
-document.getElementById('prev-grid').innerHTML = prev.map(card).join('');
 document.getElementById('grants').innerHTML = (D.grants_given||[]).map(g =>
   '<div class="item" style="margin-bottom:8px"><code>'+esc(g.email)+'</code> → <strong>'+esc(g.site)+'</strong> '
   + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
