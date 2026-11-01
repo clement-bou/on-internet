@@ -174,11 +174,11 @@ document.getElementById('resources').innerHTML =
   + [
   [t('usage_sites'), r.sites_static_used, r.sites_static_max],
   [t('usage_apps'), r.apps_used, r.apps_max],
-  [t('usage_storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '\u221e'],
+  [t('storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '\u221e'],
 ].map(([l,u,m]) => '<div style="margin-bottom:10px"><div class="row"><span>'+l+'</span><span class="mut" style="margin-left:auto">'+u+' / '+m+'</span></div><div class="bar"><i style="width:'+Math.min(100, m? Math.round(100*u/m):0)+'%"></i></div></div>').join('')
   + '<div id="buckets"></div>';
 document.getElementById('buckets').innerHTML = (D.buckets||[]).map(b =>
-  '<div class="mut" style="margin-top:6px"><code>'+esc(b.full_name)+'</code> '+fmtB(b.used_bytes||0)+(b.site?' <span class="badge ok">'+esc(b.site)+'</span>':'')+'</div>').join('');
+  '<div class="mut" style="margin-top:4px;padding-left:14px">\u00b7 <code>'+esc(b.full_name)+'</code> '+fmtB(b.used_bytes||0)+(b.site?' \u2014 '+esc(b.site):'')+'</div>').join('');
 // sessions
 document.getElementById('sessions').innerHTML =
   '<h3 class="mut" style="margin:0 0 10px" data-i18n="sess_ui_group"></h3><div id="sess-list"></div>'
@@ -266,6 +266,7 @@ function siteMenu(s) {
     + '<div class="ctx-actions">'
     + '<button data-act="open">'+t('open_site')+'</button>'
     + '<button data-act="copy">'+t('copy_url')+'</button>'
+    + (s.expose_mcp ? '<button data-act="copymcp">'+t('copy_mcp')+'</button>' : '')
     + '<button data-act="vis">'+(s.public?t('make_private'):t('make_public'))+'</button>'
     + '<button data-act="arch" class="danger">'+t('deactivate')+'</button>'
     + '</div>';
@@ -398,6 +399,10 @@ MENU.onclick = async e => {
   try {
     if (act === 'open') { window.open(MENU.dataset.url, '_blank'); closeMenu(); }
     else if (act === 'copy') { await navigator.clipboard.writeText(MENU.dataset.url); toast(t('copied')); closeMenu(); }
+    else if (act === 'copymcp') {
+      await navigator.clipboard.writeText((MENU.dataset.url||'').replace(/\/$/, '') + '/mcp');
+      toast(t('copied')); closeMenu();
+    }
     else if (act === 'vis') {
       await api('PUT', 'sites/'+encodeURIComponent(s.name)+'/visibility', { public: !s.public });
       s.public = !s.public;

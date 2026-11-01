@@ -108,3 +108,12 @@ fn apex_entry_wired() {
     assert!(apex.contains("return 301 https://admin.on-internet.cloud$request_uri;"));
     assert!(!apex.contains("api.on-internet.cloud"), "plus de référence à l'hôte décommissionné");
 }
+
+#[test]
+fn subdomains_oauth_discovery_wired() {
+    // Apps MCP hébergées : le client découvre l'AS (apex) depuis le
+    // sous-domaine user et déroule le même flow OAuth que la plateforme.
+    assert!(CONF.contains("location = /.well-known/oauth-protected-resource {"));
+    assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/.well-known/oauth-protected-resource;"));
+    assert!(CONF.contains("location = /.well-known/oauth-authorization-server {"));
+}
