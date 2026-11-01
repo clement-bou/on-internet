@@ -607,10 +607,11 @@ let KIND_FILTER = 'all';   // 'all' | 'static' | 'app'
 let SELECTED_USER = null;
 
 window.__API_BASE__ = "/*__API_BASE__*/";
+window.__PANEL_KIND__ = "/*__PANEL_KIND__*/"; // "user" (à <user>.<domain>/) ou "admin" (api.<domain>)
 async function api(method, path, body) {
   // Auth humaine : cookie de session uniquement (#11 — le token n'est
   // PAS un moyen de connexion à la UI, il vit dans les agents/MCP).
-  const opts = { method, headers: {} };
+  const opts = { method, headers: {}, credentials: "include" };
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   const res = await fetch((window.__API_BASE__ || "") + path, opts);
   if (res.status === 401) throw new Error(t('err_required'));
@@ -681,8 +682,13 @@ function enterApp() {
   show('app');
   api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; initDefaults(); }).catch(() => {});
   $('whoami').textContent = ME.name + ' · ' + ME.role;
-  $('tab-users-btn').classList.toggle('hidden', ME.role !== 'admin');
-  $('tab-admin-btn').classList.toggle('hidden', ME.role !== 'admin');
+  // Split user/admin : la page user (<user>.<domain>/) ne montre QUE le scope
+  // user (Home/Sites/Mon compte) — même pour un admin. Les onglets Users/Admin
+  // n'existent que sur la page admin (api.<domain>), réservée aux admins.
+  const isUserPanel = window.__PANEL_KIND__ === 'user';
+  $('tab-users-btn').classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
+  $('tab-admin-btn').classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
+  document.querySelector('[data-tab="home"]').classList.toggle('hidden', !isUserPanel);
   const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', ME.role !== 'admin');
   refresh();
 }

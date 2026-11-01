@@ -39,6 +39,11 @@ async fn main() -> Result<()> {
         .init();
 
     let (cfg, config_path) = store::Config::load()?;
+    // Hôte public pour le CORS same-site (user panel <user>.<domain>/ -> API).
+    if let Some(p) = cfg.server.public_url.as_ref().filter(|p| !p.is_empty()) {
+        let host = p.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").split(':').next().unwrap_or("").to_string();
+        let _ = PUBLIC_HOST.set(host);
+    }
     let cfg = Arc::new(RwLock::new(cfg));
 
     // Seam d'auth : seule la méthode "local" est implémentée. Refuser
@@ -205,6 +210,7 @@ async fn main() -> Result<()> {
         config_path,
     };
     let app = api::router(state)
+        .layer(axum::middleware::from_fn(cors_same_site))
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn(csrf_guard));
 
@@ -219,6 +225,64 @@ async fn main() -> Result<()> {
 }
 
 /// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
+/// CORS restreint : autorise uniquement les origins même site que l'URL
+/// publique (api.<domaine> et <user>.<domaine>), avec credentials — le user
+/// panel servi sur <user>.<domain>/ appelle l'API en cross-origin.
+static PUBLIC_HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+async fn cors_same_site(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::header as H;
+    let origin = req.headers().get(H::ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let method = req.method().clone();
+    // Preflight
+    if method == axum::http::Method::OPTIONS {
+        let mut res = axum::response::Response::new(axum::body::Body::empty());
+        if let Some(o) = &origin {
+            if origin_same_site(o) {
+                let h = res.headers_mut();
+                h.insert(H::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_str(o).unwrap());
+                h.insert(H::ACCESS_CONTROL_ALLOW_CREDENTIALS, axum::http::HeaderValue::from_static("true"));
+                h.insert(H::ACCESS_CONTROL_ALLOW_HEADERS, axum::http::HeaderValue::from_static("Content-Type, Authorization"));
+                h.insert(H::ACCESS_CONTROL_ALLOW_METHODS, axum::http::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
+                h.insert(H::ACCESS_CONTROL_MAX_AGE, axum::http::HeaderValue::from_static("600"));
+            }
+        }
+        return res;
+    }
+    let mut res = next.run(req).await;
+    if let Some(o) = &origin {
+        if origin_same_site(o) {
+            let h = res.headers_mut();
+            if let Ok(v) = axum::http::HeaderValue::from_str(o) {
+                h.insert(H::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+                h.insert(H::ACCESS_CONTROL_ALLOW_CREDENTIALS, axum::http::HeaderValue::from_static("true"));
+            }
+        }
+    }
+    res
+}
+
+/// Vrai si l'origin partage le domaine registrable de l'URL publique
+/// (ex. https://clement.on-internet.cloud partage on-internet.cloud avec
+/// https://api.on-internet.cloud).
+fn origin_same_site(origin: &str) -> bool {
+    let Some(host) = origin.split("://").nth(1).map(|s| s.split('/').next().unwrap_or("")) else {
+        return false;
+    };
+    let host = host.split(':').next().unwrap_or("");
+    let registrable = |h: &str| {
+        let parts: Vec<&str> = h.split('.').collect();
+        if parts.len() >= 2 { parts[parts.len()-2..].join(".") } else { h.to_string() }
+    };
+    let api_host = PUBLIC_HOST.get().map(|s| s.as_str()).unwrap_or("");
+    // Sans URL publique configurée (tests), on autorise localhost.
+    if api_host.is_empty() {
+        // Tests/e2e sans URL publique : autoriser localhost / 127.*.
+        return host == "localhost" || host.starts_with("127.");
+    }
+    registrable(host) == registrable(api_host)
+}
+
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let path = req.uri().path().to_string();
     let host = req

@@ -3185,6 +3185,7 @@ async fn ac27_user_panel_split() {
     let html = res.text().await.unwrap();
     assert!(!html.contains("/*__API_BASE__*/"), "placeholder remplacé sur /");
     assert!(html.contains("window.__API_BASE__ = \"\""), "base vide sur /");
+    assert!(html.contains("window.__PANEL_KIND__ = \"admin\""), "kind admin sur /");
 
     // /panel en owner : base = public_url.
     let res = i.req("GET", "/panel").await.bearer_auth(&i.admin_token).send().await.unwrap();
@@ -3192,7 +3193,8 @@ async fn ac27_user_panel_split() {
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__API_BASE__ = \"http"), "base API injectée: {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
     assert!(!html.contains("/*__API_BASE__*/"));
-    assert!(html.contains("data-tab=\"home\""), "onglet Home présent");
+    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "panel user kind injecté");
+    assert!(html.contains("data-tab=\"home\""), "onglet Home présent (user panel)");
     assert!(html.contains("data-prev"), "aperçu live dans les cards");
 
     // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
@@ -3213,4 +3215,29 @@ async fn ac27_user_panel_split() {
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200, "admin autorisé sur le namespace d'un user");
+}
+
+/// AC-28 : CORS same-site — le user panel (<user>.<domain>/) appelle l'API
+/// en cross-origin avec credentials ; l'API n'autorise que les origins du
+/// même domaine registrable (preflight OPTIONS + ACAO/ACAC).
+#[tokio::test]
+async fn ac28_cors_same_site() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("cors").await;
+    let own_origin = format!("http://127.0.0.1:{}", i.base.rsplit(':').nth(1).unwrap_or("80").split('/').next().unwrap_or("80"));
+    let own_origin = i.base.clone(); // ex. http://127.0.0.1:PORT
+    // Preflight same-site -> autorisée
+    let res = i.client.request(reqwest::Method::OPTIONS, format!("{}/auth/login", i.base))
+        .header("Origin", &own_origin)
+        .header("Access-Control-Request-Method", "POST")
+        .send().await.unwrap();
+    let acao = res.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    assert_eq!(acao.as_deref(), Some(own_origin.as_str()), "ACAO = origin same-site: {acao:?}");
+    assert!(res.headers().get("access-control-allow-credentials").is_some(), "ACAC true");
+    // Réponse simple avec Origin -> ACAO présent
+    let res = i.req("GET", "/auth/whoami").await.header("Origin", &own_origin).send().await.unwrap();
+    assert!(res.headers().get("access-control-allow-origin").is_some(), "ACAO sur GET");
+    // Origin étranger -> rien
+    let res = i.req("GET", "/auth/whoami").await.header("Origin", "https://evil.example.com").send().await.unwrap();
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "pas de CORS pour un domaine étranger");
 }

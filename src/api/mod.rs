@@ -98,7 +98,9 @@ async fn healthz() -> &'static str {
 /// jour du panel doivent être visibles immédiatement.
 async fn index() -> impl IntoResponse {
     // Sur l'hôte API, les appels restent relatifs : __API_BASE__ = "".
-    let html = INDEX_HTML.replace("/*__API_BASE__*/", "");
+    let html = INDEX_HTML
+        .replace("/*__API_BASE__*/", "")
+        .replace("/*__PANEL_KIND__*/", "admin");
     ([(header::CACHE_CONTROL, "no-store, must-revalidate")], Html(html))
 }
 
@@ -121,8 +123,16 @@ async fn panel(
         .unwrap_or_default()
         .trim_end_matches('/')
         .to_string();
-    let html = INDEX_HTML.replace("/*__API_BASE__*/", &api_base);
-    let body = if ok { html } else { INDEX_HTML.replace("/*__API_BASE__*/", "") };
+    let html = INDEX_HTML
+        .replace("/*__API_BASE__*/", &api_base)
+        .replace("/*__PANEL_KIND__*/", "user");
+    let body = if ok {
+        html
+    } else {
+        INDEX_HTML
+            .replace("/*__API_BASE__*/", "")
+            .replace("/*__PANEL_KIND__*/", "admin")
+    };
     (
         [
             (header::CACHE_CONTROL, "no-store, must-revalidate"),
