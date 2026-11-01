@@ -41,7 +41,7 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "create_site",
-            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data and serve dynamic content — slower to deploy (image build). WHILE ITERATING ON THE UI of an app, use update_site with preview:true to build to /<name>-pv/ (the live site stays untouched), then publish_preview when happy — avoids redeploying the live site every few minutes. When the instance has storage configured, the app container automatically receives S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_REGION in its environment: use any S3 client to read/write the user's buckets (persistent state). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. FAVICON: always set an icon unless the user says no — default = a themed emoji matching the artifact (cake for a birthday page, etc.); if the user gave their own icon (emoji or https:// image URL), use it. Browser favicon; changeable/removable anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/.",
+            "description": "Deploys an artifact and returns its live URL. CHOOSING THE KIND (ADR-0011) — static: a single HTML page, deploys in seconds, no backend, no stored data, limited capabilities. app: a full program in a container (Dockerfile + frontend + backend sources) that can store data and serve dynamic content — slower to deploy (image build). WHILE ITERATING ON THE UI of an app, use update_site with preview:true to build to /<name>-pv/ (the live site stays untouched), then publish_preview when happy — avoids redeploying the live site every few minutes. When the instance has storage configured, the app container automatically receives S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_REGION in its environment: use any S3 client to read/write the user's buckets (persistent state). Suggest static for simple pages (birthday page, CV, announcement) and app when the user needs logic, data or persistence. FAVICON: always set an icon unless the user says no — default = a themed emoji matching the artifact (cake for a birthday page, etc.); if the user gave their own icon (emoji or https:// image URL), use it. Browser favicon; changeable/removable anytime via update_site. New sites are PRIVATE by default (owner + shared users only); pass public=true to publish. The URL is derived from the owner's namespace: https://<username>.<domain>/<page>/. PROACTIVE EXPOSURE (kind=app): omit expose_mcp/expose_api and the platform scans the project files to infer what it exposes (MCP server markers, API routes, HTML UI) - the response reports what was detected; override with explicit booleans.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -363,6 +363,17 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "app_tools",
+            "description": "Lists the MCP functions (tools) an app exposes: the platform queries the app container and reports what it can do (tool names + descriptions). The app must have MCP exposure enabled. Use this to answer 'what can this app do via MCP'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "App (site) name" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "account_info",
             "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots, and sites shared WITH the caller (with their access channels ui/api/mcp). Use this to answer 'how many sites do I have', 'how much quota is left' or 'what has been shared with me'. Access tokens for api/mcp shares are revealed only in the web panel, never here.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -530,6 +541,37 @@ async fn handle_message(state: &AppState, msg: &Value, identity: &Identity) -> O
     Some(rpc_response(&id, result))
 }
 
+
+/// Détection pro-active de l'exposition d'une app (ADR-0013 étendu) : la
+/// plateforme analyse le dossier projet pour déceler ce que le code
+/// expose — un server MCP, des routes API, une UI web — et infère les
+/// flags expose_mcp / expose_api quand l'agent ne les a pas donnés.
+/// Retourne (ui, api, mcp).
+pub(crate) fn detect_exposure(files: &std::collections::BTreeMap<String, String>) -> (bool, bool, bool) {
+    let mut has_ui = false;
+    let mut has_api = false;
+    let mut has_mcp = false;
+    for (_path, content) in files {
+        let l = content.to_lowercase();
+        if l.contains("modelcontextprotocol")
+            || l.contains("fastmcp")
+            || l.contains("tools/list")
+            || l.contains("@mcp.tool")
+            || l.contains("mcp.server")
+            || l.contains("/mcp")
+        {
+            has_mcp = true;
+        }
+        if l.contains("/api/") || l.contains("api/") {
+            has_api = true;
+        }
+        if l.contains("<!doctype html") || l.contains("<html") {
+            has_ui = true;
+        }
+    }
+    (has_ui, has_api, has_mcp)
+}
+
 async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identity) -> Value {
     let cfg = state.cfg.read().expect("lock config").clone();
 
@@ -572,11 +614,31 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .collect()
                 });
             // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
+            // Pro-actif (ADR-0013 étendu) : sans flags explicites, la
+            // plateforme détecte l'exposition depuis le dossier projet.
+            let (det_ui, det_api, det_mcp) = files
+                .as_ref()
+                .map(detect_exposure)
+                .unwrap_or((false, false, false));
+            let mcp_flag = args.get("expose_mcp").and_then(|v| v.as_bool()).or({
+                if kind == crate::domain::KIND_APP { Some(det_mcp) } else { None }
+            });
+            let api_flag = args.get("expose_api").and_then(|v| v.as_bool()).or({
+                if kind == crate::domain::KIND_APP { Some(det_api) } else { None }
+            });
+            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(), mcp_flag, api_flag)
                 .await
                 .map(|s| {
                     crate::git::schedule_sync(state);
-                    serde_json::to_value(s).unwrap()
+                    let mut v = serde_json::to_value(s).unwrap();
+                    if kind == crate::domain::KIND_APP {
+                        v["exposure"] = serde_json::json!({
+                            "ui": det_ui, "api": det_api, "mcp": det_mcp,
+                            "auto_detected": args.get("expose_mcp").is_none() || args.get("expose_api").is_none(),
+                            "hint": "omit expose_mcp/expose_api and the platform infers them from the project files; override by passing explicit booleans",
+                        });
+                    }
+                    v
                 })
                 .map_err(|e| e.to_string())
         }
@@ -607,11 +669,25 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()), args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref())
+                        // Pro-actif : dossier remplacé sans flags explicites ->
+                        // l'exposition est re-synchronisée sur le nouveau code.
+                        let det = files.as_ref().map(detect_exposure);
+                        let mcp_flag = args.get("expose_mcp").and_then(|v| v.as_bool())
+                            .or(det.map(|d| d.2));
+                        let api_flag = args.get("expose_api").and_then(|v| v.as_bool())
+                            .or(det.map(|d| d.1));
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref())
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);
-                                serde_json::to_value(st).unwrap()
+                                let mut v = serde_json::to_value(st).unwrap();
+                                if let Some((ui, api, mcp)) = det {
+                                    v["exposure"] = serde_json::json!({
+                                        "ui": ui, "api": api, "mcp": mcp,
+                                        "hint": "exposure re-synced from the new project files; override with explicit expose_mcp/expose_api booleans",
+                                    });
+                                }
+                                v
                             })
                             .map_err(|e| e.to_string())
                     }
@@ -1396,6 +1472,20 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Err(e) => Err(e),
             }
         }
+        "app_tools" => match arg_str("name") {
+            Ok(name) => {
+                match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                    Ok(_) => {
+                        match crate::deploy::app_mcp_tools(&cfg, None, &identity.name, &name).await {
+                            Ok(v) => Ok(v),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e),
+        },
         "account_info" => {
             let cfg = state.cfg.read().expect("lock config").clone();
             // Usage réel du stockage du user (passe SSH ; 0 si indisponible).
@@ -1555,4 +1645,25 @@ pub async fn post_mcp(
         return json_response(responses.remove(0));
     }
     json_response(Value::Array(responses))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_exposure;
+
+    #[test]
+    fn detect_exposure_markers() {
+        let mut f = std::collections::BTreeMap::new();
+        f.insert("server.py".to_string(), "from fastmcp import FastMCP\nmcp = FastMCP('todo')".to_string());
+        let (ui, api, mcp) = detect_exposure(&f);
+        assert!(mcp && !ui && !api, "détecte le server MCP seul");
+        f.insert("index.html".to_string(), "<!DOCTYPE html><html><body>todo</body></html>".to_string());
+        f.insert("app.js".to_string(), "fetch('/api/todos')".to_string());
+        let (ui, api, mcp) = detect_exposure(&f);
+        assert!(ui && api && mcp, "détecte UI + API + MCP");
+        let plain: std::collections::BTreeMap<String, String> =
+            [("main.py".to_string(), "print('hello')".to_string())].into_iter().collect();
+        let (ui, api, mcp) = detect_exposure(&plain);
+        assert!(!ui && !api && !mcp, "sans marqueurs : rien d'exposé");
+    }
 }

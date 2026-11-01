@@ -37,7 +37,7 @@ pub(crate) fn invalidate_all() {
     *guard = None;
 }
 
-async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: &str) -> Result<Option<crate::providers::vps::VpsMeta>, String> {
+pub(crate) async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: &str) -> Result<Option<crate::providers::vps::VpsMeta>, String> {
     let key = (env_name.to_string(), user.to_string(), site.to_string());
     {
         let guard = META_CACHE.lock().expect("lock meta cache");

@@ -262,11 +262,17 @@ function siteMenu(s) {
         + ['ui','api','mcp'].map(ch => '<button class="chan'+(chans.includes(ch)?' on':'')+'" data-act="chan" data-chan="'+ch+'">'+ch+'</button>').join(' ')
         + '<button data-act="revoke">'+t('revoke')+'</button></div>'; }).join('')
       : '<p class="mut">'+t('not_shared')+'</p>')
+    + (s.kind==='app' ? '<div class="ctx-sec">'+t('exposure_title')+'</div>'
+      + '<div class="row" style="gap:6px">'
+      + '<button class="chan'+(s.expose_mcp?' on':'')+'" data-act="expmcp">MCP</button>'
+      + '<button class="chan'+(s.expose_api?' on':'')+'" data-act="expapi">API</button>'
+      + '<span class="mut" style="font-size:.7rem">'+t('exposure_hint')+'</span></div>' : '')
     + '<div class="ctx-invite"><input id="invite-email" type="email" placeholder="'+t('invite_email_ph')+'"><button data-act="invite">'+t('invite_btn')+'</button></div>'
     + '<div class="ctx-actions">'
     + '<button data-act="open">'+t('open_site')+'</button>'
     + '<button data-act="copy">'+t('copy_url')+'</button>'
-    + (s.expose_mcp ? '<button data-act="copymcp">'+t('copy_mcp')+'</button>' : '')
+    + (s.expose_mcp ? '<button data-act="copymcp">'+t('copy_mcp')+'</button>'
+      + '<button data-act="apptools">'+t('view_mcp_tools')+'</button>' : '')
     + '<button data-act="vis">'+(s.public?t('make_private'):t('make_public'))+'</button>'
     + '<button data-act="arch" class="danger">'+t('deactivate')+'</button>'
     + '</div>';
@@ -399,6 +405,18 @@ MENU.onclick = async e => {
   try {
     if (act === 'open') { window.open(MENU.dataset.url, '_blank'); closeMenu(); }
     else if (act === 'copy') { await navigator.clipboard.writeText(MENU.dataset.url); toast(t('copied')); closeMenu(); }
+    else if (act === 'apptools') {
+      const r = await api('GET', 'sites/'+encodeURIComponent(s.name)+'/tools');
+      const items = (r.tools||[]).map(t2 =>
+        '<div class="mut" style="margin-top:6px"><strong>'+esc(t2.name)+'</strong>'
+        + (t2.description ? '<div>'+esc(t2.description)+'</div>' : '')+'</div>').join('');
+      openMenu('<div class="row"><strong>'+esc(s.name)+'</strong> <span class="badge bllm">MCP</span></div>'
+        + '<div class="ctx-sec">'+t('mcp_tools_title')+' ('+(r.count||0)+')</div>'
+        + (items || '<p class="mut">'+t('mcp_tools_empty')+'</p>')
+        + '<div class="ctx-actions"><button data-act="open">'+t('open_site')+'</button></div>',
+        parseInt(MENU.style.left,10), parseInt(MENU.style.top,10), s.url);
+      return;
+    }
     else if (act === 'copymcp') {
       await navigator.clipboard.writeText((MENU.dataset.url||'').replace(/\/$/, '') + '/mcp');
       toast(t('copied')); closeMenu();
@@ -436,6 +454,17 @@ MENU.onclick = async e => {
       const em = b.closest('.grant').dataset.email;
       await api('DELETE', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em });
       window.__HOME_DATA__.grants_given = (window.__HOME_DATA__.grants_given||[]).filter(g => !(g.site === s.name && g.email === em));
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
+      toast(t('updated_ok'));
+    }
+    else if (act === 'expmcp' || act === 'expapi') {
+      const flag = act === 'expmcp' ? 'expose_mcp' : 'expose_api';
+      const body = {}; body[flag] = !s[flag];
+      await api('PUT', 'sites/'+encodeURIComponent(s.name), body);
+      s[flag] = !s[flag];
+      document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
+      document.getElementById('apps-grid').innerHTML = apps.map(card).join('') || '<p class="mut">'+t('no_apps')+'</p>';
+      bindCards();
       openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }

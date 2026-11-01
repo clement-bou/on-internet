@@ -3466,3 +3466,60 @@ async fn ac32_ui_link_magic_login() {
     let res = noredir.get(&link).send().await.unwrap();
     assert_eq!(res.status(), 401, "lien précédent invalidé");
 }
+
+/// AC-33 : exposition pro-active des apps — la plateforme détecte MCP/UI/API
+/// depuis le dossier projet à la création, liste les fonctions MCP de l'app
+/// (app_tools), et le toggle expose_mcp coupe VRAIMENT l'endpoint machine.
+#[tokio::test]
+async fn ac33_proactive_exposure_and_app_tools() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        return;
+    }
+    let i = Instance::start("expo").await;
+    let url = format!("{}/mcp", i.base);
+    async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
+        client.post(url).bearer_auth(tok)
+            .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+            .send().await.unwrap().json::<Value>().await.unwrap()
+    }
+
+    // 1. Création SANS flags : la plateforme détecte l'exposition dans le code.
+    let server_py = "# minimal MCP server: implements tools/list\nimport json\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers()\n        self.wfile.write(b'<html><body>expo</body></html>')\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length', 0)); body = self.rfile.read(n)\n        try: m = json.loads(body)\n        except Exception: m = {}\n        resp = json.dumps({'jsonrpc':'2.0','id':m.get('id',1),'result':{'tools':[{'name':'list_todos','description':'List the todos'}]}}).encode()\n        self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(resp))); self.end_headers()\n        self.wfile.write(resp)\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n";
+    let files = serde_json::json!({
+        "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
+        "server.py": server_py,
+    });
+    let v = mcp_call(&i.client, &url, &i.admin_token, "create_site", serde_json::json!({
+        "name": "expo-app", "kind": "app", "files": files, "public": false
+    })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let created: Value = serde_json::from_str(txt).unwrap_or(Value::Null);
+    assert!(created["exposure"]["mcp"].as_bool().unwrap_or(false), "MCP détecté depuis le code: {created}");
+    assert!(created["exposure"]["ui"].as_bool().unwrap_or(false), "UI détectée: {created}");
+    assert!(created["exposure"]["auto_detected"].as_bool().unwrap_or(false), "détection pro-active signalée: {created}");
+
+    // 2. app_tools : la plateforme interroge le conteneur et liste les fonctions.
+    let v = mcp_call(&i.client, &url, &i.admin_token, "app_tools", serde_json::json!({ "name": "expo-app" })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let tools: Value = serde_json::from_str(txt).unwrap_or(Value::Null);
+    assert!(tools["count"].as_i64().unwrap_or(0) >= 1, "au moins une fonction listée: {tools}");
+    assert!(txt.contains("list_todos"), "le tool list_todos est rapporté: {txt}");
+
+    // 3. Toggle off via REST : le gate /mcp de l'app devient 404.
+    let res = i.req("PUT", "/sites/expo-app").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "expose_mcp": false })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "toggle expose_mcp off");
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=expo-app").await
+        .header("X-OI-Internal-Auth", &i.internal_secret)
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 404, "gate MCP mort après coupure: {}", res.status());
+
+    // 4. app_tools refuse après coupure.
+    let v = mcp_call(&i.client, &url, &i.admin_token, "app_tools", serde_json::json!({ "name": "expo-app" })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("n'expose pas le MCP") || txt.contains("isError"), "app_tools refusé: {txt}");
+
+    // Nettoyage.
+    let _ = mcp_call(&i.client, &url, &i.admin_token, "delete_site", serde_json::json!({ "name": "expo-app" })).await;
+}

@@ -391,6 +391,7 @@ pub fn router(state: AppState) -> Router {
             "/sites/{name}/shares/rollout",
             post(sites::rollout_share_token),
         )
+        .route("/sites/{name}/tools", get(sites::site_tools))
         .route(
             "/sites/{name}/shares",
             get(sites::list_shares)

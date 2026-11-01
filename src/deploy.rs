@@ -778,6 +778,53 @@ pub async fn set_site_visibility(
     }
 }
 
+
+/// Liste les fonctions (tools) MCP d'une app : la plateforme interroge le
+/// conteneur sur son loopback dédié (127.0.0.2, audit F1) et rapporte ce
+/// que l'app sait faire — proactivité sur les use cases (ADR-0013 étendu).
+/// L'app doit exposer explicitement le MCP (toggle Exposition).
+pub async fn app_mcp_tools(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+) -> Result<serde_json::Value> {
+    let env = resolve_site_env(cfg, requested_env, user, name).await?;
+    let meta = crate::providers::vps::site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("app {user}/{name} introuvable"))?;
+    if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("{name} n'est pas une app"));
+    }
+    if meta.expose_mcp != Some(true) {
+        return Err(anyhow!("{name} n'expose pas le MCP (toggle Exposition du menu)"));
+    }
+    let port = meta
+        .app_port
+        .ok_or_else(|| anyhow!("aucun port alloué à l'app"))?;
+    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let cmd = format!(
+        "curl -s -m 4 -X POST http://127.0.0.2:{port}/mcp -H 'Content-Type: application/json' -d '{payload}'"
+    );
+    let out = crate::providers::vps::run_ssh(env, &cmd, None).await?;
+    let v: serde_json::Value = serde_json::from_str(&out)
+        .map_err(|_| anyhow!("l'app n'a pas répondu un MCP valide (endpoint /mcp absent ?)"))?;
+    let tools: Vec<serde_json::Value> = v
+        .pointer("/result/tools")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.get("name").cloned().unwrap_or(serde_json::json!("")),
+                "description": t.get("description").cloned().unwrap_or(serde_json::json!("")),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "tools": tools, "count": tools.len() }))
+}
+
 // ---------- Partage / grants (ADR-0008) ----------
 //
 // Le grant vit dans la méta du site (shares[]) ; il n'est appliqué qu'à la

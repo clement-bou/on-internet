@@ -541,6 +541,24 @@ pub(crate) async fn site_access_bearer(
     }
     let user = q.user.as_deref().unwrap_or("");
     let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
+    // Vrai toggle MCP (ADR-0013 étendu) : l'endpoint /<site>/mcp est mort
+    // si l'app n'expose pas explicitement le MCP dans sa méta.
+    for (env_name, env) in &cfg.environments {
+        if env.type_ != "vps" || env.host.is_empty() {
+            continue;
+        }
+        if let Ok(Some(meta)) = crate::access::cached_meta(&cfg, env_name, user, site).await {
+            // App dont l'exposition MCP est coupée : endpoint mort (404).
+            // Site statique ou app exposée : auth normale (jamais de 404
+            // ici — le bearer reste requis, pas de fallback cookie).
+            if meta.kind.as_deref() == Some(crate::domain::KIND_APP)
+                && meta.expose_mcp != Some(true)
+            {
+                return SC::NOT_FOUND;
+            }
+            break;
+        }
+    }
     // Token scopé du site (partage API/MCP d'une app) accepté même sans compte.
     if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "mcp") {
         return SC::OK;
@@ -552,6 +570,26 @@ pub(crate) async fn site_access_bearer(
         Ok(true) => SC::OK,
         _ => SC::UNAUTHORIZED,
     }
+}
+
+
+/// Fonctions MCP d'une app (ADR-0013 étendu) : la plateforme interroge le
+/// conteneur et rapporte ce que l'app sait faire (tools + descriptions).
+pub(crate) async fn site_tools(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    let st = access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::app_mcp_tools(&cfg, q.environment.as_deref().or(Some(&st.environment)), &user, &name)
+        .await
+        .map(Json)
+        .map_err(|e| super::access_err(e))
 }
 
 /// Change la visibilité d'un site (owner ou admin).
