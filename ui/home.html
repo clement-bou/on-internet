@@ -13,6 +13,7 @@
   [data-theme="dark"] section.glass { box-shadow:inset 0 1px 0 rgba(255,255,255,.08), 0 10px 32px rgba(0,0,0,.4); }
   [data-theme="dark"] { --txt:#f5f5f7; --mut:#98989d; --card:rgba(30,30,34,.34); --line:rgba(255,255,255,.12); }
   * { box-sizing:border-box; }
+  .hidden { display:none; }
   body { margin:0; min-height:100vh; font-family:-apple-system,'Segoe UI',Roboto,sans-serif; color:var(--txt);
          background:
            radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.38), transparent 60%),
@@ -173,6 +174,13 @@ document.getElementById('sessions').innerHTML = '<div id="sess-list"></div><div 
 document.getElementById('toks').innerHTML = (D.tokens||[]).map(tk =>
   '<div class="item" style="margin-bottom:6px"><code>'+esc(tk.name)+'</code> '+(tk.scoped?'<span class="badge wait">scoped</span>':'')
   + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' \u00b7 '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>').join('') || '<p class="mut">\u2014</p>';
+// Endpoint MCP canonique (apex) : toujours affiché sur la page user.
+const __reg = location.hostname.split('.').slice(-2).join('.');
+const MCPURL = /[a-z]/i.test(__reg) && !/^\d+(\.\d+)+$/.test(__reg) ? 'https://'+__reg+'/mcp' : location.origin+'/mcp';
+document.getElementById('toks').insertAdjacentHTML('afterend',
+  '<div class="item" style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+  + '<strong>MCP</strong><code id="mcp-url">'+MCPURL+'</code>'
+  + '<button class="ghost" id="mcp-copy">'+t('copy_url')+'</button></div>');
 // mon compte : username / email / password
 document.getElementById('account').innerHTML =
   '<div class="acc-row"><label data-i18n="acc_username"></label>'
@@ -394,6 +402,10 @@ MENU.onclick = async e => {
       closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
     }
   } catch (err) { unbusy(b); toast(t('err_generic') + (err.message ? ' — ' + String(err.message).slice(0,80) : ''), true); }
+};
+document.getElementById('mcp-copy').onclick = () => {
+  navigator.clipboard.writeText(document.getElementById('mcp-url').textContent);
+  toast(t('copied'));
 };
 // ---------- mon compte : username / email / mot de passe ----------
 document.getElementById('acc-username-save').onclick = async function() {

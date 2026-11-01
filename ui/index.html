@@ -677,6 +677,10 @@ function enterApp() {
     } catch (e) { /* URL invalide : ignorée */ }
   }
   if (nextSafe) { location.href = nextSafe; return; }
+  // Apex (on-internet.cloud) : connecté -> redirection vers SA page user.
+  if (window.__PANEL_KIND__ === 'user' && location.hostname.includes('.') && location.hostname === __reg) {
+    location.href = 'https://' + ME.name + '.' + __reg + '/'; return;
+  }
   // User panel : après login, retour à la racine du namespace — c'est là
   // que nginx applique le gate owner (auth_request) ; /panel ne sert que
   // le shell (login page), pas les données.
@@ -868,7 +872,10 @@ document.addEventListener('click', e => {
 
 // ---------- landing (magic link) + onboarding ----------
 const MAGIC = new URLSearchParams(location.search).get('token');
-const MCP_URL = location.origin + '/mcp';
+// Endpoint MCP canonique : l'apex du domaine (https://on-internet.cloud/mcp),
+// quel que soit l'hôte où le panel est servi (admin, sous-domaine user).
+const __reg = location.hostname.split('.').slice(-2).join('.');
+const MCP_URL = /[a-z]/i.test(__reg) && !/^\d+(\.\d+)+$/.test(__reg) ? 'https://' + __reg + '/mcp' : location.origin + '/mcp';
 // Lien MCP affiché en clair dans l'onglet Mon compte (statique, rempli une fois).
 document.getElementById('mcp-url').textContent = MCP_URL;
 document.getElementById('mcp-copy').innerHTML = copyBtn(MCP_URL);

@@ -525,7 +525,7 @@ pub(crate) async fn create_invite(
         .iter()
         .find(|u| u.name == name)
         .and_then(|u| u.email.clone());
-    let invite_url = format!("{}/auth/accept?token={token}", base_url(&headers, &cfg));
+    let invite_url = format!("{}/auth/accept?token={token}", apex_base(&cfg));
     persist(&state, cfg)?;
     // Magic link par email UNIQUEMENT : le lien n'est jamais retourné au
     // panel. L'envoi reste en tâche de fond, l'admin voit la confirmation.
@@ -572,7 +572,7 @@ pub(crate) async fn create_reset(
         .ok_or_else(|| (StatusCode::CONFLICT, "cet utilisateur n'a pas d'email".to_string()))?;
     let token = authx::sign_token(&secret, "reset", &req.name, authx::RESET_TTL_SECS);
     user.reset_token_hash = Some(authx::hash_token(&token));
-    let reset_url = format!("{}/auth/accept?token={token}", base_url(&headers, &cfg));
+    let reset_url = format!("{}/auth/accept?token={token}", apex_base(&cfg));
     persist(&state, cfg)?;
     let emailed_to = to.clone();
     let cfg2 = state.cfg.read().expect("lock config").clone();
@@ -642,6 +642,19 @@ fn ui_next_target(cfg: &crate::store::Config, user: &str, next: Option<&str>) ->
     }
 }
 
+/// Base publique de l'apex — la porte d'entrée de la plateforme
+/// (https://on-internet.cloud) : login de tous les users, invitations,
+/// endpoint MCP. En tests (127.0.0.1, pas de vrai domaine) on retombe
+/// sur l'URL publique classique.
+pub(crate) fn apex_base(cfg: &crate::store::Config) -> String {
+    let reg = registrable_of(cfg);
+    if reg.is_empty() {
+        crate::api::base_url(&HeaderMap::new(), cfg)
+    } else {
+        format!("https://{reg}")
+    }
+}
+
 /// Génère le lien one-shot pour le user appelant (tool MCP `ui_link`).
 /// Un nouveau lien remplace le précédent (hash stocké, consommé à l'usage).
 pub(crate) async fn mcp_login_link(
@@ -669,7 +682,7 @@ pub(crate) async fn mcp_login_link(
     u.mcp_login_hash = Some(authx::hash_token(&token));
     let target = ui_next_target(&cfg, user, next);
     crate::store::persist(state, cfg).map_err(|m| m)?;
-    let base = crate::api::base_url(&HeaderMap::new(), &state.cfg.read().expect("lock config").clone());
+    let base = apex_base(&state.cfg.read().expect("lock config").clone());
     Ok(format!(
         "{base}/auth/mcp-login?token={token}&next={}",
         urlencoding_compat(&target)

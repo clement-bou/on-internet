@@ -91,3 +91,17 @@ fn home_dashboard_root_wired() {
     assert!(CONF.contains("location = /_ns_auth"));
     assert!(CONF.contains("/auth/ns-access?user=$ns_user"));
 }
+
+#[test]
+fn apex_entry_wired() {
+    // L'apex est la porte d'entrée publique : login (/ -> /panel), magic
+    // links (/auth/), endpoint MCP canonique (/mcp) ; le reste -> admin.
+    let apex = include_str!("../deploy/nginx/on-internet-apex.conf");
+    assert!(apex.contains("server_name on-internet.cloud www.on-internet.cloud;"));
+    assert!(apex.contains("location = / {"));
+    assert!(apex.contains("proxy_pass http://127.0.0.1:8180/panel;"));
+    assert!(apex.contains("location /auth/ {"));
+    assert!(apex.contains("location = /mcp {"));
+    assert!(apex.contains("return 301 https://admin.on-internet.cloud$request_uri;"));
+    assert!(!apex.contains("api.on-internet.cloud"), "plus de référence à l'hôte décommissionné");
+}
