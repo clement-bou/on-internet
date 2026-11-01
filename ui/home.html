@@ -99,6 +99,7 @@
   <button class="ghost" id="theme-btn">◐</button>
   <button class="ghost" id="lang-btn">EN ▾</button>
   <a class="ghost" style="border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:.85rem" id="panel-link" href="/panel" data-i18n="manage_link"></a>
+  <button class="ghost" id="logout-btn" data-i18n="logout"></button>
 </header>
 <main id="main">
   <section class="glass" id="sec-sites"><h2 data-i18n="sec_my_sites"></h2><div class="grid" id="sites-grid"></div></section>
@@ -469,6 +470,12 @@ document.getElementById('tok-new-btn').onclick = async function() {
     document.getElementById('tok-new-copy').onclick = () => { navigator.clipboard.writeText(r.token); toast(t('copied')); };
     toast(t('updated_ok'));
   } catch (e) { unbusy(b); toast(t('err_generic') + ' \u2014 ' + String(e.message).slice(0,80), true); }
+};
+document.getElementById('logout-btn').onclick = async function() {
+  const b = this;
+  busy(b);
+  try { await api('POST', 'auth/logout'); } catch (e) { /* la session peut déjà être morte */ }
+  location.href = '/';
 };
 document.getElementById('mcp-copy').onclick = () => {
   navigator.clipboard.writeText(document.getElementById('mcp-url').textContent);
