@@ -65,6 +65,15 @@
   .grant { display:flex; gap:6px; align-items:center; justify-content:space-between; margin:4px 0; }
   .grant code { flex:1; overflow:hidden; text-overflow:ellipsis; }
   .grant button { width:auto; font-size:.72rem; padding:4px 8px; color:#c2321e; border-color:rgba(194,50,30,.3); }
+  button.chan { border:1px solid var(--line); background:transparent; color:var(--mut); border-radius:99px; padding:2px 9px; font-size:.68rem; cursor:pointer; }
+  button.chan.on { background:var(--acc); color:#fff; border-color:var(--acc); }
+  button.chan.danger { color:#c2321e; border-color:rgba(194,50,30,.35); }
+  button.busy { pointer-events:none; opacity:.65; }
+  button.busy::after { content:''; display:inline-block; width:11px; height:11px; margin-left:8px; vertical-align:-1px;
+    border:2px solid currentColor; border-top-color:transparent; border-radius:50%; animation:spin .7s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .sess { display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; background:rgba(255,255,255,.35); }
+  [data-theme="dark"] .sess { background:rgba(255,255,255,.04); }
   .ctx-invite { display:flex; gap:6px; margin-top:6px; }
   .ctx-invite input { flex:1; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--txt); padding:8px 10px; font-size:.85rem; }
   .ctx-invite button { border:1px solid var(--line); background:var(--acc); color:#fff; border-radius:10px; padding:8px 14px; cursor:pointer; font-size:.85rem; }
@@ -105,6 +114,7 @@ const D = window.__HOME_DATA__ || {};
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtB = n => !n ? "0 B" : n < 1e6 ? (n/1e3).toFixed(1)+" kB" : (n/1e6).toFixed(1)+" MB";
 const fmtD = ts => ts ? new Date(ts*1000).toLocaleString() : "—";
+const gradOf = n => { let h = 0; for (let i=0;i<n.length;i++) h = (h*31 + n.charCodeAt(i)) % 360; return 'linear-gradient(135deg, hsl('+h+' 70% 62%), hsl('+((h+70)%360)+' 70% 48%))'; };
 const t = (k, ...a) => { let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k; a.forEach((v,i)=>{ s = s.split('{'+i+'}').join(esc(v)); }); return s; };
 const LANG = localStorage.getItem('on-internet_lang') || (navigator.language||'en').slice(0,2);
 document.documentElement.lang = LANG;
@@ -131,7 +141,7 @@ const card = s => '<div class="item click" data-site="'+esc(s.name)+'"><div clas
   + (s.kind==='app'?' <span class="badge">app</span>':'')
   + (s.expose_mcp?' <span class="badge">mcp</span>':'') + (s.expose_api?' <span class="badge">api</span>':'')
   + (s.preview?' <span class="badge wait">preview</span>':'') + '</div>'
-  + '<div class="pv"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
+  + '<div class="pv" style="background:'+gradOf(s.name)+'"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div>'
   + '<div class="mut" style="margin-top:4px">'+t('created_label')+' '+fmtD(s.created_at)+'</div></div>';
 document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
@@ -141,12 +151,14 @@ const sharedCard = s => '<div class="item click" data-shared="'+esc(s.name)+'"><
   + (s.kind==='app'?' <span class="badge">app</span>':' <span class="badge">site</span>')
   + (s.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
   + '</div>'
-  + '<div class="pv"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
+  + '<div class="pv" style="background:'+gradOf(s.name)+'"><iframe loading="lazy" src="'+esc(s.url)+'" title="'+esc(s.name)+'"></iframe></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div></div>';
 document.getElementById('shared-grid').innerHTML = shared.map(sharedCard).join('');
 // usage : ressources vs profil/quota
 const r = D.resources || {};
-document.getElementById('resources').innerHTML = [
+document.getElementById('resources').innerHTML =
+  '<p class="mut" style="margin:0 0 12px">'+t('profile_label')+' : <strong>'+esc(D.user?.profile||'default')+'</strong> \u00b7 '+t('role_label')+' : '+esc(D.user?.role||'')+'</p>'
+  + [
   [t('sites_static'), r.sites_static_used, r.sites_static_max],
   [t('apps'), r.apps_used, r.apps_max],
   [t('storage'), fmtB(r.storage_used_bytes), r.storage_quota_bytes ? fmtB(r.storage_quota_bytes) : '\u221e'],
@@ -157,7 +169,7 @@ document.getElementById('resources').innerHTML = [
 document.getElementById('buckets').innerHTML = (D.buckets||[]).map(b =>
   '<div class="mut" style="margin-top:6px"><code>'+esc(b.full_name)+'</code> '+fmtB(b.used_bytes||0)+(b.site?' <span class="badge ok">'+esc(b.site)+'</span>':'')+'</div>').join('');
 // sessions
-document.getElementById('sessions').innerHTML = '<p class="mut">'+t('sessions_active')+': '+esc(r.sessions_active||0)+' \u00b7 <a href="/panel">'+t('manage_link')+'</a></p><div id="toks"></div>';
+document.getElementById('sessions').innerHTML = '<div id="sess-list"></div><div id="toks"></div>';
 document.getElementById('toks').innerHTML = (D.tokens||[]).map(tk =>
   '<div class="item" style="margin-bottom:6px"><code>'+esc(tk.name)+'</code> '+(tk.scoped?'<span class="badge wait">scoped</span>':'')
   + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' \u00b7 '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>').join('') || '<p class="mut">\u2014</p>';
@@ -216,10 +228,11 @@ function siteMenu(s) {
     + '<div class="mut" style="margin-top:6px">'+t('created_label')+' '+fmtD(s.created_at)
     + (bucket ? ' · '+t('storage')+' '+fmtB(bucket.used_bytes||0) : '')+'</div>'
     + '<div class="ctx-sec">'+t('shared_with')+'</div>'
-    + (grants.length ? grants.map(g =>
-        '<div class="grant" data-email="'+esc(g.email)+'"><code>'+esc(g.email)+'</code>'
-        + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
-        + '<button data-act="revoke">'+t('revoke')+'</button></div>').join('')
+    + (grants.length ? grants.map(g => {
+        const chans = g.channels || ['ui'];
+        return '<div class="grant" data-email="'+esc(g.email)+'"><code>'+esc(g.email)+'</code>'
+        + ['ui','api','mcp'].map(ch => '<button class="chan'+(chans.includes(ch)?' on':'')+'" data-act="chan" data-chan="'+ch+'">'+ch+'</button>').join(' ')
+        + '<button data-act="revoke">'+t('revoke')+'</button></div>'; }).join('')
       : '<p class="mut">'+t('not_shared')+'</p>')
     + '<div class="ctx-invite"><input id="invite-email" type="email" placeholder="'+t('invite_email_ph')+'"><button data-act="invite">'+t('invite_btn')+'</button></div>'
     + '<div class="ctx-actions">'
@@ -264,14 +277,57 @@ function bindCards() {
     const a = (window.__HOME_DATA__.archive||[]).find(x => x.name === el.dataset.arch) || { name: el.dataset.arch };
     openMenu(archMenu(a), e.clientX, e.clientY);
   });
+  // Preview sans réponse : on retire l'iframe, le gradient du nom reste visible.
+  document.querySelectorAll('.pv iframe').forEach(f => {
+    let ok = false;
+    f.addEventListener('load', () => { ok = true; });
+    setTimeout(() => { if (!ok) f.remove(); }, 3500);
+  });
 }
 bindCards();
+// ---------- feedback d'action : bouton occupé + toast ----------
+const busy = b => { b.disabled = true; b.classList.add('busy'); };
+const unbusy = b => { b.disabled = false; b.classList.remove('busy'); };
+// ---------- sessions : liste live + révocabilité directe ----------
+async function loadSessions() {
+  const el = document.getElementById('sess-list');
+  if (!el) return;
+  el.innerHTML = '<p class="mut">\u2026</p>';
+  try {
+    const ss = await api('GET', 'auth/sessions');
+    if (!ss.length) { el.innerHTML = '<p class="mut">'+t('no_sessions')+'</p>'; return; }
+    el.innerHTML = ss.map(x => {
+      const ua = (x.user_agent||'').split(')')[0] + (x.user_agent&&x.user_agent.includes(')') ? ')' : '');
+      return '<div class="sess" data-sid="'+esc(x.id)+'">'
+        + '<div><strong>'+(x.current?t('current_session'):t('sessions_device'))+'</strong> '
+        + '<span class="mut" style="margin-left:6px">'+esc(ua || t('sessions_unknown_ua'))+'</span>'
+        + '<div class="mut">'+t('sessions_opened')+' '+fmtD(x.created_at)+' \u00b7 '+t('sessions_last_seen')+' '+fmtD(x.last_seen_at)+'</div></div>'
+        + '<button class="chan'+(x.current?'':' danger')+'" data-sess="'+esc(x.id)+'">'+t('sessions_close')+'</button></div>';
+    }).join('')
+    + '<button id="sess-all" class="ghost" style="color:#c2321e">'+t('logout_everywhere')+'</button>';
+    el.querySelectorAll('[data-sess]').forEach(b => b.onclick = async () => {
+      busy(b); toast(t('working'));
+      try { await api('DELETE', 'auth/sessions/'+encodeURIComponent(b.dataset.sess)); }
+      catch (e) { unbusy(b); toast(t('err_generic'), true); return; }
+      await loadSessions(); toast(t('updated_ok'));
+    });
+    const all = el.querySelector('#sess-all');
+    if (all) all.onclick = async () => {
+      if (all.dataset.armed !== '1') { all.dataset.armed = '1'; all.textContent = t('confirm_logout_everywhere'); return; }
+      busy(all); toast(t('working'));
+      try { await api('POST', 'auth/sessions/logout-all'); location.href = '/'; }
+      catch (e) { unbusy(all); toast(t('err_generic'), true); }
+    };
+  } catch (e) { el.innerHTML = '<p class="mut">\u2014</p>'; }
+}
+loadSessions();
 MENU.onclick = async e => {
   const b = e.target.closest('button'); if (!b) return;
   e.stopPropagation();
   const act = b.dataset.act;
   const nameEl = MENU.querySelector('.row strong'); const name = nameEl ? nameEl.textContent : '';
   const s = byName(name);
+  busy(b); toast(t('working'));
   try {
     if (act === 'open') { window.open(MENU.dataset.url, '_blank'); closeMenu(); }
     else if (act === 'copy') { await navigator.clipboard.writeText(MENU.dataset.url); toast(t('copied')); closeMenu(); }
@@ -281,7 +337,7 @@ MENU.onclick = async e => {
       document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
       document.getElementById('apps-grid').innerHTML = apps.map(card).join('') || '<p class="mut">'+t('no_apps')+'</p>';
       bindCards();
-      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }
     else if (act === 'invite') {
@@ -289,6 +345,18 @@ MENU.onclick = async e => {
       if (!em) return;
       await api('POST', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em, channels: ['ui'] });
       window.__HOME_DATA__.grants_given = (window.__HOME_DATA__.grants_given||[]).concat([{ site: s.name, email: em, channels: ['ui'] }]);
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
+      toast(t('updated_ok'));
+    }
+    else if (act === 'chan') {
+      const em = b.closest('.grant').dataset.email;
+      const ch = b.dataset.chan;
+      const g = (window.__HOME_DATA__.grants_given||[]).find(x => x.site === s.name && x.email === em);
+      const cur = (g && g.channels) || ['ui'];
+      const next = cur.includes(ch) ? cur.filter(c => c !== ch) : cur.concat([ch]);
+      if (!next.length) { toast(t('err_channels_empty'), true); return; }
+      await api('PATCH', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em, channels: next });
+      g.channels = next;
       openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }
@@ -300,7 +368,7 @@ MENU.onclick = async e => {
       toast(t('updated_ok'));
     }
     else if (act === 'arch') {
-      if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = t('confirm_deactivate'); return; }
+      if (b.dataset.armed !== '1') { unbusy(b); b.dataset.armed = '1'; b.textContent = t('confirm_deactivate'); return; }
       await api('DELETE', 'sites/'+encodeURIComponent(s.name));
       closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
     }
@@ -309,43 +377,46 @@ MENU.onclick = async e => {
       closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
     }
     else if (act === 'purge') {
-      if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = t('confirm_purge_archive', name); return; }
+      if (b.dataset.armed !== '1') { unbusy(b); b.dataset.armed = '1'; b.textContent = t('confirm_purge_archive', name); return; }
       await api('DELETE', 'archive/'+encodeURIComponent(name));
       closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
     }
-  } catch (err) { toast(t('err_generic') + (err.message ? ' — ' + String(err.message).slice(0,80) : ''), true); }
+  } catch (err) { unbusy(b); toast(t('err_generic') + (err.message ? ' — ' + String(err.message).slice(0,80) : ''), true); }
 };
 // ---------- mon compte : username / email / mot de passe ----------
-document.getElementById('acc-username-save').onclick = async () => {
-  const v = document.getElementById('acc-username').value.trim();
+document.getElementById('acc-username-save').onclick = async function() {
+  const b = this, v = document.getElementById('acc-username').value.trim();
   const cur = (window.__HOME_DATA__.user||{}).name || '';
   if (!v || v === cur) return;
+  busy(b); toast(t('working'));
   try {
     await api('PUT', 'auth/rename-username', { new_name: v });
     toast(t('acc_renamed_redirect'));
     const host = location.hostname, base = host.split('.').slice(-2).join('.');
     const target = (host.split('.')[0] === cur) ? 'https://'+v+'.'+base+'/' : '/';
     setTimeout(() => location.href = target, 1100);
-  } catch (e) { toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
+  } catch (e) { unbusy(b); toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
 };
-document.getElementById('acc-email-save').onclick = async () => {
-  const v = document.getElementById('acc-email').value.trim();
+document.getElementById('acc-email-save').onclick = async function() {
+  const b = this, v = document.getElementById('acc-email').value.trim();
   const cur = (window.__HOME_DATA__.user||{}).email || '';
   if (!v || v === cur) return;
+  busy(b); toast(t('working'));
   try {
     await api('PUT', 'auth/email', { email: v });
     window.__HOME_DATA__.user.email = v;
     toast(t('acc_updated'));
-  } catch (e) { toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
+  } catch (e) { unbusy(b); toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
 };
-document.getElementById('acc-pw-save').onclick = async () => {
-  const cur = document.getElementById('acc-pw-cur').value, nw = document.getElementById('acc-pw-new').value;
+document.getElementById('acc-pw-save').onclick = async function() {
+  const b = this, cur = document.getElementById('acc-pw-cur').value, nw = document.getElementById('acc-pw-new').value;
   if (nw.length < 8) { toast(t('err_generic'), true); return; }
+  busy(b); toast(t('working'));
   try {
     await api('POST', 'auth/set-password', { current_password: cur, new_password: nw });
     document.getElementById('acc-pw-cur').value = ''; document.getElementById('acc-pw-new').value = '';
     toast(t('acc_updated'));
-  } catch (e) { toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
+  } catch (e) { unbusy(b); toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
 };
 </script>
 </body>
