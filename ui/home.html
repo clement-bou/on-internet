@@ -47,6 +47,32 @@
   code { background:rgba(118,118,128,.12); padding:1px 6px; border-radius:6px; font-size:.8rem; }
   button.ghost { border:1px solid var(--line); background:transparent; color:var(--txt); border-radius:10px; padding:6px 12px; cursor:pointer; font-size:.85rem; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  /* cards cliquables + menu contextuel (même langage glass) */
+  .item.click { cursor:pointer; transition:transform .15s ease-out, box-shadow .15s ease-out; }
+  .item.click:hover { transform:translateY(-1px); box-shadow:0 6px 18px rgba(0,0,0,.10); }
+  .ctx { position:fixed; z-index:40; width:min(340px, 92vw); max-height:78vh; overflow:auto; padding:14px 14px 10px;
+         background:var(--card); border:1px solid var(--line); border-radius:18px;
+         backdrop-filter:blur(22px) saturate(1.7); -webkit-backdrop-filter:blur(22px) saturate(1.7);
+         box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 18px 50px rgba(0,0,0,.18); }
+  [data-theme="dark"] .ctx { background:rgba(30,30,34,.55); }
+  .ctx-sec { margin:10px 0 4px; font-size:.68rem; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--mut); }
+  .ctx-actions { display:grid; gap:6px; margin-top:10px; }
+  .ctx-actions button, .grant button { display:block; width:100%; text-align:left; border:1px solid var(--line); background:transparent;
+         color:var(--txt); border-radius:10px; padding:8px 10px; cursor:pointer; font-size:.85rem; }
+  .ctx-actions button:hover, .grant button:hover { background:rgba(118,118,128,.10); }
+  .ctx-actions button.danger { color:#c2321e; }
+  .ctx-actions button.danger:hover { background:rgba(194,50,30,.10); }
+  .grant { display:flex; gap:6px; align-items:center; justify-content:space-between; margin:4px 0; }
+  .grant code { flex:1; overflow:hidden; text-overflow:ellipsis; }
+  .grant button { width:auto; font-size:.72rem; padding:4px 8px; color:#c2321e; border-color:rgba(194,50,30,.3); }
+  .ctx-invite { display:flex; gap:6px; margin-top:6px; }
+  .ctx-invite input { flex:1; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--txt); padding:8px 10px; font-size:.85rem; }
+  .ctx-invite button { border:1px solid var(--line); background:var(--acc); color:#fff; border-radius:10px; padding:8px 14px; cursor:pointer; font-size:.85rem; }
+  #toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%) translateY(20px); z-index:50; opacity:0;
+           transition:opacity .2s ease-out, transform .2s ease-out; pointer-events:none; padding:10px 18px; border-radius:12px;
+           background:rgba(30,30,34,.85); color:#f5f5f7; font-size:.85rem; backdrop-filter:blur(10px); }
+  #toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
+  #toast.err { background:rgba(140,30,20,.9); }
 </style>
 </head>
 <body>
@@ -67,6 +93,8 @@
   <section class="glass" id="sec-sess"><h2 data-i18n="sec_sessions_tokens"></h2><div id="sessions"></div></section>
   <section class="glass hidden" id="sec-arch"><h2 data-i18n="sec_archive"></h2><div class="grid" id="arch-grid"></div></section>
 </main>
+<div id="ctx-menu" class="ctx hidden"></div>
+<div id="toast"></div>
 <script>
 /*__HOME_DATA__*/
 const D = window.__HOME_DATA__ || {};
@@ -88,7 +116,7 @@ document.getElementById('lang-btn').onclick = () => { const n = LANG==='en'?'fr'
 const sites = D.sites || [];
 const apps = sites.filter(s => s.kind === 'app'), statics = sites.filter(s => s.kind !== 'app');
 document.getElementById('sec-arch').classList.toggle('hidden', !(D.archive||[]).length);
-const card = s => '<div class="item"><div class="row"><strong>'+esc(s.name)+'</strong>'
+const card = s => '<div class="item click" data-site="'+esc(s.name)+'"><div class="row"><strong>'+esc(s.name)+'</strong>'
   + ' <span class="badge '+(s.public?'ok':'wait')+'">'+(s.public?t('public_badge'):t('private_badge'))+'</span>'
   + (s.kind==='app'?' <span class="badge">app</span>':'')
   + (s.expose_mcp?' <span class="badge">mcp</span>':'') + (s.expose_api?' <span class="badge">api</span>':'')
@@ -122,7 +150,128 @@ document.getElementById('toks').innerHTML = (D.tokens||[]).map(tk =>
   '<div class="item" style="margin-bottom:6px"><code>'+esc(tk.name)+'</code> '+(tk.scoped?'<span class="badge wait">scoped</span>':'')
   + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' · '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>').join('') || '<p class="mut">—</p>';
 document.getElementById('arch-grid').innerHTML = (D.archive||[]).map(a =>
-  '<div class="item"><strong>'+esc(a.name)+'</strong> <span class="badge wait">'+t('archived')+'</span><div class="mut">'+fmtD(a.archived_at)+'</div></div>').join('');
+  '<div class="item click" data-arch="'+esc(a.name)+'"><strong>'+esc(a.name)+'</strong> <span class="badge wait">'+t('archived')+'</span><div class="mut">'+fmtD(a.archived_at)+'</div></div>').join('');
+</script>
+<script>
+// ---------- API + menu contextuel (CONSULTER / ÉDITER sans quitter la page) ----------
+const API_BASE = "/*__API_BASE__*/";
+async function api(method, path, body) {
+  const opts = { method, headers: {}, credentials: 'include' };
+  if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const res = await fetch(API_BASE + path, opts);
+  if (!res.ok) throw new Error((await res.text()) || res.status);
+  return res.status === 204 ? null : res.json();
+}
+let toastTimer = null;
+function toast(msg, err) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.className = err ? 'show err' : 'show';
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.className = '', 2200);
+}
+const MENU = document.getElementById('ctx-menu');
+const SITES = window.__HOME_DATA__.sites || [];
+const byName = n => SITES.find(s => s.name === n);
+function closeMenu() { MENU.classList.add('hidden'); MENU.innerHTML = ''; }
+function openMenu(html, x, y) {
+  MENU.innerHTML = html; MENU.classList.remove('hidden');
+  const r = MENU.getBoundingClientRect();
+  MENU.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + 'px';
+  MENU.style.top = Math.max(8, Math.min(y, innerHeight - Math.min(r.height, innerHeight * .78) - 8)) + 'px';
+}
+document.addEventListener('click', e => { if (!MENU.contains(e.target)) closeMenu(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+const badgeRow = s => '<span class="badge '+(s.public?'ok':'wait')+'">'+(s.public?t('public_badge'):t('private_badge'))+'</span>'
+  + (s.kind==='app'?' <span class="badge">app</span>':'') + (s.preview?' <span class="badge wait">preview</span>':'');
+function siteMenu(s) {
+  const grants = (window.__HOME_DATA__.grants_given||[]).filter(g => g.site === s.name);
+  const bucket = (window.__HOME_DATA__.buckets||[]).find(b => b.site === s.name);
+  return '<div class="row"><strong>'+esc(s.name)+'</strong>'+badgeRow(s)+'</div>'
+    + '<div class="mut" style="margin-top:6px">'+t('created_label')+' '+fmtD(s.created_at)
+    + (bucket ? ' · '+t('storage')+' '+fmtB(bucket.used_bytes||0) : '')+'</div>'
+    + '<div class="ctx-sec">'+t('shared_with')+'</div>'
+    + (grants.length ? grants.map(g =>
+        '<div class="grant" data-email="'+esc(g.email)+'"><code>'+esc(g.email)+'</code>'
+        + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
+        + '<button data-act="revoke">'+t('revoke')+'</button></div>').join('')
+      : '<p class="mut">'+t('not_shared')+'</p>')
+    + '<div class="ctx-invite"><input id="invite-email" type="email" placeholder="'+t('invite_email_ph')+'"><button data-act="invite">'+t('invite_btn')+'</button></div>'
+    + '<div class="ctx-actions">'
+    + '<button data-act="open">'+t('open_site')+'</button>'
+    + '<button data-act="copy">'+t('copy_url')+'</button>'
+    + '<button data-act="vis">'+(s.public?t('make_private'):t('make_public'))+'</button>'
+    + '<button data-act="arch" class="danger">'+t('deactivate')+'</button>'
+    + '</div>';
+}
+function archMenu(a) {
+  return '<div class="row"><strong>'+esc(a.name)+'</strong><span class="badge wait">'+t('archived')+'</span></div>'
+    + '<div class="mut" style="margin-top:6px">'+t('created_label')+' '+fmtD(a.archived_at)+'</div>'
+    + '<div class="ctx-actions"><button data-act="restore">'+t('restore_btn')+'</button></div>';
+}
+function renderGrants() {
+  document.getElementById('grants').innerHTML = (window.__HOME_DATA__.grants_given||[]).map(g =>
+    '<div class="item" style="margin-bottom:8px"><code>'+esc(g.email)+'</code> → <strong>'+esc(g.site)+'</strong> '
+    + (g.channels||[]).map(c=>'<span class="badge '+(c==='ui'?'':'wait')+'">'+esc(c)+'</span>').join(' ')
+    + ' <span class="mut">· <a href="/panel?site='+encodeURIComponent(g.site)+'">'+t('open_in_panel')+'</a></span></div>').join('') || '<p class="mut">'+t('no_shares')+'</p>';
+}
+function bindCards() {
+  document.querySelectorAll('[data-site]').forEach(el => el.onclick = e => {
+    if (e.target.closest('a')) return;
+    e.stopPropagation();
+    const s = byName(el.dataset.site); if (!s) return;
+    openMenu(siteMenu(s), e.clientX, e.clientY);
+  });
+  document.querySelectorAll('[data-arch]').forEach(el => el.onclick = e => {
+    e.stopPropagation();
+    const a = (window.__HOME_DATA__.archive||[]).find(x => x.name === el.dataset.arch) || { name: el.dataset.arch };
+    openMenu(archMenu(a), e.clientX, e.clientY);
+  });
+}
+bindCards();
+MENU.onclick = async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  e.stopPropagation();
+  const act = b.dataset.act;
+  const nameEl = MENU.querySelector('.row strong'); const name = nameEl ? nameEl.textContent : '';
+  const s = byName(name);
+  try {
+    if (act === 'open') { window.open(s.url, '_blank'); closeMenu(); }
+    else if (act === 'copy') { await navigator.clipboard.writeText(s.url); toast(t('copied')); closeMenu(); }
+    else if (act === 'vis') {
+      await api('PUT', 'sites/'+encodeURIComponent(s.name)+'/visibility', { public: !s.public });
+      s.public = !s.public;
+      document.getElementById('sites-grid').innerHTML = (statics.concat(apps)).map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
+      bindCards();
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
+      toast(t('updated_ok'));
+    }
+    else if (act === 'invite') {
+      const em = document.getElementById('invite-email').value.trim();
+      if (!em) return;
+      await api('POST', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em, channels: ['ui'] });
+      window.__HOME_DATA__.grants_given = (window.__HOME_DATA__.grants_given||[]).concat([{ site: s.name, email: em, channels: ['ui'] }]);
+      renderGrants();
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
+      toast(t('updated_ok'));
+    }
+    else if (act === 'revoke') {
+      const em = b.closest('.grant').dataset.email;
+      await api('DELETE', 'sites/'+encodeURIComponent(s.name)+'/shares', { email: em });
+      window.__HOME_DATA__.grants_given = (window.__HOME_DATA__.grants_given||[]).filter(g => !(g.site === s.name && g.email === em));
+      renderGrants();
+      openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4);
+      toast(t('updated_ok'));
+    }
+    else if (act === 'arch') {
+      if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = t('confirm_deactivate'); return; }
+      await api('DELETE', 'sites/'+encodeURIComponent(s.name));
+      closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
+    }
+    else if (act === 'restore') {
+      await api('POST', 'archive/'+encodeURIComponent(name)+'/restore');
+      closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
+    }
+  } catch (err) { toast(t('err_generic') + (err.message ? ' — ' + String(err.message).slice(0,80) : ''), true); }
+};
 </script>
 </body>
 </html>
