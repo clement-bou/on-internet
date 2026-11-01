@@ -353,6 +353,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(admin::update_profile).delete(admin::delete_profile),
         )
         .route("/admin/users/{name}/profile", axum::routing::put(admin::set_user_profile))
+        .route("/admin/users/{name}/role", axum::routing::put(admin::set_user_role))
         .route("/admin/smtp/test", post(admin::test_smtp))
         .route("/admin/git/test", post(admin::test_git))
         .route("/metrics/host", get(metrics::metrics_host))

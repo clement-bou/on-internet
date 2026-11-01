@@ -274,6 +274,18 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "set_user_role",
+            "description": "Admin only: change a user's role (user <-> admin). Guard: the last admin cannot be demoted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "User name" },
+                    "role": { "type": "string", "enum": ["user", "admin"] }
+                },
+                "required": ["name", "role"]
+            }
+        },
+        {
             "name": "set_user_quota",
             "description": "Admin only: set a user's maximum number of sites. null = unlimited.",
             "inputSchema": {
@@ -300,8 +312,20 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "create_token",
+            "description": "Creates a named agent token for the CALLER (self-service; admins can pass user= to create one for another user). The token value is returned ONCE — store it in the agent config; it is stored hashed server-side.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Token name (e.g. the agent: claude-code, vibe)" },
+                    "user": { "type": "string", "description": "Admin only: target user. Omit = yourself." }
+                },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "rotate_user_token",
-            "description": "Admin only: rotate one of a user's agent tokens — the old value stops working immediately and a new one is returned (shown once).",
+            "description": "Rotate an agent token (your own, or any user's if admin) — the old value stops working immediately and a new one is returned (shown once).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -313,7 +337,7 @@ fn tools_definition() -> Value {
         },
         {
             "name": "revoke_user_token",
-            "description": "Admin only: permanently revoke one of a user's agent tokens.",
+            "description": "Permanently revoke an agent token (your own, or any user's if admin).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1164,6 +1188,24 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             Err(e) => Err(e),
         },
+        "set_user_role" => match (arg_str("name"), arg_str("role")) {
+            (Ok(name), Ok(role)) => {
+                if !identity.is_admin() {
+                    return tool_error("admin role required".to_string());
+                }
+                let r = crate::api::admin::set_user_role(
+                    crate::authx::AdminOnly(identity.clone()),
+                    axum::extract::State(state.clone()),
+                    axum::extract::Path(name.clone()),
+                    axum::Json(crate::api::admin::SetRoleRequest { role: role.clone() }),
+                ).await;
+                match r {
+                    Ok(_) => Ok(serde_json::json!({ "user": name, "role": role })),
+                    Err((_, msg)) => Err(msg),
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
         "set_user_quota" => match (arg_str("name"), args.get("max_sites").cloned()) {
             (Ok(name), Some(v)) => {
                 if !identity.is_admin() {
@@ -1250,9 +1292,31 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             Err(e) => Err(e),
         },
+        "create_token" => {
+            let Ok(tname) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            let target = args.get("user").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let target = match target {
+                Some(u) if identity.is_admin() => u,
+                Some(_) => return tool_error("admin role required to create a token for another user".to_string()),
+                None => identity.name.clone(),
+            };
+            let r = crate::api::users::create_token(
+                axum::extract::State(state.clone()),
+                identity.clone(),
+                axum::extract::Path(target),
+                axum::Json(crate::api::users::CreateTokenRequest { name: tname }),
+            ).await;
+            match r {
+                Ok((_, axum::Json(t))) => Ok(serde_json::json!({ "created": t.name, "token": t.token, "note": "shown once; stored hashed server-side" })),
+                Err((_, msg)) => Err(msg),
+            }
+        }
         "rotate_user_token" => match (arg_str("name"), arg_str("token_name")) {
             (Ok(name), Ok(token_name)) => {
-                if !identity.is_admin() {
+                // self-service : un user gère SES propres tokens ; admin gère tout.
+                if !identity.is_admin() && identity.name != name {
                     return tool_error("admin role required to manage a user's tokens".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();
@@ -1282,7 +1346,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "revoke_user_token" => match (arg_str("name"), arg_str("token_name")) {
             (Ok(name), Ok(token_name)) => {
-                if !identity.is_admin() {
+                // self-service : un user gère SES propres tokens ; admin gère tout.
+                if !identity.is_admin() && identity.name != name {
                     return tool_error("admin role required to manage a user's tokens".to_string());
                 }
                 let mut cfg = state.cfg.read().expect("lock config").clone();

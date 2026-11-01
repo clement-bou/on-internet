@@ -164,7 +164,7 @@ pub(crate) async fn create_user(
     }
     // LOW-13/L6 : mêmes règles que les noms de sites — le nom d'utilisateur
     // finit dans les URLs de magic link, les logs et les chemins de session.
-    if let Err(e) = crate::domain::validate_name(req.name.trim()) {
+    if let Err(e) = crate::domain::validate_username(req.name.trim()) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
 
@@ -462,7 +462,7 @@ pub(crate) async fn apply_username_rename(
     if old == new {
         return Ok(());
     }
-    crate::domain::validate_name(new).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::domain::validate_username(new).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut cfg = state.cfg.read().expect("lock config").clone();
     if cfg.auth.users.iter().any(|u| u.name == new) {
         return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));

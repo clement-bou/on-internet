@@ -143,6 +143,20 @@ pub struct SiteActivity {
     pub hits_today: i64,
 }
 
+/// Namespaces réservés : ce sont des vhosts dédiés (panel admin sur
+/// admin.<domaine>, API sur api.<domaine>, apex www), un user ne peut pas
+/// les prendre — sinon son "page user" écraserait le panel admin.
+pub const RESERVED_NAMESPACES: &[&str] = &["admin", "api", "www"];
+
+/// Valide un USERNAME (namespace) : DNS-1123 + non réservé.
+pub fn validate_username(name: &str) -> Result<()> {
+    validate_name(name)?;
+    if RESERVED_NAMESPACES.contains(&name) {
+        return Err(anyhow!("nom réservé : {name} est un hôte de la plateforme (admin/api/www)"));
+    }
+    Ok(())
+}
+
 /// Valide un nom de site (DNS-1123 : minuscules, chiffres, tirets).
 pub fn validate_name(name: &str) -> Result<()> {
     let ok_len = (1..=40).contains(&name.len());
@@ -170,6 +184,15 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserved_usernames_rejected() {
+        for bad in ["admin", "api", "www"] {
+            assert!(super::validate_username(bad).is_err(), "{bad} doit être réservé");
+        }
+        assert!(super::validate_username("clement").is_ok());
+        assert!(super::validate_username("mon-site").is_ok());
+    }
+
     #[test]
     fn validate_name_rules() {
         assert!(crate::domain::validate_name("site").is_ok());

@@ -114,6 +114,10 @@ pub async fn create_site(
     expose_api: Option<bool>,
 ) -> Result<SiteInfo> {
     let target = Target::resolve(cfg, requested_env)?;
+    // ns_user est un user EXISTANT (créé via validate_username) : on valide
+    // seulement la forme ici. Le compte bootstrap "admin" (antérieur à la
+    // règle des namespaces réservés) doit pouvoir déployer sans 500 — son
+    // vhost admin.<domaine> est de toute façon shadowé par le panel admin.
     crate::domain::validate_name(ns_user)?;
     validate_name(name)?;
     // Kind d'artefact (ADR-0011) : le CONTRAT v1 est figé ici. `app`

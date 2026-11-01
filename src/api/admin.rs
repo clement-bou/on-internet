@@ -409,7 +409,7 @@ pub struct ProfileRequest {
 }
 
 fn validate_profile_name(name: &str) -> Result<(), (StatusCode, String)> {
-    crate::domain::validate_name(name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    crate::domain::validate_username(name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 pub(crate) async fn create_profile(
@@ -495,6 +495,36 @@ pub(crate) async fn delete_profile(
 pub struct SetProfileRequest {
     /// Nom du profil, ou null pour retomber sur le profil par défaut.
     pub profile: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SetRoleRequest {
+    pub role: String,
+}
+
+/// Change le rôle d'un user (admin <-> user). AdminOnly. Garde-fou : on ne
+/// peut pas se retirer soi-même le rôle admin s'il ne reste qu'un admin.
+pub(crate) async fn set_user_role(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<SetRoleRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !["user", "admin"].contains(&req.role.as_str()) {
+        return Err((StatusCode::BAD_REQUEST, "rôle invalide (user|admin)".into()));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let admins = cfg.auth.users.iter().filter(|u| u.role == "admin").count();
+    if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == name) {
+        if u.role == "admin" && req.role == "user" && admins <= 1 {
+            return Err((StatusCode::CONFLICT, "dernier admin — impossible de retirer le rôle admin".into()));
+        }
+        u.role = req.role.clone();
+    } else {
+        return Err((StatusCode::NOT_FOUND, "user introuvable".into()));
+    }
+    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn set_user_profile(

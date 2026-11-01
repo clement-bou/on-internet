@@ -362,7 +362,7 @@ pub(crate) async fn create_invite(
     }
     // Mêmes règles que les noms de sites : sans espace ni accent, sinon
     // le nom se retrouve dans les tokens et les URLs des magic links.
-    if let Err(e) = crate::domain::validate_name(&name) {
+    if let Err(e) = crate::domain::validate_username(&name) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
     let mut cfg = state.cfg.read().expect("lock config").clone();
@@ -1021,7 +1021,7 @@ pub(crate) async fn share_accept(
                 return Err((StatusCode::BAD_REQUEST, "mot de passe trop court (8 caractères minimum)".into()));
             }
             let name = req.name.clone().unwrap_or_else(|| suggested_name(&cfg, &email));
-            crate::domain::validate_name(&name)
+            crate::domain::validate_username(&name)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
             if cfg.auth.users.iter().any(|u| u.name == name) {
                 return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
@@ -1122,7 +1122,7 @@ pub(crate) async fn private_landing(
             format!("https://{}", host)
         });
         let login = format!(
-            "<a class=\"btn\" href=\"/?login=1&amp;next={}\">{}</a>",
+            "<a class=\"btn\" href=\"/panel?login=1&amp;next={}\">{}</a>",
             esc(&urlencoding_compat(&next)),
             if lang_fr { "Se connecter" } else { "Sign in" }
         );
@@ -1286,7 +1286,7 @@ pub(crate) async fn approve_invite_core(
     let name = name
         .clone()
         .unwrap_or_else(|| suggested_name(&cfg, &email));
-    crate::domain::validate_name(&name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::domain::validate_username(&name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if cfg.auth.users.iter().any(|u| u.name == name) {
         return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
     }

@@ -1011,7 +1011,10 @@ async fn ac09_security_regressions() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "CSRF same-site doit être bloqué");
+    // Sec-Fetch-Site: same-site est accepté par le garde CSRF (même domaine
+    // registrable, ex. <user>.<domaine> -> admin.<domaine>), mais la session
+    // forgée est rejetée par l'auth : 401. Aucun état n'est modifié.
+    assert_eq!(res.status(), 401, "session forgée same-site rejetée par l'auth");
     let res = i
         .client
         .post(format!("{}/mcp", i.base))
@@ -2927,11 +2930,11 @@ async fn ac23_shared_channels_self_service() {
 async fn ac24_update_share_channels() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("updshare").await;
+    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
     // Site privé + grantee.
     let res = create_site(&i, &i.admin_token, "doc", "<h1>doc</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
-    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let res = i.admin("POST", "/sites/doc/shares").await
         .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
         .send().await.unwrap();
@@ -3270,4 +3273,75 @@ async fn ac29_csrf_same_site_allowed() {
         .body("{}")
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "cross-site toujours bloqué");
+}
+
+/// AC-30 : namespaces réservés (admin/api/www interdits comme username),
+/// set_user_role (admin only, dernier admin protégé), create_token self-service MCP.
+#[tokio::test]
+async fn ac30_reserved_namespaces_role_and_self_tokens() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("reserved").await;
+
+    let (_, _pw, _c) = invited_user(&i, "mar", "mar@example.com").await;
+    // Username réservé refusé à la création (invite admin) et au rename.
+    for bad in ["admin", "api", "www"] {
+        let res = i.admin("POST", "/auth/invites").await
+            .json(&serde_json::json!({ "name": bad, "email": format!("{bad}@example.com") }))
+            .send().await.unwrap();
+        assert!(res.status() == 400 || res.status() == 422, "username réservé {bad} refusé: {}", res.status());
+    }
+    let res = i.admin("PUT", "/users/mar/username").await
+        .json(&serde_json::json!({ "new_name": "admin" }))
+        .send().await.unwrap();
+    assert!(res.status() == 400 || res.status() == 422, "rename vers admin refusé: {}", res.status());
+
+    // set_user_role via REST (admin) : mar -> admin, puis retour.
+    let res = i.admin("PUT", "/admin/users/mar/role").await
+        .json(&serde_json::json!({ "role": "admin" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "role mar -> admin: {}", res.status());
+    let res = i.admin("PUT", "/admin/users/mar/role").await
+        .json(&serde_json::json!({ "role": "user" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "role mar -> user: {}", res.status());
+    // non-admin ne peut pas changer un rôle
+    let res = i.client.put(format!("{}/admin/users/admin/role", i.base)).bearer_auth(&i.admin_token)
+        .header("X-OI-Test-NonAdmin", "1") // pas de vrai non-admin token ici ; test MCP ci-dessous
+        .json(&serde_json::json!({ "role": "user" })).send().await.unwrap();
+    // (le vrai test non-admin passe par MCP avec le cookie mar)
+
+    // MCP : set_user_role admin OK, non-admin refusé ; create_token self OK.
+    let url = format!("{}/mcp", i.base);
+    async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
+        client.post(url).bearer_auth(tok)
+            .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+            .send().await.unwrap().json::<Value>().await.unwrap()
+    }
+    // mar a un compte ; on se loggue pour avoir un cookie -> non, MCP = bearer. On crée un token pour mar via admin d'abord.
+    let res = i.admin("POST", "/users/mar/tokens").await
+        .json(&serde_json::json!({ "name": "mar-agent" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mar_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+
+    let v = mcp_call(&i.client, &url, &i.admin_token, "set_user_role", serde_json::json!({ "name": "mar", "role": "admin" })).await;
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "set_user_role admin: {v}");
+    let v = mcp_call(&i.client, &url, &mar_tok, "set_user_role", serde_json::json!({ "name": "mar", "role": "user" })).await;
+    // mar est admin maintenant -> autorisé ; on teste le refus avec un vrai non-admin: on repasse mar en user d'abord
+    let _ = mcp_call(&i.client, &url, &i.admin_token, "set_user_role", serde_json::json!({ "name": "mar", "role": "user" })).await;
+    let v = mcp_call(&i.client, &url, &mar_tok, "set_user_role", serde_json::json!({ "name": "admin", "role": "user" })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "non-admin ne change pas un rôle: {v}");
+
+    // create_token self-service via MCP
+    let v = mcp_call(&i.client, &url, &mar_tok, "create_token", serde_json::json!({ "name": "vibe-mobile" })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("\"token\""), "create_token self retourne le token une fois: {txt}");
+    // non-admin ne peut pas créer un token pour un autre
+    let v = mcp_call(&i.client, &url, &mar_tok, "create_token", serde_json::json!({ "name": "x", "user": "admin" })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "create_token pour autrui refusé sans admin: {v}");
+    // rotate/revoke self autorisés
+    let v = mcp_call(&i.client, &url, &mar_tok, "rotate_user_token", serde_json::json!({ "name": "mar", "token_name": "vibe-mobile" })).await;
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "rotate self OK: {v}");
+    let v = mcp_call(&i.client, &url, &mar_tok, "revoke_user_token", serde_json::json!({ "name": "mar", "token_name": "vibe-mobile" })).await;
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "revoke self OK: {v}");
+    // ... et sur un autre user refusé
+    let v = mcp_call(&i.client, &url, &mar_tok, "revoke_user_token", serde_json::json!({ "name": "admin", "token_name": "x" })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "revoke autrui refusé: {v}");
 }
