@@ -642,6 +642,7 @@ mod profile_tests {
             tokens: vec![],
             token_hash: None,
             reset_token_hash: None,
+        mcp_login_hash: None,
             max_sites,
             profile: profile.map(|s| s.to_string()),
             totp_secret: None,

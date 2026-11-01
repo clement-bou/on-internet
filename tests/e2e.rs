@@ -3413,3 +3413,56 @@ async fn ac31_self_email_change() {
         .json(&serde_json::json!({ "email": "nemo@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 409, "email déjà pris par un autre compte");
 }
+
+/// AC-32 : magic login contextuel MCP (ADR-0018) — tool ui_link génère un
+/// lien one-shot (5 min) ; le GET ouvre une session cookie et redirige vers
+/// next (validé, pas d'open redirect) ; le replay est refusé.
+#[tokio::test]
+async fn ac32_ui_link_magic_login() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("uilink").await;
+    let url = format!("{}/mcp", i.base);
+    async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
+        client.post(url).bearer_auth(tok)
+            .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+            .send().await.unwrap().json::<Value>().await.unwrap()
+    }
+
+    // Tool : lien généré pour l'appelant.
+    let v = mcp_call(&i.client, &url, &i.admin_token, "ui_link", serde_json::json!({})).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(v["result"].get("isError").is_none(), "ui_link ok: {v}");
+    assert!(txt.contains("/auth/mcp-login?token="), "lien one-shot: {txt}");
+    let link = serde_json::from_str::<Value>(txt).unwrap()["url"].as_str().unwrap().to_string();
+
+    // Open redirect : un next externe est refusé par le tool.
+    let v = mcp_call(&i.client, &url, &i.admin_token, "ui_link", serde_json::json!({ "next": "https://evil.example.com/" })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "next externe refusé: {v}");
+    // ... mais un chemin relatif est accepté et propagé.
+    let v = mcp_call(&i.client, &url, &i.admin_token, "ui_link", serde_json::json!({ "next": "/panel" })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let link2 = serde_json::from_str::<Value>(txt).unwrap()["url"].as_str().unwrap().to_string();
+    assert!(link2.contains("&next=%2Fpanel"), "next relatif encodé: {link2}");
+
+    // Consommation : 303 + cookie de session + Location = next.
+    let noredir = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let res = noredir.get(&link2).send().await.unwrap();
+    assert_eq!(res.status(), 303, "redirection après magic login");
+    assert_eq!(res.headers().get("location").unwrap(), "/panel");
+    let cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    assert!(cookie.contains("on-internet_session="), "cookie de session posé: {cookie}");
+    let sess = cookie.split(';').next().unwrap().to_string();
+
+    // La session fonctionne (whoami) ...
+    let res = i.req("GET", "/auth/whoami").await.header("cookie", &sess).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let me: Value = res.json().await.unwrap();
+    assert_eq!(me["name"], "admin", "session = l'appelant du tool");
+
+    // ... et le lien est ONE-SHOT : replay -> 401.
+    let res = noredir.get(&link2).send().await.unwrap();
+    assert_eq!(res.status(), 401, "replay refusé");
+    // Un lien plus ancien (link) est invalidé par la génération de link2.
+    let res = noredir.get(&link).send().await.unwrap();
+    assert_eq!(res.status(), 401, "lien précédent invalidé");
+}

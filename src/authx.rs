@@ -19,6 +19,8 @@ pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 pub const TOKEN_TTL_SECS: i64 = 90 * 24 * 3600;
 pub const INVITE_TTL_SECS: i64 = 24 * 3600;
 pub const RESET_TTL_SECS: i64 = 3600;
+/// Magic login contextuel MCP (ADR-0018) : très court.
+pub const MCP_LOGIN_TTL_SECS: i64 = 300;
 /// Lien de partage (grants, ADR-0008) : même TTL que les invitations.
 pub const SHARE_TTL_SECS: i64 = 24 * 3600;
 
@@ -102,6 +104,10 @@ pub struct AuthUser {
     /// Hash du magic link de reset en cours (usage unique).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_token_hash: Option<String>,
+    /// Hash du magic login MCP en cours (ADR-0018 — usage unique, un seul
+    /// lien actif par user : un nouveau lien invalide le précédent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_login_hash: Option<String>,
     /// Quota : nombre maximum de sites (None = illimité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sites: Option<usize>,

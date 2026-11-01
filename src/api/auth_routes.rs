@@ -505,6 +505,7 @@ pub(crate) async fn create_invite(
         tokens: vec![],
         token_hash: None,
         reset_token_hash: None,
+        mcp_login_hash: None,
         max_sites: None, // le PROFIL décide (ADR-0012)
         profile: None,
         totp_secret: None,
@@ -581,6 +582,154 @@ pub(crate) async fn create_reset(
         }
     });
     Ok(Json(ResetResponse { emailed_to }))
+}
+
+/// ADR-0018 — magic login contextuel MCP : un one-shot de 5 minutes,
+/// lié au user du token agent, qui ouvre une session cookie normale.
+
+/// Domaine registrable de l'URL publique ("on-internet.cloud") ; vide si
+/// l'hôte n'est pas un vrai domaine (tests en 127.0.0.1).
+fn registrable_of(cfg: &crate::store::Config) -> String {
+    let public = cfg.server.public_url.as_deref().unwrap_or("");
+    let host = public
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2 && parts.iter().any(|p| p.chars().any(|c| c.is_ascii_alphabetic())) {
+        parts[parts.len() - 2..].join(".")
+    } else {
+        String::new()
+    }
+}
+
+/// `next` valide (anti open-redirect) : chemin relatif `/...` ou URL
+/// https sur un hôte de la plateforme (apex, admin, sous-domaine user).
+pub(crate) fn is_valid_next(cfg: &crate::store::Config, next: &str) -> bool {
+    if next.is_empty() {
+        return true;
+    }
+    if next.starts_with('/') && !next.starts_with("//") {
+        return true;
+    }
+    let Some(h) = next
+        .strip_prefix("https://")
+        .map(|s| s.split('/').next().unwrap_or(""))
+    else {
+        return false;
+    };
+    let reg = registrable_of(cfg);
+    !reg.is_empty() && (h == reg || h.ends_with(&format!(".{reg}")))
+}
+
+/// Cible par défaut : la page user de l'appelant ; "/" en tests.
+fn ui_next_target(cfg: &crate::store::Config, user: &str, next: Option<&str>) -> String {
+    let reg = registrable_of(cfg);
+    let default = if reg.is_empty() {
+        "/".to_string()
+    } else {
+        format!("https://{user}.{reg}/")
+    };
+    match next {
+        None | Some("") => default,
+        Some(n) if is_valid_next(cfg, n) => n.to_string(),
+        Some(_) => default,
+    }
+}
+
+/// Génère le lien one-shot pour le user appelant (tool MCP `ui_link`).
+/// Un nouveau lien remplace le précédent (hash stocké, consommé à l'usage).
+pub(crate) async fn mcp_login_link(
+    state: &crate::store::AppState,
+    user: &str,
+    next: Option<&str>,
+) -> Result<String, String> {
+    if let Some(n) = next {
+        if !n.is_empty() && !is_valid_next(&state.cfg.read().expect("lock config").clone(), n) {
+            return Err(
+                "next invalide : chemin relatif /... ou URL https sur un hôte de la plateforme"
+                    .into(),
+            );
+        }
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let secret = authx::session_secret(&cfg).ok_or("secret de session absent")?;
+    let token = authx::sign_token(&secret, "mcplogin", user, authx::MCP_LOGIN_TTL_SECS);
+    let u = cfg
+        .auth
+        .users
+        .iter_mut()
+        .find(|u| u.name == user)
+        .ok_or("utilisateur introuvable")?;
+    u.mcp_login_hash = Some(authx::hash_token(&token));
+    let target = ui_next_target(&cfg, user, next);
+    crate::store::persist(state, cfg).map_err(|m| m)?;
+    let base = crate::api::base_url(&HeaderMap::new(), &state.cfg.read().expect("lock config").clone());
+    Ok(format!(
+        "{base}/auth/mcp-login?token={token}&next={}",
+        urlencoding_compat(&target)
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct McpLoginQuery {
+    pub token: String,
+    pub next: Option<String>,
+}
+
+/// Consomme le lien : vérifie la signature + le hash one-shot, ouvre une
+/// session cookie normale et redirige vers `next` (validé).
+pub(crate) async fn mcp_login(
+    State(state): State<crate::store::AppState>,
+    headers: HeaderMap,
+    Query(q): Query<McpLoginQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let secret = authx::session_secret(&cfg)
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".into()))?;
+    let (purpose, user_name) = authx::verify_token(&secret, &q.token)
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()))?;
+    if purpose != "mcplogin" {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide".into()));
+    }
+    // One-shot : le hash stocké est consommé (un replay -> 401).
+    {
+        let u = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == user_name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".into()))?;
+        let expected = u.mcp_login_hash.take().unwrap_or_default();
+        if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&q.token)) {
+            return Err((StatusCode::UNAUTHORIZED, "lien invalide ou déjà utilisé".into()));
+        }
+    }
+    let target = ui_next_target(&cfg, &user_name, q.next.as_deref());
+    let domain = cookie_domain(&cfg);
+    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    let session = crate::sessions::create(
+        &state,
+        &user_name,
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    );
+    let secure = secure_request(&headers);
+    let cookie = authx::session_cookie(&session.id, secure, domain.as_deref());
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::SET_COOKIE, cookie),
+            (header::LOCATION, target),
+        ],
+    ))
 }
 
 /// Acceptation d'un magic link (invitation ou reset) : fixe le mot de
@@ -1156,6 +1305,7 @@ pub(crate) async fn share_accept(
                 tokens: vec![],
                 token_hash: None,
                 reset_token_hash: None,
+        mcp_login_hash: None,
                 max_sites: None, // le PROFIL décide (ADR-0012)
                 profile: None,
                 totp_secret: None,
@@ -1413,6 +1563,7 @@ pub(crate) async fn approve_invite_core(
         tokens: vec![],
         token_hash: None,
         reset_token_hash: None,
+        mcp_login_hash: None,
         max_sites: None, // le PROFIL décide (ADR-0012)
         profile: None,
         totp_secret: None,

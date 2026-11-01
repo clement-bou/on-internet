@@ -353,6 +353,16 @@ fn tools_definition() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "ui_link",
+            "description": "Generates a ONE-SHOT magic login link (5 min TTL) that opens the caller's web session and lands on the user page, or on `next` if given (relative /path or https://<anything>.on-platform URL). Share it with the human in the conversation so they can reach the UI without typing credentials. Single use; a new link invalidates the previous one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "next": { "type": "string", "description": "Optional destination after login: /path or a platform https URL" }
+                }
+            }
+        },
+        {
             "name": "account_info",
             "description": "Returns the caller's account: sites count, quota (max sites) and remaining slots, and sites shared WITH the caller (with their access channels ui/api/mcp). Use this to answer 'how many sites do I have', 'how much quota is left' or 'what has been shared with me'. Access tokens for api/mcp shares are revealed only in the web panel, never here.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -1129,6 +1139,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     tokens: vec![],
                     token_hash: None,
                     reset_token_hash: None,
+                    mcp_login_hash: None,
                     max_sites: Some(cfg.auth.default_max_sites),
                     profile: None,
                     totp_secret: None,
@@ -1376,6 +1387,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             match r {
                 Ok(axum::Json(v)) => Ok(v),
                 Err((_, msg)) => Err(msg),
+            }
+        }
+        "ui_link" => {
+            let next = args.get("next").and_then(|v| v.as_str()).map(|s| s.to_string());
+            match crate::api::auth_routes::mcp_login_link(state, &identity.name, next.as_deref()).await {
+                Ok(url) => Ok(serde_json::json!({ "url": url })),
+                Err(e) => Err(e),
             }
         }
         "account_info" => {

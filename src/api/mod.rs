@@ -307,6 +307,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/auth/set-password", post(auth_routes::set_password))
         .route("/auth/email", axum::routing::put(auth_routes::set_email))
+        .route("/auth/mcp-login", get(auth_routes::mcp_login))
         .route("/auth/invites", post(auth_routes::create_invite))
         .route("/auth/resets", post(auth_routes::create_reset))
         .route(

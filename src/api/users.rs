@@ -191,6 +191,7 @@ pub(crate) async fn create_user(
     }],
         token_hash: None,
         reset_token_hash: None,
+        mcp_login_hash: None,
         max_sites: None, // le PROFIL décide (ADR-0012)
         profile: None,
         totp_secret: None,
