@@ -102,6 +102,9 @@ fn apex_entry_wired() {
     assert!(apex.contains("proxy_pass http://127.0.0.1:8180/panel;"));
     assert!(apex.contains("location /auth/ {"));
     assert!(apex.contains("location = /mcp {"));
+    assert!(apex.contains("location = /.well-known/oauth-authorization-server {"));
+    assert!(apex.contains("location = /mcp/.well-known/oauth-authorization-server {"));
+    assert!(apex.contains("location /oauth/ {"));
     assert!(apex.contains("return 301 https://admin.on-internet.cloud$request_uri;"));
     assert!(!apex.contains("api.on-internet.cloud"), "plus de référence à l'hôte décommissionné");
 }

@@ -190,6 +190,11 @@ document.getElementById('toks').innerHTML = (D.tokens||[]).map(tk =>
   + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' \u00b7 '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>'
   + '<div class="row"><button class="chan" data-tokrot="'+esc(tk.name)+'">'+t('rotate_btn')+'</button>'
   + '<button class="chan danger" data-tokdel="'+esc(tk.name)+'">'+t('revoke')+'</button></div></div>').join('') || '<p class="mut">'+t('no_tokens')+'</p>';
+// Créer un token d'agent : nom + bouton — valeur révélée UNE fois.
+document.getElementById('toks').insertAdjacentHTML('afterend',
+  '<div class="row" style="margin-top:10px">'
+  + '<input id="tok-new-name" placeholder="'+t('token_new_name_ph')+'" style="flex:1;min-width:160px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--txt);padding:8px 10px;font-size:.85rem">'
+  + '<button class="chan" id="tok-new-btn">'+t('token_create_btn')+'</button></div>');
 // Endpoint MCP canonique (apex) : toujours affiché sur la page user.
 const __reg = location.hostname.split('.').slice(-2).join('.');
 const MCPURL = /[a-z]/i.test(__reg) && !/^\d+(\.\d+)+$/.test(__reg) ? 'https://'+__reg+'/mcp' : location.origin+'/mcp';
@@ -445,6 +450,25 @@ MENU.onclick = async e => {
       closeMenu(); toast(t('updated_ok')); setTimeout(() => location.reload(), 700);
     }
   } catch (err) { unbusy(b); toast(t('err_generic') + (err.message ? ' — ' + String(err.message).slice(0,80) : ''), true); }
+};
+document.getElementById('tok-new-btn').onclick = async function() {
+  const b = this;
+  const nm = document.getElementById('tok-new-name').value.trim();
+  if (!nm) { document.getElementById('tok-new-name').focus(); return; }
+  busy(b); toast(t('working'));
+  try {
+    const r = await api('POST', 'users/'+encodeURIComponent((window.__HOME_DATA__.user||{}).name)+'/tokens', { name: nm });
+    unbusy(b);
+    document.getElementById('tok-new-name').value = '';
+    const box = document.getElementById('toks');
+    box.insertAdjacentHTML('beforeend',
+      '<div class="sess"><div style="width:100%"><strong>'+esc(nm)+'</strong> <span class="badge bllm">LLM</span>'
+      + '<div style="margin-top:8px;border-top:1px dashed var(--line);padding-top:8px">'
+      + '<span class="mut">'+t('token_created')+'</span> <code class="tokv" style="word-break:break-all">'+esc(r.token)+'</code> '
+      + '<button class="ghost" id="tok-new-copy">'+t('copy_url')+'</button></div></div></div>');
+    document.getElementById('tok-new-copy').onclick = () => { navigator.clipboard.writeText(r.token); toast(t('copied')); };
+    toast(t('updated_ok'));
+  } catch (e) { unbusy(b); toast(t('err_generic') + ' \u2014 ' + String(e.message).slice(0,80), true); }
 };
 document.getElementById('mcp-copy').onclick = () => {
   navigator.clipboard.writeText(document.getElementById('mcp-url').textContent);
