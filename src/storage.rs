@@ -639,12 +639,24 @@ pub async fn app_s3_env(
     }
     let entry = ensure_app_key(state, owner, site).await.ok()?;
     let secret = entry.secret_key.clone()?;
-    Some(vec![
+    let mut env = vec![
         ("S3_ENDPOINT".into(), cfg.storage.app_s3_endpoint.clone()),
         ("S3_ACCESS_KEY".into(), entry.access_key.clone()),
         ("S3_SECRET_KEY".into(), secret),
         ("S3_REGION".into(), "on-internet".into()),
-    ])
+    ];
+    // Bucket lié au site -> S3_BUCKET (nom complet <user>-<name>). Évite le
+    // piège du nom deviné : sans ça, les apps inventent un nom de bucket
+    // et tombent en NoSuchBucket (constaté sur l'app todo, 2026-11-01).
+    if let Some(b) = cfg
+        .storage
+        .buckets
+        .iter()
+        .find(|b| b.owner == owner && b.site.as_deref() == Some(site))
+    {
+        env.push(("S3_BUCKET".into(), b.full_name.clone()));
+    }
+    Some(env)
 }
 
 /// Révoque la clé S3 d'une app (suppression du site, conversion en
