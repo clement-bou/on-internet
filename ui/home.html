@@ -140,7 +140,15 @@ if ((D.user?.role) === 'admin') {
 // thème
 const th = localStorage.getItem('on-internet_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = th; document.body.classList.toggle('dark', th==='dark');
-document.getElementById('theme-btn').onclick = () => { const n = th==='dark'?'light':'dark'; localStorage.setItem('on-internet_theme', n); document.documentElement.dataset.theme = n; document.body.classList.toggle('dark', n==='dark'); };
+// Le handler relit le thème COURANT à chaque clic (dataset.theme) — pas la
+// valeur de chargement : sinon le toggle ne marche qu'une fois (bug 2026-11-02).
+document.getElementById('theme-btn').onclick = () => {
+  const cur = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const n = cur === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('on-internet_theme', n);
+  document.documentElement.dataset.theme = n;
+  document.body.classList.toggle('dark', n === 'dark');
+};
 document.getElementById('lang-btn').textContent = LANG.toUpperCase() + ' ▾';
 document.getElementById('lang-btn').onclick = () => { const n = LANG==='en'?'fr':'en'; localStorage.setItem('on-internet_lang', n); location.reload(); };
 // sections
