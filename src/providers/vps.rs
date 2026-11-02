@@ -1084,6 +1084,42 @@ pub async fn update_app(
     Ok(())
 }
 
+/// #34 — Redéploie une app depuis les sources STOCKÉES sur l'hôte, sans
+/// renvoyer de dossier projet. Cas d'usage : l'agent a perdu les sources
+/// locales (incident 2026-11-01), ou ré-appliquer l'environnement du
+/// conteneur (S3_BUCKET après un link_bucket). Port, méta et visibilité
+/// inchangés.
+pub async fn redeploy_app(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<()> {
+    check_ns(user, name)?;
+    let meta = site_meta(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+    if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("redeploy ne s'applique qu'aux apps (kind=app) — envoyez html via update_site pour un site statique"));
+    }
+    let port = meta
+        .app_port
+        .ok_or_else(|| anyhow!("méta d'app sans port : recréez le site"))?;
+    // Les sources vivent côté hôte (posées par create/update). Sans
+    // Dockerfile, le build échouerait de façon opaque — message clair ici.
+    let ad = shq(&app_dir(env, user, name));
+    run_ssh(
+        env,
+        &format!("{PODMAN_PREFIX}test -f {ad}/Dockerfile"),
+        None,
+    )
+    .await
+    .map_err(|_| {
+        anyhow!("sources absentes sur l'hôte : renvoyez le dossier projet (files) via update_site, ou recréez le site")
+    })?;
+    build_run_app(env, user, name, port, s3_env, false).await
+}
+
 /// Supprime une app : conteneur, image, sources, méta webroom, map nginx.
 /// Idempotent.
 pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()> {

@@ -2673,6 +2673,7 @@ async fn ac22_mcp_full_catalog() {
         "list_archive", "account_info", "create_bucket", "list_buckets",
         "list_profiles", "create_profile", "update_profile", "delete_profile", "link_bucket",
         "set_user_profile", "publish_preview", "discard_preview", "report_feedback", "update_share", "me_overview",
+        "redeploy_site",
     ] {
         assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");
     }
@@ -3583,4 +3584,51 @@ async fn ac34_forgot_password_self_service() {
     let res = i.req("POST", "/auth/login").await
         .json(&serde_json::json!({ "login": "erin", "password": pw_c })).send().await.unwrap();
     assert_eq!(res.status(), 200);
+}
+
+// ---------- AC-35 : redeploy_site depuis les sources stockées (#34) ----------
+
+#[tokio::test]
+async fn ac35_redeploy_from_stored_sources() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        eprintln!("skip: podman requis pour redeploy_site");
+        return;
+    }
+    let i = Instance::start("redeploy").await;
+    // App qui répond sur 8080 (le healthcheck sonde le port).
+    let files = serde_json::json!({
+        "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
+        "server.py": "from http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/plain'); self.end_headers(); self.wfile.write(b'v1')\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n",
+    });
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "rdapp", "kind": "app", "public": true, "files": files }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "app créée: {res:?}");
+
+    // MCP redeploy_site : AUCUN files — rebuild depuis les sources stockées.
+    // Le healthcheck intégré fait échouer l'appel si le conteneur crashe.
+    let url = format!("{}/mcp", i.base);
+    let r = i.client.post(&url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "redeploy_site", "arguments": { "name": "rdapp" } } }))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(t.contains("redeployed"), "redeploy sans files doit marcher: {r}");
+
+    // Site statique : refus propre (409 actionnable), pas un 500.
+    let res = create_site(&i, &i.admin_token, "rdpage", "<h1>p</h1>", None).await;
+    assert_eq!(res.status(), 200);
+    let res = i.req("POST", "/sites/rdpage/redeploy").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 409, "redeploy d'un site statique refusé: {res:?}");
+
+    // Site inexistant : 404.
+    let res = i.req("POST", "/sites/ghost/redeploy").await
+        .bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 404);
+
+    // Nettoyage.
+    let _ = i.req("DELETE", "/sites/rdapp").await.bearer_auth(&i.admin_token).send().await;
+    let _ = i.req("DELETE", "/sites/rdpage").await.bearer_auth(&i.admin_token).send().await;
 }

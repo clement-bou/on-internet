@@ -176,11 +176,28 @@ pub fn list_buckets(cfg: &Config, owner: Option<&str>) -> Vec<BucketEntry> {
 /// Lie (ou délie) un bucket à un site/app (F3, ADR-0015) : registre +
 /// grant/deny de la clé par app côté garage. `site = None` délie ET
 /// révoque l'accès de la clé par app (deny explicite).
+/// #34 — Garde-fou (incident 2026-11-01) : déplacer ou délier un bucket
+/// d'une app VIVANTE lui casse son stockage — sa clé S3 est deny au
+/// passage et son conteneur écrit dans le vide. Matrice de décision pure,
+/// testée en unit ; le déplacement d'un lien dangling (site supprimé)
+/// reste libre : c'est la réconciliation.
+pub fn bucket_move_requires_force(
+    old_site: Option<&str>,
+    new_site: Option<&str>,
+    old_site_live: bool,
+) -> bool {
+    if old_site == new_site {
+        return false; // re-lien identique : no-op sûr
+    }
+    old_site.is_some() && old_site_live
+}
+
 pub async fn link_bucket_site(
     state: &AppState,
     owner: &str,
     name: &str,
     site: Option<&str>,
+    force: bool,
 ) -> Result<BucketEntry> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let env = storage_env(&cfg0)?;
@@ -201,6 +218,22 @@ pub async fn link_bucket_site(
         return Err(anyhow!("accès refusé : bucket d'un autre utilisateur"));
     }
     let old_site = entry.site.clone();
+    // #34 — un agent qui « emprunte » un bucket déjà lié casse l'app
+    // propriétaire sans s'en rendre compte : refus sans force explicite.
+    let old_live = match old_site.as_deref() {
+        Some(old) if old != site.unwrap_or("") => crate::providers::vps::site_meta(env, owner, old)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        _ => false,
+    };
+    if !force && bucket_move_requires_force(old_site.as_deref(), site, old_live) {
+        let old = old_site.unwrap_or_default();
+        return Err(anyhow!(
+            "ce bucket est lié à l'app « {old} » — passez force:true pour le déplacer (l'app « {old} » perdra son accès S3)"
+        ));
+    }
     // Révoque l'ancienne liaison (deny explicite : la clé par app de
     // l'ancien site ne doit plus ouvrir ce bucket).
     if let Some(old) = old_site.as_deref() {
@@ -313,6 +346,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e.site, None);
+    }
+
+    /// #34 — matrice du garde-fou : seul le déplacement/déliaison d'un
+    /// bucket lié à une app VIVANTE exige force. Re-lien identique et
+    /// lien dangling (site supprimé) passent librement (réconciliation).
+    #[test]
+    fn bucket_move_requires_force_matrix() {
+        // Re-lien identique : jamais de force.
+        assert!(!bucket_move_requires_force(Some("todo"), Some("todo"), true));
+        assert!(!bucket_move_requires_force(None, None, false));
+        // Déplacement/déliaison depuis une app vivante : force exigée.
+        assert!(bucket_move_requires_force(Some("todo"), Some("autre"), true));
+        assert!(bucket_move_requires_force(Some("todo"), None, true));
+        // Lien dangling (site supprimé) : réconciliation libre.
+        assert!(!bucket_move_requires_force(Some("mort"), Some("todo"), false));
+        assert!(!bucket_move_requires_force(Some("mort"), None, false));
+        // Bucket jamais lié : libre.
+        assert!(!bucket_move_requires_force(None, Some("todo"), false));
     }
 
     #[test]

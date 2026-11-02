@@ -245,6 +245,47 @@ pub(crate) async fn update_site(
         .map_err(|e| super::internal_err("deploy", e))
 }
 
+/// #34 — Redéploie une app depuis les sources stockées (sans renvoyer
+/// files). Les messages actionnables remontent en clair ; le reste
+/// (stderr SSH) reste générique (M6).
+pub(crate) async fn redeploy_site(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(name): Path<String>,
+    Query(q): Query<SiteQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let user = target_user(&identity, q.user.as_deref())?;
+    access::require_site_access(&cfg, &identity, &user, &name)
+        .await
+        .map_err(access_err)?;
+    deploy::redeploy_site(
+        &cfg,
+        &user,
+        &name,
+        crate::storage::app_s3_env(&state, &user, &name).await.as_deref(),
+    )
+    .await
+    .map(|_| {
+        crate::git::schedule_sync(&state);
+        StatusCode::NO_CONTENT
+    })
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("introuvable") {
+            (StatusCode::NOT_FOUND, msg)
+        } else if msg.contains("redeploy ne s'applique")
+            || msg.contains("sources absentes")
+            || msg.starts_with("méta d'app")
+            || msg.contains("nécessite un environnement")
+        {
+            (StatusCode::CONFLICT, msg)
+        } else {
+            super::internal_err("redeploy_site", e)
+        }
+    })
+}
+
 pub(crate) async fn convert_site(
     State(state): State<AppState>,
     identity: Identity,

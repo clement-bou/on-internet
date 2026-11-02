@@ -165,6 +165,15 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "redeploy_site",
+            "description": "Redeploys an APP from the sources ALREADY STORED on the platform — no files argument, nothing to resend. Use when the local project folder was lost, or to re-apply the container environment (e.g. receive S3_BUCKET after a link_bucket, or new S3 credentials) without resending sources. Kind must be app; port/visibility/metadata unchanged. DEPLOY COST: same as update_site - image rebuild + container restart + startup health check (fails with container logs if the app crashes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "environment": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "discard_preview",
             "description": "Discards the preview slot of an app (container + sources + preview URL). The live site is untouched.",
             "inputSchema": {
@@ -205,12 +214,13 @@ fn tools_definition() -> Value {
         },
         {
             "name": "link_bucket",
-            "description": "Links an S3 bucket to an app (site) — or unlinks it (site omitted/null). Only the linked app's S3 key can then access the bucket (per-app keys, ADR-0015). Unlinking immediately denies the app key on the bucket. IMPORTANT: the linked bucket's full name (<user>-<name>) is injected as the S3_BUCKET env var of the app at its NEXT deploy — after linking (or unlinking), redeploy the app (update_site) so it receives the change.",
+            "description": "Links an S3 bucket to an app (site) — or unlinks it (site omitted/null). Only the linked app's S3 key can then access the bucket (per-app keys, ADR-0015). Unlinking immediately denies the app key on the bucket. GUARD (#34): moving or unlinking a bucket that belongs to a LIVE app requires force:true — otherwise the request fails with a conflict; the owning app would lose its S3 access. A dangling link (site already deleted) moves freely without force. IMPORTANT: the linked bucket's full name (<user>-<name>) is injected as the S3_BUCKET env var of the app at its NEXT deploy — after linking (or unlinking), redeploy the app (update_site with files, or redeploy_site to reuse the stored sources).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Bucket name (short or full)" },
-                    "site": { "type": "string", "description": "App/site name to link. Omit or null to UNLINK (the app key loses access immediately)." }
+                    "site": { "type": "string", "description": "App/site name to link. Omit or null to UNLINK (the app key loses access immediately)." },
+                    "force": { "type": "boolean", "description": "Required true to move/unlink a bucket owned by a LIVE app — that app would lose its S3 access. Free for dangling links." }
                 },
                 "required": ["name"]
             }
@@ -707,6 +717,38 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Err(e) => Err(e.to_string()),
             }
         },
+        "redeploy_site" => {
+            let Ok(name) = arg_str("name") else {
+                return tool_error("missing argument: name".to_string());
+            };
+            let environment = env_arg();
+            match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
+                Ok(st) => {
+                    if environment.map_or(false, |e| e != st.environment) {
+                        Err(format!("invalid environment: the site lives on {}", st.environment))
+                    } else {
+                        crate::deploy::redeploy_site(
+                            &cfg,
+                            &identity.name,
+                            &name,
+                            crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(),
+                        )
+                        .await
+                        .map(|_| {
+                            crate::git::schedule_sync(state);
+                            serde_json::to_value(serde_json::json!({
+                                "name": name,
+                                "redeployed": true,
+                                "note": "rebuilt from the stored sources; container environment re-applied"
+                            }))
+                            .unwrap()
+                        })
+                        .map_err(|e| e.to_string())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        },
         "convert_site" => {
             let Ok(name) = arg_str("name") else {
                 return tool_error("missing argument: name".to_string());
@@ -880,7 +922,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 None | Some(serde_json::Value::Null) => None,
                 Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             };
-            match crate::storage::link_bucket_site(state, &identity.name, name.trim(), site.as_deref()).await {
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            match crate::storage::link_bucket_site(state, &identity.name, name.trim(), site.as_deref(), force).await {
                 Ok(e) => serde_json::to_value(serde_json::json!({
                     "name": e.name, "full_name": e.full_name, "owner": e.owner, "site": e.site,
                     "note": if e.site.is_some() {

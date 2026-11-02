@@ -378,6 +378,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/sites/{name}/rename", post(sites::rename_site))
         .route("/sites/{name}/convert", post(sites::convert_site))
+        .route("/sites/{name}/redeploy", post(sites::redeploy_site))
         .route("/sites/{name}/publish-preview", post(sites::publish_preview_site))
         .route("/sites/{name}/discard-preview", post(sites::discard_preview_site))
         .route(

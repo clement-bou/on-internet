@@ -24,6 +24,10 @@ pub struct LinkBucketRequest {
     /// Site/app à lier ; null/absent = déliaison (révoque la clé par app).
     #[serde(default)]
     pub site: Option<String>,
+    /// #34 — déplacer/délier un bucket lié à une app vivante exige
+    /// force:true (sinon 409 : l'app propriétaire perdrait son S3).
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -102,7 +106,8 @@ pub(crate) async fn link_bucket(
     Json(req): Json<LinkBucketRequest>,
 ) -> Result<Json<BucketOut>, (StatusCode, String)> {
     let site = req.site.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match crate::storage::link_bucket_site(&state, &identity.name, name.trim(), site).await {
+    let force = req.force.unwrap_or(false);
+    match crate::storage::link_bucket_site(&state, &identity.name, name.trim(), site, force).await {
         Ok(e) => {
             let quota = state.cfg.read().expect("lock config").storage.bucket_quota_mb;
             Ok(Json(out(&e, quota, None)))
@@ -111,6 +116,9 @@ pub(crate) async fn link_bucket(
             let msg = e.to_string();
             if msg.contains("introuvable") || msg.contains("invalide") {
                 Err(err(StatusCode::NOT_FOUND, msg))
+            } else if msg.contains("est lié à l'app") {
+                // #34 — garde-fou : conflit actionnable, pas un 500.
+                Err(err(StatusCode::CONFLICT, msg))
             } else if msg.contains("accès refusé") {
                 Err(err(StatusCode::FORBIDDEN, msg))
             } else {

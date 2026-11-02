@@ -464,6 +464,34 @@ pub async fn update_site(
     }
 }
 
+/// #34 — Redéploie une APP depuis les sources stockées sur l'hôte, sans
+/// renvoyer de dossier projet : l'agent qui a perdu ses sources locales
+/// redéploie à l'identique ; sert aussi à ré-appliquer l'environnement du
+/// conteneur (S3_BUCKET après un link_bucket). Même contrat de santé que
+/// create/update : un crash au démarrage échoue avec les logs.
+pub async fn redeploy_site(
+    cfg: &Config,
+    user: &str,
+    name: &str,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<()> {
+    validate_name(name)?;
+    crate::domain::validate_name(user)?;
+    let env_name = site_status(cfg, user, name).await?.environment;
+    let env = resolve_site_env(cfg, None, user, name).await?;
+    if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
+        return Err(anyhow!("redeploy : nécessite un environnement VPS"));
+    }
+    crate::providers::vps::redeploy_app(env, user, name, s3_env).await?;
+    if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
+        if let Some(port) = m.app_port {
+            app_healthcheck_or_logs(env, user, name, port).await?;
+        }
+    }
+    crate::access::invalidate_meta(&env_name, user, name);
+    Ok(())
+}
+
 /// HTML courant d'un site sur un environnement précis (None si absent).
 pub async fn get_site_html(cfg: &Config, env_name: &str, user: &str, name: &str) -> Result<Option<String>> {
     validate_name(name)?;
