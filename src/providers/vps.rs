@@ -398,7 +398,7 @@ pub async fn rename_app(
         .map(|vars| vars.iter().map(|(k, v)| format!("--env {}={}", shq(k), shq(v))).collect::<Vec<_>>().join(" "))
         .unwrap_or_default();
     let remote = format!(
-        "set -e;          [ -d {fa} ] || {{ echo 'app {from} introuvable' >&2; exit 1; }};          [ ! -e {td} ] || {{ echo 'le nom {to} existe déjà' >&2; exit 1; }};          port=$(grep -o '\\\"app_port\\\":[0-9]*' {fd}/.on-internet.json | cut -d: -f2);          [ -n \"$port\" ] || {{ echo 'pas de port alloué' >&2; exit 1; }};          mv {fd} {td} && mv {fa} {ta};          [ -d {fpv} ] && mv {fpv} {tpv} || true;          (podman network inspect {nn} >/dev/null 2>&1 || podman network create --internal {nn});          (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage && podman network connect {nn} oi-garage) 2>/dev/null || true;          img=$(podman inspect -f '{{{{.ImageName}}}}' {oc} 2>/dev/null || echo {oc});          (podman rm -f {oc} 2>/dev/null || true); podman run -d --name {nc} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {nn} {env_flags} -p {APP_LOOPBACK}:$port:{APP_CONTAINER_PORT} \"$img\";          podman tag \"$img\" {nc} 2>/dev/null || true;                    (podman network rm -f {on} 2>/dev/null || true)",
+        "set -e;          [ -d {fa} ] || {{ echo 'app {from} introuvable' >&2; exit 1; }};          [ ! -e {td} ] || {{ echo 'le nom {to} existe déjà' >&2; exit 1; }};          port=$(grep -o '\\\"app_port\\\":[0-9]*' {fd}/.on-internet.json | cut -d: -f2);          [ -n \"$port\" ] || {{ echo 'pas de port alloué' >&2; exit 1; }};          mv {fd} {td} && mv {fa} {ta};          [ -d {fpv} ] && mv {fpv} {tpv} || true;          (podman network inspect {nn} >/dev/null 2>&1 || podman network create --internal {nn});          (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage && podman network connect {nn} oi-garage) 2>/dev/null || true;          img=$(podman inspect -f '{{{{.ImageName}}}}' {oc} 2>/dev/null || echo {oc});          (podman rm -f {oc} 2>/dev/null || true); podman run -d --name {nc} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {nn} {env_flags} -p {APP_LOOPBACK}:$port:{APP_CONTAINER_PORT} \"$img\";          podman tag \"$img\" {nc} 2>/dev/null || true;                    (podman network disconnect {on} oi-garage 2>/dev/null || true); (podman network rm -f {on} 2>/dev/null || true)",
         fd = shq(&from_dir), td = shq(&to_dir), fa = shq(&from_app), ta = shq(&to_app),
         fpv = shq(&from_pv), tpv = shq(&to_pv),
         oc = old_ctr, nc = new_ctr, on = old_net, nn = new_net, env_flags = env_flags,
@@ -717,10 +717,16 @@ async fn build_run_app(
     // le conteneur de stockage oi-garage y est connecté s'il tourne
     // (best effort : sans stockage configuré, l'app vit seule sur son
     // réseau, isolée et sans egress — c'est le défaut voulu).
+    // #31 (incident prod 2026-11-01) : self-heal — Garage est connecté à
+    // TOUS les réseaux d'apps vivantes, pas seulement celui du site en
+    // cours de déploiement. Un Garage recréé (crash, restart systemd)
+    // qui aurait perdu ses attachements est réparé au prochain déploiement.
     let net = app_network_name(user, name);
     let ensure_net = format!(
         "(podman network inspect {net} >/dev/null 2>&1 || podman network create --internal {net}) \
-         && ( (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage && podman network connect {net} oi-garage) 2>/dev/null; true )"
+         && ( (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage \
+              && for n in $(podman network ls --format '{{{{.Name}}}}' | grep '^oi-net-'); do \
+                   podman network connect \"$n\" oi-garage 2>/dev/null || true; done) 2>/dev/null; true )"
     );
     let remote = format!(
         "{PODMAN_PREFIX}cd {d} && podman build -t {ctr} . && {ensure_net} && (podman rm -f {ctr} 2>/dev/null || true) && podman run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && podman image prune -f"
@@ -809,7 +815,7 @@ pub async fn create_app(
     // créé (méta sans conteneur, ou conteneur cassé).
     if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
         let cleanup = format!(
-            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}",
+            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}",
             ctr = app_container_name(env, user, name),
             net = app_network_name(user, name),
             d = shq(&site_dir(env, user, name)),
@@ -1037,7 +1043,7 @@ pub async fn convert_app_to_static(
     }
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {ad}"),
+        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {ad}"),
         None,
     )
     .await?;
@@ -1087,7 +1093,7 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
     let remote = format!(
-        "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}"
+        "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}"
     );
     run_ssh(env, &remote, None).await?;
     regen_app_map(env).await?;

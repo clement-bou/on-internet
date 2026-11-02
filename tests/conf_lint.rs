@@ -117,3 +117,29 @@ fn subdomains_oauth_discovery_wired() {
     assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/.well-known/oauth-protected-resource;"));
     assert!(CONF.contains("location = /.well-known/oauth-authorization-server {"));
 }
+
+/// #31 (incident prod 2026-11-01) : `podman network rm -f` sur le réseau
+/// d'une app SIGTERM oi-garage s'il y est connecté (ensure_net le connecte
+/// à chaque déploiement) → l'unité systemd le recrée SANS ses attachements
+/// → S3 down pour toutes les apps. Invariant : tout `network rm -f` dans le
+/// provider VPS est PRÉCÉDÉ d'un `network disconnect <net> oi-garage` sur
+/// la même commande, et ensure_net self-heal Garage sur tous les réseaux.
+const VPS_SRC: &str = include_str!("../src/providers/vps.rs");
+
+#[test]
+fn network_rm_always_disconnects_garage() {
+    for line in VPS_SRC.lines().filter(|l| l.contains("network rm -f")) {
+        assert!(
+            line.contains("network disconnect") && line.contains("oi-garage"),
+            "#31 : network rm -f sans débrancher Garage d'abord : {line}"
+        );
+    }
+}
+
+#[test]
+fn ensure_net_self_heals_garage_on_all_app_networks() {
+    assert!(
+        VPS_SRC.contains("grep '^oi-net-'"),
+        "#31 : ensure_net doit reconnecter Garage à tous les réseaux d'apps (self-heal)"
+    );
+}
