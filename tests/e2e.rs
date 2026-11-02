@@ -2673,7 +2673,7 @@ async fn ac22_mcp_full_catalog() {
         "list_archive", "account_info", "create_bucket", "list_buckets",
         "list_profiles", "create_profile", "update_profile", "delete_profile", "link_bucket",
         "set_user_profile", "publish_preview", "discard_preview", "report_feedback", "update_share", "me_overview",
-        "redeploy_site",
+        "redeploy_site", "get_site_files",
     ] {
         assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");
     }
@@ -3631,4 +3631,73 @@ async fn ac35_redeploy_from_stored_sources() {
     // Nettoyage.
     let _ = i.req("DELETE", "/sites/rdapp").await.bearer_auth(&i.admin_token).send().await;
     let _ = i.req("DELETE", "/sites/rdpage").await.bearer_auth(&i.admin_token).send().await;
+}
+
+// ---------- AC-36 : get_site_files + update partielle (#36) ----------
+
+#[tokio::test]
+async fn ac36_get_files_and_partial_update() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        eprintln!("skip: podman requis pour ac36");
+        return;
+    }
+    let i = Instance::start("srcedit").await;
+    let server_py = "from http.server import BaseHTTPRequestHandler, HTTPServer\nSECRET_DEMO = \"sk-live-abcdef1234567890\"\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        b = b'v1' if self.path == '/' else b'{}'\n        self.send_response(200); self.send_header('Content-Type','text/plain'); self.end_headers(); self.wfile.write(b)\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n";
+    let files = serde_json::json!({
+        "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
+        "server.py": server_py,
+        "index.html": "<h1>v1</h1>",
+    });
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "srcapp", "kind": "app", "public": true, "files": files }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "app créée: {res:?}");
+
+    // 1. Lecture des sources : présentes, secret redacté.
+    let res = i.req("GET", "/sites/srcapp/files").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "get files: {res:?}");
+    let v: Value = res.json().await.unwrap();
+    let files_out = v["files"].as_object().unwrap();
+    assert!(files_out.contains_key("Dockerfile") && files_out.contains_key("server.py"), "fichiers présents: {v}");
+    let server_out = files_out["server.py"].as_str().unwrap();
+    assert!(!server_out.contains("sk-live-abcdef1234567890"), "secret NON redacté: {server_out}");
+    assert!(server_out.contains("***REDACTED***"), "pas de marque de redaction: {server_out}");
+    assert!(v["redacted"].as_array().unwrap().len() >= 1, "liste des redactions: {v}");
+
+    // 2. Update PARTIELLE : un seul fichier envoyé, fusionné avec le stocké.
+    let res = i.req("PUT", "/sites/srcapp").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "files": { "index.html": "<h1>v2</h1>" }, "partial": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "update partielle: {res:?}");
+    let res = i.req("GET", "/sites/srcapp/files").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    let files_out = v["files"].as_object().unwrap();
+    assert_eq!(files_out["index.html"].as_str().unwrap(), "<h1>v2</h1>", "index.html remplacé");
+    assert!(files_out.contains_key("server.py"), "server.py conservé par la fusion");
+    assert!(files_out.contains_key("Dockerfile"), "Dockerfile conservé par la fusion");
+
+    // 3. Update COMPLÈTE (sans partial) : remplacement intégral.
+    let res = i.req("PUT", "/sites/srcapp").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "files": {
+            "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
+            "server.py": server_py,
+            "index.html": "<h1>v3</h1>"
+        } }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "update complète: {res:?}");
+    let res = i.req("GET", "/sites/srcapp/files").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["files"]["index.html"].as_str().unwrap(), "<h1>v3</h1>");
+
+    // 4. Un autre user (non owner, non admin) ne peut PAS lire les sources.
+    let (_, _, _) = invited_user(&i, "frank", "frank@test.local").await;
+    let res = i.admin("POST", "/users/frank/tokens").await
+        .json(&serde_json::json!({ "name": "t" })).send().await.unwrap();
+    let frank_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("GET", "/sites/srcapp/files?user=admin").await.bearer_auth(&frank_tok).send().await.unwrap();
+    assert_eq!(res.status(), 403, "un non-owner ne lit pas les sources: {res:?}");
+
+    // Nettoyage.
+    let _ = i.req("DELETE", "/sites/srcapp").await.bearer_auth(&i.admin_token).send().await;
 }

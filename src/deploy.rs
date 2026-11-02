@@ -390,6 +390,7 @@ pub async fn update_site(
     expose_api: Option<bool>,
     preview: bool,
     files: Option<&std::collections::BTreeMap<String, String>>,
+    partial: bool,
     icon: Option<&str>,
     s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
@@ -419,10 +420,23 @@ pub async fn update_site(
                     return crate::providers::vps::set_app_expose(env, user, name, expose_mcp, expose_api).await;
                 }
                 let files = files.ok_or_else(|| {
-                    anyhow!("mise à jour d'une app : envoyez files (dossier projet complet), pas html")
+                    anyhow!("mise à jour d'une app : envoyez files (dossier projet complet, ou partiel avec partial:true), pas html")
                 })?;
-                crate::domain::validate_project_files(files)?;
-                crate::providers::vps::update_app(env, user, name, files, s3_env, expose_mcp, expose_api).await?;
+                // #36 — update partielle : on fusionne avec les sources
+                // stockées (Dockerfile et fichiers non fournis conservés).
+                let files = if partial {
+                    let mut merged = crate::providers::vps::app_files(env, user, name)
+                        .await?
+                        .unwrap_or_default();
+                    for (k, v) in files.iter() {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    merged
+                } else {
+                    files.clone()
+                };
+                crate::domain::validate_project_files(&files)?;
+                crate::providers::vps::update_app(env, user, name, &files, s3_env, expose_mcp, expose_api).await?;
                 // Santé post-déploiement : crash au démarrage -> erreur AVEC les logs.
                 if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
                     if let Some(port) = m.app_port {
@@ -490,6 +504,39 @@ pub async fn redeploy_site(
     }
     crate::access::invalidate_meta(&env_name, user, name);
     Ok(())
+}
+
+/// #36 — Lit les sources STOCKÉES d'une app (kind=app), avec redaction des
+/// secrets évidents (clés API, mots de passe, blocs PEM, clés AWS). Le
+/// contrôle d'accès (owner/admin only, jamais les utilisateurs partagés)
+/// est fait par l'appelant via require_site_access. Les credentials S3 ne
+/// sont jamais dans les fichiers : ils sont injectés en env au runtime.
+pub async fn site_files(
+    cfg: &Config,
+    user: &str,
+    name: &str,
+) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>)> {
+    validate_name(name)?;
+    crate::domain::validate_name(user)?;
+    let env = resolve_site_env(cfg, None, user, name).await?;
+    if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
+        return Err(anyhow!("les sources ne sont lisibles que sur un environnement VPS"));
+    }
+    let meta = crate::providers::vps::site_meta(env, user, name).await?;
+    if meta.as_ref().and_then(|m| m.kind.as_deref()) != Some(crate::domain::KIND_APP) {
+        return Err(anyhow!("seules les apps (kind=app) ont des sources stockées — les sites statiques n'ont qu'un index.html déployé"));
+    }
+    let files = crate::providers::vps::app_files(env, user, name)
+        .await?
+        .ok_or_else(|| anyhow!("sources absentes sur l'hôte pour {name}"))?;
+    let mut redacted = std::collections::BTreeMap::new();
+    let mut warnings = Vec::new();
+    for (path, content) in &files {
+        let (clean, mut w) = crate::domain::redact_secrets_in_source(path, content);
+        warnings.append(&mut w);
+        redacted.insert(path.clone(), clean);
+    }
+    Ok((redacted, warnings))
 }
 
 /// HTML courant d'un site sur un environnement précis (None si absent).

@@ -182,6 +182,81 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
 }
 
+/// #36 — Redaction des secrets évidents dans une source avant de la
+/// renvoyer à un agent (get_site_files). Sans regex (pas de dépendance) :
+/// ligne par ligne pour les `clé: valeur`, balayage pour les blocs PEM et
+/// les clés AWS. Conservateur : ne touche qu'aux valeurs longues (>= 8) de
+/// clés bien connues — un faux positif ne casse que l'affichage, jamais
+/// le code déployé (la redaction ne s'applique qu'à la LECTURE).
+pub fn redact_secrets_in_source(path: &str, content: &str) -> (String, Vec<String>) {
+    const KEYWORDS: [&str; 10] = [
+        "api_key", "apikey", "api-key", "secret", "secret_key", "password", "passwd", "token",
+        "access_key", "private_key",
+    ];
+    let mut warnings: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(content.len());
+    let mut in_pem = false;
+    for line in content.lines() {
+        let low = line.to_lowercase();
+        // Blocs PEM : on masque tout entre BEGIN et END inclus.
+        if low.contains("-----begin") && low.contains("private key-----") {
+            in_pem = true;
+            warnings.push(format!("{path}: bloc de clé privée redacté"));
+        }
+        if in_pem {
+            out.push_str(&"*".repeat(line.chars().count()));
+            out.push('\n');
+            if low.contains("-----end") {
+                in_pem = false;
+            }
+            continue;
+        }
+        // Lignes `clé: valeur` / `clé = valeur` avec une clé connue.
+        let redacted = if let Some((key, value)) = line
+            .split_once([':', '='])
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().trim_matches(['"', '\''])))
+        {
+            if KEYWORDS.iter().any(|kw| key.contains(kw)) && value.len() >= 8 {
+                warnings.push(format!("{path}: valeur de « {} » redactée", key));
+                line.replacen(value, "***REDACTED***", 1)
+            } else {
+                line.to_string()
+            }
+        } else {
+            line.to_string()
+        };
+        out.push_str(&redacted);
+        out.push('\n');
+    }
+    // Clés AWS style AKIA[0-9A-Z]{16} n'importe où dans le texte.
+    // Deux passes : on collecte les plages d'abord (le balayage emprunte
+    // la chaîne, on ne peut pas la modifier en même temps).
+    let bytes = out.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 20 <= bytes.len() {
+        if &bytes[i..i + 4] == b"AKIA"
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            ranges.push((i, i + 20));
+            i += 20;
+        } else {
+            i += 1;
+        }
+    }
+    if !ranges.is_empty() {
+        warnings.push(format!("{path}: {} clé(s) AWS (AKIA...) redactée(s)", ranges.len()));
+        for (start, end) in ranges.into_iter().rev() {
+            out.replace_range(start..end, "***REDACTED***");
+        }
+    }
+    // On rend le contenu sans le newline final ajouté en trop si vide.
+    let out = out.strip_suffix('\n').map(|s| s.to_string()).unwrap_or(out);
+    (out, warnings)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -294,5 +369,39 @@ mod icon_tests {
         let evil = "https://x/<script>alert(1)</script>";
         let out = inject_icon("<html><head></head></html>", Some(evil));
         assert!(!out.contains("<script>"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_key_value_secrets() {
+        let src = "AWS_SECRET_ACCESS_KEY = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"\napi_key: 'abcdef1234567890'\npassword = short\nnormal = \"hello world this is long\"\n";
+        let (out, warns) = redact_secrets_in_source("config.py", src);
+        assert!(out.contains("***REDACTED***"), "{out}");
+        assert!(!out.contains("wJalrXUtnFEMI"), "secret AWS divulgué: {out}");
+        assert!(!out.contains("abcdef1234567890"), "api key divulguée: {out}");
+        assert!(out.contains("password = short"), "valeur courte conservée: {out}");
+        assert!(out.contains("normal = \"hello world this is long\""), "clé inconnue intacte: {out}");
+        assert_eq!(warns.len(), 2, "deux secrets redactés: {warns:?}");
+    }
+
+    #[test]
+    fn redacts_pem_and_aws_key() {
+        let src = "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkq\n-----END PRIVATE KEY-----\nkey = \"AKIAIOSFODNN7EXAMPLE\"\n";
+        let (out, warns) = redact_secrets_in_source("creds.pem", src);
+        assert!(!out.contains("MIIEvwIBADANBgkq"), "contenu PEM divulgué: {out}");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "clé AWS divulguée: {out}");
+        assert_eq!(warns.len(), 2, "{warns:?}");
+    }
+
+    #[test]
+    fn leaves_clean_code_untouched() {
+        let src = "BUCKET = os.environ.get(\"S3_BUCKET\", \"todo-data\")\nprint(\"listening\")\n";
+        let (out, warns) = redact_secrets_in_source("server.py", src);
+        assert_eq!(out, src.trim_end_matches('\n'), "code propre inchangé");
+        assert!(warns.is_empty());
     }
 }
