@@ -40,6 +40,8 @@
   h1 { font-size:1.6rem; letter-spacing:-.025em; font-weight:700; }
   h2 { font-size:1.25rem; margin-bottom:10px; letter-spacing:-.02em; font-weight:700; }
   .mut { color:var(--mut); font-size:.87rem; }
+  .mut a { color:var(--acc); text-decoration:none; }
+  .mut a:hover { text-decoration:underline; }
   .small { font-size:.8rem; }
   .card, .dcard, .stat, .popmenu, #lang-menu {
           box-shadow:inset 0 1px 0 rgba(255,255,255,.28), 0 8px 28px rgba(0,0,0,.07);
@@ -321,7 +323,14 @@
       <input id="login-code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
     </div>
     <button id="btn-login" data-i18n="login_btn"></button>
-    <p class="mut" style="margin-top:12px" data-i18n="login_forgot"></p>
+    <p class="mut" style="margin-top:12px"><a href="#" id="forgot-link" data-i18n="login_forgot"></a></p>
+  </div>
+  <div id="login-forgot-view" class="hidden">
+    <label for="forgot-id" data-i18n="login_id"></label>
+    <input id="forgot-id" autocomplete="username">
+    <button id="btn-forgot" data-i18n="login_forgot_btn"></button>
+    <p class="mut" id="forgot-sent" data-i18n="login_forgot_sent"></p>
+    <p class="mut" style="margin-top:8px"><a href="#" id="forgot-back" data-i18n="login_forgot_back"></a></p>
   </div>
   <div class="error" id="login-err"></div>
 </div>
@@ -835,6 +844,31 @@ async function doLoginPw() {
 }
 $('btn-login').onclick = loginPw;
 $('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') loginPw(); });
+
+// ---------- forgot password (#33) ----------
+function showForgot(on) {
+  $('login-pw-view').classList.toggle('hidden', on);
+  $('login-forgot-view').classList.toggle('hidden', !on);
+  $('login-err').textContent = '';
+  if (on) {
+    if (!$('forgot-id').value) $('forgot-id').value = $('login-id').value;
+    $('forgot-sent').classList.add('hidden');
+    $('forgot-id').focus();
+  }
+}
+$('forgot-link').onclick = e => { e.preventDefault(); showForgot(true); };
+$('forgot-back').onclick = e => { e.preventDefault(); showForgot(false); };
+async function sendForgot() {
+  $('login-err').textContent = '';
+  return busy('btn-forgot', async () => {
+    try {
+      await api('POST', '/auth/forgot-password', { login: $('forgot-id').value.trim() });
+      $('forgot-sent').classList.remove('hidden');
+    } catch (e) { $('login-err').textContent = e.message; }
+  });
+}
+$('btn-forgot').onclick = sendForgot;
+$('forgot-id').addEventListener('keydown', e => { if (e.key === 'Enter') sendForgot(); });
 $('btn-refresh').onclick = () => busy('btn-refresh', refresh);
 $('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} location.href = '/'; };
 

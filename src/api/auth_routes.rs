@@ -88,6 +88,17 @@ pub struct ResetResponse {
     pub emailed_to: String,
 }
 
+#[derive(Deserialize)]
+pub struct ForgotRequest {
+    /// Email ou nom d'utilisateur — même champ que le login.
+    pub login: String,
+}
+
+#[derive(Serialize)]
+pub struct ForgotResponse {
+    pub ok: bool,
+}
+
 // ---------- Auth : sessions humaines + magic links ----------
 
 /// Tentatives de login par compte : 5 échecs → blocage 15 min (M4). Le
@@ -563,16 +574,14 @@ pub(crate) async fn create_reset(
     let user = cfg
         .auth
         .users
-        .iter_mut()
+        .iter()
         .find(|u| u.name == req.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
     let to = user
         .email
         .clone()
         .ok_or_else(|| (StatusCode::CONFLICT, "cet utilisateur n'a pas d'email".to_string()))?;
-    let token = authx::sign_token(&secret, "reset", &req.name, authx::RESET_TTL_SECS);
-    user.reset_token_hash = Some(authx::hash_token(&token));
-    let reset_url = format!("{}/auth/accept?token={token}", apex_base(&cfg));
+    let reset_url = issue_reset_link(&mut cfg, &secret, &req.name);
     persist(&state, cfg)?;
     let emailed_to = to.clone();
     let cfg2 = state.cfg.read().expect("lock config").clone();
@@ -582,6 +591,106 @@ pub(crate) async fn create_reset(
         }
     });
     Ok(Json(ResetResponse { emailed_to }))
+}
+
+/// Signe le magic link de reset (one-shot, TTL 1 h), stocke son hash sur
+/// le user et retourne l'URL d'acceptation. Partagé par le reset admin
+/// (create_reset) et le self-service (forgot_password, #33) — les deux
+/// chemins restent identiques par construction.
+fn issue_reset_link(cfg: &mut crate::store::Config, secret: &str, user_name: &str) -> String {
+    let token = authx::sign_token(secret, "reset", user_name, authx::RESET_TTL_SECS);
+    if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user_name) {
+        u.reset_token_hash = Some(authx::hash_token(&token));
+    }
+    format!("{}/auth/accept?token={token}", apex_base(cfg))
+}
+
+/// #33 — anti-bombing du forgot-password : par identifiant, cooldown
+/// 60 s + plafond 5/h ; par IP, plafond 5/h seulement (pas de cooldown
+/// IP : deux users légitimes derrière le même NAT ne se bloquent pas).
+/// Les refus sont silencieux (même réponse générique) : aucun oracle.
+static FORGOT_RATE: Mutex<BTreeMap<String, Vec<i64>>> = Mutex::new(BTreeMap::new());
+const FORGOT_COOLDOWN_SECS: i64 = 60;
+const FORGOT_MAX_PER_HOUR: usize = 5;
+
+fn forgot_gate(key: &str, cooldown: bool) -> bool {
+    let mut m = FORGOT_RATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = authx::now_epoch();
+    let v = m.entry(key.to_string()).or_default();
+    v.retain(|t| now - *t < 3600);
+    if v.len() >= FORGOT_MAX_PER_HOUR {
+        return false;
+    }
+    if cooldown && v.last().is_some_and(|t| now - *t < FORGOT_COOLDOWN_SECS) {
+        return false;
+    }
+    v.push(now);
+    true
+}
+
+/// IP cliente (premier x-forwarded-for, posé par nginx) ; "-" si
+/// absente (accès direct en test).
+fn client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+        .to_string()
+}
+
+/// #33 — « Forgot password » self-service depuis la page de login : le
+/// MÊME magic link que le reset admin (one-shot 1 h, l'acceptation tue
+/// les tokens d'agents, M2), pour l'utilisateur trouvé par nom OU email.
+/// Anti-énumération : la réponse est identique que le compte existe,
+/// ait un email, ou non — seul l'email éventuel témoigne du compte.
+pub(crate) async fn forgot_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ForgotRequest>,
+) -> Result<Json<ForgotResponse>, (StatusCode, String)> {
+    let login = req.login.trim().to_lowercase();
+    if login.is_empty() || login.len() > 254 {
+        return Err((StatusCode::BAD_REQUEST, "identifiant invalide".into()));
+    }
+    let mut cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+        // État GLOBAL de la plateforme (rien à énumérer) : signal honnête.
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "livraison email désactivée".into(),
+        ));
+    }
+    let generic = || Json(ForgotResponse { ok: true });
+    if !forgot_gate(&format!("login:{login}"), true)
+        || !forgot_gate(&format!("ip:{}", client_ip(&headers)), false)
+    {
+        return Ok(generic());
+    }
+    if let Some(u) = cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| {
+            u.email.as_deref().map(str::to_lowercase) == Some(login.clone())
+                || u.name.to_lowercase() == login
+        })
+        .cloned()
+    {
+        if let (Some(to), Some(secret)) = (u.email.clone(), authx::session_secret(&cfg)) {
+            let reset_url = issue_reset_link(&mut cfg, &secret, &u.name);
+            persist(&state, cfg)?;
+            let cfg2 = state.cfg.read().expect("lock config").clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::mail::send_reset(&cfg2, &to, &reset_url).await {
+                    tracing::warn!("forgot-password email: {e}");
+                }
+            });
+        }
+    }
+    Ok(generic())
 }
 
 /// ADR-0018 — magic login contextuel MCP : un one-shot de 5 minutes,
@@ -1640,4 +1749,45 @@ pub(crate) async fn reject_invite_request(
     }
     persist(&state, cfg)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// forgot_gate (#33) : cooldown par identifiant, plafond 5/h, fenêtre
+    /// glissante 1 h. Timestamps injectés dans la map pour rester
+    /// déterministes — aucune attente réelle.
+    #[test]
+    fn forgot_gate_cooldown_and_cap() {
+        FORGOT_RATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert!(forgot_gate("t:login", true), "première demande acceptée");
+        assert!(
+            !forgot_gate("t:login", true),
+            "cooldown 60 s par identifiant"
+        );
+        assert!(
+            forgot_gate("t:login", false),
+            "sans cooldown (clé IP) : deux users derrière un même NAT passent"
+        );
+        // Plafond horaire : clé forgée déjà saturée.
+        let now = authx::now_epoch();
+        FORGOT_RATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "t:full".into(),
+                (0..FORGOT_MAX_PER_HOUR as i64)
+                    .map(|k| now - 100 - k)
+                    .collect(),
+            );
+        assert!(!forgot_gate("t:full", false), "plafond 5/h atteint");
+        // Fenêtre glissante : timestamps plus vieux qu'1 h → purgés.
+        FORGOT_RATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("t:old".into(), vec![now - 3700; FORGOT_MAX_PER_HOUR]);
+        assert!(forgot_gate("t:old", true), "fenêtre expirée : nouvelle demande ok");
+        FORGOT_RATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }

@@ -3523,3 +3523,64 @@ async fn ac33_proactive_exposure_and_app_tools() {
     // Nettoyage.
     let _ = mcp_call(&i.client, &url, &i.admin_token, "delete_site", serde_json::json!({ "name": "expo-app" })).await;
 }
+
+// ---------- AC-34 : forgot password self-service (#33) ----------
+
+#[tokio::test]
+async fn ac34_forgot_password_self_service() {
+    e2e_skip_if_no_ssh!();
+
+    let i = Instance::start("forgot").await;
+    let (_, pw_a, _) = invited_user(&i, "erin", "erin@test.local").await;
+    let baseline = i.smtp.bodies().len(); // l'invite d'erin
+
+    // Anti-énumération : login inconnu → même 200 générique, aucun email.
+    let res = i.req("POST", "/auth/forgot-password").await
+        .json(&serde_json::json!({ "login": "inconnu@test.local" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["ok"], true, "réponse générique");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(i.smtp.bodies().len(), baseline, "aucun email pour un compte inconnu");
+
+    // Self-service par EMAIL : magic link → nouveau mot de passe.
+    let res = i.req("POST", "/auth/forgot-password").await
+        .json(&serde_json::json!({ "login": "erin@test.local" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let link = i.smtp.wait_link("/auth/accept?token=").await;
+    let token = link.split("token=").nth(1).unwrap().to_string();
+    let pw_b = "NewPassw0rd!789";
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": token, "password": pw_b })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Ancien mot de passe mort, le nouveau vit.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "erin@test.local", "password": pw_a })).send().await.unwrap();
+    assert_eq!(res.status(), 401);
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "erin@test.local", "password": pw_b })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Anti-bombing silencieux : re-demande immédiate → 200 générique
+    // mais AUCUN second email (cooldown par identifiant).
+    let res = i.req("POST", "/auth/forgot-password").await
+        .json(&serde_json::json!({ "login": "erin@test.local" })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "le refus rate-limit est silencieux");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(i.smtp.bodies().len(), baseline + 1, "cooldown : pas de 2e email");
+
+    // Par NOM d'utilisateur aussi (l'utilisateur a oublié son email).
+    let res = i.req("POST", "/auth/forgot-password").await
+        .json(&serde_json::json!({ "login": "erin" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let link = i.smtp.wait_link("/auth/accept?token=").await;
+    let token = link.split("token=").nth(1).unwrap().to_string();
+    let pw_c = "ThirdPassw0rd!12";
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": token, "password": pw_c })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "erin", "password": pw_c })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}

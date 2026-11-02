@@ -284,6 +284,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/rename-username", axum::routing::put(users::rename_self_username))
         .route("/mcp", post(crate::mcp::post_mcp))
         .route("/auth/login", post(auth_routes::login))
+        .route("/auth/forgot-password", post(auth_routes::forgot_password))
         .route("/auth/logout", post(auth_routes::logout))
         .route(
             "/auth/sessions",
