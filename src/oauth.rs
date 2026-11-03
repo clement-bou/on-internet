@@ -725,6 +725,29 @@ pub(crate) async fn token(
                 return Err(token_err(StatusCode::BAD_REQUEST, "invalid_grant"));
             }
             let base_name = sanitize_token_name(&cfg, &rec.client_id);
+            // #35 : une reconnexion du MÊME client OAuth remplace ses
+            // anciennes connexions — sinon chaque reconnect minte un
+            // token de plus et le quota sature (429 « quota atteint »,
+            // incident 2026-11-02). On révoque les tokens de ce client
+            // AVANT de minter : le nouveau est émis juste après, donc
+            // aucun trou même si la révocation échoue.
+            {
+                let mut cfg2 = state.cfg.read().expect("lock config").clone();
+                if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == rec.user) {
+                    let before = u.tokens.len();
+                    let prefix = format!("{base_name}-");
+                    u.tokens
+                        .retain(|t| t.name != base_name && !t.name.starts_with(&prefix));
+                    let removed = before - u.tokens.len();
+                    if removed > 0 {
+                        tracing::info!(
+                            "oauth: {removed} ancien(s) token(s) du client « {base_name} » révoqués (reconnexion de {})",
+                            rec.user
+                        );
+                        let _ = persist(&state, cfg2);
+                    }
+                }
+            }
             let (access, refresh) = mint_agent_token(&state, &rec.user, &base_name)
                 .map_err(|(s, m)| token_err(s, &m))?;
             tracing::info!("oauth: token '{base_name}' minté pour {}", rec.user);

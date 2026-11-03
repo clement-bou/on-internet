@@ -3753,3 +3753,111 @@ async fn ac37_partial_update_keeps_detected_exposure() {
     // Nettoyage.
     let _ = mcp_call(&i.client, &url, &i.admin_token, "delete_site", serde_json::json!({ "name": "partapp" })).await;
 }
+
+// ---------- AC-38 : reconnexion OAuth révoque les anciens tokens du même client (#35) ----------
+
+#[tokio::test]
+async fn ac38_reconnect_revokes_previous_client_tokens() {
+    use sha2::Digest as _;
+    let i = Instance::start("oauth35").await;
+    let (_name, password, cookie) = invited_user(&i, "oscar", "oscar@example.com").await;
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // DCR : un client.
+    let res = i.req("POST", "/oauth/register").await
+        .json(&serde_json::json!({ "client_name": "Claude (test)", "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
+
+    // Un cycle complet authorize -> approve -> token, retourne l'access token.
+    async fn cycle(
+        i: &Instance,
+        no_redirect: &reqwest::Client,
+        cookie: &str,
+        password: &str,
+        client_id: &str,
+        redirect_uri: &str,
+    ) -> String {
+        use sha2::Digest as _;
+        let verifier = rand_hex(64);
+        let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
+        let auth_url = format!(
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st&code_challenge={}&code_challenge_method=S256",
+            urlencode(client_id), urlencode(redirect_uri), urlencode(&challenge),
+        );
+        // login OAuth (bon mot de passe) -> cookie de session
+        let res = no_redirect
+            .post(format!("{}/oauth/login", i.base))
+            .form(&[
+                ("login", "oscar"), ("password", password),
+                ("response_type", "code"), ("client_id", client_id),
+                ("redirect_uri", redirect_uri), ("state", "st"),
+                ("code_challenge", &challenge), ("code_challenge_method", "S256"),
+            ])
+            .send().await.unwrap();
+        assert_eq!(res.status(), 303);
+        let c = session_cookie(&res).expect("cookie session oauth");
+        // authorize avec session -> page de consentement
+        let res = i.client.get(format!("{}{}", i.base, auth_url))
+            .header(reqwest::header::COOKIE, &c).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let body = res.text().await.unwrap();
+        let consent = body.split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        // approve -> 303 callback avec code
+        let res = no_redirect.post(format!("{}/oauth/approve", i.base))
+            .header(reqwest::header::COOKIE, &c)
+            .form(&[
+                ("response_type", "code"), ("client_id", client_id),
+                ("redirect_uri", redirect_uri), ("state", "st"),
+                ("code_challenge", &challenge), ("code_challenge_method", "S256"),
+                ("consent", &consent),
+            ])
+            .send().await.unwrap();
+        assert_eq!(res.status(), 303);
+        let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+        let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        // échange du code -> access token
+        let res = i.req("POST", "/oauth/token").await
+            .form(&[
+                ("grant_type", "authorization_code"), ("code", code.as_str()),
+                ("client_id", client_id), ("redirect_uri", redirect_uri),
+                ("code_verifier", verifier.as_str()),
+            ])
+            .send().await.unwrap();
+        assert_eq!(res.status(), 200, "échange du code: {res:?}");
+        res.json::<Value>().await.unwrap()["access_token"].as_str().unwrap().to_string()
+    }
+
+    let _ = &cookie;
+    // Cycle 1 -> access1
+    let access1 = cycle(&i, &no_redirect, &cookie, &password, &client_id, &redirect_uri).await;
+    let res = i.get(&access1, "/auth/whoami").await;
+    assert_eq!(res.status(), 200, "access1 valide après le 1er cycle");
+
+    // Cycle 2 (même client_id = reconnexion) -> access2
+    let access2 = cycle(&i, &no_redirect, &cookie, &password, &client_id, &redirect_uri).await;
+    let res = i.get(&access2, "/auth/whoami").await;
+    assert_eq!(res.status(), 200, "access2 valide");
+
+    // #35 : l'ancien token du même client est révoqué.
+    let res = i.get(&access1, "/auth/whoami").await;
+    assert_eq!(res.status(), 401, "l'ancien token du client doit être révoqué à la reconnexion");
+
+    // Le compte garde UN SEUL token pour ce client (pas d'accumulation).
+    let res = i.admin("GET", "/users/oscar/tokens").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let v: Value = res.json().await.unwrap();
+    let toks = v.as_array().cloned()
+        .or_else(|| v["tokens"].as_array().cloned())
+        .unwrap_or_default();
+    let n_client = toks.iter().filter(|t| t["name"].as_str().unwrap_or("").contains("claude")).count();
+    assert_eq!(n_client, 1, "un seul token pour le client après reconnexion: {toks:?}");
+}
