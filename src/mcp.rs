@@ -702,14 +702,39 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
+                        let partial = args.get("partial").and_then(|v| v.as_bool()).unwrap_or(false);
                         // Pro-actif : dossier remplacé sans flags explicites ->
                         // l'exposition est re-synchronisée sur le nouveau code.
-                        let det = files.as_ref().map(detect_exposure);
+                        // #36 fix : en update PARTIELLE, la détection porte sur
+                        // le dossier FUSIONNÉ (envoyé + stocké), pas sur les
+                        // seuls fichiers envoyés — sinon un partial sur
+                        // index.html seul ferait croire que l'app n'expose plus
+                        // rien et couperait le MCP (régression prod 2026-11-02).
+                        let det = match files.as_ref() {
+                            Some(f) if partial => match cfg.environments.get(&st.environment) {
+                                Some(env) => {
+                                    match crate::providers::vps::app_files(env, &identity.name, &name).await {
+                                        Ok(stored) => {
+                                            let mut merged = stored.unwrap_or_default();
+                                            for (k, v) in f {
+                                                merged.insert(k.clone(), v.clone());
+                                            }
+                                            Some(detect_exposure(&merged))
+                                        }
+                                        // Lecture stockée KO -> det None ->
+                                        // flags d'exposition actuels CONSERVÉS.
+                                        Err(_) => None,
+                                    }
+                                }
+                                None => None,
+                            },
+                            other => other.map(detect_exposure),
+                        };
                         let mcp_flag = args.get("expose_mcp").and_then(|v| v.as_bool())
                             .or(det.map(|d| d.2));
                         let api_flag = args.get("expose_api").and_then(|v| v.as_bool())
                             .or(det.map(|d| d.1));
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), args.get("partial").and_then(|v| v.as_bool()).unwrap_or(false), icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref())
+                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), partial, icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref())
                             .await
                             .map(|_| {
                                 crate::git::schedule_sync(state);

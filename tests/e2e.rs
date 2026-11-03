@@ -3701,3 +3701,55 @@ async fn ac36_get_files_and_partial_update() {
     // Nettoyage.
     let _ = i.req("DELETE", "/sites/srcapp").await.bearer_auth(&i.admin_token).send().await;
 }
+
+// ---------- AC-37 : update partielle ne coupe pas l'exposition détectée (#36 fix) ----------
+
+#[tokio::test]
+async fn ac37_partial_update_keeps_detected_exposure() {
+    e2e_skip_if_no_ssh!();
+    if !podman_ready() {
+        eprintln!("skip: podman requis pour ac37");
+        return;
+    }
+    let i = Instance::start("partial").await;
+    let url = format!("{}/mcp", i.base);
+    async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
+        client.post(url).bearer_auth(tok)
+            .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+            .send().await.unwrap().json::<Value>().await.unwrap()
+    }
+    // App avec marqueur MCP dans server.py (tools/list) — détection auto à la création.
+    let server_py = "# minimal MCP server: implements tools/list\nimport json\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers(); self.wfile.write(b'<html>v1</html>')\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length', 0)); body = self.rfile.read(n)\n        try: m = json.loads(body)\n        except Exception: m = {}\n        resp = json.dumps({'jsonrpc':'2.0','id':m.get('id',1),'result':{'tools':[{'name':'list_todos'}]}}).encode()\n        self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(resp))); self.end_headers(); self.wfile.write(resp)\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n";
+    let files = serde_json::json!({
+        "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
+        "server.py": server_py,
+        "index.html": "<html>v1</html>",
+    });
+    let v = mcp_call(&i.client, &url, &i.admin_token, "create_site", serde_json::json!({
+        "name": "partapp", "kind": "app", "files": files, "public": false
+    })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("\"mcp\": true") || txt.contains("\"mcp\":true"), "MCP auto-détecté à la création: {txt}");
+
+    // Gate MCP active.
+    async fn gate_status(i: &Instance) -> reqwest::StatusCode {
+        i.req("GET", "/auth/site-access-bearer?user=admin&site=partapp").await
+            .header("X-OI-Internal-Auth", &i.internal_secret)
+            .bearer_auth(&i.admin_token).send().await.unwrap().status()
+    }
+    assert_eq!(gate_status(&i).await, 200, "gate MCP active après création");
+
+    // Update PARTIELLE : un seul fichier (index.html), AUCUN flag d'exposition.
+    let v = mcp_call(&i.client, &url, &i.admin_token, "update_site", serde_json::json!({
+        "name": "partapp", "html": "", "files": { "index.html": "<html>v2 automne</html>" }, "partial": true
+    })).await;
+    let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(!txt.contains("isError"), "update partielle: {txt}");
+
+    // RÉGRESSION : avant le fix, la détection tournait sur index.html seul
+    // (pas de marqueur MCP) -> expose_mcp remis à false -> gate 404.
+    assert_eq!(gate_status(&i).await, 200, "gate MCP TOUJOURS active après update partielle (fix #36)");
+
+    // Nettoyage.
+    let _ = mcp_call(&i.client, &url, &i.admin_token, "delete_site", serde_json::json!({ "name": "partapp" })).await;
+}
