@@ -255,7 +255,15 @@ impl Instance {
 
     /// Variante avec TTL de tokens court : pour tester la fin de vie
     /// OBLIGATOIRE des tokens d'agents (issue #11) sans attendre 90 jours.
+    async fn start_with_session_idle(tag: &str, session_idle: i64) -> Instance {
+        Self::start_inner(tag, false, 90 * 24 * 3600, session_idle).await
+    }
+
     async fn start_with_ttl(tag: &str, git_mirror: bool, token_ttl: i64) -> Instance {
+        Self::start_inner(tag, git_mirror, token_ttl, 5 * 3600).await
+    }
+
+    async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64) -> Instance {
         // IMPORTANT : le webroot est écrit PAR SSH — le sshd de 127.0.0.1
         // vit sur la machine hôte alors que ce test peut tourner dans un
         // sandbox au /tmp privé. On travaille donc sous le projet (montage
@@ -298,6 +306,7 @@ auth:
   session_secret: {session_secret}
   default_max_sites: 50
   token_ttl_secs: {token_ttl}
+  session_idle_ttl_secs: {session_idle}
   users: []
 default_environment: vps-test
 environments:
@@ -330,6 +339,7 @@ git:
             workdir = dir.join("repo-work").display(),
             smtp_port = smtp.port,
             token_ttl = token_ttl,
+            session_idle = session_idle,
         );
         let cfg_path = dir.join("config.yaml");
         std::fs::write(&cfg_path, cfg).unwrap();
@@ -3860,4 +3870,41 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
         .unwrap_or_default();
     let n_client = toks.iter().filter(|t| t["name"].as_str().unwrap_or("").contains("claude")).count();
     assert_eq!(n_client, 1, "un seul token pour le client après reconnexion: {toks:?}");
+}
+
+// ---------- AC-39 : timeout d'inactivité des sessions UI (#37) ----------
+
+#[tokio::test]
+async fn ac39_session_idle_timeout() {
+    // Pas de sshd requis : aucune app déployée dans ce test.
+    // Idle TTL à 2 s pour tester sans attendre 5 h.
+    let i = Instance::start_with_session_idle("sessidle", 2).await;
+    let (_, pw, _) = invited_user(&i, "idle", "idle@test.local").await;
+
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "idle@test.local", "password": pw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie = session_cookie(&res).expect("cookie de session");
+
+    // Session active -> whoami 200.
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200, "session active: {res:?}");
+
+    // Après 3 s d'inactivité (> idle 2 s) -> 401, même cookie présent.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 401, "session idle expirée côté serveur: {res:?}");
+
+    // Re-login fonctionne (la session expirée n'est pas un blocage).
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "idle@test.local", "password": pw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "re-login après expiration idle");
+    let cookie2 = session_cookie(&res).unwrap();
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie2).send().await.unwrap();
+    assert_eq!(res.status(), 200);
 }

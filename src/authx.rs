@@ -13,6 +13,9 @@ pub const ROLE_USER: &str = "user";
 
 pub const SESSION_COOKIE: &str = "on-internet_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+/// #37 — Timeout d'inactivité des sessions UI : 5 h sans requête = session
+/// expirée côté serveur (plafond absolu SESSION_TTL_SECS toujours appliqué).
+pub const SESSION_IDLE_TTL_SECS: i64 = 5 * 3600;
 /// Durée de vie maximale d'un token d'agent (bearer). AUCUN token n'est
 /// permanent (issue #11) : à l'expiration l'agent doit être reconfiguré
 /// (rollout) ou repasser par le refresh OAuth, qui renouvelle le couple.

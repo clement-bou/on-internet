@@ -63,6 +63,21 @@ pub fn load(path: &str) -> SessionFile {
         .unwrap_or_default()
 }
 
+/// #37 — Timeout d'inactivité : une session est vivante si le plafond
+/// absolu (expires_at, 7 j) n'est pas atteint ET si elle a été vue dans
+/// la fenêtre d'inactivité (auth.session_idle_ttl_secs, défaut 5 h).
+fn session_alive(s: &UserSession, now: i64, idle_ttl: i64) -> bool {
+    s.expires_at > now && now - s.last_seen_at <= idle_ttl
+}
+
+fn idle_ttl_of(state: &AppState) -> i64 {
+    state
+        .cfg
+        .read()
+        .map(|c| c.auth.session_idle_ttl_secs)
+        .unwrap_or(crate::authx::SESSION_IDLE_TTL_SECS)
+}
+
 /// Ouvre une session pour un user, la persiste, la retourne.
 pub fn create(state: &AppState, user: &str, user_agent: Option<String>) -> UserSession {
     let now = now_epoch();
@@ -76,21 +91,28 @@ pub fn create(state: &AppState, user: &str, user_agent: Option<String>) -> UserS
     };
     let mut file = store(state).write().expect("lock sessions");
     file.sessions.push(session.clone());
-    file.sessions.retain(|s| s.expires_at > now); // purge des expirées
+    let idle = idle_ttl_of(state);
+    file.sessions.retain(|s| session_alive(s, now, idle)); // purge expirées (idle + absolu)
     persist(state, &file);
     drop(file);
     session
 }
 
-/// Résout un cookie en session valide (None si inconnue ou expirée).
-/// Rafraîchit last_seen en mémoire (persisté à la prochaine écriture).
+/// Résout un cookie en session valide (None si inconnue, expirée en idle
+/// ou au plafond absolu). Rafraîchit last_seen en mémoire (persisté à la
+/// prochaine écriture).
 pub fn lookup(state: &AppState, id: &str) -> Option<UserSession> {
     let now = now_epoch();
+    let idle = idle_ttl_of(state);
     let mut file = store(state).write().expect("lock sessions");
-    let s = file
-        .sessions
-        .iter_mut()
-        .find(|s| s.id == id && s.expires_at > now)?;
+    let pos = file.sessions.iter().position(|s| s.id == id)?;
+    if !session_alive(&file.sessions[pos], now, idle) {
+        // #37 : expirée (inactivité ou plafond) -> purge immédiate + refus.
+        file.sessions.remove(pos);
+        persist(state, &file);
+        return None;
+    }
+    let s = &mut file.sessions[pos];
     s.last_seen_at = now;
     Some(s.clone())
 }
@@ -158,9 +180,39 @@ pub fn list_for(state: &AppState, user: &str) -> Vec<UserSession> {
     let mut out: Vec<UserSession> = file
         .sessions
         .iter()
-        .filter(|s| s.user == user && s.expires_at > now)
+        .filter(|s| s.user == user && session_alive(s, now, idle_ttl_of(state)))
         .cloned()
         .collect();
     out.sort_by_key(|s| s.last_seen_at);
     out
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    fn sess(created: i64, last_seen: i64, expires: i64) -> UserSession {
+        UserSession {
+            id: "x".into(),
+            user: "u".into(),
+            created_at: created,
+            last_seen_at: last_seen,
+            expires_at: expires,
+            user_agent: None,
+        }
+    }
+
+    #[test]
+    fn session_alive_idle_matrix() {
+        let now = 1_000_000;
+        let idle = 5 * 3600;
+        // active récente -> vivante
+        assert!(session_alive(&sess(now - 60, now - 60, now + 7 * 24 * 3600), now, idle));
+        // idle dépassée -> morte (#37)
+        assert!(!session_alive(&sess(now - 7 * 24 * 3600, now - 6 * 3600, now + 3600), now, idle));
+        // plafond absolu dépassé -> morte même si active
+        assert!(!session_alive(&sess(now - 60, now - 60, now - 1), now, idle));
+        // pile à la limite idle -> vivante
+        assert!(session_alive(&sess(now - idle, now - idle, now + 3600), now, idle));
+    }
 }

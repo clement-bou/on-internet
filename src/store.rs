@@ -356,6 +356,11 @@ pub struct AuthConfig {
     /// boot selon leur âge réel.
     #[serde(default = "default_token_ttl")]
     pub token_ttl_secs: i64,
+    /// #37 — Timeout d'INACTIVITÉ des sessions UI (cookie) : au-delà, la
+    /// session est expirée côté serveur même si le plafond absolu (7 j)
+    /// n'est pas atteint. Défaut 5 h (reco compte avec tokens d'agent).
+    #[serde(default = "default_session_idle_ttl")]
+    pub session_idle_ttl_secs: i64,
     /// Profils de quotas (ADR-0012). Un user sans profil explicite retombe
     /// sur `default_profile`.
     #[serde(default = "default_profiles")]
@@ -392,6 +397,10 @@ fn default_auth_method() -> String {
 
 fn default_token_ttl() -> i64 {
     crate::authx::TOKEN_TTL_SECS
+}
+
+fn default_session_idle_ttl() -> i64 {
+    crate::authx::SESSION_IDLE_TTL_SECS
 }
 
 fn default_user_quota() -> usize {
