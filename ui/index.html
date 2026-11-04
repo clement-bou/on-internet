@@ -367,11 +367,8 @@
     <main class="page" id="page-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
+    <div class="chips" id="kind-filter"></div>
     <div id="sites-list"></div>
-    <h3 class="sect" id="sect-apps"></h3>
-    <div id="apps-list"></div>
-    <h3 class="sect" id="sect-arch"></h3>
-    <div id="arch-list"></div>
     <div class="card hidden" id="shared-card">
       <h2 data-i18n="shared_title"></h2>
       <div id="shared-list"></div>
@@ -1245,7 +1242,7 @@ function renderStats(hostm) {
 function renderKindFilter() {
   const box = $('kind-filter');
   if (!box) return;
-  box.innerHTML = [['all', t('filter_all_kinds')], ['static', t('kind_static')], ['app', t('kind_app')]]
+  box.innerHTML = [['all', t('filter_all_kinds')], ['static', t('kind_static')], ['app', t('kind_app')], ['archived', t('sec_archived')]]
     .map(([k, label]) =>
       '<span class="chip' + (KIND_FILTER === k ? ' on' : '') + '" data-kf="' + k + '">' + esc(label) + '</span>').join('');
   box.querySelectorAll('[data-kf]').forEach(b => b.onclick = () => {
@@ -1330,25 +1327,26 @@ function accessBoxHtml(s, uq, exposed) {
 
 function renderSites() {
   const list = $('sites-list');
-  const appsList = $('apps-list');
-  const archList = $('arch-list');
   let sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
-  const statics = sites.filter(s => s.kind !== 'app');
-  const apps = sites.filter(s => s.kind === 'app');
   const arch = (ARCHIVE || []).filter(a => OWNERS_FILTER === 'all' || (a.owner || a.user) === OWNERS_FILTER);
 
-  list.innerHTML = statics.length ? statics.map(siteCardHtml).join('') : '<p class="mut">' + esc(t('no_sites')) + '</p>';
-  $('sect-apps').textContent = t('sec_apps') + ' (' + apps.length + ')';
-  appsList.innerHTML = apps.length ? apps.map(siteCardHtml).join('') : '<p class="mut">' + esc(t('no_apps')) + '</p>';
-  $('sect-arch').textContent = t('sec_archived') + ' (' + arch.length + ')';
-  archList.innerHTML = arch.length ? arch.map(a =>
-    '<div class="dcard"><div class="meta"><div class="title"><strong>' + esc(a.name) + '</strong> <span class="badge wait">' + esc(t('archived')) + '</span> <span class="badge dim">' + esc(a.environment) + '</span>' + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '') + '</div></div>'
-    + '<div class="mut small">' + esc(t('archived_on')) + ' ' + (a.archived_at ? fmtDateTime(a.archived_at) : '—') + '</div>'
-    + '<div class="actions" style="margin-top:8px"><button class="ghost mini" data-restore="' + esc(a.name) + '" data-user="' + esc(a.owner || a.user || '') + '">' + esc(t('restore')) + '</button></div></div>'
-  ).join('') : '<p class="mut">' + esc(t('no_archived')) + '</p>';
+  // Une seule liste, filtrée par kind (chips #kind-filter).
+  if (KIND_FILTER === 'archived') {
+    list.innerHTML = arch.length ? arch.map(a =>
+      '<div class="dcard"><div class="meta"><div class="title"><strong>' + esc(a.name) + '</strong> <span class="badge wait">' + esc(t('archived')) + '</span> <span class="badge dim">' + esc(a.environment) + '</span>' + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '') + '</div></div>'
+      + '<div class="mut small">' + esc(t('archived_on')) + ' ' + (a.archived_at ? fmtDateTime(a.archived_at) : '—') + '</div>'
+      + '<div class="actions" style="margin-top:8px"><button class="ghost mini" data-restore="' + esc(a.name) + '" data-user="' + esc(a.owner || a.user || '') + '">' + esc(t('restore')) + '</button></div></div>'
+    ).join('') : '<p class="mut">' + esc(t('no_archived')) + '</p>';
+  } else {
+    const sel = KIND_FILTER === 'app' ? sites.filter(s => s.kind === 'app')
+      : KIND_FILTER === 'static' ? sites.filter(s => s.kind !== 'app')
+      : sites;
+    list.innerHTML = sel.length ? sel.map(siteCardHtml).join('')
+      : '<p class="mut">' + esc(t(KIND_FILTER === 'app' ? 'no_apps' : 'no_sites')) + '</p>';
+  }
 
   const uq = n => n ? '?user=' + encodeURIComponent(n) : '';
-  const all = [list, appsList, archList];
+  const all = [list];
   all.forEach(box => {
     box.querySelectorAll('[data-del]').forEach(b =>
       b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
