@@ -23,3 +23,4 @@ Template: Status / Context / Decision / Consequences. Content is in English.
 | 0016 | User home dashboard at `<user>.<domain>/` — consolidated personal overview, liquid-glass UI | Proposed |
 | 0017 | Per-site rollback from git history (path-scoped commits only) | Proposed |
 | 0018 | Contextual UI link from MCP — one-shot magic login to the web UI | Proposed |
+| 0019 | Custom domains — DNS-TXT proof, platform-issued certs, zero secrets to agents | Proposed |
