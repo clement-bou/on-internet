@@ -165,12 +165,67 @@ fn admin_panel_sidebar_structure() {
 /// Verrouille l'équilibre des accolades + la présence des clés récentes.
 #[test]
 fn i18n_files_balanced_and_complete() {
-    for f in ["../ui/i18n-a.js", "../ui/i18n-b.js", "../ui/i18n-c.js"] {
-        let s = include_str!(f);
+    let files = [
+        ("../ui/i18n-a.js", include_str!("../ui/i18n-a.js")),
+        ("../ui/i18n-b.js", include_str!("../ui/i18n-b.js")),
+        ("../ui/i18n-c.js", include_str!("../ui/i18n-c.js")),
+    ];
+    for (f, s) in files {
         assert_eq!(s.matches('{').count(), s.matches('}').count(), "accolades déséquilibrées dans {f}");
     }
     let c = include_str!("../ui/i18n-c.js");
     assert_eq!(c.matches("redeploy_btn").count(), 12, "redeploy_btn présent 12x dans i18n-c.js");
     let a = include_str!("../ui/i18n-a.js");
     assert_eq!(a.matches("nav_resources").count(), 12, "nav_resources présent 12x dans i18n-a.js");
+    assert_eq!(a.matches("reset_done_title").count(), 12, "reset_done_title présent 12x dans i18n-a.js");
+    assert_eq!(a.matches("continue_btn").count(), 12, "continue_btn présent 12x dans i18n-a.js");
+}
+
+/// Toute clé utilisée par l'UI (data-i18n="..." ou t('...')) doit exister
+/// dans au moins un fichier i18n — sinon elle s'affiche brute (bug labels
+/// non traduits sur /auth/accept, 2026-11-04). t() retombe sur I18N.en, donc
+/// une clé présente seulement dans le bloc en compte aussi.
+#[test]
+fn i18n_keys_used_by_ui_exist() {
+    let html = include_str!("../ui/index.html");
+    let dicts = format!(
+        "{}{}{}",
+        include_str!("../ui/i18n-a.js"),
+        include_str!("../ui/i18n-b.js"),
+        include_str!("../ui/i18n-c.js")
+    );
+    let mut keys: Vec<String> = Vec::new();
+    // data-i18n="ma_cle"
+    let mut rest = html;
+    while let Some(p) = rest.find("data-i18n=\"") {
+        let after = &rest[p + 11..];
+        let end = after.find('"').expect("data-i18n sans fermeture");
+        keys.push(after[..end].to_string());
+        rest = &after[end + 1..];
+    }
+    // t('ma_cle') — sans attraper el('...') / autres appels en « t(")
+    let bytes = html.as_bytes();
+    let mut rest = html;
+    while let Some(p) = rest.find("t('") {
+        let prev = rest[..p].chars().next_back();
+        let after = &rest[p + 3..];
+        if let Some(end) = after.find('\'') {
+            let key = &after[..end];
+            let ok_prev = prev.map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
+            if ok_prev && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !key.is_empty() {
+                keys.push(key.to_string());
+            }
+        }
+        rest = &after[1..];
+    }
+    let _ = bytes;
+    keys.sort();
+    keys.dedup();
+    let mut missing: Vec<String> = keys
+        .iter()
+        .filter(|k| !dicts.contains(&format!("{k}:")))
+        .cloned()
+        .collect();
+    missing.sort();
+    assert!(missing.is_empty(), "clés i18n absentes des dictionnaires: {missing:?}");
 }

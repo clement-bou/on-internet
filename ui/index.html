@@ -326,6 +326,11 @@
     <div id="agent-setup"></div>
     <div id="agent-usage" class="hidden"></div>
   </div>
+  <div class="card hidden" id="reset-done">
+    <h2 data-i18n="reset_done_title"></h2>
+    <p class="mut" data-i18n="reset_done_txt"></p>
+    <button id="btn-reset-continue" data-i18n="continue_btn"></button>
+  </div>
 </div>
 
 <!-- ===== Login ===== -->
@@ -981,7 +986,9 @@ function obStep(n) {
 if (MAGIC && location.pathname.startsWith('/auth/accept')) {
   show('landing');
   obStep(0);
+  let acceptPurpose = 'invite';
   api('GET', '/auth/accept-info?token=' + encodeURIComponent(MAGIC)).then(info => {
+    acceptPurpose = info.purpose || 'invite';
     $('acc-login').value = info.email || info.name;
     $('acc-identity').classList.remove('hidden');
   }).catch(() => {});
@@ -993,10 +1000,19 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
       ME = await api('POST', '/auth/accept', { token: MAGIC, password: $('acc-pw').value });
       $('acc-form').classList.add('hidden');
       document.querySelector('.hero').classList.add('hidden');
-      $('onboard').classList.remove('hidden');
-      obStep(1);
-      renderAgentGrid();
-      toast(t('welcome_toast'), 'ok');
+      if (acceptPurpose === 'reset') {
+        // Reset de mot de passe : PAS d'onboarding agent (le compte existait
+        // déjà ; M2 a révoqué les sessions et tokens). Confirmation + panel.
+        document.querySelector('#ob-steps').classList.add('hidden');
+        $('reset-done').classList.remove('hidden');
+        $('btn-reset-continue').onclick = () => enterApp();
+        toast(t('reset_done_toast'), 'ok');
+      } else {
+        $('onboard').classList.remove('hidden');
+        obStep(1);
+        renderAgentGrid();
+        toast(t('welcome_toast'), 'ok');
+      }
     } catch (e) { $('acc-err').textContent = e.message; }
   };
 }
