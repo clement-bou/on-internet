@@ -82,6 +82,15 @@
   .tabs button { margin:0; width:auto; flex:1; background:transparent; border:none; color:var(--txt);
            font-weight:600; padding:7px 10px; border-radius:10px; font-size:.9rem; }
   .tabs button:hover { filter:none; }
+  .shell { display:flex; gap:20px; align-items:flex-start; margin-top:16px; }
+  .side { display:flex; flex-direction:column; gap:4px; min-width:180px; position:sticky; top:64px; }
+  .side button { width:100%; text-align:left; padding:9px 13px; border-radius:11px; border:1px solid transparent;
+           background:transparent; color:var(--mut); cursor:pointer; font-size:.92rem; font-weight:500; font-family:inherit; }
+  .side button:hover { color:var(--txt); }
+  .side button.active { background:var(--card); color:var(--txt); border-color:var(--line);
+           box-shadow:0 1px 2px rgba(0,0,0,.05); backdrop-filter:blur(16px); }
+  .pages { flex:1; min-width:0; }
+  @media (max-width:820px) { .shell { flex-direction:column; } .side { flex-direction:row; flex-wrap:wrap; position:static; min-width:0; } .side button { width:auto; } }
   .tabs button.active { background:var(--seg-active); box-shadow:0 1px 4px rgba(0,0,0,.12); }
   header.top { display:flex; justify-content:space-between; align-items:center; gap:10px;
           position:sticky; top:0; z-index:10; padding:12px 14px; margin:0 -14px 8px;
@@ -346,14 +355,16 @@
     </div>
   </header>
 
-  <div class="tabs" id="tabs">
-    <button data-tab="sites" class="active" data-i18n="tab_sites"></button>
-    <button data-tab="users" id="tab-users-btn" data-i18n="tab_users"></button>
-    <button data-tab="admin" id="tab-admin-btn" class="hidden" data-i18n="admin_tab"></button>
-    <button data-tab="account" data-i18n="tab_account"></button>
-  </div>
-
-  <div id="tab-sites">
+  <div class="shell">
+    <nav class="side" id="nav">
+      <button data-page="sites" class="active" data-i18n="tab_sites"></button>
+      <button data-page="users" id="nav-users-btn" data-i18n="tab_users"></button>
+      <button data-page="resources" id="nav-resources-btn" class="hidden" data-i18n="nav_resources"></button>
+      <button data-page="settings" id="nav-settings-btn" class="hidden" data-i18n="nav_settings"></button>
+      <button data-page="account" data-i18n="tab_account"></button>
+    </nav>
+    <div class="pages">
+    <main class="page" id="page-sites">
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
     <div id="sites-list"></div>
@@ -365,9 +376,8 @@
       <h2 data-i18n="shared_title"></h2>
       <div id="shared-list"></div>
     </div>
-  </div>
-
-  <div id="tab-users" class="hidden">
+    </main>
+    <main class="page hidden" id="page-users">
     <div class="invite-bar">
       <button id="btn-invite-open" data-i18n="invite_btn"></button>
       <div id="invite-menu" class="popmenu hidden">
@@ -412,12 +422,8 @@
     </div>
     <div id="users-table-wrap" class="ucards"></div>
     <div id="user-detail"></div>
-  </div>
-
-  <div id="tab-admin" class="hidden">
-    <h2 data-i18n="host_setup"></h2>
-    <div id="hosts"></div>
-    <div id="env-setup"></div>
+    </main>
+    <main class="page hidden" id="page-resources">
     <div class="card">
       <h2 data-i18n="profiles_title"></h2>
       <p class="mut" data-i18n="profiles_hint"></p>
@@ -431,6 +437,27 @@
       </div>
       <div class="error" id="pf-err"></div>
     </div>
+
+    <div class="card">
+      <h2 data-i18n="defaults_title"></h2>
+      <p class="mut" data-i18n="defaults_hint"></p>
+      <label style="display:flex;gap:8px;align-items:center;margin:10px 0">
+        <input type="checkbox" id="def-public">
+        <span data-i18n="def_vis"></span>
+      </label>
+      <label for="def-username" data-i18n="username_label"></label>
+      <input id="def-username" autocorrect="off" spellcheck="false" style="text-transform:lowercase">
+      <p class="mut small" data-i18n="username_hint"></p>
+      <button id="btn-username-save" data-i18n="save"></button>
+      <div class="ok-msg small" id="def-ok"></div>
+      <div class="error" id="def-err"></div>
+    </div>
+    </main>
+    <main class="page hidden" id="page-settings">
+    <h2 data-i18n="host_setup"></h2>
+    <div id="hosts"></div>
+    <div id="env-setup"></div>
+
     <div class="card">
       <h2 data-i18n="git_sync"></h2>
       <p class="mut" data-i18n="git_help"></p>
@@ -449,6 +476,7 @@
       <p class="mut" id="git-status"></p>
       <div class="error" id="git-err"></div>
     </div>
+
     <div class="card">
       <h2 data-i18n="smtp_title"></h2>
       <p class="mut" data-i18n="smtp_help"></p>
@@ -470,9 +498,19 @@
       <p class="mut" id="smtp-status"></p>
       <div class="error" id="smtp-err"></div>
     </div>
-  </div>
 
-  <div id="tab-account" class="hidden">
+    <div class="card">
+      <h2 data-i18n="setup_coming_soon"></h2>
+      <p class="mut" data-i18n="setup_coming_soon_hint"></p>
+      <ul class="mut small" style="margin:8px 0 0; padding-left:18px">
+        <li data-i18n="soon_secrets"></li>
+        <li data-i18n="soon_snapshots"></li>
+        <li data-i18n="soon_k8s"></li>
+        <li data-i18n="soon_sso"></li>
+      </ul>
+    </div>
+    </main>
+    <main class="page hidden" id="page-account">
     <div class="card">
       <h2 data-i18n="mcp_title"></h2>
       <p class="mut" data-i18n="mcp_hint"></p>
@@ -481,27 +519,7 @@
         <span id="mcp-copy"></span>
       </div>
     </div>
-    <div class="card" id="storage-card">
-      <h2 data-i18n="storage_title"></h2>
-      <p class="mut" data-i18n="storage_hint"></p>
-      <div id="storage-summary" class="mut small" style="margin:8px 0"></div>
-      <div class="bar"><i id="storage-bar" style="width:0%"></i></div>
-      <div id="storage-list" style="margin-top:12px"></div>
-    </div>
-    <div class="card">
-      <h2 data-i18n="defaults_title"></h2>
-      <p class="mut" data-i18n="defaults_hint"></p>
-      <label style="display:flex;gap:8px;align-items:center;margin:10px 0">
-        <input type="checkbox" id="def-public">
-        <span data-i18n="def_vis"></span>
-      </label>
-      <label for="def-username" data-i18n="username_label"></label>
-      <input id="def-username" autocorrect="off" spellcheck="false" style="text-transform:lowercase">
-      <p class="mut small" data-i18n="username_hint"></p>
-      <button id="btn-username-save" data-i18n="save"></button>
-      <div class="ok-msg small" id="def-ok"></div>
-      <div class="error" id="def-err"></div>
-    </div>
+
     <div class="card">
       <h2 data-i18n="account_pw_title"></h2>
       <label for="pw-cur" data-i18n="current_pw"></label>
@@ -533,6 +551,8 @@
       <h2 data-i18n="sessions_title"></h2>
       <div id="sessions-list"></div>
       <button id="btn-logout-all" data-i18n="logout_everywhere"></button>
+    </div>
+    </main>
     </div>
   </div>
 </div>
@@ -701,9 +721,11 @@ function enterApp() {
   // user (Sites/Mon compte) — même pour un admin. Les onglets Users/Admin
   // n'existent que sur la page admin (admin.<domain>), réservée aux admins.
   const isUserPanel = window.__PANEL_KIND__ === 'user';
-  $('tab-users-btn').classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
-  $('tab-admin-btn').classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
-  const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', isUserPanel || ME.role !== 'admin');
+  const adminOnly = isUserPanel || ME.role !== 'admin';
+  $('nav-users-btn').classList.toggle('hidden', adminOnly);
+  $('nav-resources-btn').classList.toggle('hidden', adminOnly);
+  $('nav-settings-btn').classList.toggle('hidden', adminOnly);
+  const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', adminOnly);
   refresh();
 }
 async function refresh() {
@@ -2324,13 +2346,14 @@ $('btn-tok').onclick = async () => {
   } catch (e) { $('tok-err').textContent = e.message; }
 };
 
-// ---------- tabs ----------
-$('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
-  $('tabs').querySelectorAll('button').forEach(x => x.classList.remove('active'));
+// ---------- navigation (sidebar) ----------
+$('nav').querySelectorAll('button').forEach(b => b.onclick = () => {
+  $('nav').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
-  ['sites','users','admin','account'].forEach(tabname =>
-    $('tab-' + tabname).classList.toggle('hidden', b.dataset.tab !== tabname));
-  if (b.dataset.tab === 'admin') { loadHosts(); loadProfiles(); }
+  ['sites','users','resources','settings','account'].forEach(p =>
+    $('page-' + p).classList.toggle('hidden', b.dataset.page !== p));
+  if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); }
+  if (b.dataset.page === 'resources') { loadProfiles(); loadStorage(); }
 });
 
 // ---------- boot ----------

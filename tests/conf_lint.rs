@@ -143,3 +143,19 @@ fn ensure_net_self_heals_garage_on_all_app_networks() {
         "#31 : ensure_net doit reconnecter Garage à tous les réseaux d'apps (self-heal)"
     );
 }
+
+/// Refonte panel admin (2026-11-03) : la navigation est une sidebar à 5
+/// pages, plus d'onglets horizontaux. Verrouille la structure.
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+
+#[test]
+fn admin_panel_sidebar_structure() {
+    for id in ["id=\"nav\"", "id=\"page-sites\"", "id=\"page-users\"", "id=\"page-resources\"", "id=\"page-settings\"", "id=\"page-account\"", "id=\"nav-resources-btn\"", "id=\"nav-settings-btn\""] {
+        assert!(INDEX_HTML.contains(id), "manque dans index.html: {id}");
+    }
+    assert!(!INDEX_HTML.contains("id=\"tabs\""), "plus d'onglets horizontaux");
+    // le bouton reset mdp par user doit survivre à la restructure
+    assert!(INDEX_HTML.contains("data-ureset"), "bouton reset password par user disparu");
+    // placeholders « bientôt » dans les réglages
+    assert!(INDEX_HTML.contains("setup_coming_soon"), "placeholders setup manquants");
+}
