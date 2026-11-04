@@ -325,6 +325,7 @@
     <div class="agent-grid" id="agent-grid"></div>
     <div id="agent-setup"></div>
     <div id="agent-usage" class="hidden"></div>
+    <div class="row-actions hidden" id="skip-row" style="margin-top:14px"><button class="ghost mini" id="btn-skip-agent" data-i18n="skip_agent_btn"></button></div>
   </div>
   <div class="card hidden" id="reset-done">
     <h2 data-i18n="reset_done_title"></h2>
@@ -993,6 +994,7 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
     $('acc-identity').classList.remove('hidden');
   }).catch(() => {});
   $('btn-accept').onclick = () => busy('btn-accept', doAccept);
+  $('btn-skip-agent').onclick = () => renderUsage();
   async function doAccept() {
     $('acc-err').textContent = '';
     if ($('acc-pw').value !== $('acc-pw2').value) { $('acc-err').textContent = t('err_pw_mismatch'); return; }
@@ -1129,13 +1131,17 @@ function renderUsage() {
     + '<h2 style="margin-top:18px">' + t('usage_quota_title') + '</h2>'
     + '<p class="mut">' + t('usage_quota_txt') + '</p>'
     + '<p class="mut">' + t('usage_panel_txt') + '</p>'
-    + '<p class="ok-msg">' + t('usage_ready') + '</p>';
+    + '<p class="ok-msg">' + t('usage_ready') + '</p>'
+    + '<button id="btn-goto-account" style="margin-top:18px">' + t('goto_account_btn') + '</button>';
+  $('skip-row').classList.add('hidden');
+  $('btn-goto-account').onclick = () => { location.href = 'https://' + ME.name + '.' + __reg + '/'; };
 }
 
 function renderAgentGrid() {
   ONBOARD.view = 'grid';
   $('agent-setup').innerHTML = '';
   $('agent-grid').classList.remove('hidden');
+  $('skip-row').classList.remove('hidden');
   $('agent-grid').innerHTML = Object.entries(AGENTS).map(([key, a]) =>
     '<div class="acard" data-agent="' + key + '"><div class="tile">' + LOGO[a.logo] + '</div>'
     + '<div><div class="aname">' + a.label + '</div><div class="mut small">' + t(a.sub) + '</div></div></div>').join('');
