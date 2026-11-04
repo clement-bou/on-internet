@@ -9,6 +9,7 @@ function i18nMerge(entries) {
 }
 i18nMerge({
   en: {
+    redeploy_btn: 'Redeploy', confirm_redeploy: 'Rebuild and restart the container of {0}? (data in S3 is kept)', redeployed_ok: 'Redeployed',
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Host capacity',
     mcp_title: 'MCP endpoint', mcp_hint: 'Use it with one of the tokens below to plug an agent in (Vibe CLI, custom connector, etc.).',
     requests_title: 'Invitation requests', requests_hint: 'Users can ask an admin to invite an account. Approving sends the magic link by email in the requester\'s name.',
@@ -85,6 +86,7 @@ i18nMerge({
     hero_title: 'Your site, online in seconds',
     hero_sub: 'on-internet deploys any HTML page and gives it a live URL — with editing, versioning and MCP for your agents.',
     hero_f1: 'Deploy any HTML page, get a live URL',
+    redeploy_btn: 'Redéployer', confirm_redeploy: 'Rebuild et redémarrer le conteneur de {0} ? (les données S3 sont conservées)', redeployed_ok: 'Redéployé',
     hero_f2: 'Edit or rename without redeploying',
     hero_f3: 'Your AI agents deploy via MCP',
     landing_cta: 'Create my account'
@@ -196,6 +198,7 @@ i18nMerge({
     open_page: 'Ouvrir la page',
     err_share_link_title: 'Ce lien n\'est plus valide',
     err_share_link: 'Il a déjà été utilisé ou a expiré. Demande au propriétaire de repartager la page.',
+    redeploy_btn: 'Neu bereitstellen', confirm_redeploy: 'Container von {0} neu bauen und starten? (S3-Daten bleiben erhalten)', redeployed_ok: 'Neu bereitgestellt',
     username_label: 'Nom d\'utilisateur (ton namespace d\'URL : <username>.on-internet.cloud/page/)',
     username_hint: 'Minuscules, chiffres, tirets. Doit être inutilisé. Le renommage déplace toutes tes pages vers la nouvelle URL.'
   },
@@ -208,6 +211,7 @@ i18nMerge({
     git_sync: 'Git-Sync', git_soon: 'Demnächst: automatisches Backup veröffentlichter Seiten in ein Git-Repository.',
     tokens_count: 'Tokens', sites_count: 'Sites', no_password: 'kein Passwort',
     select_user: 'Wähle einen Benutzer, um dessen Sites zu sehen',
+    redeploy_btn: 'Redesplegar', confirm_redeploy: '¿Reconstruir y reiniciar el contenedor de {0}? (los datos S3 se conservan)', redeployed_ok: 'Redesplegado',
     hero_title: 'Deine Site in Sekunden online',
     hero_sub: 'on-internet stellt jede HTML-Seite bereit und gibt ihr eine Live-URL — mit Bearbeitung, Versionierung und MCP für deine Agenten.',
     hero_f1: 'Beliebige HTML-Seite bereitstellen, Live-URL erhalten',
@@ -222,6 +226,7 @@ i18nMerge({
     visits_today: 'visitas hoy', never: 'nunca',
     admin_tab: 'Admin', host_setup: 'Hosts', environment: 'Entorno', capacity: 'Capacidad',
     git_sync: 'Sync Git', git_soon: 'Próximamente: copia de seguridad automática de las páginas publicadas en un repositorio Git.',
+    redeploy_btn: 'Ridistribuisci', confirm_redeploy: 'Ricostruire e riavviare il container di {0}? (i dati S3 restano)', redeployed_ok: 'Ridistribuito',
     tokens_count: 'tokens', sites_count: 'sites', no_password: 'sin contraseña',
     select_user: 'Selecciona un usuario para ver sus sites',
     hero_title: 'Tu sitio, online en segundos',
@@ -236,6 +241,7 @@ i18nMerge({
     cpu: 'CPU', ram: 'RAM', disk: 'Disco', load: 'Carico', cores: 'vCPU',
     filter_all: 'Tutti', created: 'Online dal', last_visit: 'Ultima visita',
     visits_today: 'visite oggi', never: 'mai',
+    redeploy_btn: 'Reimplementar', confirm_redeploy: 'Reconstruir e reiniciar o contentor de {0}? (os dados S3 são mantidos)', redeployed_ok: 'Reimplementado',
     admin_tab: 'Admin', host_setup: 'Host', environment: 'Ambiente', capacity: 'Capacità',
     git_sync: 'Sync Git', git_soon: 'In arrivo: backup automatico delle pagine pubblicate in un repository Git.',
     tokens_count: 'token', sites_count: 'siti', no_password: 'senza password',
@@ -250,6 +256,7 @@ i18nMerge({
   pt: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Capacidade do host',
     cpu: 'CPU', ram: 'RAM', disk: 'Disco', load: 'Carga', cores: 'vCPU',
+    redeploy_btn: 'Opnieuw deployen', confirm_redeploy: 'Container van {0} herbouwen en herstarten? (S3-gegevens blijven behouden)', redeployed_ok: 'Opnieuw gedeployed',
     filter_all: 'Todos', created: 'Live desde', last_visit: 'Última visita',
     visits_today: 'visitas hoje', never: 'nunca',
     admin_tab: 'Admin', host_setup: 'Hosts', environment: 'Ambiente', capacity: 'Capacidade',
@@ -262,6 +269,7 @@ i18nMerge({
     hero_f2: 'Edita ou renomeia sem republisar',
     hero_f3: 'Os teus agentes de IA publicam via MCP',
     landing_cta: 'Criar a minha conta'
+    redeploy_btn: 'Wdróż ponownie', confirm_redeploy: 'Przebudować i zrestartować kontener {0}? (dane S3 są zachowane)', redeployed_ok: 'Wdrożono ponownie',
   },
   nl: {
     metrics_sites: 'Sites', metrics_live: 'Live', host_capacity: 'Hostcapaciteit',
@@ -275,6 +283,7 @@ i18nMerge({
     hero_title: 'Je site in seconden online',
     hero_sub: 'on-internet publiceert elke HTML-pagina en geeft er een live-URL — met bewerken, versiebeheer en MCP voor je agents.',
     hero_f1: 'Publiceer elke HTML-pagina, krijg een live-URL',
+    redeploy_btn: 'Distribuera om', confirm_redeploy: 'Bygg om och starta om behållaren för {0}? (S3-data finns kvar)', redeployed_ok: 'Distribuerad om',
     hero_f2: 'Bewerk of hernoem zonder opnieuw uit te rollen',
     hero_f3: 'Je AI-agents publiceren via MCP',
     landing_cta: 'Maak mijn account'
@@ -289,6 +298,7 @@ i18nMerge({
     tokens_count: 'tokeny', sites_count: 'witryny', no_password: 'bez hasła',
     select_user: 'Wybierz użytkownika, aby zobaczyć jego witryny',
     hero_title: 'Twoja witryna online w kilka sekund',
+    redeploy_btn: 'Geninstaller', confirm_redeploy: 'Genbyg og genstart beholderen for {0}? (S3-data bevares)', redeployed_ok: 'Geninstalleret',
     hero_sub: 'on-internet wdraża dowolną stronę HTML i daje jej aktywny URL — z edycją, wersjonowaniem i MCP dla Twoich agentów.',
     hero_f1: 'Wdrażaj dowolną stronę HTML, otrzymaj aktywny URL',
     hero_f2: 'Edytuj lub zmieniaj nazwę bez ponownego wdrożenia',
@@ -303,6 +313,7 @@ i18nMerge({
     admin_tab: 'Admin', host_setup: 'Värdar', environment: 'Miljö', capacity: 'Kapacitet',
     git_sync: 'Git-synk', git_soon: 'Snart: automatisk säkerhetskopiering av publicerade sidor till ett Git-arkiv.',
     tokens_count: 'tokens', sites_count: 'webbplatser', no_password: 'inget lösenord',
+    redeploy_btn: 'Ota uudelleen käyttöön', confirm_redeploy: 'Rakenna ja käynnistä kontti {0} uudelleen? (S3-data säilyy)', redeployed_ok: 'Otettu uudelleen käyttöön',
     select_user: 'Välj en användare för att se deras webbplatser',
     hero_title: 'Din webbplats online på sekunder',
     hero_sub: 'on-internet distribuerar valfri HTML-sida och ger den en live-URL — med redigering, versionshantering och MCP för dina agenter.',
@@ -318,6 +329,7 @@ i18nMerge({
     visits_today: 'besøg i dag', never: 'aldrig',
     admin_tab: 'Admin', host_setup: 'Værter', environment: 'Miljø', capacity: 'Kapacitet',
     git_sync: 'Git-sync', git_soon: 'Snart: automatisk backup af offentliggjorte sider til et Git-repository.',
+    redeploy_btn: 'Deploy på nytt', confirm_redeploy: 'Bygg og restart containeren for {0}? (S3-data beholdes)', redeployed_ok: 'Deployet på nytt',
     tokens_count: 'tokens', sites_count: 'sites', no_password: 'ingen adgangskode',
     select_user: 'Vælg en bruger for at se deres sites',
     hero_title: 'Din site online på sekunder',

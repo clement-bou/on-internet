@@ -1297,6 +1297,9 @@ function siteCardHtml(s) {
     + '<button class="ghost mini" data-qr="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('qr_code') + '</button>'
     + '<button class="ghost mini" data-prev="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-url="' + esc(s.url) + '">' + t('preview_btn') + ' ▾</button>'
     + (isApp && s.preview ? '<button class="ghost mini" data-pubpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('publish_preview') + '</button><button class="danger mini" data-discpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('discard_preview') + '</button>' : '')
+    + (isApp ? '<button class="ghost mini" data-logs="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('view_logs') + '</button>' : '')
+    + (isApp && s.expose_mcp ? '<button class="ghost mini" data-tools="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('view_mcp_tools') + '</button>' : '')
+    + (isApp ? '<button class="ghost mini" data-red="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('redeploy_btn') + '</button>' : '')
     + '<button class="danger mini" data-del="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('delete') + '</button></div>'
     + '<div class="site-preview hidden" data-prevbox="' + esc(s.name) + '"><div class="pv-frame-wrap"><iframe src="' + esc(s.url) + '"></iframe></div></div>'
     + '<div class="detail">' + accessBoxHtml(s, uq, exposed) + '</div>'
@@ -1350,6 +1353,46 @@ function renderSites() {
   all.forEach(box => {
     box.querySelectorAll('[data-del]').forEach(b =>
       b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
+    // modale générique (logs / tools MCP) — créée à la volée comme qr-modal
+    const infoModal = (title, html) => {
+      let m = $('info-modal');
+      if (!m) {
+        m = document.createElement('div');
+        m.id = 'info-modal';
+        m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:50';
+        m.innerHTML = '<div class="card" style="max-width:560px;width:92vw;max-height:80vh;overflow:auto"><h2 id="info-title"></h2><div id="info-body" style="margin-top:10px"></div><div class="actions" style="margin-top:12px"><button class="mini" id="info-close"></button></div></div>';
+        document.body.appendChild(m);
+        m.onclick = e => { if (e.target === m) m.classList.add('hidden'); };
+        $('info-close').onclick = () => m.classList.add('hidden');
+        $('info-close').textContent = t('sessions_close');
+      }
+      $('info-title').textContent = title;
+      $('info-body').innerHTML = html;
+      m.classList.remove('hidden');
+    };
+    box.querySelectorAll('[data-logs]').forEach(b => b.onclick = async () => {
+      try {
+        const r = await api('GET', '/sites/' + encodeURIComponent(b.dataset.logs) + '/logs' + uq(b.dataset.user));
+        infoModal(b.dataset.logs + ' — ' + t('logs_title'),
+          '<pre style="max-height:46vh;overflow:auto;font-size:.72rem;background:rgba(118,118,128,.10);border-radius:8px;padding:8px;white-space:pre-wrap">' + esc(r.logs || '—') + '</pre>');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-tools]').forEach(b => b.onclick = async () => {
+      try {
+        const r = await api('GET', '/sites/' + encodeURIComponent(b.dataset.tools) + '/tools' + uq(b.dataset.user));
+        const items = (r.tools || []).map(x =>
+          '<div class="mut" style="margin-top:6px"><strong>' + esc(x.name) + '</strong>' + (x.description ? '<div>' + esc(x.description) + '</div>' : '') + '</div>').join('');
+        infoModal(b.dataset.tools + ' — ' + t('mcp_tools_title') + ' (' + (r.count || 0) + ')',
+          items || '<p class="mut">' + esc(t('mcp_tools_empty')) + '</p>');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelectorAll('[data-red]').forEach(b => b.onclick = async () => {
+      if (!confirm(t('confirm_redeploy', b.dataset.red))) return;
+      try {
+        await api('POST', '/sites/' + encodeURIComponent(b.dataset.red) + '/redeploy' + uq(b.dataset.user));
+        toast(t('redeployed_ok'), 'ok'); refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    });
     box.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editSite(b.dataset.edit, b.dataset.user));
     box.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameSite(b.dataset.ren, b.dataset.user));
     box.querySelectorAll('[data-vis]').forEach(b => b.onclick = async () => {
