@@ -53,6 +53,7 @@
   .dcard { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px 16px;
            transition:transform .15s ease-out, box-shadow .15s ease-out; }
   .dcard:hover { transform:translateY(-1px); box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 6px 18px rgba(0,0,0,.10); }
+  [data-card] { cursor:pointer; }
   .card.hoverable { transition:transform .18s, box-shadow .18s; }
   .card.hoverable:hover { transform:translateY(-2px);
           box-shadow:0 2px 4px rgba(0,0,0,.06), 0 10px 24px rgba(0,0,0,.08); }
@@ -1318,6 +1319,7 @@ function renderOwnerFilter() {
 }
 
 const OPEN_CARDS = new Set();
+let SITE_DETAIL = null; // page contextuelle d'un site (clé name|user)
 
 function sectionHtml(titleKey, count, inner) {
   return '<h3 class="sect">' + esc(t(titleKey)) + ' (' + count + ')</h3><div>' + inner + '</div>';
@@ -1390,6 +1392,16 @@ function renderSites() {
   let sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
   const arch = (ARCHIVE || []).filter(a => OWNERS_FILTER === 'all' || (a.owner || a.user) === OWNERS_FILTER);
 
+  // Page contextuelle : un seul site, carte dépliée (accès + actions).
+  if (SITE_DETAIL) {
+    const s0 = SITES.find(s => (s.name + '|' + (s.user || '')) === SITE_DETAIL);
+    if (!s0) SITE_DETAIL = null;
+    else {
+      OPEN_CARDS.add(SITE_DETAIL);
+      list.innerHTML = '<div class="row-actions" style="margin-bottom:12px"><button class="ghost mini" data-back-sites>' + esc(t('back_to_sites')) + '</button></div>' + siteCardHtml(s0);
+    }
+  }
+  if (!SITE_DETAIL) {
   // Une seule liste, filtrée par kind (chips #kind-filter).
   if (KIND_FILTER === 'archived') {
     list.innerHTML = arch.length ? arch.map(a =>
@@ -1404,10 +1416,20 @@ function renderSites() {
     list.innerHTML = sel.length ? sel.map(siteCardHtml).join('')
       : '<p class="mut">' + esc(t(KIND_FILTER === 'app' ? 'no_apps' : 'no_sites')) + '</p>';
   }
+  }
 
   const uq = n => n ? '?user=' + encodeURIComponent(n) : '';
   const all = [list];
   all.forEach(box => {
+    const back = box.querySelector('[data-back-sites]');
+    if (back) back.onclick = () => { SITE_DETAIL = null; renderSites(); };
+    // clic sur la card (hors boutons/liens/champs) -> page contextuelle du site
+    box.querySelectorAll('[data-card]').forEach(c => c.onclick = e => {
+      if (e.target.closest('button,a,input,select,label')) return;
+      SITE_DETAIL = c.dataset.card;
+      OPEN_CARDS.add(SITE_DETAIL);
+      renderSites();
+    });
     box.querySelectorAll('[data-del]').forEach(b =>
       b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
     // modale générique (logs / tools MCP) — créée à la volée comme qr-modal
@@ -1527,6 +1549,13 @@ function renderSites() {
       } catch (e) { toast(e.message, 'err'); }
     });
   });
+
+  // en page contextuelle, charge la liste des accès dans la carte ouverte
+  if (SITE_DETAIL) {
+    const s0 = SITES.find(s => (s.name + '|' + (s.user || '')) === SITE_DETAIL);
+    const card = s0 && list.querySelector('[data-card="' + SITE_DETAIL.replace(/"/g, '\\"') + '"]');
+    if (card && s0) loadAccessInto(card, s0.name, s0.user);
+  }
 
   // badges statut (patch async)
   const refreshLiveCount = () => {
@@ -1774,100 +1803,6 @@ function bar(used, max) {
     + '<span class="mut small">' + fmtBytes(used || 0) + ' / ' + fmtBytes(max) + '</span>';
 }
 
-async function loadUsers() {
-  try {
-    if (ME.role === 'admin' && (!PROFILES || !PROFILES.length)) { try { await loadProfiles(); } catch (e) {} }
-    USERS = await api('GET', '/users');
-    // peupler le filtre profils
-    const sel = $('uf-profile');
-    if (sel && !sel.dataset.bound) {
-      sel.dataset.bound = '1';
-      sel.innerHTML = '<option value="">' + esc(t('all_profiles')) + '</option>'
-        + PROFILES.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + (p.is_default ? ' (' + esc(t('default_badge')) + ')' : '') + '</option>').join('');
-    }
-    bindUsersToolbar();
-    renderUsers();
-  } catch (e) {
-    $('users-table-wrap').innerHTML = '<p class="error" style="padding:16px">' + esc(e.message) + '</p>';
-  }
-}
-
-function bindUsersToolbar() {
-  if (USERS_BOUND) return;
-  USERS_BOUND = true;
-  $('uf-search').addEventListener('input', e => { UF.search = e.target.value.trim().toLowerCase(); renderUsers(); });
-  $('uf-role').addEventListener('change', e => { UF.role = e.target.value; renderUsers(); });
-  $('uf-profile').addEventListener('change', e => { UF.profile = e.target.value; renderUsers(); });
-  $('uf-sort').addEventListener('change', e => { UF.sort = e.target.value; renderUsers(); });
-  $('uf-refresh').addEventListener('click', () => { loadUsers(); loadProfiles(); });
-  const wrap = $('users-table-wrap');
-  wrap.addEventListener('click', async e => {
-    const row = e.target.closest('tr.urow');
-    const btn = e.target.closest('button[data-utok],button[data-revoke],button[data-rotate],button[data-ureset],button[data-u2fa],button[data-uquota],button[data-udel]');
-    if (btn) {
-      e.stopPropagation();
-      const name = btn.dataset.utok || btn.dataset.ureset || btn.dataset.u2fa || btn.dataset.uquota || btn.dataset.udel || btn.dataset.revoke.split('|')[0] || btn.dataset.rotate.split('|')[0];
-      const out = btn.closest('tr').nextElementSibling.querySelector('.user-out') || btn.closest('.udetail').querySelector('.user-out');
-      if (btn.dataset.utok) {
-        const tn = prompt(t('prompt_token_name', name), 'agent');
-        if (!tn) return;
-        try {
-          const tok = await api('POST', '/users/' + encodeURIComponent(name) + '/tokens', { name: tn.trim() });
-          out.innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
-        } catch (err) { toast(err.message, 'err'); }
-      } else if (btn.dataset.revoke) {
-        const parts = btn.dataset.revoke.split('|');
-        if (!confirm(t('confirm_revoke_token', parts[1], parts[0]))) return;
-        try { await api('DELETE', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1])); loadUsers(); }
-        catch (err) { toast(err.message, 'err'); }
-      } else if (btn.dataset.rotate) {
-        const parts = btn.dataset.rotate.split('|');
-        if (!confirm(t('confirm_rotate_token', parts[1], parts[0]))) return;
-        try {
-          const tok = await api('POST', '/users/' + encodeURIComponent(parts[0]) + '/tokens/' + encodeURIComponent(parts[1]) + '/rotate');
-          out.innerHTML = '<div class="token-row"><code>' + esc(tok.token) + '</code>' + copyBtn(tok.token) + '</div><p class="mut small">' + t('shown_once') + '</p>';
-        } catch (err) { toast(err.message, 'err'); }
-      } else if (btn.dataset.ureset) {
-        try {
-          const r = await api('POST', '/auth/resets', { name });
-          out.innerHTML = '<p class="ok-msg small">' + t('reset_sent', r.emailed_to) + '</p>';
-        } catch (err) { toast(err.message, 'err'); }
-      } else if (btn.dataset.u2fa) {
-        try { await api('PUT', '/users/' + encodeURIComponent(name) + '/require-totp', { required: btn.dataset.on !== '1' }); loadUsers(); }
-        catch (err) { toast(err.message, 'err'); }
-      } else if (btn.dataset.uquota) {
-        const n = prompt(t('quota_prompt', name), '');
-        if (n === null) return;
-        let body = { max_sites: null };
-        if (n.trim() !== '') {
-          const v = parseInt(n.trim(), 10);
-          if (isNaN(v) || v < 0) { toast(t('quota_prompt', name), 'err'); return; }
-          body.max_sites = v;
-        }
-        try { await api('PUT', '/users/' + encodeURIComponent(name) + '/max-sites', body); loadUsers(); }
-        catch (err) { toast(err.message, 'err'); }
-      } else if (btn.dataset.udel) {
-        if (!confirm(t('confirm_delete_user', name))) return;
-        try { await api('DELETE', '/users/' + encodeURIComponent(name)); if (SELECTED_USER === name) SELECTED_USER = null; loadUsers(); }
-        catch (err) { toast(err.message, 'err'); }
-      }
-      return;
-    }
-    if (row && !e.target.closest('button') && !e.target.closest('select') && !e.target.closest('input')) {
-      SELECTED_USER = SELECTED_USER === row.dataset.user ? null : row.dataset.user;
-      renderUsers();
-    }
-  });
-  wrap.addEventListener('change', async e => {
-    const sel = e.target.closest('[data-uprofile]');
-    if (!sel) return;
-    try {
-      await api('PUT', '/admin/users/' + encodeURIComponent(sel.dataset.uprofile) + '/profile', { profile: sel.value || null });
-      toast(t('profile_saved'), 'ok'); loadUsers();
-    } catch (err) { toast(err.message, 'err'); loadUsers(); }
-  });
-}
-
 const EXPANDED = new Set();
 let ARCHIVE = [];
 let GIT_REMOTE = '';
@@ -1970,6 +1905,12 @@ function bindUsersToolbar() {
       }
       return;
     }
+    // clic sur la card (hors boutons/champs) -> page contextuelle de l'user
+    const card = e.target.closest('.ucard');
+    if (card && !e.target.closest('button') && !e.target.closest('select') && !e.target.closest('input')) {
+      SELECTED_USER = SELECTED_USER === card.dataset.user ? null : card.dataset.user;
+      renderUsers();
+    }
   });
   wrap.addEventListener('change', async e => {
     const sel = e.target.closest('[data-uprofile]');
@@ -2048,16 +1989,26 @@ function renderUsers() {
     sessions: (a, b) => b.sessions_count - a.sessions_count,
   };
   rows.sort(sorters[UF.sort] || sorters.name);
+  // page contextuelle : un seul user, déplié, avec bouton retour
+  if (SELECTED_USER) {
+    const u0 = USERS.find(u => u.name === SELECTED_USER);
+    rows = u0 ? [u0] : [];
+    if (u0) EXPANDED.add(u0.name);
+  }
   if (!rows.length) {
-    wrap.innerHTML = '<p class="mut" style="padding:16px">' + esc(t('no_users')) + '</p>';
+    wrap.innerHTML = '<p class="mut" style="padding:16px">' + esc(t('no_users')) + '</p>'
+      + (SELECTED_USER ? '<div class="row-actions" style="padding:0 16px 16px"><button class="ghost mini" data-back-users>' + esc(t('back_to_users')) + '</button></div>' : '');
+    const bb0 = wrap.querySelector('[data-back-users]');
+    if (bb0) bb0.onclick = () => { SELECTED_USER = null; renderUsers(); };
     return;
   }
   let html = '';
+  if (SELECTED_USER) html += '<div class="row-actions" style="margin-bottom:12px"><button class="ghost mini" data-back-users>' + esc(t('back_to_users')) + '</button></div>';
   for (const u of rows) {
     const pname = profName(u);
     const live = SITES.filter(s => s.owner === u.name || s.user === u.name).length;
     const arch = ARCHIVE.filter(a => (a.owner || a.user) === u.name).length;
-    const open = EXPANDED.has(u.name);
+    const open = EXPANDED.has(u.name) || SELECTED_USER === u.name;
     const profileSel = '<select class="mini" data-uprofile="' + esc(u.name) + '" title="' + esc(t('profile_assign')) + '">'
       + '<option value="">' + esc(t('default_badge')) + '</option>'
       + PROFILES.map(p => '<option value="' + esc(p.name) + '"' + (p.name === pname ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('')
@@ -2087,6 +2038,8 @@ function renderUsers() {
       + '</div><div class="user-out"></div></div>';
   }
   wrap.innerHTML = html;
+  const bb = wrap.querySelector('[data-back-users]');
+  if (bb) bb.onclick = () => { SELECTED_USER = null; renderUsers(); };
   // remplir les listes dépliées (synchro : les liens sont là tout de suite)
   for (const u of rows) {
     if (!EXPANDED.has(u.name)) continue;
