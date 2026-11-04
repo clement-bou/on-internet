@@ -202,6 +202,9 @@
   @keyframes shimmer { to { background-position:-200% 0; } }
   .hidden { display:none; }
   #login, #landing .card { max-width:440px; margin:0 auto; }
+  /* carte de signin / landing VRAIMENT centrées dans le viewport (vertical + horizontal) */
+  body:has(> #login:not(.hidden)), body:has(> #landing:not(.hidden)) { display:flex; align-items:center; justify-content:center; }
+  body:has(> #login:not(.hidden)) #login, body:has(> #landing:not(.hidden)) #landing .card { margin:0 auto; }
   .hero { text-align:center; padding:42px 16px 18px; max-width:560px; margin:0 auto; }
   .hero h1 { font-size:2.15rem; margin:14px 0 10px; letter-spacing:-.04em;
              font-family:-apple-system,'SF Pro Display',system-ui,sans-serif; }
