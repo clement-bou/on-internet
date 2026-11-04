@@ -466,20 +466,6 @@
       <div id="storage-list"></div>
     </div>
 
-    <div class="card">
-      <h2 data-i18n="defaults_title"></h2>
-      <p class="mut" data-i18n="defaults_hint"></p>
-      <label style="display:flex;gap:8px;align-items:center;margin:10px 0">
-        <input type="checkbox" id="def-public">
-        <span data-i18n="def_vis"></span>
-      </label>
-      <label for="def-username" data-i18n="username_label"></label>
-      <input id="def-username" autocorrect="off" spellcheck="false" style="text-transform:lowercase">
-      <p class="mut small" data-i18n="username_hint"></p>
-      <button id="btn-username-save" data-i18n="save"></button>
-      <div class="ok-msg small" id="def-ok"></div>
-      <div class="error" id="def-err"></div>
-    </div>
     </main>
     <main class="page hidden" id="page-settings">
     <h2 data-i18n="host_setup"></h2>
@@ -559,6 +545,23 @@
       <button id="btn-pw" data-i18n="save"></button>
       <div class="error" id="pw-err"></div>
       <div class="ok-msg" id="pw-ok"></div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="account_prefs_title"></h2>
+      <p class="mut" data-i18n="defaults_hint"></p>
+      <label class="chk"><input type="checkbox" id="def-public"><span data-i18n="def_vis"></span></label>
+      <div class="ok-msg small" id="def-ok"></div>
+      <div class="error" id="def-err"></div>
+    </div>
+    <div class="card">
+      <h2 data-i18n="username_title"></h2>
+      <label for="def-username" data-i18n="username_label"></label>
+      <input id="def-username" autocorrect="off" spellcheck="false" style="text-transform:lowercase">
+      <p class="mut small" data-i18n="username_hint"></p>
+      <button id="btn-username-save" data-i18n="save"></button>
+      <div class="ok-msg small" id="un-ok"></div>
+      <div class="error" id="un-err"></div>
     </div>
     <div class="card">
       <h2 data-i18n="my_tokens_title"></h2>
@@ -2148,14 +2151,26 @@ function initDefaults() {
   $('def-public').checked = !!ME.default_public;
   if ($('def-username')) $('def-username').value = ME.name;
 }
-$('btn-username-save').onclick = async () => {
+// La case n'était jamais câblée (bug) : PUT /auth/preferences à chaque toggle.
+$('def-public').addEventListener('change', async () => {
   $('def-ok').textContent = ''; $('def-err').textContent = '';
   try {
-    await api('PUT', '/auth/rename-username', { new_name: $('def-username').value.trim() });
+    ME = await api('PUT', '/auth/preferences', { default_public: $('def-public').checked });
     $('def-ok').textContent = t('saved');
     setTimeout(() => { $('def-ok').textContent = ''; }, 2500);
+  } catch (e) {
+    $('def-public').checked = !$('def-public').checked; // rollback visuel
+    $('def-err').textContent = e.message;
+  }
+});
+$('btn-username-save').onclick = async () => {
+  $('un-ok').textContent = ''; $('un-err').textContent = '';
+  try {
+    await api('PUT', '/auth/rename-username', { new_name: $('def-username').value.trim() });
+    $('un-ok').textContent = t('saved');
+    setTimeout(() => { $('un-ok').textContent = ''; }, 2500);
     refresh();
-  } catch (e) { $('def-err').textContent = e.message; }
+  } catch (e) { $('un-err').textContent = e.message; }
 };
 
 // ---------- sessions actives (B1a) ----------
