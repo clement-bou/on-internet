@@ -183,49 +183,88 @@ fn i18n_files_balanced_and_complete() {
 
 /// Toute clé utilisée par l'UI (data-i18n="..." ou t('...')) doit exister
 /// dans au moins un fichier i18n — sinon elle s'affiche brute (bug labels
-/// non traduits sur /auth/accept, 2026-11-04). t() retombe sur I18N.en, donc
-/// une clé présente seulement dans le bloc en compte aussi.
+/// non traduits sur /auth/accept, 2026-11-04). t() retombe sur I18N.en :
+/// une clé absente du bloc en s'affiche BRUTE (nom de variable) pour toute
+/// langue, fr excepté si la clé n'existe qu'en fr (bug 2026-11-04 :
+/// 24 clés shares/defaults/username uniquement en fr). On exige donc que
+/// chaque clé utilisée par index.html ET home.html existe dans un bloc en.
 #[test]
 fn i18n_keys_used_by_ui_exist() {
-    let html = include_str!("../ui/index.html");
-    let dicts = format!(
-        "{}{}{}",
-        include_str!("../ui/i18n-a.js"),
-        include_str!("../ui/i18n-b.js"),
-        include_str!("../ui/i18n-c.js")
-    );
-    let mut keys: Vec<String> = Vec::new();
-    // data-i18n="ma_cle"
-    let mut rest = html;
-    while let Some(p) = rest.find("data-i18n=\"") {
-        let after = &rest[p + 11..];
-        let end = after.find('"').expect("data-i18n sans fermeture");
-        keys.push(after[..end].to_string());
-        rest = &after[end + 1..];
+    fn ui_keys(html: &str) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut rest = html;
+        while let Some(p) = rest.find("data-i18n=\"") {
+            let after = &rest[p + 11..];
+            let end = after.find('"').expect("data-i18n sans fermeture");
+            keys.push(after[..end].to_string());
+            rest = &after[end + 1..];
+        }
+        while let Some(p) = rest.find("data-i18n-placeholder=\"") {
+            let after = &rest[p + 23..];
+            let end = after.find('"').expect("data-i18n-placeholder sans fermeture");
+            keys.push(after[..end].to_string());
+            rest = &after[end + 1..];
+        }
+        let mut rest = html;
+        while let Some(p) = rest.find("t('") {
+            let prev = rest[..p].chars().next_back();
+            let after = &rest[p + 3..];
+            if let Some(end) = after.find('\'') {
+                let key = &after[..end];
+                let ok_prev = prev.map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
+                if ok_prev && !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                    keys.push(key.to_string());
+                }
+            }
+            rest = &after[1..];
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
-    // t('ma_cle') — sans attraper el('...') / autres appels en « t(")
-    let bytes = html.as_bytes();
-    let mut rest = html;
-    while let Some(p) = rest.find("t('") {
-        let prev = rest[..p].chars().next_back();
-        let after = &rest[p + 3..];
-        if let Some(end) = after.find('\'') {
-            let key = &after[..end];
-            let ok_prev = prev.map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
-            if ok_prev && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !key.is_empty() {
-                keys.push(key.to_string());
+    // concatène le contenu de TOUS les blocs `en: { ... }` de chaque fichier
+    // (accolades équilibrées par i18n_files_balanced_and_complete).
+    fn en_blocks(files: &[&str]) -> String {
+        let mut out = String::new();
+        for &f in files {
+            let mut rest: &str = f;
+            // bloc en uniquement en tête de ligne ("\n  en: {") — sinon on
+            // matcherait "token: {", "open: {"…
+            while let Some(off) = rest.find("\n  en: {") {
+                let start = off + 1;
+                let sub = &rest[start..];
+                let mut depth = 0i32;
+                let mut end = sub.len();
+                for (i, c) in sub.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 { end = i + 1; break; }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(&sub[..end]);
+                out.push('\n');
+                rest = &rest[start + end..];
             }
         }
-        rest = &after[1..];
+        out
     }
-    let _ = bytes;
+    let a = include_str!("../ui/i18n-a.js");
+    let b = include_str!("../ui/i18n-b.js");
+    let c = include_str!("../ui/i18n-c.js");
+    let en = en_blocks(&[a, b, c]);
+    let mut keys = ui_keys(include_str!("../ui/index.html"));
+    keys.extend(ui_keys(include_str!("../ui/home.html")));
     keys.sort();
     keys.dedup();
     let mut missing: Vec<String> = keys
         .iter()
-        .filter(|k| !dicts.contains(&format!("{k}:")))
+        .filter(|k| !en.contains(&format!("{k}:")))
         .cloned()
         .collect();
     missing.sort();
-    assert!(missing.is_empty(), "clés i18n absentes des dictionnaires: {missing:?}");
+    assert!(missing.is_empty(), "clés utilisées par l'UI mais absentes du bloc en (affichage brut garanti): {missing:?}");
 }
