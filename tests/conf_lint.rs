@@ -159,3 +159,18 @@ fn admin_panel_sidebar_structure() {
     // placeholders « bientôt » dans les réglages
     assert!(INDEX_HTML.contains("setup_coming_soon"), "placeholders setup manquants");
 }
+
+/// Les fichiers i18n sont des Object.assign/I18N mergés à la main : une
+/// virgule oubliée casse TOUT le fichier (libellés bruts, bug 2026-11-04).
+/// Verrouille l'équilibre des accolades + la présence des clés récentes.
+#[test]
+fn i18n_files_balanced_and_complete() {
+    for f in ["../ui/i18n-a.js", "../ui/i18n-b.js", "../ui/i18n-c.js"] {
+        let s = include_str!(f);
+        assert_eq!(s.matches('{').count(), s.matches('}').count(), "accolades déséquilibrées dans {f}");
+    }
+    let c = include_str!("../ui/i18n-c.js");
+    assert_eq!(c.matches("redeploy_btn").count(), 12, "redeploy_btn présent 12x dans i18n-c.js");
+    let a = include_str!("../ui/i18n-a.js");
+    assert_eq!(a.matches("nav_resources").count(), 12, "nav_resources présent 12x dans i18n-a.js");
+}
