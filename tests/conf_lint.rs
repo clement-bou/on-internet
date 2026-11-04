@@ -199,11 +199,15 @@ fn i18n_keys_used_by_ui_exist() {
             keys.push(after[..end].to_string());
             rest = &after[end + 1..];
         }
-        while let Some(p) = rest.find("data-i18n-placeholder=\"") {
-            let after = &rest[p + 23..];
-            let end = after.find('"').expect("data-i18n-placeholder sans fermeture");
-            keys.push(after[..end].to_string());
-            rest = &after[end + 1..];
+        // data-i18n-placeholder="…" (index.html) et data-i18n-ph="…" (home.html)
+        for attr in ["data-i18n-placeholder=\"", "data-i18n-ph=\""] {
+            let mut rest = html;
+            while let Some(p) = rest.find(attr) {
+                let after = &rest[p + attr.len()..];
+                let end = after.find('"').expect("placeholder sans fermeture");
+                keys.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
         }
         let mut rest = html;
         while let Some(p) = rest.find("t('") {

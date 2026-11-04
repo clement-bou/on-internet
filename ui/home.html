@@ -13,6 +13,10 @@
   [data-theme="dark"] section.glass { box-shadow:inset 0 1px 0 rgba(255,255,255,.08), 0 10px 32px rgba(0,0,0,.4); }
   [data-theme="dark"] { --txt:#f5f5f7; --mut:#98989d; --card:rgba(30,30,34,.34); --line:rgba(255,255,255,.12); }
   * { box-sizing:border-box; }
+  .sechead { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+  .sechead h2 { margin:0; }
+  input.q { border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--txt);
+            padding:6px 10px; font-size:.85rem; width:190px; }
   .hidden { display:none; }
   body { margin:0; min-height:100vh; font-family:-apple-system,'Segoe UI',Roboto,sans-serif; color:var(--txt);
          background:
@@ -102,13 +106,13 @@
   <button class="ghost" id="logout-btn" data-i18n="logout"></button>
 </header>
 <main id="main">
-  <section class="glass" id="sec-sites"><h2 data-i18n="sec_my_sites"></h2><div class="grid" id="sites-grid"></div></section>
-  <section class="glass" id="sec-apps"><h2 data-i18n="sec_my_apps"></h2><div class="grid" id="apps-grid"></div></section>
-  <section class="glass" id="sec-shared"><h2 data-i18n="sec_shared_with_me"></h2><div class="grid" id="shared-grid"></div></section>
-  <section class="glass" id="sec-usage"><h2 data-i18n="sec_usage"></h2><div id="resources"></div></section>
-  <section class="glass" id="sec-sessions"><h2 data-i18n="sec_sessions"></h2><div id="sessions"></div></section>
+  <section class="glass" id="sec-sites"><div class="sechead"><h2 data-i18n="sec_my_sites"></h2><input type="search" class="q" id="q-home-sites" data-i18n-ph="search_ph"></div><div class="grid" id="sites-grid"></div></section>
+  <section class="glass" id="sec-apps"><div class="sechead"><h2 data-i18n="sec_my_apps"></h2><input type="search" class="q" id="q-home-apps" data-i18n-ph="search_ph"></div><div class="grid" id="apps-grid"></div></section>
+  <section class="glass" id="sec-shared"><div class="sechead"><h2 data-i18n="sec_shared_with_me"></h2><input type="search" class="q" id="q-home-shared" data-i18n-ph="search_ph"></div><div class="grid" id="shared-grid"></div></section>
+  <section class="glass" id="sec-usage"><div class="sechead"><h2 data-i18n="sec_usage"></h2><input type="search" class="q" id="q-home-buckets" data-i18n-ph="search_ph"></div><div id="resources"></div></section>
+  <section class="glass" id="sec-sessions"><div class="sechead"><h2 data-i18n="sec_sessions"></h2><input type="search" class="q" id="q-home-sess" data-i18n-ph="search_ph"></div><div id="sessions"></div></section>
   <section class="glass" id="sec-account"><h2 data-i18n="sec_my_account"></h2><div id="account"></div></section>
-  <section class="glass hidden" id="sec-arch"><h2 data-i18n="sec_archive"></h2><div class="grid" id="arch-grid"></div></section>
+  <section class="glass hidden" id="sec-arch"><div class="sechead"><h2 data-i18n="sec_archive"></h2><input type="search" class="q" id="q-home-arch" data-i18n-ph="search_ph"></div><div class="grid" id="arch-grid"></div></section>
 </main>
 <div id="ctx-menu" class="ctx hidden"></div>
 <div id="toast"></div>
@@ -225,6 +229,27 @@ translate();
 // archives (restauration)
 document.getElementById('arch-grid').innerHTML = (D.archive||[]).map(a =>
   '<div class="item click" data-arch="'+esc(a.name)+'"><strong>'+esc(a.name)+'</strong> <span class="badge wait">'+t('archived')+'</span><div class="mut">'+fmtD(a.archived_at)+'</div></div>').join('');
+// ---------- recherche dans chaque liste (masquage DOM) ----------
+const homeQ = {};
+function applyHomeFilter(id) {
+  const inp = document.getElementById(id), f = homeQ[id];
+  if (!inp || !f) return;
+  const q = inp.value.trim().toLowerCase();
+  document.querySelectorAll(f.sel).forEach(el => { el.style.display = (!q || el.textContent.toLowerCase().includes(q)) ? '' : 'none'; });
+}
+function bindHomeSearch(id, sel) {
+  const inp = document.getElementById(id);
+  if (!inp) return;
+  homeQ[id] = { sel };
+  inp.addEventListener('input', () => applyHomeFilter(id));
+}
+bindHomeSearch('q-home-sites', '#sites-grid .item');
+bindHomeSearch('q-home-apps', '#apps-grid .item');
+bindHomeSearch('q-home-shared', '#shared-grid .item');
+bindHomeSearch('q-home-arch', '#arch-grid .item');
+bindHomeSearch('q-home-sess', '#sess-list .sess, #toks .sess');
+bindHomeSearch('q-home-buckets', '#buckets > div');
+function applyAllHomeFilters() { Object.keys(homeQ).forEach(applyHomeFilter); }
 </script>
 <script>
 // ---------- API + menu contextuel (CONSULTER / ÉDITER sans quitter la page) ----------
@@ -445,6 +470,7 @@ MENU.onclick = async e => {
       document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
       document.getElementById('apps-grid').innerHTML = apps.map(card).join('') || '<p class="mut">'+t('no_apps')+'</p>';
       bindCards();
+      applyAllHomeFilters();
       openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }
@@ -483,6 +509,7 @@ MENU.onclick = async e => {
       document.getElementById('sites-grid').innerHTML = statics.map(card).join('') || '<p class="mut">'+t('no_sites')+'</p>';
       document.getElementById('apps-grid').innerHTML = apps.map(card).join('') || '<p class="mut">'+t('no_apps')+'</p>';
       bindCards();
+      applyAllHomeFilters();
       openMenu(siteMenu(s), parseInt(MENU.style.left,10)+4, parseInt(MENU.style.top,10)+4, s.url);
       toast(t('updated_ok'));
     }

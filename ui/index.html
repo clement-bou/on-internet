@@ -385,9 +385,11 @@
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
     <div class="chips" id="kind-filter"></div>
+    <div class="row-actions" style="margin:0 0 12px"><input id="q-sites" type="search" style="min-width:220px" data-i18n-placeholder="search_ph"></div>
     <div id="sites-list"></div>
     <div class="card hidden" id="shared-card">
       <h2 data-i18n="shared_title"></h2>
+      <div class="row-actions" style="margin-bottom:10px"><input id="q-shared" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
       <div id="shared-list"></div>
     </div>
     </main>
@@ -414,6 +416,7 @@
     <div class="card hidden" id="requests-card">
       <h2 data-i18n="requests_title"></h2>
       <p class="mut" data-i18n="requests_hint"></p>
+      <div class="row-actions" style="margin-bottom:10px"><input id="q-req" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
       <div id="requests-list"></div>
     </div>
     <div class="card" id="users-toolbar">
@@ -437,6 +440,7 @@
           <div id="utypes-menu" class="popmenu hidden" style="width:min(620px,94vw)">
             <h2 data-i18n="profiles_title"></h2>
             <p class="mut" data-i18n="profiles_hint"></p>
+            <div class="row-actions" style="margin:8px 0"><input id="q-profiles" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
             <div id="profiles-list"></div>
             <div class="row-actions" style="margin-top:10px">
               <input id="pf-name" placeholder="pro" style="width:110px">
@@ -462,6 +466,7 @@
     <div class="card" id="storage-card">
       <h2 data-i18n="storage_title"></h2>
       <p class="mut" data-i18n="storage_hint"></p>
+      <div class="row-actions" style="margin:10px 0"><input id="q-storage" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
       <p class="mut small" id="storage-summary" style="margin-top:8px"></p>
       <div class="bar" style="margin:10px 0 14px"><i id="storage-bar" style="width:0%"></i></div>
       <div id="storage-list"></div>
@@ -568,6 +573,7 @@
       <h2 data-i18n="my_tokens_title"></h2>
       <p class="mut" data-i18n="my_tokens_hint"></p>
       <p class="mut small" id="tokens-quota"></p>
+      <div class="row-actions" style="margin-bottom:10px"><input id="q-tokens" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
       <div id="my-tokens"></div>
       <label for="tok-name" data-i18n="new_token_name"></label>
       <input id="tok-name" placeholder="vibe-cli">
@@ -581,6 +587,7 @@
     </div>
     <div class="card">
       <h2 data-i18n="sessions_title"></h2>
+      <div class="row-actions" style="margin-bottom:10px"><input id="q-sessions" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
       <div id="sessions-list"></div>
       <button id="btn-logout-all" data-i18n="logout_everywhere"></button>
     </div>
@@ -768,6 +775,7 @@ function enterApp() {
   refresh();
 }
 async function refresh() {
+  bindQueryInputs();
   await Promise.all([loadSites(),
     ME.role === 'admin' ? loadUsers() : Promise.resolve(),
     ME.role === 'admin' ? Promise.all([loadHosts(), loadProfiles(), loadHostResources()]) : Promise.resolve(),
@@ -787,9 +795,10 @@ async function refresh() {
 async function loadRequests() {
   const card = $('requests-card'), box = $('requests-list');
   try {
-    const reqs = await api('GET', '/auth/invite-requests');
-    card.classList.toggle('hidden', !reqs.length);
-    if (!reqs.length) return;
+    const all = await api('GET', '/auth/invite-requests');
+    const reqs = all.filter(x => matchQ(Q.req, x));
+    card.classList.toggle('hidden', !all.length);
+    if (!all.length) return;
     box.innerHTML = reqs.map(r =>
       '<div class="urow"><div><strong>' + esc(r.email) + '</strong>'
       + ' <span class="badge dim">' + esc(t('requested_by')) + ' ' + esc(r.requested_by) + '</span>'
@@ -827,7 +836,8 @@ async function loadStorage() {
     const pct = r.quota_bytes ? Math.min(100, Math.round(100 * r.used_bytes / r.quota_bytes)) : 0;
     $('storage-summary').textContent = fmtBytes(r.used_bytes) + ' / ' + fmtBytes(r.quota_bytes) + ' \u00b7 ' + r.buckets.length + ' / ' + r.quota_buckets + ' ' + t('buckets_count');
     $('storage-bar').style.width = pct + '%';
-    box.innerHTML = r.buckets.length ? r.buckets.map(b =>
+    const bk = r.buckets.filter(x => matchQ(Q.storage, x));
+    box.innerHTML = bk.length ? bk.map(b =>
       '<div class="urow"><div><code>' + esc(b.full_name) + '</code>'
       + ' <span class="badge dim">' + esc(b.owner) + '</span>'
       + (b.site ? ' <span class="badge ok">' + esc(b.site) + '</span>' : '')
@@ -838,9 +848,10 @@ async function loadStorage() {
 async function loadShared() {
   const card = $('shared-card'), box = $('shared-list');
   try {
-    const sites = await api('GET', '/sites/shared');
-    card.classList.toggle('hidden', !sites.length);
-    if (!sites.length) return;
+    const all = await api('GET', '/sites/shared');
+    const sites = all.filter(x => matchQ(Q.shared, x));
+    card.classList.toggle('hidden', !all.length);
+    if (!all.length) return;
     box.innerHTML = sites.map(s => {
       const ch = (s.channels && s.channels.length) ? s.channels : ['ui'];
       const isApp = s.kind === 'app';
@@ -1390,7 +1401,8 @@ function accessBoxHtml(s, uq, exposed) {
 function renderSites() {
   const list = $('sites-list');
   let sites = OWNERS_FILTER === 'all' ? SITES : SITES.filter(s => s.owner === OWNERS_FILTER);
-  const arch = (ARCHIVE || []).filter(a => OWNERS_FILTER === 'all' || (a.owner || a.user) === OWNERS_FILTER);
+  let arch = (ARCHIVE || []).filter(a => OWNERS_FILTER === 'all' || (a.owner || a.user) === OWNERS_FILTER);
+  if (Q.sites) { sites = sites.filter(x => matchQ(Q.sites, x)); arch = arch.filter(x => matchQ(Q.sites, x)); }
 
   // Page contextuelle : un seul site, carte dépliée (accès + actions).
   if (SITE_DETAIL) {
@@ -1791,6 +1803,19 @@ function tokenChips(user) {
 
 let USERS = [];
 let UF = { search: '', role: '', profile: '', sort: 'name' };
+// requêtes de recherche par liste (champ input dédié au-dessus de chaque liste)
+const Q = { sites: '', shared: '', req: '', storage: '', sessions: '', tokens: '', profiles: '' };
+const matchQ = (q, obj) => !q || JSON.stringify(obj).toLowerCase().includes(q);
+function bindQueryInputs() {
+  const bind = (id, set) => { const el = $(id); if (el && !el.dataset.qbound) { el.dataset.qbound = '1'; el.addEventListener('input', e => set(e.target.value.trim().toLowerCase())); } };
+  bind('q-sites', v => { Q.sites = v; renderSites(); });
+  bind('q-shared', v => { Q.shared = v; loadShared(); });
+  bind('q-req', v => { Q.req = v; loadRequests(); });
+  bind('q-storage', v => { Q.storage = v; loadStorage(); });
+  bind('q-sessions', v => { Q.sessions = v; loadSessions(); });
+  bind('q-tokens', v => { Q.tokens = v; loadMyTokens(); });
+  bind('q-profiles', v => { Q.profiles = v; loadProfiles(); });
+}
 let USERS_BOUND = false;
 
 const profName = u => u.profile || ((PROFILES.find(p => p.is_default) || {}).name) || 'basic';
@@ -2130,7 +2155,8 @@ $('btn-username-save').onclick = async () => {
 async function loadSessions() {
   const box = $('sessions-list');
   try {
-    const ss = await api('GET', '/auth/sessions');
+    const all = await api('GET', '/auth/sessions');
+    const ss = all.filter(x => matchQ(Q.sessions, x));
     box.innerHTML = ss.map(sess =>
       '<div class="urow"><div><code>' + esc(sess.id.slice(0, 12)) + '</code>'
       + (sess.current ? ' <span class="badge role">' + esc(t('current_session')) + '</span>' : '')
@@ -2291,8 +2317,9 @@ async function loadProfiles() {
   try {
     const r = await api('GET', '/admin/profiles');
     PROFILES = r.profiles || [];
+    const shown = PROFILES.filter(x => matchQ(Q.profiles, x));
     box.innerHTML = '<table class="ptable"><tr><th>' + esc(t('profile_name')) + '</th><th>' + esc(t('col_static')) + '</th><th>' + esc(t('col_apps')) + '</th><th>' + esc(t('col_storage')) + '</th><th>' + esc(t('col_users')) + '</th><th></th></tr>'
-      + PROFILES.map(p => '<tr><td><strong>' + esc(p.name) + '</strong>' + (p.is_default ? ' <span class="badge ok">' + esc(t('default_badge')) + '</span>' : '') + '</td><td>' + (p.max_sites_static == null ? '&infin;' : p.max_sites_static) + '</td><td>' + (p.max_apps == null ? '&infin;' : p.max_apps) + '</td><td>' + (p.storage_mb == null ? '&infin;' : p.storage_mb + ' Mo') + '</td><td>' + p.users + '</td>'
+      + shown.map(p => '<tr><td><strong>' + esc(p.name) + '</strong>' + (p.is_default ? ' <span class="badge ok">' + esc(t('default_badge')) + '</span>' : '') + '</td><td>' + (p.max_sites_static == null ? '&infin;' : p.max_sites_static) + '</td><td>' + (p.max_apps == null ? '&infin;' : p.max_apps) + '</td><td>' + (p.storage_mb == null ? '&infin;' : p.storage_mb + ' Mo') + '</td><td>' + p.users + '</td>'
         + '<td><button class="ghost mini" data-pfedit="' + esc(p.name) + '">' + esc(t('edit')) + '</button> '
         + (p.is_default ? '' : '<button class="danger mini" data-pfdel="' + esc(p.name) + '">' + esc(t('delete')) + '</button>') + '</td></tr>').join('') + '</table>';
     box.querySelectorAll('[data-pfedit]').forEach(b => b.onclick = async () => {
@@ -2392,9 +2419,10 @@ $('btn-pw').onclick = async () => {
 async function loadMyTokens() {
   const box = $('my-tokens');
   try {
-    const tokens = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
+    const all = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
+    const tokens = all.filter(x => matchQ(Q.tokens, x));
     const q = $('tokens-quota');
-    if (q) q.textContent = tokens.length + ' / ' + (ME.max_tokens || 10) + ' ' + t('tokens_count');
+    if (q) q.textContent = all.length + ' / ' + (ME.max_tokens || 10) + ' ' + t('tokens_count');
     box.innerHTML = '<div class="tokens-chips">' + (tokens.map(tok =>
       '<span class="chip">' + esc(tok.name) + ' <span class="mut small">' + fmtDate(tok.last_used_at || tok.created_at)
       + (tok.expires_at ? ' · ' + esc(t('expires')) + ' ' + fmtDate(tok.expires_at) : '') + '</span>'
