@@ -767,8 +767,9 @@ function enterApp() {
     } catch (e) { /* URL invalide : ignorée */ }
   }
   if (nextSafe) { location.href = nextSafe; return; }
-  // Apex (on-internet.cloud) : connecté -> redirection vers SA page user.
-  if (window.__PANEL_KIND__ === 'user' && location.hostname.includes('.') && location.hostname === __reg) {
+  // Apex (on-internet.cloud) : connecté -> toujours SA page user
+  // (<user>.<domain>/) — le panel admin vit sur admin.<domain>.
+  if (location.hostname === __reg) {
     location.href = 'https://' + ME.name + '.' + __reg + '/'; return;
   }
   // User panel : après login, retour à la racine du namespace — c'est là
