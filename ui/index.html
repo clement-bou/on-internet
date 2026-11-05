@@ -913,11 +913,15 @@ async function doLoginPw() {
     LOGIN_2FA = false; $('login-2fa').classList.add('hidden'); $('login-code').value = '';
     enterApp();
   } catch (e) {
-    if (String(e.message).includes('totp_required')) {
+    const msg = String(e.message);
+    if (msg.includes('totp_required')) {
       LOGIN_2FA = true;
       $('login-2fa').classList.remove('hidden');
       $('login-code').focus();
       $('login-err').textContent = t('err_totp_required');
+    } else if (msg.includes('trop de tentatives')) {
+      // 429 throttle : ne PAS masquer en « identifiants invalides »
+      $('login-err').textContent = t('err_too_many');
     } else { $('login-err').textContent = t('err_credentials'); }
   }
 }
