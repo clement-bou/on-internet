@@ -150,6 +150,18 @@ pub(crate) struct LoginSuccess {
     pub cookie: String,
 }
 
+/// Normalise un identifiant de login (email ou nom) : trim + minuscules +
+/// suppression des caractères invisibles copiés-collés (zero-width, BOM,
+/// soft hyphen, contrôles) — sinon le lookup échoue silencieusement et
+/// l'utilisateur voit « identifiants invalides » (incident 2026-11-05).
+fn normalize_login(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{0}'..='\u{1F}' | '\u{7F}'))
+        .collect::<String>()
+        .trim()
+        .to_lowercase()
+}
+
 /// Cœur du login, partagé par la REST API (Json) et le flow OAuth
 /// (formulaire HTML de /oauth/authorize) : throttle, argon2, TOTP
 /// (anti-rejeu + codes de récupération), création de session.
@@ -158,7 +170,10 @@ pub(crate) fn login_core(
     headers: &HeaderMap,
     req: &LoginRequest,
 ) -> Result<LoginSuccess, (StatusCode, String)> {
-    let login = req.login.trim().to_lowercase();
+    let login = normalize_login(&req.login);
+    tracing::info!("login_dbg login_hex={} pw_len={}",
+        login.chars().map(|c| format!("{:02x}", c as u32)).collect::<String>(),
+        req.password.chars().count());
     // Throttle AVANT le hachage argon2 : pas d'oracle de timing, pas de
     // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
     {
@@ -189,14 +204,18 @@ pub(crate) fn login_core(
             u.email.as_deref().map(str::to_lowercase) == Some(login.clone())
                 || u.name.to_lowercase() == login
         });
+    let user_found = user.is_some();
     let user = match user {
         Some(u) if u.password_hash.is_some() => u,
         _ => {
+            tracing::info!("login_dbg user_found={} -> unknown_user", user_found);
             record_login_fail(&login);
             return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
         }
     };
-    if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
+    let pw_ok = authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password);
+    tracing::info!("login_dbg user_found=true pw_ok={}", pw_ok);
+    if !pw_ok {
         record_login_fail(&login);
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
@@ -653,7 +672,7 @@ pub(crate) async fn forgot_password(
     headers: HeaderMap,
     Json(req): Json<ForgotRequest>,
 ) -> Result<Json<ForgotResponse>, (StatusCode, String)> {
-    let login = req.login.trim().to_lowercase();
+    let login = normalize_login(&req.login);
     if login.is_empty() || login.len() > 254 {
         return Err((StatusCode::BAD_REQUEST, "identifiant invalide".into()));
     }
@@ -1755,6 +1774,12 @@ pub(crate) async fn reject_invite_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalize_login_strips_invisible_chars() {
+        assert_eq!(super::normalize_login("  Cl\u{200B}ement@X.fr\u{FEFF} "), "clement@x.fr");
+        assert_eq!(super::normalize_login("clement"), "clement");
+    }
+
     use super::*;
 
     /// forgot_gate (#33) : cooldown par identifiant, plafond 5/h, fenêtre
