@@ -232,7 +232,9 @@ pub(crate) fn login_core(
                 .map(|h| user.totp_recovery.iter().any(|r| authx::ct_eq(r, h)))
                 .unwrap_or(false);
         if !totp_ok && !recovery_ok {
-            record_login_fail(&login);
+            // Mot de passe CORRECT : on ne compte PAS dans le throttle
+            // (sinon un user qui se trompe de code 2FA se verrouille
+            // lui-même — incident 2026-11-05). Anti-rejeu TOTP intact.
             return Err((StatusCode::UNAUTHORIZED, "totp_required".to_string()));
         }
         let mut cfg2 = cfg.clone();

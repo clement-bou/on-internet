@@ -58,6 +58,11 @@
   .card.hoverable:hover { transform:translateY(-2px);
           box-shadow:0 2px 4px rgba(0,0,0,.06), 0 10px 24px rgba(0,0,0,.08); }
   .chk { display:flex; gap:8px; align-items:center; margin-top:12px; font-size:.87rem; cursor:pointer; }
+  .pwrow { display:flex; gap:6px; align-items:center; }
+  .pwrow input { flex:1; min-width:0; }
+  .eye { flex:none; display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px;
+         border:1px solid var(--line); border-radius:9px; background:transparent; color:var(--mut); cursor:pointer; }
+  .eye:hover { color:var(--txt); background:rgba(118,118,128,.10); }
   .chk input { width:auto; }
   label { display:block; font-size:.83rem; color:var(--mut); margin:13px 0 6px; font-weight:400; }
   input, textarea, select { width:100%; background:rgba(118,118,128,.08); border:1px solid transparent;
@@ -317,9 +322,9 @@
       <input id="acc-login" name="username" autocomplete="username" autocorrect="off" spellcheck="false">
     </div>
     <label for="acc-pw" data-i18n="password"></label>
-    <input id="acc-pw" name="new-password" type="password" autocomplete="new-password" minlength="8">
+    <div class="pwrow"><input id="acc-pw" name="new-password" type="password" autocomplete="new-password" minlength="8"><button type="button" class="eye" data-eye="acc-pw" aria-label="show password"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
     <label for="acc-pw2" data-i18n="confirm_pw"></label>
-    <input id="acc-pw2" name="new-password-confirm" type="password" autocomplete="new-password" minlength="8">
+    <div class="pwrow"><input id="acc-pw2" name="new-password-confirm" type="password" autocomplete="new-password" minlength="8"><button type="button" class="eye" data-eye="acc-pw2" aria-label="show password"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
     <button id="btn-accept" data-i18n="validate"></button>
     <div class="error" id="acc-err"></div>
   </div>
@@ -345,7 +350,7 @@
     <label for="login-id" data-i18n="login_id"></label>
     <input id="login-id" autocomplete="username">
     <label for="login-pw" data-i18n="password"></label>
-    <input id="login-pw" type="password" autocomplete="current-password">
+    <div class="pwrow"><input id="login-pw" type="password" autocomplete="current-password"><button type="button" class="eye" data-eye="login-pw" aria-label="show password"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
     <div id="login-2fa" class="hidden">
       <label for="login-code" data-i18n="totp_code_label"></label>
       <input id="login-code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
@@ -545,11 +550,11 @@
     <div class="card">
       <h2 data-i18n="account_pw_title"></h2>
       <label for="pw-cur" data-i18n="current_pw"></label>
-      <input id="pw-cur" type="password" autocomplete="current-password">
+      <div class="pwrow"><input id="pw-cur" type="password" autocomplete="current-password"><button type="button" class="eye" data-eye="pw-cur" aria-label="show password"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
       <label for="pw-new" data-i18n="new_pw"></label>
-      <input id="pw-new" type="password" autocomplete="new-password">
+      <div class="pwrow"><input id="pw-new" type="password" autocomplete="new-password"><button type="button" class="eye" data-eye="pw-new" aria-label="show password"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
       <label for="pw-new2" data-i18n="confirm_pw"></label>
-      <input id="pw-new2" type="password" autocomplete="new-password">
+      <div class="pwrow"><input id="pw-new2" type="password" autocomplete="new-password"><button type="button" class="eye" data-eye="pw-new2" aria-label="show password"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
       <button id="btn-pw" data-i18n="save"></button>
       <div class="error" id="pw-err"></div>
       <div class="ok-msg" id="pw-ok"></div>
@@ -2472,6 +2477,17 @@ $('nav').querySelectorAll('button').forEach(b => b.onclick = () => {
     $('page-' + p).classList.toggle('hidden', b.dataset.page !== p));
   if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); }
   if (b.dataset.page === 'resources') { loadHostResources(); loadStorage(); }
+});
+
+// bouton œil : voir exactement ce qui sera envoyé (piège autofill/gestionnaire)
+document.querySelectorAll('[data-eye]').forEach(b => {
+  b.onclick = () => {
+    const inp = $(b.dataset.eye);
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    b.setAttribute('aria-label', show ? t('hide_pw') : t('show_pw'));
+    b.title = show ? t('hide_pw') : t('show_pw');
+  };
 });
 
 // ---------- boot ----------
