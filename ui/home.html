@@ -144,14 +144,23 @@ if ((D.user?.role) === 'admin') {
   if (pl) { pl.dataset.i18n = 'admin_panel_link'; pl.href = adminHost; pl.textContent = t('admin_panel_link'); }
 }
 // thème
-const th = localStorage.getItem('on-internet_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+var mTh = document.cookie.match(/(?:^|;\s*)oi_theme=(dark|light)/);
+const th = (mTh && mTh[1]) || localStorage.getItem('on-internet_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = th; document.body.classList.toggle('dark', th==='dark');
+function setTheme(v) {
+  localStorage.setItem('on-internet_theme', v);
+  // cookie domain-wide : le thème suit les redirections apex <-> <user>.<domain>
+  var reg = location.hostname.split('.').slice(-2).join('.');
+  if (/[a-z]/i.test(reg) && !/^\d+(\.\d+)+$/.test(reg))
+    document.cookie = 'oi_theme=' + v + '; Domain=.' + reg + '; Path=/; SameSite=Lax; Max-Age=31536000';
+}
+
 // Le handler relit le thème COURANT à chaque clic (dataset.theme) — pas la
 // valeur de chargement : sinon le toggle ne marche qu'une fois (bug 2026-11-02).
 document.getElementById('theme-btn').onclick = () => {
   const cur = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
   const n = cur === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('on-internet_theme', n);
+  setTheme(n);
   document.documentElement.dataset.theme = n;
   document.body.classList.toggle('dark', n === 'dark');
 };

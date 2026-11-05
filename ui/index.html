@@ -288,10 +288,21 @@
 </style>
 <script>
 (function () {
-  var t = localStorage.getItem('on-internet_theme');
+  // thème lu d'abord dans le cookie oi_theme (partagé entre sous-domaines),
+  // sinon localStorage (par origine), sinon préférence système
+  var m = document.cookie.match(/(?:^|;\s*)oi_theme=(dark|light)/);
+  var t = m ? m[1] : localStorage.getItem('on-internet_theme');
   if (!t) t = (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
   document.documentElement.dataset.theme = t;
 })();
+function setTheme(v) {
+  localStorage.setItem('on-internet_theme', v);
+  // cookie domain-wide : le thème suit les redirections apex <-> <user>.<domain>
+  var reg = location.hostname.split('.').slice(-2).join('.');
+  if (/[a-z]/i.test(reg) && !/^\d+(\.\d+)+$/.test(reg))
+    document.cookie = 'oi_theme=' + v + '; Domain=.' + reg + '; Path=/; SameSite=Lax; Max-Age=31536000';
+}
+
 </script>
 </head>
 <body>
@@ -713,7 +724,7 @@ function updateThemeBtn() {
 }
 $('theme-btn').onclick = () => {
   const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('on-internet_theme', cur);
+  setTheme(cur);
   document.documentElement.dataset.theme = cur;
   updateThemeBtn();
 };

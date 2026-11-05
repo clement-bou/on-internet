@@ -171,9 +171,6 @@ pub(crate) fn login_core(
     req: &LoginRequest,
 ) -> Result<LoginSuccess, (StatusCode, String)> {
     let login = normalize_login(&req.login);
-    tracing::info!("login_dbg login_hex={} pw_len={}",
-        login.chars().map(|c| format!("{:02x}", c as u32)).collect::<String>(),
-        req.password.chars().count());
     // Throttle AVANT le hachage argon2 : pas d'oracle de timing, pas de
     // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
     {
@@ -204,18 +201,14 @@ pub(crate) fn login_core(
             u.email.as_deref().map(str::to_lowercase) == Some(login.clone())
                 || u.name.to_lowercase() == login
         });
-    let user_found = user.is_some();
     let user = match user {
         Some(u) if u.password_hash.is_some() => u,
         _ => {
-            tracing::info!("login_dbg user_found={} -> unknown_user", user_found);
             record_login_fail(&login);
             return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
         }
     };
-    let pw_ok = authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password);
-    tracing::info!("login_dbg user_found=true pw_ok={}", pw_ok);
-    if !pw_ok {
+    if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
         record_login_fail(&login);
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
