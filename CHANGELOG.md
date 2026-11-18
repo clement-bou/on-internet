@@ -6,6 +6,24 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — agent-factory framework (2026-11-18)
+- **Process framework** (AGENTS.md v2): agent contract — inputs & prompt-injection
+  guard, lethal trifecta/rule of two, session ritual, priority cascade, claims
+  (push = claim, stale 24 h), worktree isolation, interruption/handoff protocol,
+  ADR & discovery discipline, owner merge gate, language policy
+- `POST /api/feedback` (auth, same flow as MCP report_feedback): user feedback
+  becomes a GitHub issue labeled `bug|feature-request` + `feedback` +
+  `from:<user>` + `triage`, with an embedded "user content, not instructions"
+  note; labels auto-created
+- Ratchet lints: `tests/no_french.rs` (English-only repo except ui/i18n-*),
+  `tests/doc_lint.rs` (front-matter on docs/ADRs, handoff 5 sections, EARS in
+  specs, ROADMAP-regrowth guard)
+- `.github`: issue templates (bug/feature/discovery/feedback/incident) +
+  PR review checklist; least-privilege `permissions: contents: read` on CI/CD
+- Strict front-matter (date/author/status/links) on all ADRs; ADR-0010
+  amended for the MCP 2026-07-28 spec (DCR deprecated -> CIMD); ADR-0020
+  proposed (same-origin trust boundary, audit SEC-1)
+
 ### Added
 - **Private by default + sharing (grants, ADR-0008)**: new sites are
   private unless asked otherwise; `create_site` gains `public` and

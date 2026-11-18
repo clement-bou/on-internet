@@ -59,3 +59,27 @@ CIMD (Claude's published identity) is not implemented; clients use DCR
   involved.
 - Future SaaS/enterprise IdP (OIDC, LDAP — ADR-0003 seam) remains possible:
   this provider lives beside the local method and mints the same tokens.
+
+## Amendment 2026-11-18 — DCR deprecated upstream (factory phase F4)
+
+The MCP specification revision of 2026-07-28 **formally deprecates Dynamic
+Client Registration** in favor of CIMD (Client-Initiated Managed DCR /
+Client ID Metadata Documents), alongside: RFC 9728 protected-resource
+metadata and RFC 9207 issuer validation, RFC 8707 resource indicators, an
+explicit ban on token passthrough, and the removal of session IDs from the
+initialize handshake. DCR remains permitted only for authorization servers
+without CIMD support, under a >=12-month deprecation window.
+
+Consequences for this ADR, decided (not yet implemented — product work
+stays queued, see specs/F4-sota-security.md):
+1. Our unauthenticated `POST /oauth/register` (SEC-8 in the 2026-11-18
+   audit) aligns with the deprecated flow only; the migration target is
+   CIMD: a client posts its Client ID Metadata Document
+   (`.well-known/oauth-protected-resource` style discovery + signed
+   metadata), no unauthenticated config writes.
+2. Follow the upstream timeline within the deprecation window: implement
+   CIMD + issuer validation; keep DCR enabled meanwhile (hosted clients
+   still rely on it), behind a config flag slated for removal.
+3. The status of the ORIGINAL decision stays "accepted"; this amendment
+   narrows the registration mechanism only. Implementation lands as a
+   queued story (labels security/auth) linking this amendment.
