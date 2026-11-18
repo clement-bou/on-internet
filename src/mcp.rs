@@ -951,6 +951,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let details = args.get("details").and_then(|v| v.as_str()).unwrap_or("");
             match crate::feedback::report(&cfg, &kind, &title, details, &identity.name, "MCP report_feedback").await {
                 Ok(msg) => Ok(serde_json::json!({ "ok": true, "message": msg })),
+                // Tool errors carry the typed message (cap / rate / upstream):
+                // an MCP call cannot be an HTTP status, the text is the signal.
                 Err(e) => Err(e.to_string()),
             }
         }

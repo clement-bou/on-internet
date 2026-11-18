@@ -279,24 +279,25 @@ async fn post_feedback(
     Json(req): Json<FeedbackRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    if !crate::feedback::ready(&cfg) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "feedback not configured".to_string(),
-        ));
-    }
+    // Readiness moved INSIDE feedback::report (SEC-batch-1): caps and the
+    // per-account rate limit apply even on an unconfigured deployment —
+    // the single call point owns the whole policy (spec review F2/F3).
     let title = req.title.trim();
-    if title.is_empty() || title.chars().count() > 200 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "title required (200 chars max)".to_string(),
-        ));
+    if title.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "title required".to_string()));
     }
     match crate::feedback::report(&cfg, &req.kind, title, &req.details, &identity.name, "panel /api/feedback").await {
         Ok(msg) => Ok(Json(serde_json::json!({ "ok": true, "message": msg }))),
+        // SEC-5 typed mapping (spec F2/F3): distinct observable statuses.
+        Err(crate::feedback::FeedbackError::TooLarge(what)) => {
+            Err((StatusCode::BAD_REQUEST, what.to_string()))
+        }
+        Err(crate::feedback::FeedbackError::RateLimited) => {
+            Err((StatusCode::TOO_MANY_REQUESTS, "feedback rate limit exceeded (3 per hour)".to_string()))
+        }
         Err(e) => {
             tracing::warn!("post_feedback: {e:#}");
-            Err((StatusCode::BAD_GATEWAY, "GitHub submission failed".to_string()))
+            Err((StatusCode::BAD_GATEWAY, e.to_string()))
         }
     }
 }
