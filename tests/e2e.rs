@@ -2754,12 +2754,12 @@ async fn ac22_mcp_full_catalog() {
         assert!(!text(&r).contains("isError"), "convert_site retour: {r}");
     }
 
-    // ---- 8. report_feedback : erreur propre tant que non configuré.
+    // ---- 8. report_feedback: clean error while not configured.
     let r = call(&client, &url, &tok, "report_feedback", serde_json::json!({
         "kind": "feature", "title": "QR code share", "details": "partager via QR"
     })).await;
-    assert!(text(&r).contains("feedback non configuré") || text(&r).contains("isError"),
-        "report_feedback non configuré = erreur propre: {r}");
+    assert!(text(&r).contains("feedback not configured") || text(&r).contains("isError"),
+        "report_feedback not configured = clean error: {r}");
 
     // ---- 9. rapport aux admin tools : un non-admin est refusé.
     let (_, _pw, cookie) = invited_user(&i, "plain", "plain@test.local").await;

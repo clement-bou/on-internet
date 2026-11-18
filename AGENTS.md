@@ -56,6 +56,11 @@ choice in one line ("I'm taking X because…").
 - Tests before push: `cargo test --bin on-internet` and `cargo test --test conf_lint`.
 - i18n lint: every `data-i18n*` key in `ui/*.html` must exist in an `en` block
   (test `i18n_keys_used_by_ui_exist`).
+- **Language**: no French anywhere in the repo except the UI language versions
+  (`ui/i18n-*.js`). Enforced by the ratchet lint `tests/no_french.rs`: any line
+  added/changed vs `origin/main` (and any new file) must be French-free
+  (baseline override: env `NO_FRENCH_BASELINE`). Legacy French in untouched
+  files is grandfathered and purged progressively (see ROADMAP backlog).
 - Commits: conventional style (`fix(ui): …`, `feat(auth): …`).
 - The feedback route (`POST /api/feedback` + MCP `report_feedback`) creates
   GitHub issues with labels (`bug`/`feature-request`, `feedback`, `from:<user>`,

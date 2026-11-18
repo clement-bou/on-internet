@@ -251,9 +251,9 @@ async fn set_preferences(
     Ok(Json(out))
 }
 
-/// Feedback utilisateur : poste une issue GitHub (labels `feedback`,
-/// `from:<user>`, `triage`) via `crate::feedback`, comme l'outil MCP
-/// `report_feedback` — les deux alimentent le même framework issue→roadmap.
+/// User feedback: posts a GitHub issue (labels `feedback`,
+/// `from:<user>`, `triage`) via `crate::feedback`, same as the MCP tool
+/// `report_feedback` — both feed the same issue→roadmap framework.
 #[derive(Deserialize)]
 pub struct FeedbackRequest {
     kind: String,
@@ -271,21 +271,21 @@ async fn post_feedback(
     if !crate::feedback::ready(&cfg) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "feedback non configuré".to_string(),
+            "feedback not configured".to_string(),
         ));
     }
     let title = req.title.trim();
     if title.is_empty() || title.chars().count() > 200 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "titre requis (200 caractères max)".to_string(),
+            "title required (200 chars max)".to_string(),
         ));
     }
     match crate::feedback::report(&cfg, &req.kind, title, &req.details, &identity.name, "panel /api/feedback").await {
         Ok(msg) => Ok(Json(serde_json::json!({ "ok": true, "message": msg }))),
         Err(e) => {
             tracing::warn!("post_feedback: {e:#}");
-            Err((StatusCode::BAD_GATEWAY, "envoi GitHub échoué".to_string()))
+            Err((StatusCode::BAD_GATEWAY, "GitHub submission failed".to_string()))
         }
     }
 }
