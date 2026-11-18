@@ -7,6 +7,8 @@ links: [Closes #n, specs/<slug>.md, ADR-00XX]
 
 ## Checklist (all boxes before review request)
 - [ ] Spec exists / updated, AC in EARS (../on-internet-doc/specs/)
+- [ ] security/auth/mcp touch: [ ] spec reviewed BEFORE first code commit (F7) — link: `spec-review: <link>` (reviewer verifies the order)
+- [ ] lane:light? (owner label or agent heuristic — no security surface + small diff; note it here)
 - [ ] Every AC has a test (e2e acXX when feasible) — list them
 - [ ] `cargo test --bin on-internet` + conf_lint + no_french + doc_lint green
 - [ ] No new secrets/log leaks (grep for token/password/secret in diffs)
@@ -15,7 +17,7 @@ links: [Closes #n, specs/<slug>.md, ADR-00XX]
 - [ ] Update files: CHANGELOG (Unreleased) + ROADMAP status + HISTORY (at merge)
 
 ## Review
-- Reviewer: <different agent session, goldfish, read-only>
+- Reviewer: <different agent session, goldfish, read-only> — POSTS a FORMAL GitHub review (APPROVE / REQUEST CHANGES)
 - security/auth/mcp touch: [ ] second reviewer / adversarial child attached
 
 ## Deployment

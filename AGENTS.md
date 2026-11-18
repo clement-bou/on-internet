@@ -1,4 +1,4 @@
-# AGENTS.md — on-internet agent contract (v2, 2026-11-18)
+# AGENTS.md — on-internet agent contract (v3, 2026-11-18)
 
 One home per info type: RULES = this file · DECISIONS = docs/adr/ · QUEUE =
 ../on-internet-doc/ROADMAP.md · INTENT = ../on-internet-doc/specs/ · HISTORY =
@@ -44,16 +44,48 @@ discipline). External vuln reports: private channel only.
 5. Tech debt / process
 
 ## 3. Development rules
+
+### 3.0 Lanes (F8)
+- Default = full cycle (below).
+- `lane:light` — label set by the owner (always honored), or by the agent
+  ONLY IF the diff is small AND touches no security/auth/mcp surface:
+  claim -> tests+lints green -> PR -> ONE formal review -> owner merge ->
+  CD -> ROADMAP/validated-by. Skipped: spec file, spec-review, second
+  reviewer. NEVER skipped: claims table, DoD tests+lints, owner merge
+  gate, validated-by.
+- Journal closes with: cycle time + doc/code commit ratio (F8 metrics);
+  the ROADMAP factory table carries the rolling per-epic metric.
+
+### 3.1 Spec before code — and spec REVIEW before code on security (F7)
+- Before coding a story: the spec (../on-internet-doc/specs/) carries the
+  EARS acceptance criteria — extend it if the story is new. One e2e test
+  (acXX) per acceptance criterion whenever feasible.
+- security/auth/mcp touch (ADR-0020-class): the spec is adversarially
+  reviewed (goldfish or red-team child) BEFORE the first code commit; the
+  review link goes in the PR body (`spec-review:` template field) and the
+  reviewer verifies the ORDER (review date < first commit date). The
+  cheapest control is the one placed before code exists — SEC-1 skipped
+  it and paid 2 full reworks (2026-11-18).
+
+### 3.2 Mechanics
 - One git worktree + branch per agent (`agent/<name>`); never a shared checkout.
-- Before coding a story: the spec (../spec/E*-*.md) carries the EARS
-  acceptance criteria — extend it if the story is new. One e2e test (acXX) per
-  acceptance criterion whenever feasible.
-- DoD: `cargo test --bin on-internet` + `--test conf_lint` + `--test no_french`
-  + `--test doc_lint` green -> commit (conventional style) referencing the
-  issue ("Closes #n") -> PR with the template checklist -> review by a
-  DIFFERENT agent session (goldfish: fresh context, read-only) -> owner merge
-  gate -> watch the CD to the end -> prod smoke -> update ROADMAP status +
-  validated-by + HISTORY + journal (metrics) -> close the claim.
+- Reviews are FORMAL GitHub reviews (APPROVE / REQUEST CHANGES) posted by
+  the reviewer session — internal notes do not count for branch protection.
+- Codemod over hand edits beyond ~5 call sites; keep them under
+  `scripts/codemod/` (the 36-site e2e token injection was scripted for
+  a reason).
+- Flaky-but-real tests are quarantined, never blind-retried (F9): the test
+  is marked, skipped in the blocking pass, run in a non-blocking pass, and
+  carries a discovery issue with a ~2-week SLA toward the root-cause fix.
+  validated-by cites the blocking pass only.
+
+### 3.3 DoD (full lane)
+`cargo test --bin on-internet` + `--test conf_lint` + `--test no_french`
++ `--test doc_lint` green -> commit (conventional style) referencing the
+issue ("Closes #n") -> PR with the template checklist -> review by a
+DIFFERENT agent session (goldfish: fresh context, read-only) -> owner merge
+gate -> watch the CD to the end -> prod smoke -> update ROADMAP status +
+validated-by + HISTORY + journal (metrics) -> close the claim.
 
 ## 4. Merge & deploy gates (owner)
 - No `git push` to main without the owner's explicit "deploy" (one CD run
