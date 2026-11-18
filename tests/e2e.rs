@@ -459,6 +459,53 @@ fn session_cookie(res: &reqwest::Response) -> Option<String> {
         })
 }
 
+/// RFC 4648 base32 decode (TOTP secrets use the A-Z2-7 alphabet).
+fn base32_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for c in s.chars() {
+        let Some(v) = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".find(c.to_ascii_uppercase()) else {
+            continue;
+        };
+        buffer = (buffer << 5) | v as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+/// RFC 6238 TOTP code (HMAC-SHA1, 30 s step, 6 digits) for the given
+/// window offset from now — mirrors authx::verify_totp (window +-1).
+fn totp_code(secret: &str, offset: i64) -> String {
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    let key = base32_decode(secret);
+    let counter = (chrono_util_epoch() / 30) + offset;
+    let mut msg = [0u8; 8];
+    msg.copy_from_slice(&(counter as u64).to_be_bytes());
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&key).unwrap();
+    mac.update(&msg);
+    let d = mac.finalize().into_bytes();
+    let off = (d[19] & 0x0f) as usize;
+    let code = (((d[off] as u32 & 0x7f) << 24)
+        | ((d[off + 1] as u32) << 16)
+        | ((d[off + 2] as u32) << 8)
+        | d[off + 3] as u32)
+        % 1_000_000;
+    format!("{code:06}")
+}
+
+fn chrono_util_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
 /// F9 quarantine (issue #44): these tests are REAL but flaky under
 /// parallel load — podman app builds contend on the e2e host. Protocol:
 /// blocking pass  -> E2E_SKIP_QUARANTINED=1 cargo test --test e2e -- --nocapture
@@ -4028,4 +4075,132 @@ async fn ac39_session_idle_timeout() {
     let res = i.req("GET", "/auth/whoami").await
         .header(reqwest::header::COOKIE, &cookie2).send().await.unwrap();
     assert_eq!(res.status(), 200);
+}
+
+/// AC-40 (SEC-5, SEC-batch-1): feedback caps (explicit reject, both paths)
+/// + per-account 3/hour rate limit shared REST+MCP.
+#[tokio::test]
+async fn ac40_feedback_caps_and_rate() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("fbcap").await;
+    let (_, _pw, cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let token = csrf_for(&i, &cookie);
+    async fn post(
+        i: &Instance,
+        cookie: &str,
+        token: &str,
+        title: &str,
+        details: &str,
+    ) -> reqwest::RequestBuilder {
+        i.req("POST", "/api/feedback").await
+            .header("cookie", cookie)
+            .header("x-oi-csrf", token)
+            .json(&serde_json::json!({ "kind": "bug", "title": title, "details": details }))
+    }
+
+    // Title above 200 chars -> explicit 400 (never silent truncation).
+    let long_title: String = "x".repeat(201);
+    let res = post(&i, &cookie, &token, &long_title, "ok").await.send().await.unwrap();
+    assert_eq!(res.status(), 400, "oversized title rejected, not truncated");
+    // Details above 4 KiB -> explicit 400.
+    let long_details = "y".repeat(4097);
+    let res = post(&i, &cookie, &token, "short", &long_details).await.send().await.unwrap();
+    assert_eq!(res.status(), 400, "oversized details rejected, not truncated");
+
+    // Budget: 3 submissions per rolling hour (feedback is not configured in
+    // e2e, so the submission itself ends 502 — the budget is still spent).
+    for k in 0..3 {
+        let res = post(&i, &cookie, &token, &format!("budget {k}"), "d").await.send().await.unwrap();
+        assert_eq!(res.status(), 502, "attempt {k}: unconfigured upstream = 502, budget consumed");
+    }
+    // 4th REST attempt -> 429.
+    let res = post(&i, &cookie, &token, "over budget", "d").await.send().await.unwrap();
+    assert_eq!(res.status(), 429, "4th submission in the hour = 429");
+
+    // Shared budget: the MCP path hits the SAME per-account limiter.
+    let res = i.admin("POST", "/users/mar/tokens").await
+        .json(&serde_json::json!({ "name": "fb" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mar_tok = res.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let url = format!("{}/mcp", i.base);
+    let v: serde_json::Value = i.client.post(&url).bearer_auth(&mar_tok)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "report_feedback", "arguments": { "kind": "bug", "title": "mcp over budget", "details": "d" } } }))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP path hits the shared budget: {v}");
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap_or("").contains("rate limit"), "error carries the rate-limit message: {v}");
+
+    // MCP oversized title -> tool error with the cap message (no HTTP 400 on MCP).
+    let v: serde_json::Value = i.client.post(&url).bearer_auth(&mar_tok)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "report_feedback", "arguments": { "kind": "bug", "title": long_title, "details": "d" } } }))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP oversized title = tool error: {v}");
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap_or("").contains("too large"), "cap message on MCP: {v}");
+}
+
+/// AC-41 (SEC-2, SEC-batch-1): TOTP brute-force throttle. 10 consecutive
+/// 6-digit failures lock the code 15 min (429); recovery codes remain the
+/// escape hatch and a successful login resets the counter.
+#[tokio::test]
+async fn ac41_totp_lockout() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("totp").await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let token = csrf_for(&i, &cookie);
+
+    // Enable 2FA: setup -> confirm with a valid code -> recovery codes.
+    let res = i.req("POST", "/auth/totp/setup").await
+        .header("cookie", &cookie).header("x-oi-csrf", &token).send().await.unwrap();
+    assert_eq!(res.status(), 200, "totp setup");
+    let v: serde_json::Value = res.json().await.unwrap();
+    let secret = v["secret"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/auth/totp/enable").await
+        .header("cookie", &cookie).header("x-oi-csrf", &token)
+        .json(&serde_json::json!({ "code": totp_code(&secret, 0) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "totp enable with the valid code");
+    let v: serde_json::Value = res.json().await.unwrap();
+    let recovery = v["recovery_codes"][0].as_str().unwrap().to_string();
+    assert!(!recovery.is_empty(), "recovery codes returned once");
+
+    // 10 wrong 6-digit codes (password CORRECT each time -> 401 totp_required).
+    for _ in 0..10 {
+        let res = i.req("POST", "/auth/login").await
+            .json(&serde_json::json!({ "login": "mar", "password": &pw, "totp_code": "000000" }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 401, "wrong TOTP = 401 totp_required (password counter untouched)");
+        let t = res.text().await.unwrap();
+        assert_eq!(t, "totp_required", "2FA phase marker, not a login failure");
+    }
+    // 11th attempt: locked — 429 with the lockout message, not 401.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "mar", "password": &pw, "totp_code": "000000" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 429, "SEC-2: 11th consecutive 6-digit failure is locked");
+    let msg = res.text().await.unwrap();
+    assert!(msg.contains("locked"), "lockout-specific message distinct from totp_required: {msg}");
+
+    // A CORRECT code is refused too while locked (the point of the lock).
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "mar", "password": &pw, "totp_code": totp_code(&secret, 0) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 429, "even a valid 6-digit code is locked for 15 min");
+
+    // Recovery code = escape hatch: usable WHILE the TOTP code is locked.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "mar", "password": &pw, "recovery_code": &recovery }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "recovery code works during the TOTP lockout");
+    let cookie2 = session_cookie(&res).expect("session after recovery login");
+    // Success RESETS the TOTP counter: a wrong code is 401 again, not 429.
+    let tok2 = csrf_for(&i, &cookie2);
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie2).header("x-oi-csrf", &tok2)
+        .header("Content-Type", "application/json").body("{}").send().await.unwrap();
+    assert_ne!(res.status(), 403, "logout with the fresh session token: {}", res.status());
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "mar", "password": &pw, "totp_code": "000000" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "success reset the counter -> wrong code is 401 again, not 429");
 }

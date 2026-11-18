@@ -12,7 +12,9 @@
 //! The GitHub token is a secret (config 0600, never serialized) or the
 //! OI_GITHUB_TOKEN env var. Without config, the tool answers cleanly.
 
-use anyhow::{anyhow, Result};
+use anyhow::anyhow;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use serde_json::json;
 
 use crate::store::Config;
@@ -40,7 +42,7 @@ pub fn normalize_title(title: &str) -> String {
         .join(" ")
 }
 
-fn client() -> Result<reqwest::Client> {
+fn client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("on-internet-feedback/0.1")
         .build()
@@ -72,13 +74,86 @@ async fn ensure_labels(client: &reqwest::Client, api: &str, repo: &str, auth: &s
     }
 }
 
+/// Feedback errors, mapped DISTINCTLY by the callers (spec review F2/F3):
+/// REST -> 400 (TooLarge) / 429 (RateLimited) / 502 (Other); MCP -> tool
+/// error carrying the message. Never silent truncation.
+pub enum FeedbackError {
+    TooLarge(&'static str),
+    RateLimited,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for FeedbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeedbackError::TooLarge(what) => write!(f, "{what} too large"),
+            FeedbackError::RateLimited => write!(f, "feedback rate limit exceeded (3 per hour)"),
+            FeedbackError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+pub type FeedbackResult = Result<String, FeedbackError>;
+
+impl From<anyhow::Error> for FeedbackError {
+    fn from(e: anyhow::Error) -> Self {
+        FeedbackError::Other(e)
+    }
+}
+
+/// Max sizes fed through BOTH paths (REST and MCP) — checked at the single
+/// call point so no path can skip them.
+const TITLE_MAX_CHARS: usize = 200;
+const DETAILS_MAX_BYTES: usize = 4 * 1024;
+
+/// Rolling per-account hour window, 3 submissions (SEC-5). Enforced ONCE
+/// inside report() — the unique convergence point of the REST and MCP
+/// paths (FORGOT_RATE pattern).
+static FEEDBACK_RATE: Mutex<BTreeMap<String, Vec<i64>>> = Mutex::new(BTreeMap::new());
+const FEEDBACK_MAX_PER_HOUR: usize = 3;
+
+fn feedback_rate_ok(reporter: &str) -> bool {
+    let now = crate::authx::now_epoch();
+    let mut m = FEEDBACK_RATE.lock().unwrap_or_else(|e| e.into_inner());
+    let v = m.entry(reporter.to_string()).or_default();
+    v.retain(|t| now - *t < 3600);
+    if v.len() >= FEEDBACK_MAX_PER_HOUR {
+        return false;
+    }
+    v.push(now);
+    true
+}
+
+/// Dedup direction (SEC-5, spec review F4): a duplicate is an existing
+/// issue whose normalized title is CONTAINED IN the normalized NEW title.
+/// The old code tested existing-contains-new, so a short new title ("+1")
+/// voted on arbitrary longer issues. The containment test runs LOCALLY;
+/// the GitHub search API is only the candidate FETCH (its in:title
+/// matching runs in the inverted direction).
+pub fn is_duplicate(new_norm: &str, existing_title: &str) -> bool {
+    let existing_norm = normalize_title(existing_title);
+    !existing_norm.is_empty() && new_norm.contains(&existing_norm)
+}
+
 /// Creates the issue, or adds a vote if a similar title already exists.
 /// Returns a human-readable sentence + the issue URL.
-pub async fn report(cfg: &Config, kind: &str, title: &str, details: &str, reporter: &str, via: &str) -> Result<String> {
+pub async fn report(cfg: &Config, kind: &str, title: &str, details: &str, reporter: &str, via: &str) -> FeedbackResult {
+    // SEC-5: explicit-reject caps BEFORE anything else (both paths land
+    // here; REST validates the title but MCP validated nothing).
+    if title.chars().count() > TITLE_MAX_CHARS {
+        return Err(FeedbackError::TooLarge("title (200 chars max)"));
+    }
+    if details.len() > DETAILS_MAX_BYTES {
+        return Err(FeedbackError::TooLarge("details (4 KiB max)"));
+    }
+    // SEC-5: per-account rolling 3/hour, enforced at this unique call point.
+    if !feedback_rate_ok(reporter) {
+        return Err(FeedbackError::RateLimited);
+    }
     if !ready(cfg) {
-        return Err(anyhow!(
+        return Err(FeedbackError::Other(anyhow!(
             "feedback not configured (feedback.enabled + github_repo + token required)"
-        ));
+        )));
     }
     let kind = match kind {
         "bug" => "bug",
@@ -97,23 +172,40 @@ pub async fn report(cfg: &Config, kind: &str, title: &str, details: &str, report
     ];
     ensure_labels(&client, api, repo, &auth, &labels).await;
 
-    // Dedup: open issues of the repo, normalized title contained in the title.
+    // Dedup (SEC-5, spec F4): the search API is the candidate FETCH (sorted
+    // by updated, replaces the flat listing); the containment test runs
+    // LOCALLY in the NEW-contains-EXISTING direction — GitHub's in:title
+    // matching runs inverted relative to the fix and must not be the test.
     let norm = normalize_title(title);
-    let list = client
-        .get(format!("{api}/repos/{repo}/issues"))
-        .query(&[("state", "open"), ("per_page", "100")])
+    let search = client
+        .get(format!("{api}/search/issues"))
+        .query(&[
+            ("q", format!("repo:{repo} is:issue is:open")),
+            ("sort", "updated".to_string()),
+            ("order", "desc".to_string()),
+            ("per_page", "100".to_string()),
+        ])
         .header("Authorization", &auth)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| anyhow!("github list: {e}"))?;
-    if !list.status().is_success() {
-        return Err(anyhow!("github list: HTTP {}", list.status()));
+        .map_err(|e| FeedbackError::Other(anyhow!("github search: {e}")))?;
+    if !search.status().is_success() {
+        return Err(FeedbackError::Other(anyhow!(
+            "github search: HTTP {}",
+            search.status()
+        )));
     }
-    let issues: Vec<serde_json::Value> = list.json().await.map_err(|e| anyhow!("github list json: {e}"))?;
+    let page: serde_json::Value =
+        search.json().await.map_err(|e| FeedbackError::Other(anyhow!("github search json: {e}")))?;
+    let issues: Vec<serde_json::Value> = page
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let existing = issues.iter().find(|i| {
         i.get("pull_request").is_none()
-            && normalize_title(i["title"].as_str().unwrap_or("")).contains(&norm)
+            && is_duplicate(&norm, i["title"].as_str().unwrap_or(""))
     });
 
     if let Some(issue) = existing {
@@ -126,9 +218,9 @@ pub async fn report(cfg: &Config, kind: &str, title: &str, details: &str, report
             .json(&json!({ "body": format!("👍 +1 — vote from `{reporter}` (identical request: \"{}\")", title) }))
             .send()
             .await
-            .map_err(|e| anyhow!("github comment: {e}"))?;
+            .map_err(|e| FeedbackError::Other(anyhow!("github comment: {e}")))?;
         if !c.status().is_success() {
-            return Err(anyhow!("github comment: HTTP {}", c.status()));
+            return Err(FeedbackError::Other(anyhow!("github comment: HTTP {}", c.status())));
         }
         return Ok(format!("Vote added on existing issue #{num}: {url}"));
     }
@@ -145,11 +237,11 @@ pub async fn report(cfg: &Config, kind: &str, title: &str, details: &str, report
         }))
         .send()
         .await
-        .map_err(|e| anyhow!("github create: {e}"))?;
+        .map_err(|e| FeedbackError::Other(anyhow!("github create: {e}")))?;
     let status = c.status();
     if !status.is_success() {
         let body = c.text().await.unwrap_or_default();
-        return Err(anyhow!("github create: HTTP {status} {body}"));
+        return Err(FeedbackError::Other(anyhow!("github create: HTTP {status} {body}")));
     }
     let issue: serde_json::Value = c.json().await.map_err(|e| anyhow!("github create json: {e}"))?;
     Ok(format!(

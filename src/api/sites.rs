@@ -551,6 +551,19 @@ pub(crate) async fn site_html(
 /// `X-OI-Internal-Auth`) : sans lui, l'endpoint est inutilisable depuis
 /// l'extérieur (sinon n'importe qui pouvait sonder l'existence des sites et,
 /// avant le fix d'injection, exécuter du code sur le VPS).
+/// Internal-auth gate shared by the nginx auth_request endpoints (SEC-3):
+/// fail closed — an UNSET secret refuses EVERYTHING. Both endpoints must
+/// be indistinguishable between "exists, private" and "does not exist"
+/// when the deploy secret is missing, otherwise an enumeration oracle
+/// survives (audit SEC-3, spec review F1: the bearer sibling had no check
+/// at all).
+pub(crate) fn internal_auth_ok(secret: Option<&str>, provided: &str) -> bool {
+    match secret {
+        Some(s) => crate::authx::ct_eq(provided, s),
+        None => false,
+    }
+}
+
 pub(crate) async fn site_access(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
@@ -558,25 +571,16 @@ pub(crate) async fn site_access(
     Query(q): Query<SiteAccessQuery>,
 ) -> StatusCode {
     let cfg = state.cfg.read().expect("lock config").clone();
-    match &cfg.auth_request_secret {
-        Some(secret) => {
-            let provided = headers
-                .get("x-oi-internal-auth")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !crate::authx::ct_eq(provided, secret) {
-                return StatusCode::FORBIDDEN;
-            }
-        }
-        None => {
-            // Pas de secret configuré : l'endpoint reste ouvert mais on refuse
-            // les sondes non authentifiées côté nginx (le déploiement canonique
-            // configure toujours le secret).
-            if identity.is_none() {
-                return StatusCode::FORBIDDEN;
-            }
-        }
+    let provided = headers
+        .get("x-oi-internal-auth")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !internal_auth_ok(cfg.auth_request_secret.as_deref(), provided) {
+        // SEC-3 fail closed when the secret is unset: no authenticated
+        // probe may pass (the canonical deployment always sets it).
+        return StatusCode::FORBIDDEN;
     }
+    let _ = &identity;
     let user = q.user.as_deref().unwrap_or("");
     // Le slot preview /<name>-pv/ hérite de la visibilité du site de base.
     let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
@@ -606,14 +610,16 @@ pub(crate) async fn site_access_bearer(
 ) -> StatusCode {
     use axum::http::StatusCode as SC;
     let cfg = state.cfg.read().expect("lock config").clone();
-    if let Some(secret) = &cfg.auth_request_secret {
-        let provided = headers
-            .get("x-oi-internal-auth")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !crate::authx::ct_eq(provided, secret) {
-            return SC::FORBIDDEN;
-        }
+    let provided = headers
+        .get("x-oi-internal-auth")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !internal_auth_ok(cfg.auth_request_secret.as_deref(), provided) {
+        // SEC-3 fail closed (spec review F1): an unset secret used to fall
+        // through with NO check here — bearer holders probed site existence
+        // AND reached access::site_access_allowed, whose default-public for
+        // unknown sites answered 200 (exists/private = 401, absent = 200).
+        return SC::FORBIDDEN;
     }
     let user = q.user.as_deref().unwrap_or("");
     let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
@@ -1252,4 +1258,21 @@ pub async fn site_is_exposed_app_pub(cfg: &crate::store::Config, user: &str, nam
 
 pub fn mint_scoped_site_token_pub_ch(state: &AppState, owner: &str, site: &str, email: &str, channel: &str) -> Result<String, (StatusCode, String)> {
     mint_scoped_site_token(state, owner, site, email, Some(channel))
+}
+
+#[cfg(test)]
+mod sec3_tests {
+    use super::internal_auth_ok;
+
+    #[test]
+    fn fail_closed_without_secret() {
+        assert!(!internal_auth_ok(None, ""));
+        assert!(!internal_auth_ok(None, "anything"));
+    }
+
+    #[test]
+    fn constant_time_with_secret() {
+        assert!(internal_auth_ok(Some("s3cr3t"), "s3cr3t"));
+        assert!(!internal_auth_ok(Some("s3cr3t"), "wrong"));
+    }
 }

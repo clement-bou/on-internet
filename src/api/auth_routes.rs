@@ -116,6 +116,42 @@ fn record_login_fail(login: &str) {
     }
 }
 
+/// SEC-2 (audit 2026-11-18, spec SEC-batch-1): consecutive TOTP failures
+/// per RESOLVED account name (NOT the raw login — email vs name logins for
+/// the same account must not double the budget). Only 6-digit failures
+/// count; recovery-code failures do not (spec F6). Counter resets on 2FA
+/// success AND when the lockout expires (LOGIN_FAILS semantics, spec F5 —
+/// expiry resets to zero so a clock-skewed user does not insta-re-lock).
+static TOTP_FAILS: Mutex<BTreeMap<String, (u32, i64)>> = Mutex::new(BTreeMap::new());
+const TOTP_MAX_FAILS: u32 = 10;
+const TOTP_BLOCK_SECS: i64 = 15 * 60;
+
+fn record_totp_fail(account: &str) {
+    let mut fails = TOTP_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = fails.entry(account.to_string()).or_insert((0, 0));
+    entry.0 += 1;
+    if entry.0 >= TOTP_MAX_FAILS {
+        entry.1 = authx::now_epoch() + TOTP_BLOCK_SECS;
+    }
+}
+
+/// True while the 6-digit TOTP code is locked for this account. Expiry
+/// RESETS the counter (frees the entry entirely).
+fn totp_locked(account: &str) -> bool {
+    let mut fails = TOTP_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    match fails.get(account) {
+        Some((_, blocked_until)) if *blocked_until != 0 => {
+            if authx::now_epoch() < *blocked_until {
+                true
+            } else {
+                fails.remove(account);
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -226,6 +262,15 @@ pub(crate) fn login_core(
     }
     // 2FA : TOTP ou code de récupération (consommé à l'usage).
     if let Some(secret) = &totp_secret {
+        // SEC-2 lock BEFORE the code check: 10 consecutive 6-digit failures
+        // lock the TOTP code for 15 min. Recovery codes stay usable (48-bit
+        // guesses are infeasible online); their failures never counted.
+        if req.totp_code.is_some() && totp_locked(&user_name) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "2FA temporarily locked: too many failed codes, try again in a few minutes or use a recovery code".to_string(),
+            ));
+        }
         let totp_counter = req
             .totp_code
             .as_deref()
@@ -244,9 +289,12 @@ pub(crate) fn login_core(
                 .map(|h| user.totp_recovery.iter().any(|r| authx::ct_eq(r, h)))
                 .unwrap_or(false);
         if !totp_ok && !recovery_ok {
-            // Mot de passe CORRECT : on ne compte PAS dans le throttle
-            // (sinon un user qui se trompe de code 2FA se verrouille
-            // lui-même — incident 2026-11-05). Anti-rejeu TOTP intact.
+            // SEC-2: 6-digit code failures count (10 -> 15-min lock per
+            // resolved account); recovery-code failures do not. The password
+            // throttle (LOGIN_FAILS) stays untouched.
+            if req.totp_code.is_some() {
+                record_totp_fail(&user_name);
+            }
             return Err((StatusCode::UNAUTHORIZED, "totp_required".to_string()));
         }
         let mut cfg2 = cfg.clone();
@@ -260,11 +308,15 @@ pub(crate) fn login_core(
         }
         persist(state, cfg2)?;
     }
-    // Succès : on efface le compteur d'échecs.
+    // Success: both failure counters reset (password + TOTP, SEC-2).
     LOGIN_FAILS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&login);
+    TOTP_FAILS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&user_name);
     let session = crate::sessions::create(
         state,
         &user_name,
