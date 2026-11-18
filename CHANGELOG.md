@@ -6,6 +6,28 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — SEC-1: same-origin trust boundary + per-session CSRF token (2026-11-18, PR #41, sha c877476)
+- **Audit fix rank 1 (SEC-1)**: hosted content on any user subdomain shared the
+  panel's origin and the site-wide cookie — full account takeover. Fix per
+  ADR-0020 (3 adversarial review rounds, redteam verdict CLOSED):
+  - nginx proxies every reserved API prefix (incl. `/buckets`, `/healthz`,
+    i18n, favicon) on user subdomains; the panels call their own origin
+  - credentialed cross-origin CORS reflection removed; CSRF guard is exact
+    origin only, normalized (lowercase + default-port stripped)
+  - per-session CSRF token, fail-closed: EVERY cookie-bearing mutating
+    request must present `X-OI-CSRF` = HMAC-SHA256(derived_key,
+    "csrf:<sid>") — no Fetch-Metadata shortcut (WebKit never sends
+    Sec-Fetch-*); guard 403s when the secret is unset
+  - key separation: derived_key = HMAC-SHA256(auth_request_secret,
+    "csrf-key-v1"), distinct from the internal header secret
+  - token embedded server-side from the visitor's raw cookie (stale
+    holders can re-login; no cross-tenant surface), UI api() sends it
+  - site names colliding with backend path prefixes refused at
+    create/rename (RESERVED_SITE_PREFIXES, incl. `buckets`)
+  - e2e ac29 pins the closed contract (same-site, WebKit shape, legacy
+    shape, stale-cookie re-login); prod smoke 2026-11-18 19:23 UTC:
+    403 without token, pass with token, /buckets routed, apex 200
+
 ### Added — agent-factory framework (2026-11-18)
 - **Process framework** (AGENTS.md v2): agent contract — inputs & prompt-injection
   guard, lethal trifecta/rule of two, session ritual, priority cascade, claims
