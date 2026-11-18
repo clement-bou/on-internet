@@ -18,7 +18,7 @@ const ACCENTS: &str = "àâäéèêëîïôöùûüçœæÀÂÄÉÈÊËÎÏÔÖ�
 const FRENCH_WORDS: &[&str] = &[
     "le", "la", "les", "de", "des", "du", "un", "une", "est", "pas", "pour", "dans", "sur",
     "avec", "sans", "que", "qui", "son", "sa", "ses", "au", "aux", "ce", "cet", "cette",
-    "être", "avoir", "plus", "tout", "tous", "ici", "où", "quand", "mais", "donc", "ne",
+    "être", "avoir", "tout", "tous", "ici", "où", "quand", "mais", "donc", "ne",
     "se", "leur", "leurs", "mon", "ma", "mes", "ton", "ta", "tes", "nos", "vos",
 ];
 
