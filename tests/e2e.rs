@@ -1732,9 +1732,9 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "refresh sans client_id -> invalid_request");
+    assert_eq!(res.status(), 400, "refresh without client_id -> invalid_request");
 
-    // 12) Refresh : rotation (nouveau couple), l'ancien refresh est mort.
+    // 12) Refresh: rotation (new pair), the old refresh is dead.
     let res = i
         .req("POST", "/oauth/token")
         .await
@@ -1766,7 +1766,7 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "refresh avec mauvais client_id -> invalid_grant");
+    assert_eq!(res.status(), 400, "refresh with wrong client_id -> invalid_grant");
 
     // 12c) The legitimate holder can still rotate after the failed probe
     // (the mismatch did NOT consume the refresh token — no DoS of the
@@ -1782,7 +1782,7 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "refresh légitime après une sonde échouée");
+    assert_eq!(res.status(), 200, "legitimate refresh after a failed probe");
     let tok3: Value = res.json().await.unwrap();
     let access3 = tok3["access_token"].as_str().unwrap().to_string();
 
@@ -1800,8 +1800,8 @@ async fn ac_oauth_authorization_code_flow() {
         .unwrap();
     assert_eq!(res.status(), 400, "refresh token à usage unique");
 
-    // Le token issu de la DERNIÈRE rotation marche sur /mcp ; tous les
-    // access précédents sont révoqués par leurs rotations successives.
+    // The token from the LAST rotation works on /mcp; all previous access
+    // tokens are revoked by their successive rotations.
     let res = i
         .req("POST", "/mcp")
         .await
@@ -1815,7 +1815,7 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 401, "l'access roté deux fois doit être révoqué par la dernière rotation");
+    assert_eq!(res.status(), 401, "twice-rotated access must be revoked by the last rotation");
     let res = i
         .req("POST", "/mcp")
         .await
@@ -1829,8 +1829,8 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "l'access issu de la dernière rotation doit marcher");
-    // Et le tout premier access est bien révoqué par ses rotations successives.
+    assert_eq!(res.status(), 200, "the access from the last rotation must work");
+    // And the very first access is revoked by its successive rotations.
     let res = i
         .req("POST", "/mcp")
         .await
@@ -1844,7 +1844,7 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 401, "l'ancien access doit être révoqué par la rotation");
+    assert_eq!(res.status(), 401, "old access must be revoked by the rotation");
 }
 
 /// urlencode minimal pour les query params du test.
