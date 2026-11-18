@@ -1021,10 +1021,9 @@ async fn ac09_security_regressions() {
         .send()
         .await
         .unwrap();
-    // Sec-Fetch-Site: same-site est accepté par le garde CSRF (même domaine
-    // registrable, ex. <user>.<domaine> -> admin.<domaine>), mais la session
-    // forgée est rejetée par l'auth : 401. Aucun état n'est modifié.
-    assert_eq!(res.status(), 401, "session forgée same-site rejetée par l'auth");
+    // ADR-0020 / SEC-1: same-site is NO LONGER accepted by the CSRF guard.
+    // The guard itself rejects the forged session before auth: 403.
+    assert_eq!(res.status(), 403, "forged same-site session rejected by the CSRF guard (ADR-0020)");
     let res = i
         .client
         .post(format!("{}/mcp", i.base))
@@ -3205,7 +3204,7 @@ async fn ac27_user_panel_split() {
     let res = i.req("GET", "/panel").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__API_BASE__ = \"http"), "base API injectée: {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
+    assert!(html.contains("window.__API_BASE__ = \"\""), "base API same-origin (ADR-0020): {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
     assert!(!html.contains("/*__API_BASE__*/"));
     assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "panel user kind injecté");
     assert!(!html.contains("data-tab=\"home\""), "plus d'onglet Home : le dashboard est servi en page entière à <user>.<domain>/");
@@ -3218,12 +3217,12 @@ async fn ac27_user_panel_split() {
     assert_eq!(res.status(), 200, "panel anonyme = page de login, pas 401");
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonyme: kind user (page de login)");
-    assert!(html.contains("window.__API_BASE__ = \"http"), "anonyme: base API injectée (login POST vers l'hôte API)");
-    // Les assets statiques (i18n, favicon) doivent être préfixés par la base
-    // API : sur <user>.<domain>/ les chemins relatifs 404 (nginx ne proxie
-    // pas /i18n-*.js sur les sous-domaines user) → labels/boutons vides.
-    assert!(html.contains("src=\"http") && html.contains("/i18n-a.js"), "i18n chargé depuis l'hôte API");
-    assert!(html.contains("href=\"http") && html.contains("/favicon.svg"), "favicon depuis l'hôte API");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "anonymous: same-origin base (ADR-0020), login POSTs to its own origin");
+    // ADR-0020: static assets (i18n, favicon) are SAME-ORIGIN root-relative
+    // — nginx proxies /i18n-*.js and /favicon.* on user subdomains since the
+    // same-origin remodel (SEC-1). No absolute host injection remains.
+    assert!(html.contains("src=\"/i18n-a.js\""), "i18n root-relative (same-origin, ADR-0020)");
+    assert!(html.contains("href=\"/favicon.svg\""), "favicon root-relative (same-origin, ADR-0020)");
 
     // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
@@ -3237,7 +3236,7 @@ async fn ac27_user_panel_split() {
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__API_BASE__ = \"http"), "admin -> panel user: base injectée");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "admin -> panel user: base same-origin (ADR-0020)");
     // et ns-access autorise l'admin sur le namespace d'autrui
     let res = i.req("GET", "/auth/ns-access?user=mar").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
@@ -3246,41 +3245,40 @@ async fn ac27_user_panel_split() {
 }
 
 /// AC-28 : CORS same-site — le user panel (<user>.<domain>/) appelle l'API
-/// en cross-origin avec credentials ; l'API n'autorise que les origins du
-/// même domaine registrable (preflight OPTIONS + ACAO/ACAC).
+/// ADR-0020 (SEC-1): credentialed cross-origin CORS NO LONGER EXISTS.
+/// Panels are same-origin consumers; nobody gets an ACAO reflection with
+/// credentials — not even a sibling same-registrable-domain origin.
 #[tokio::test]
 async fn ac28_cors_same_site() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("cors").await;
-    let own_origin = format!("http://127.0.0.1:{}", i.base.rsplit(':').nth(1).unwrap_or("80").split('/').next().unwrap_or("80"));
-    let own_origin = i.base.clone(); // ex. http://127.0.0.1:PORT
-    // Preflight same-site -> autorisée
+    let own_origin = i.base.clone();
+    // Preflight with any Origin -> no credentialed CORS reflection anymore.
     let res = i.client.request(reqwest::Method::OPTIONS, format!("{}/auth/login", i.base))
         .header("Origin", &own_origin)
         .header("Access-Control-Request-Method", "POST")
         .send().await.unwrap();
-    let acao = res.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    assert_eq!(acao.as_deref(), Some(own_origin.as_str()), "ACAO = origin same-site: {acao:?}");
-    assert!(res.headers().get("access-control-allow-credentials").is_some(), "ACAC true");
-    // Réponse simple avec Origin -> ACAO présent
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "no ACAO reflection (ADR-0020)");
+    assert!(res.headers().get("access-control-allow-credentials").is_none(), "no ACAC (ADR-2020 rule: no cross-origin)");
+    // Same-registrable-domain origins are hosted content -> no CORS either.
     let res = i.req("GET", "/auth/whoami").await.header("Origin", &own_origin).send().await.unwrap();
-    assert!(res.headers().get("access-control-allow-origin").is_some(), "ACAO sur GET");
-    // Origin étranger -> rien
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "no ACAO on GET with any origin (ADR-0020)");
+    // Foreign origin -> nothing (as before).
     let res = i.req("GET", "/auth/whoami").await.header("Origin", "https://evil.example.com").send().await.unwrap();
-    assert!(res.headers().get("access-control-allow-origin").is_none(), "pas de CORS pour un domaine étranger");
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "no CORS for a foreign domain");
 }
 
-/// AC-29 : le user panel (<user>.<domain>/) appelle l'API en same-site :
-/// le garde CSRF accepte Sec-Fetch-Site: same-site + Origin sous-domaine
-/// (sinon aucun POST ne passe depuis la page user -> "rien ne se passe").
+/// AC-29 (ADR-0020 / SEC-1): same-site is BLOCKED by the CSRF guard now.
+/// Only same-origin mutating requests pass; the user panel posts to its own
+/// origin (nginx proxies the API prefixes on user subdomains).
 #[tokio::test]
 async fn ac29_csrf_same_site_allowed() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("csrf").await;
     let (_, _pw, cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let origin = i.base.clone();
-    // POST mutante avec cookie + same-site -> PAS bloqué par le CSRF guard
-    // (401/400/422 acceptables selon la route, 403 "cross-site" non).
+    // Mutating POST with cookie + same-site -> REJECTED (hosted pages mount
+    // no CSRF regardless of Origin).
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Origin", &origin)
@@ -3288,8 +3286,24 @@ async fn ac29_csrf_same_site_allowed() {
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
-    assert_ne!(res.status(), 403, "pas de blocage CSRF same-site: {}", res.status());
-    // cross-site -> toujours bloqué
+    assert_eq!(res.status(), 403, "same-site blocked by the CSRF guard (ADR-0020)");
+    // Same-ORIGIN -> passes (panels call their own origin).
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", &origin)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "same-origin passes: {}", res.status());
+    // Still blocked without headers? no-browser clients keep working:
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "no Sec-Fetch-Site (non-browser client) passes: {}", res.status());
+    // cross-site still blocked
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Origin", "https://evil.example.com")
@@ -3297,7 +3311,7 @@ async fn ac29_csrf_same_site_allowed() {
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
-    assert_eq!(res.status(), 403, "cross-site toujours bloqué");
+    assert_eq!(res.status(), 403, "cross-site always blocked");
 }
 
 /// AC-30 : namespaces réservés (admin/api/www interdits comme username),

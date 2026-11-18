@@ -104,28 +104,23 @@ async fn index() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store, must-revalidate")], Html(html))
 }
 
-/// User panel servi à la racine <user>.<domain>/ (split user/admin panel) :
-/// le panel complet, avec __API_BASE__ = URL publique de l'API pour que les
-/// appels partent vers l'hôte API même en étant servi depuis le sous-domaine.
-/// Owner du namespace ou admin uniquement. ANONYME : la page est servie
-/// quand même (kind=user + API_BASE) — c'est la PAGE DE LOGIN du sous-domaine
-/// (nginx sert /panel sans auth_request) ; l'UI retombe sur son écran de
-/// login (whoami 401) et POSTe vers l'hôte API en CORS same-site.
+/// User panel served at <user>.<domain>/ (user/admin split): the full panel,
+/// SAME-ORIGIN (ADR-0020): __API_BASE__ = "" so every call is relative to
+/// the user subdomain, which nginx proxies to this backend. The cross-origin
+/// (CORS same-site) era ended 2026-11-18 — a hosted page sharing the
+/// subdomain origin must not be able to forge credentialed calls (SEC-1).
+/// Namespace owner or admin only. ANONYMOUS: the page is still served
+/// (kind=user — it IS the subdomain's login shell; nginx serves /panel
+/// without auth_request); the UI falls back to its login screen (whoami 401).
 async fn panel(
     State(state): State<AppState>,
     identity: crate::authx::OptionalIdentity,
     axum::extract::Query(q): axum::extract::Query<crate::api::home::MeQuery>,
 ) -> impl IntoResponse {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let api_base = cfg
-        .server
-        .public_url
-        .clone()
-        .unwrap_or_default()
-        .trim_end_matches('/')
-        .to_string();
+    let _ = cfg; // API_BASE is relative since ADR-0020
     let html = INDEX_HTML
-        .replace("/*__API_BASE__*/", &api_base)
+        .replace("/*__API_BASE__*/", "")
         .replace("/*__PANEL_KIND__*/", "user");
     let body = match &identity.0 {
         None => html,

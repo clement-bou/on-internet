@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use kube::Client;
 
 use crate::store::{Config, Environment, ENV_KUBERNETES, ENV_VPS};
-use crate::domain::{HostMetrics, SiteActivity, SiteInfo, SiteStatus, validate_name};
+use crate::domain::{HostMetrics, SiteActivity, SiteInfo, SiteStatus, validate_name, validate_site_name};
 use crate::providers::k8s;
 
 /// Client Kubernetes pour un environnement donné :
@@ -119,7 +119,7 @@ pub async fn create_site(
     // règle des namespaces réservés) doit pouvoir déployer sans 500 — son
     // vhost admin.<domaine> est de toute façon shadowé par le panel admin.
     crate::domain::validate_name(ns_user)?;
-    validate_name(name)?;
+    validate_site_name(name)?;
     // Kind d'artefact (ADR-0011) : le CONTRAT v1 est figé ici. `app`
     // valide son dossier projet (Dockerfile + sources + bornes) puis
     // refuse proprement tant que le runtime conteneur n'est pas livré —
@@ -733,7 +733,7 @@ pub async fn rename_site(
     s3_env: Option<&[(String, String)]>,
 ) -> Result<SiteInfo> {
     validate_name(from)?;
-    validate_name(to)?;
+    validate_site_name(to)?;
     crate::domain::validate_name(user)?;
     let env_name = match requested_env {
         Some(r) => r.to_string(),
