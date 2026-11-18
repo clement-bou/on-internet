@@ -9,7 +9,66 @@ permissions:
   contents: read
 
 jobs:
+  # F8: changes filter — docs-only PRs skip the heavy jobs (build/clippy/test,
+  # audit). Pushes to main always run everything (job skipped -> result
+  # "skipped" -> dependents run via the always-compatible conditions below).
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.f.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: f
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+        run: |
+          FILES="$(gh pr diff "$PR" --name-only)"
+          echo "--- changed files ---"; printf '%s\n' "$FILES"
+          # docs-only = every changed file is a doc/template artifact
+          if printf '%s\n' "$FILES" | grep -qvE '\.(md)$|^\.github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)'; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # F7 (issue #42): spec-review gate — a PR touching a security surface MUST
+  # carry a spec-review link in its body, dated before the first code commit
+  # (AGENTS.md 3.1; order verified by the reviewer, presence verified here).
+  spec-review-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Enforce spec-review on security surfaces
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+        run: |
+          FILES="$(gh pr diff "$PR" --name-only)"
+          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions)\.rs$|^src/api/(auth_routes|home)\.rs$|^src/mcp/|^deploy/nginx/'; then
+            echo "no security/auth/mcp surface touched — gate not applicable"
+            exit 0
+          fi
+          echo "security surface touched — spec-review required (AGENTS.md 3.1)"
+          if gh pr view "$PR" --json body -q .body | grep -q 'spec-review:'; then
+            echo "spec-review link present"
+            exit 0
+          fi
+          echo "::error::security-surface PR without a spec-review link (AGENTS.md 3.1, issue #42): review the spec BEFORE code, link it in the PR body"
+          exit 1
+
   build:
+    needs: [changes]
+    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.docs_only == 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +79,8 @@ jobs:
       - run: cargo test
 
   audit:
+    needs: [changes]
+    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.docs_only == 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
