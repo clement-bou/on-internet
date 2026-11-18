@@ -142,7 +142,8 @@ async fn main() -> Result<()> {
                     refresh_hash: None,
                     expires_at: Some(authx::now_epoch() + token_ttl),
                     scope: None,
-                }],
+                                    client_id: None,
+}],
                 token_hash: None,
                 reset_token_hash: None,
         mcp_login_hash: None,
@@ -190,7 +191,8 @@ async fn main() -> Result<()> {
                     refresh_hash: None,
                     expires_at: Some(authx::AuthToken::expiry_from(None, token_ttl)),
                     scope: None,
-                });
+                                    client_id: None,
+});
                 changed = true;
             }
             // Fin de vie rétroactive (issue #11) : tout token sans date

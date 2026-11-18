@@ -297,7 +297,10 @@ async fn post_feedback(
         }
         Err(e) => {
             tracing::warn!("post_feedback: {e:#}");
-            Err((StatusCode::BAD_GATEWAY, e.to_string()))
+            // #47-3: the generic body is FIXED — GitHub-side error detail
+            // (URLs, statuses, provider messages) never reaches the
+            // client; it stays in the log line above.
+            Err((StatusCode::BAD_GATEWAY, "GitHub submission failed".to_string()))
         }
     }
 }

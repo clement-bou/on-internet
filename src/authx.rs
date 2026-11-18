@@ -67,6 +67,11 @@ pub struct AuthToken {
     /// Rotation à chaque refresh : l'ancien est invalidé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_hash: Option<String>,
+    /// SEC-8: OAuth client the token was minted for — a refresh grant must
+    /// match it (public clients: the only identifying credential left).
+    /// None = UI-created token (not refreshable) or pre-SEC-8 legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
     /// Scope restrictif (ADR-0013) : un token scopé « site#<owner>#<site>#<email> »
     /// n'ouvre QUE ce site en bearer (endpoints exposés API/MCP) — il ne
     /// donne JAMAIS une Identity complète (les extracteurs l'ignorent).
@@ -254,6 +259,13 @@ pub fn hash_password(password: &str) -> anyhow::Result<String> {
         .map(|h| h.to_string())
         .map_err(|e| anyhow::anyhow!("hash argon2: {e}"))
 }
+
+/// SEC-6: fixed compile-time-constant dummy hash for the not-found and
+/// no-password-hash login paths — SAME parameters as hash_password
+/// (Argon2id v0x13, m=64 MiB, t=3, p=1), precomputed once, never re-hashed
+/// per request. Both pre-argon2 401 paths become indistinguishable in
+/// time from a real bad-password verify (spec SEC-low-batch, review F2).
+pub const DUMMY_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$7kGyRj0YPUDYzd/B3L/Axg$7nKWFCRWTkIEX1TzOnJjpauk/dQmwpBYPqGEndSOWOA";
 
 pub fn verify_password(hash: &str, password: &str) -> bool {
     use argon2::{Argon2, PasswordHash, PasswordVerifier};
@@ -698,6 +710,15 @@ mod tests {
         assert!(!ct_eq("abcd", "abc"));
         assert!(!ct_eq("", "a"));
         assert!(!ct_eq("a", ""));
+    }
+
+    #[test]
+    fn dummy_hash_parses_and_rejects() {
+        // SEC-6: the dummy must verify like a real hash would (cost paid),
+        // and never authenticate anything.
+        assert!(!verify_password(DUMMY_HASH, "anything"));
+        assert!(!verify_password(DUMMY_HASH, "on-internet-dummy-verify-x"));
+        assert!(argon2::PasswordHash::new(DUMMY_HASH).is_ok());
     }
 
     #[test]

@@ -178,15 +178,16 @@ pub(crate) async fn ns_access(
     Query(q): Query<MeQuery>,
 ) -> StatusCode {
     let cfg = state.cfg.read().expect("lock config").clone();
-    if let Some(secret) = &cfg.auth_request_secret {
-        let provided = headers
-            .get("x-oi-internal-auth")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !crate::authx::ct_eq(provided, secret) {
-            return StatusCode::FORBIDDEN;
-        }
-    } else if identity.is_none() {
+    // #47-1: the internal-auth gate FAILED OPEN here (SEC-3 fixed the two
+    // siblings in sites.rs but ns_access kept its own "else if none"
+    // branch, so an unset secret let any session through). Same semantics
+    // as site_access: fail closed — secret unset or wrong header -> 403
+    // unconditionally, identity only consulted after the gate.
+    let provided = headers
+        .get("x-oi-internal-auth")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !crate::api::sites::internal_auth_ok(cfg.auth_request_secret.as_deref(), provided) {
         return StatusCode::FORBIDDEN;
     }
     let user = q.user.as_deref().unwrap_or("");

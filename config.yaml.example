@@ -3,7 +3,10 @@
 # il est dans .gitignore et ne doit JAMAIS être committe.
 
 server:
-  listen: "0.0.0.0:8180"
+  # Listen on loopback: prod traffic reaches the app through nginx, which
+  # sets X-Real-IP (the single-hop trust anchor of trusted_ip()). A public
+  # listen would let clients spoof their source IP past the per-IP gates.
+  listen: "127.0.0.1:8180"
 
 kubernetes:
   # Namespace hébergeant tous les sites gérés

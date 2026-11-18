@@ -103,16 +103,101 @@ pub struct ForgotResponse {
 
 /// Tentatives de login par compte : 5 échecs → blocage 15 min (M4). Le
 /// compteur est effacé au premier succès.
-static LOGIN_FAILS: Mutex<BTreeMap<String, (u32, i64)>> = Mutex::new(BTreeMap::new());
+static LOGIN_FAILS: Mutex<BTreeMap<String, (u32, i64, i64)>> = Mutex::new(BTreeMap::new());
 const LOGIN_MAX_FAILS: u32 = 5;
 const LOGIN_BLOCK_SECS: i64 = 15 * 60;
+/// SEC-9: entries (blocked_until == 0 AND last failure older than 24 h) are
+/// swept on every record, whatever the key — spray does not grow the map.
+const MAP_SWEEP_SECS: i64 = 24 * 3600;
+
+/// SEC-9 shared sweep for the (count, blocked_until, last_fail) maps.
+fn sweep_fails(fails: &mut BTreeMap<String, (u32, i64, i64)>) {
+    let now = authx::now_epoch();
+    let dead: Vec<String> = fails
+        .iter()
+        .filter(|(_, (_, blocked, last))| {
+            // Dead when inactive for 24 h, or 24 h past lock expiry — an
+            // ACTIVE lock can never be swept (removal is >= 24 h AFTER
+            // expiry, redteam verified).
+            now - *last > MAP_SWEEP_SECS || (*blocked != 0 && now > *blocked + MAP_SWEEP_SECS)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in dead {
+        fails.remove(&k);
+    }
+}
 
 fn record_login_fail(login: &str) {
     let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = fails.entry(login.to_string()).or_insert((0, 0));
+    let now = authx::now_epoch();
+    sweep_fails(&mut fails);
+    let entry = fails.entry(login.to_string()).or_insert((0, 0, now));
+    entry.2 = now;
     entry.0 += 1;
     if entry.0 >= LOGIN_MAX_FAILS {
-        entry.1 = authx::now_epoch() + LOGIN_BLOCK_SECS;
+        entry.1 = now + LOGIN_BLOCK_SECS;
+    }
+}
+
+/// SEC-7 (spec review F1): the ONE trusted source-IP derivation. nginx
+/// sets X-Real-IP on every proxied location of all three vhosts (the
+/// single-hop trust anchor). X-Forwarded-For is only trustworthy where
+/// $proxy_add_x_forwarded_for appends ($remote_addr rightmost); the ADMIN
+/// vhost sets NO XFF at all, so a client-supplied XFF would pass through
+/// verbatim — XFF values are therefore untrusted-unless-appended and only
+/// used as a fallback when X-Real-IP is absent (direct/test access).
+pub(crate) fn trusted_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let ip = ip.trim();
+        if !ip.is_empty() {
+            return ip.to_string();
+        }
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next_back())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+        .to_string()
+}
+
+/// SEC-6 side-effect bound (spec review F3): every login probe pays one
+/// full argon2 after the dummy-verify fix, and nginx limit_req does NOT
+/// cover the user-subdomain API-prefix location — this per-IP gate is the
+/// bound. LOGIN_FAILS semantics: cumulative, reset at lock expiry, cleared
+/// on success (G4); account-level lockout rejections do NOT count. A
+/// locked IP is rejected BEFORE any password check or dummy verify (G3).
+static LOGIN_IP_FAILS: Mutex<BTreeMap<String, (u32, i64, i64)>> = Mutex::new(BTreeMap::new());
+const LOGIN_IP_MAX_FAILS: u32 = 10;
+const LOGIN_IP_BLOCK_SECS: i64 = 15 * 60;
+
+fn login_ip_locked(ip: &str) -> bool {
+    let mut fails = LOGIN_IP_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    match fails.get(ip) {
+        Some((_, blocked_until, _)) if *blocked_until != 0 => {
+            if authx::now_epoch() < *blocked_until {
+                true
+            } else {
+                fails.remove(ip);
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn record_login_ip_fail(ip: &str) {
+    let mut fails = LOGIN_IP_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = authx::now_epoch();
+    sweep_fails(&mut fails);
+    let entry = fails.entry(ip.to_string()).or_insert((0, 0, now));
+    entry.2 = now;
+    entry.0 += 1;
+    if entry.0 >= LOGIN_IP_MAX_FAILS {
+        entry.1 = now + LOGIN_IP_BLOCK_SECS;
     }
 }
 
@@ -122,16 +207,19 @@ fn record_login_fail(login: &str) {
 /// count; recovery-code failures do not (spec F6). Counter resets on 2FA
 /// success AND when the lockout expires (LOGIN_FAILS semantics, spec F5 —
 /// expiry resets to zero so a clock-skewed user does not insta-re-lock).
-static TOTP_FAILS: Mutex<BTreeMap<String, (u32, i64)>> = Mutex::new(BTreeMap::new());
+static TOTP_FAILS: Mutex<BTreeMap<String, (u32, i64, i64)>> = Mutex::new(BTreeMap::new());
 const TOTP_MAX_FAILS: u32 = 10;
 const TOTP_BLOCK_SECS: i64 = 15 * 60;
 
 fn record_totp_fail(account: &str) {
     let mut fails = TOTP_FAILS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = fails.entry(account.to_string()).or_insert((0, 0));
+    let now = authx::now_epoch();
+    sweep_fails(&mut fails);
+    let entry = fails.entry(account.to_string()).or_insert((0, 0, now));
+    entry.2 = now;
     entry.0 += 1;
     if entry.0 >= TOTP_MAX_FAILS {
-        entry.1 = authx::now_epoch() + TOTP_BLOCK_SECS;
+        entry.1 = now + TOTP_BLOCK_SECS;
     }
 }
 
@@ -140,7 +228,7 @@ fn record_totp_fail(account: &str) {
 fn totp_locked(account: &str) -> bool {
     let mut fails = TOTP_FAILS.lock().unwrap_or_else(|e| e.into_inner());
     match fails.get(account) {
-        Some((_, blocked_until)) if *blocked_until != 0 => {
+        Some((_, blocked_until, _)) if *blocked_until != 0 => {
             if authx::now_epoch() < *blocked_until {
                 true
             } else {
@@ -206,6 +294,16 @@ pub(crate) fn login_core(
     headers: &HeaderMap,
     req: &LoginRequest,
 ) -> Result<LoginSuccess, (StatusCode, String)> {
+    // SEC-6/F3: per-IP gate FIRST — before any user lookup, argon2 verify
+    // (real or dummy). A locked IP must not pay the cost it is being
+    // bounded against (review round-2 G3).
+    let ip = trusted_ip(headers);
+    if login_ip_locked(&ip) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts from this address, try again later".to_string(),
+        ));
+    }
     let login = normalize_login(&req.login);
     // Throttle AVANT le hachage argon2 : pas d'oracle de timing, pas de
     // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
@@ -215,7 +313,7 @@ pub(crate) fn login_core(
         // cas on NE TOUCHE PAS à l'entrée (sinon chaque nouvelle tentative
         // remettait le compteur à zéro avant l'enregistrement de l'échec
         // — le blocage ne se déclenchait jamais).
-        if let Some((_, blocked_until)) = fails.get(&login) {
+        if let Some((_, blocked_until, _)) = fails.get(&login) {
             if *blocked_until != 0 {
                 if authx::now_epoch() < *blocked_until {
                     return Err((
@@ -240,12 +338,20 @@ pub(crate) fn login_core(
     let user = match user {
         Some(u) if u.password_hash.is_some() => u,
         _ => {
+            // SEC-6 (review F2): BOTH pre-argon2 401 paths pay the same
+            // cost as a real verify — a fixed compile-time dummy hash with
+            // hash_password's exact params; the first probe cannot
+            // distinguish "unknown account" from "bad password" (nor
+            // "account without a password yet") by timing.
+            let _ = authx::verify_password(authx::DUMMY_HASH, &req.password);
             record_login_fail(&login);
+            record_login_ip_fail(&ip);
             return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
         }
     };
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
         record_login_fail(&login);
+        record_login_ip_fail(&ip);
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
     // Copie de ce dont on a besoin ensuite, avant d'emprunter cfg en mutable.
@@ -317,6 +423,10 @@ pub(crate) fn login_core(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&user_name);
+    LOGIN_IP_FAILS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&ip);
     let session = crate::sessions::create(
         state,
         &user_name,
@@ -682,6 +792,14 @@ const FORGOT_MAX_PER_HOUR: usize = 5;
 fn forgot_gate(key: &str, cooldown: bool) -> bool {
     let mut m = FORGOT_RATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = authx::now_epoch();
+    // SEC-9: whole-map maintenance — empty-after-prune entries are removed,
+    // spray cannot grow the map (whole-entry removal).
+    let mut mm = std::mem::take(&mut *m);
+    mm.retain(|_, v| {
+        v.retain(|t| now - *t < 3600);
+        !v.is_empty()
+    });
+    *m = mm;
     let v = m.entry(key.to_string()).or_default();
     v.retain(|t| now - *t < 3600);
     if v.len() >= FORGOT_MAX_PER_HOUR {
@@ -694,18 +812,8 @@ fn forgot_gate(key: &str, cooldown: bool) -> bool {
     true
 }
 
-/// IP cliente (premier x-forwarded-for, posé par nginx) ; "-" si
-/// absente (accès direct en test).
-fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("-")
-        .to_string()
-}
+/// IP cliente : trusted_ip() (SEC-7) — X-Real-IP first, XFF rightmost as
+/// the untrusted fallback; "-" for direct/test access.
 
 /// #33 — « Forgot password » self-service depuis la page de login : le
 /// MÊME magic link que le reset admin (one-shot 1 h, l'acceptation tue
@@ -731,7 +839,7 @@ pub(crate) async fn forgot_password(
     }
     let generic = || Json(ForgotResponse { ok: true });
     if !forgot_gate(&format!("login:{login}"), true)
-        || !forgot_gate(&format!("ip:{}", client_ip(&headers)), false)
+        || !forgot_gate(&format!("ip:{}", trusted_ip(&headers)), false)
     {
         return Ok(generic());
     }
@@ -1390,7 +1498,8 @@ pub(crate) async fn share_access_rollout(
                     refresh_hash: None,
                     expires_at: Some(now + ttl),
                     scope: Some(format!("{prefix}{ch}")),
-                });
+                                    client_id: None,
+});
                 out.insert(ch.to_string(), serde_json::Value::String(tok));
             }
         }

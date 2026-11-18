@@ -67,7 +67,10 @@ async fn garage(
     cfg: &Config,
     args: &str,
 ) -> Result<String> {
-    let bin = &cfg.storage.garage_bin;
+    // SEC-10: garage_bin is operator config and lands at the head of a
+    // remote shell command — wrap it like garage_config below so a value
+    // containing shell metacharacters cannot inject.
+    let bin = crate::providers::vps::shq(&cfg.storage.garage_bin);
     let toml = cfg.storage.garage_config.as_deref().unwrap_or_default();
     let remote = format!("{bin} -c {} {}", crate::providers::vps::shq(toml), args);
     crate::providers::vps::run_ssh(env, &remote, None)
@@ -408,7 +411,7 @@ pub async fn buckets_usage(cfg: &Config) -> Result<std::collections::BTreeMap<St
         .map(|n| {
             format!(
                 "{b} -c {c} bucket info {q} 2>/dev/null | grep '^Size:' | head -1",
-                b = cfg.storage.garage_bin,
+                b = crate::providers::vps::shq(cfg.storage.garage_bin.as_str()),
                 c = crate::providers::vps::shq(cfg.storage.garage_config.as_deref().unwrap_or_default()),
                 q = crate::providers::vps::shq(n)
             )

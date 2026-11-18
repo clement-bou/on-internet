@@ -520,8 +520,14 @@ impl Config {
             .with_context(|| format!("impossible de lire la config {path}"))?;
         let mut cfg: Config = serde_yaml::from_str(&raw)
             .with_context(|| format!("config invalide: {path}"))?;
-        // Normalise la section git : une config persistée avant le Default
-        // explicite peut contenir des valeurs vides (workdir, auteur, branche).
+        // SEC-low-batch (#47-6): an empty-string auth_request_secret must
+        // behave as UNSET — ct_eq("", "") would authenticate an absent
+        // header against the internal endpoints.
+        if cfg.auth_request_secret.as_deref() == Some("") {
+            cfg.auth_request_secret = None;
+        }
+        // Normalize the git section: a config persisted before the explicit
+        // Default may contain empty values (workdir, author, branch).
         if cfg.git.branch.is_empty() {
             cfg.git.branch = default_git_branch();
         }
