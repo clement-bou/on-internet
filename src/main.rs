@@ -160,6 +160,14 @@ async fn main() -> Result<()> {
 
                 default_public: false,
 
+                // #21 (E2 ops hardening): the bootstrap password is
+                // SYSTEM-generated — the account is flagged so the very
+                // first session is forced to replace it (every other
+                // authenticated action 403s until the operator chooses
+                // their own password; RQ-3: the bootstrap API token is
+                // NOT revoked and keeps working after the change).
+                must_change_password: true,
+
             });
             changed = true;
             // Ni le token ni le mot de passe ne sont jamais loggés (journald
@@ -179,7 +187,7 @@ async fn main() -> Result<()> {
             eprintln!("  utilisateur : admin");
             eprintln!("  mot de passe: {password_path}");
             eprintln!("  token API/MCP: {bootstrap_path}");
-            eprintln!("Changez le mot de passe après la première connexion.");
+            eprintln!("You MUST change this password at the first login (forced: every other action stays blocked until then, #21).");
             eprintln!("==========================================\n");
         }
         for user in &mut c.auth.users {

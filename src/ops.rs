@@ -52,9 +52,20 @@ fn should_fire(prev: Option<(bool, i64)>, now: i64, alert: bool, cooldown_secs: 
 
 /// Stateful gate around [`should_fire`]: updates the latch (and stamps
 /// `last_sent` when a notification fires). Returns true = send it now.
+///
+/// F1 (goldfish #48 review — BLOCKER): BOUNDED state. Deploy keys
+/// (`deploy:{env}:{user}/{site}`) never hit the recovery branch, so every
+/// entry older than the cooldown window is purged on each write — an
+/// identified user creating unlimited site names cannot grow the map
+/// without bound (best-effort memory stays O(active conditions)).
 fn gate_notification(key: &str, alert: bool, cooldown_secs: i64) -> bool {
     let now = now_epoch();
     let mut state = NOTIFY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Purge stale entries: past the cooldown window, `should_fire`
+    // behaves exactly like a fresh None entry, so dropping them is
+    // semantics-preserving and bounds long-lived processes.
+    let max_age = cooldown_secs.max(1);
+    state.retain(|_, (_, last_sent)| now - *last_sent < max_age);
     let prev = state.get(key).copied();
     let fire = should_fire(prev, now, alert, cooldown_secs);
     if !alert {
@@ -65,6 +76,35 @@ fn gate_notification(key: &str, alert: bool, cooldown_secs: i64) -> bool {
         state.insert(key.to_string(), (true, last_sent));
     }
     fire
+}
+
+/// F2 (goldfish #48 review): strip CR/LF/NUL from a value interpolated
+/// into an email subject — header injection defense IN DEPTH (upstream
+/// the names are DNS-1123/simple-validated, but a future caller with
+/// laxer input must not be able to forge headers).
+fn mail_safe(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
+}
+
+/// F3 (goldfish #48 review): bound the error DATA carried in an email
+/// (16 KiB on a char boundary + explicit end marker — same pattern as
+/// the SEC-11 deploy.rs app-health email).
+const ERR_CLIP_BYTES: usize = 16 * 1024;
+
+fn clip_err(err: &str) -> String {
+    if err.len() <= ERR_CLIP_BYTES {
+        return err.to_string();
+    }
+    let mut end = ERR_CLIP_BYTES;
+    while end > 0 && !err.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut clipped = err[..end].to_string();
+    clipped.push_str("\n[truncated]");
+    clipped
 }
 
 /// Alert recipient: explicit `ops.notify_email`, else the first admin
@@ -107,15 +147,22 @@ pub async fn deploy_failed(cfg: &Config, env: &str, user: &str, site: &str, err:
     if !cfg.ops.enabled {
         return;
     }
-    tracing::warn!("ops: deploy failed for {user}/{site} ({env}): {err}");
     let key = format!("deploy:{env}:{user}/{site}");
+    // F4 (goldfish #48 review): the dedup gate runs FIRST — failures that
+    // would be deduped stay at debug level, warn (and the email) fire
+    // only when a notification actually goes out; retries no longer
+    // flood the log.
     if !gate_notification(&key, true, cfg.ops.cooldown_secs as i64) {
+        tracing::debug!("ops: deploy failure of {user}/{site} ({env}) is inside the cooldown window — no repeat alert");
         return;
     }
+    tracing::warn!("ops: deploy failed for {user}/{site} ({env}): {err}");
+    let (env, user, site) = (mail_safe(env), mail_safe(user), mail_safe(site));
     let subject = format!("on-internet ops: deploy failed ({user}/{site}, {env})");
     let body = format!(
-        "A deploy just failed on on-internet.\n\nEnvironment: {env}\nSite: {user}/{site}\n\nReported error (data, quoted as received):\n{err}\n\n(one alert per {cooldown}s window while failures repeat for the same site)",
-        cooldown = cfg.ops.cooldown_secs
+        "A deploy just failed on on-internet.\n\nEnvironment: {env}\nSite: {user}/{site}\n\nReported error (data, quoted as received, at most 16 KiB):\n{err}\n\n(one alert per {cooldown}s window while failures repeat for the same site)",
+        cooldown = cfg.ops.cooldown_secs,
+        err = clip_err(err),
     );
     if let Err(e) = send_alert(cfg, &subject, &body).await {
         tracing::warn!("ops deploy alert: {e}");
@@ -335,6 +382,54 @@ mod tests {
         assert!(!gate_notification("k", true, 900)); // inside cooldown
         gate_notification("k", false, 0); // healthy again
         assert!(gate_notification("k", true, 900)); // fresh transition
+    }
+
+    #[test]
+    fn gate_purges_stale_entries_f1() {
+        // F1 (#48 review): an unbounded set of deploy keys cannot leak:
+        // entries older than the cooldown window are dropped on write.
+        reset_notify_state();
+        assert!(should_fire(None, 1000, true, 900));
+        // purge path: pretend an entry was written long ago — the next
+        // gate call sees a fresh condition and the map stays bounded.
+        {
+            let mut m = NOTIFY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert("deploy:env:u/old-site1".to_string(), (true, 0));
+            m.insert("deploy:env:u/old-site2".to_string(), (true, 0));
+            m.insert("deploy:env:u/still-active".to_string(), (true, now_epoch()));
+        }
+        assert!(gate_notification("deploy:env:u/new", true, 900));
+        let m = NOTIFY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(m.get("deploy:env:u/old-site1").is_none(), "stale entry purged (F1)");
+        assert!(m.get("deploy:env:u/old-site2").is_none(), "stale entry purged (F1)");
+        assert!(m.get("deploy:env:u/still-active").is_some(), "active entry kept (F1)");
+    }
+
+    #[test]
+    fn mail_safe_strips_header_breaks_f2() {
+        // F2 (#48 review): no CR/LF/NUL can ride into a subject anywhere.
+        assert_eq!(mail_safe("user\nBcc: victim@x"), "userBcc: victim@x");
+        assert_eq!(mail_safe("a\r\nb"), "ab");
+        assert_eq!(mail_safe("\0z"), "z");
+        assert_eq!(mail_safe("plain-site"), "plain-site");
+    }
+
+    #[test]
+    fn clip_err_bounds_the_body_f3() {
+        // F3 (#48 review): 16 KiB cap on a char boundary + end marker.
+        let small = "boom: nope";
+        assert_eq!(clip_err(small), small);
+        let big: String = String::from_utf8(vec![b'e'; 40 * 1024]).unwrap();
+        let clipped = clip_err(&big);
+        assert!(clipped.len() <= 16 * 1024 + "[truncated]".len() + 1);
+        assert!(clipped.ends_with("\n[truncated]"), "explicit end marker");
+        // multi-byte boundary: never splits a character (2-byte char,
+        // spelled with an escape so this source line stays ASCII)
+        let multi: String = "\u{00e9}".repeat(10 * 1024);
+        let clipped = clip_err(&multi);
+        let (head, marker) = clipped.rsplit_once('\n').expect("marker line");
+        assert_eq!(marker, "[truncated]");
+        assert!(multi.starts_with(head), "clip lands on a char boundary");
     }
 
     #[test]

@@ -718,6 +718,7 @@ mod profile_tests {
             totp_pending_secret: None,
             totp_recovery: vec![],
             required_totp: false,
+        must_change_password: false,
             totp_last_counter: None,
             invited_by: None,
             default_public: false,

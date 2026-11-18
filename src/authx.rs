@@ -2,6 +2,7 @@
 //! magic links (invitations / resets) et tokens Bearer pour les agents.
 
 use axum::extract::FromRequestParts;
+use axum::response::{IntoResponse, Response};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use hmac::{Hmac, Mac};
@@ -134,6 +135,14 @@ pub struct AuthUser {
     /// L'admin exige la 2FA pour ce user (bannière UI tant que non activée).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required_totp: bool,
+    /// #21 (E2 ops hardening, F7 SPEC-CHANGES applied): this password was
+    /// NOT chosen by the account owner (bootstrap-generated; any future
+    /// admin-assigned-password flow must set it too — RQ-1 APPROVED). While
+    /// true, every authenticated action except POST /auth/set-password is
+    /// 403 (gate below, cookie AND Bearer/MCP alike); the forced change
+    /// clears the flag atomically with the re-hash (G1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub must_change_password: bool,
     /// Dernier compteur TOTP accepté (anti-replay : un code déjà utilisé
     /// est refusé, même dans sa fenêtre de validité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,14 +458,70 @@ pub fn scoped_site_token_allows(
     })
 }
 
+/// The ONLY path exempt from the #21 forced-change gate: the forced
+/// change itself (set_password). Kept as a constant so the extractor and
+/// tests cannot drift apart.
+pub const FORCED_CHANGE_PATH: &str = "/auth/set-password";
+/// Browser landing page for a flagged account (Location header of the
+/// gate response). Served WITHOUT identity (own CSRF embedded from the
+/// raw cookie, same pattern as the anonymous panel shell).
+pub const FORCED_CHANGE_PAGE: &str = "/auth/change-password";
+
+/// #21 (G4/gate): rejection of the identity extractors. Carries an
+/// optional Location header so a flagged BROWSER caller is directed to
+/// the forced-change form (cookie callers never see a bare 403).
+#[derive(Debug, Clone)]
+pub struct AuthError {
+    pub status: StatusCode,
+    pub location: Option<&'static str>,
+    pub message: String,
+}
+
+impl IntoResponse for AuthError {
+    fn into_response(self) -> Response {
+        let mut resp = (self.status, self.message).into_response();
+        if let Some(loc) = self.location {
+            resp.headers_mut().insert(
+                axum::http::header::LOCATION,
+                axum::http::HeaderValue::from_static(loc),
+            );
+        }
+        resp
+    }
+}
+
+/// #21 gate: a flagged account may do NOTHING except the forced change.
+/// Uniform for cookie (UI), Bearer (agents) and MCP callers — the only
+/// exception is the change endpoint itself, so its handler is the sole
+/// place a flagged identity resolves successfully. Token EMISSION is
+/// inside the gate for free (minting routes extract this same identity,
+/// RQ-3 condition (i)). Hosted-content reads via SCOPED site tokens
+/// (nginx auth_request internal path) are NOT account actions and stay
+/// allowed (ADR-0022).
+fn forced_change_gate(flagged: bool, path: &str) -> Result<(), AuthError> {
+    if flagged && path != FORCED_CHANGE_PATH {
+        Err(AuthError {
+            status: StatusCode::FORBIDDEN,
+            location: Some(FORCED_CHANGE_PAGE),
+            message: "password_change_required: this account was created with a password it did not choose - set a new one via POST /auth/set-password before any other action".to_string(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
 impl FromRequestParts<crate::store::AppState> for Identity {
-    type Rejection = (StatusCode, String);
+    type Rejection = AuthError;
 
     async fn from_request_parts(
         parts: &mut Parts,
         state: &crate::store::AppState,
     ) -> Result<Self, Self::Rejection> {
-        let err = |msg: &str| (StatusCode::UNAUTHORIZED, msg.to_string());
+        let err = |msg: &str| AuthError {
+            status: StatusCode::UNAUTHORIZED,
+            location: None,
+            message: msg.to_string(),
+        };
 
         // 1) Bearer : tokens d'agents (tokens[] + legacy token_hash).
         // Si le Bearer est invalide, on NE REJETTE PAS immédiatement : un
@@ -485,12 +550,14 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                             if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
                                 tok.last_used_at = Some(now_epoch());
                             }
+                            forced_change_gate(user.must_change_password, parts.uri.path())?;
                             return Ok(Identity {
                                 name: user.name.clone(),
                                 role: user.role.clone(),
                             });
                         }
                         if user.token_hash.as_deref() == Some(hash.as_str()) {
+                            forced_change_gate(user.must_change_password, parts.uri.path())?;
                             return Ok(Identity {
                                 name: user.name.clone(),
                                 role: user.role.clone(),
@@ -514,6 +581,7 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                 if let Some(session) = crate::sessions::lookup(state, token) {
                     let cfg = state.cfg.read().expect("lock config");
                     if let Some(user) = cfg.auth.users.iter().find(|u| u.name == session.user) {
+                        forced_change_gate(user.must_change_password, parts.uri.path())?;
                         return Ok(Identity {
                             name: user.name.clone(),
                             role: user.role.clone(),
@@ -529,6 +597,7 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     if let Some((purpose, user_name)) = verify_token(&secret, token) {
                         if purpose == "session" {
                             if let Some(user) = cfg.auth.users.iter().find(|u| u.name == user_name) {
+                                forced_change_gate(user.must_change_password, parts.uri.path())?;
                                 return Ok(Identity {
                                     name: user.name.clone(),
                                     role: user.role.clone(),
@@ -554,7 +623,7 @@ impl FromRequestParts<crate::store::AppState> for Identity {
 pub struct AdminOnly(pub Identity);
 
 impl FromRequestParts<crate::store::AppState> for AdminOnly {
-    type Rejection = (StatusCode, String);
+    type Rejection = AuthError;
 
     async fn from_request_parts(
         parts: &mut Parts,
@@ -564,7 +633,11 @@ impl FromRequestParts<crate::store::AppState> for AdminOnly {
         if id.is_admin() {
             Ok(AdminOnly(id))
         } else {
-            Err((StatusCode::FORBIDDEN, "privilèges admin requis".to_string()))
+            Err(AuthError {
+                status: StatusCode::FORBIDDEN,
+                location: None,
+                message: "admin privileges required".to_string(),
+            })
         }
     }
 }
@@ -574,7 +647,7 @@ impl FromRequestParts<crate::store::AppState> for AdminOnly {
 pub struct OptionalIdentity(pub Option<Identity>);
 
 impl FromRequestParts<crate::store::AppState> for OptionalIdentity {
-    type Rejection = (StatusCode, String);
+    type Rejection = AuthError;
 
     async fn from_request_parts(
         parts: &mut Parts,

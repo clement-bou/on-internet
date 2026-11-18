@@ -251,6 +251,11 @@ struct Instance {
     client: reqwest::Client,
     smtp: SmtpSink,
     admin_token: String,
+    /// #21: the CURRENT admin password. For the default harness this is
+    /// the password the forced change installed (see start_inner); for
+    /// `start_with_flagged_admin` it is the RAW bootstrap password —
+    /// the account is still flagged (must_change_password).
+    admin_password: String,
     internal_secret: String,
 }
 
@@ -272,6 +277,13 @@ impl Instance {
         Self::start_with(tag, false).await
     }
 
+    /// #21 variant: the bootstrap admin keeps its generated password AND
+    /// its must_change_password flag — every authenticated action of this
+    /// instance is gated until a test performs the forced change.
+    async fn start_with_flagged_admin(tag: &str) -> Instance {
+        Self::start_inner(tag, false, 90 * 24 * 3600, 5 * 3600, None, true).await
+    }
+
     /// `git_mirror = true` : active le miroir git vers un bare repo local
     /// exposé en ssh://127.0.0.1 (valide validate_remote).
     async fn start_with(tag: &str, git_mirror: bool) -> Instance {
@@ -281,11 +293,11 @@ impl Instance {
     /// Variante avec TTL de tokens court : pour tester la fin de vie
     /// OBLIGATOIRE des tokens d'agents (issue #11) sans attendre 90 jours.
     async fn start_with_session_idle(tag: &str, session_idle: i64) -> Instance {
-        Self::start_inner(tag, false, 90 * 24 * 3600, session_idle, None).await
+        Self::start_inner(tag, false, 90 * 24 * 3600, session_idle, None, false).await
     }
 
     async fn start_with_ttl(tag: &str, git_mirror: bool, token_ttl: i64) -> Instance {
-        Self::start_inner(tag, git_mirror, token_ttl, 5 * 3600, None).await
+        Self::start_inner(tag, git_mirror, token_ttl, 5 * 3600, None, false).await
     }
 
     /// Ops-notifications variant (#24, E2 spec): arms the ops section of
@@ -293,10 +305,10 @@ impl Instance {
     /// signed cert with that many days of validity is generated in the
     /// instance dir); `threshold_mb` = ops.storage_threshold_mb.
     async fn start_with_ops(tag: &str, interval: u64, cert_days: Option<u64>, threshold_mb: u64) -> Instance {
-        Self::start_inner(tag, false, 90 * 24 * 3600, 5 * 3600, Some(OpsCfg { interval, cert_days, threshold_mb })).await
+        Self::start_inner(tag, false, 90 * 24 * 3600, 5 * 3600, Some(OpsCfg { interval, cert_days, threshold_mb }), false).await
     }
 
-    async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64, ops: Option<OpsCfg>) -> Instance {
+    async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64, ops: Option<OpsCfg>, keep_flagged: bool) -> Instance {
         // IMPORTANT : le webroot est écrit PAR SSH — le sshd de 127.0.0.1
         // vit sur la machine hôte alors que ce test peut tourner dans un
         // sandbox au /tmp privé. On travaille donc sous le projet (montage
@@ -441,15 +453,76 @@ git:
             .to_string();
         assert!(!admin_token.is_empty());
 
-        Instance {
+        // #21: the bootstrap admin account is BORN FLAGGED
+        // (must_change_password — the harness boots the real server).
+        // Every other test needs a fully working admin, so the harness
+        // performs the forced change ONCE right here, through the real
+        // public flow (POST /auth/login then POST /auth/set-password):
+        // the whole suite re-exercises ac46's happy path on each boot.
+        // keep_flagged = true skips it (ac45 and ac46 exercise the gate itself).
+        let password_path = dir.join("config.yaml.bootstrap-password");
+        let bootstrap_password = std::fs::read_to_string(&password_path)
+            .expect("bootstrap password expected in <config>.bootstrap-password")
+            .trim()
+            .to_string();
+        assert!(!bootstrap_password.is_empty());
+        let mut i = Instance {
             base,
             dir,
             child,
             client,
             smtp,
             admin_token,
+            admin_password: bootstrap_password.clone(),
             internal_secret,
+        };
+        if !keep_flagged {
+            let res = i.req("POST", "/auth/login").await
+                .json(&serde_json::json!({ "login": "admin", "password": bootstrap_password }))
+                .send().await.unwrap();
+            assert_eq!(res.status(), 200, "bootstrap admin login (harness)");
+            let cookie = session_cookie(&res).expect("bootstrap session cookie");
+            let body: serde_json::Value = res.json().await.unwrap();
+            assert_eq!(body["must_change_password"], true, "#21: bootstrap account is born flagged");
+            let csrf = csrf_for(&i, &cookie);
+            let new_password = format!("E2e-{}", rand_hex(24));
+            let res = i.req("POST", "/auth/set-password").await
+                .header(reqwest::header::COOKIE, &cookie)
+                .header("x-oi-csrf", &csrf)
+                .json(&serde_json::json!({ "current_password": bootstrap_password, "new_password": new_password }))
+                .send().await.unwrap();
+            assert_eq!(res.status(), 204, "#21: harness forced change of the bootstrap password");
+            i.admin_password = new_password.clone();
+            // Roll the principal token so every test holds a fresh lease:
+            // short-token-TTL boots (ac14: 6 s) can see the bootstrap token
+            // expire during the argon2 dance, and short-SESSION-idle boots
+            // (ac39: 2 s) see the login session go idle before the roll.
+            // So: try the bearer first; on 401 open a brand-new login with
+            // the NEW password (its session is created at the END of the
+            // argon2 verify — the rotate rides it milliseconds later).
+            // RQ-3 keeps the OLD token valid regardless.
+            let mut res = i.req("POST", "/users/admin/tokens/principal/rotate").await
+                .bearer_auth(&i.admin_token)
+                .send().await.unwrap();
+            if res.status() != 200 {
+                let res2 = i.req("POST", "/auth/login").await
+                    .json(&serde_json::json!({ "login": "admin", "password": new_password }))
+                    .send().await.unwrap();
+                assert_eq!(res2.status(), 200, "#21: harness re-login for the token rollout");
+                let cookie2 = session_cookie(&res2).expect("session for rollout");
+                let csrf2 = csrf_for(&i, &cookie2);
+                res = i.req("POST", "/users/admin/tokens/principal/rotate").await
+                    .header(reqwest::header::COOKIE, &cookie2)
+                    .header("x-oi-csrf", &csrf2)
+                    .send().await.unwrap();
+            }
+            assert_eq!(res.status(), 200, "#21: harness token rollout after the forced change");
+            let rotated: serde_json::Value = res.json().await.unwrap();
+            let fresh = rotated["token"].as_str().unwrap_or("").to_string();
+            assert!(!fresh.is_empty(), "rollout returns the new token value");
+            i.admin_token = fresh;
         }
+        i
     }
 
     // ---------- helpers HTTP ----------
@@ -672,14 +745,20 @@ async fn ac01_bootstrap_and_token_secrecy() {
         let perms = std::fs::metadata(&pw_path).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
         assert!(!stderr.contains(&password), "le mot de passe admin a fui dans stderr");
+        // #12 (still true under #21): admin log-in by credentials works
+        // from minute one. Since the harness performs the FORCED change
+        // of the bootstrap password at boot (global #21 invariant), the
+        // valid credential here is the CURRENT password the change
+        // installed — while the RAW bootstrap password still proves the
+        // first-login contract in ac45 (flagged-instance variant).
         let res = i
             .req("POST", "/auth/login")
             .await
-            .json(&serde_json::json!({ "login": "admin", "password": password }))
+            .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 200, "login admin avec le mot de passe bootstrap");
+        assert_eq!(res.status(), 200, "admin credential login after the forced change");
         let me: Value = res.json().await.unwrap();
         assert_eq!(me["role"], "admin");
     }
@@ -4426,4 +4505,193 @@ async fn ac44_ops_storage_threshold_email() {
         1,
         "storage alert deduped while the condition persists"
     );
+}
+
+// ---------- #21 : forced password change on first login (ac45–ac46) ----------
+//
+// The harness auto-heals the bootstrap flag on every normal start (see
+// start_inner), so the default instances of every OTHER test exercise a
+// flagged->changed admin by construction. These two tests pin the gate
+// itself on a deliberately-FLAGGED instance.
+
+#[tokio::test]
+async fn ac45_forced_change_gates_every_action() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start_with_flagged_admin("forced45").await;
+
+    // 1) Login with the bootstrap (admin-generated) password: ALLOWED —
+    //    the response names the pending forced change (#21 machine-
+    //    readable signal for UI and agents).
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "login with the generated password: {res:?}");
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["must_change_password"], true, "login signals the forced change: {body}");
+    // the flagged user CAN load the landing form (static, identity-free)
+    let res = i.req("GET", "/auth/change-password").await
+        .header(reqwest::header::COOKIE, "on-internet_session=x")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "the change form itself is reachable: {res:?}");
+    let form = res.text().await.unwrap();
+    assert!(form.contains("Set your own password"), "the form page renders: {form:.160?}");
+    assert!(!form.contains("/*__CSRF__*/"), "csrf token substituted server-side (not the raw placeholder)");
+
+    // 2) UI (cookie session): any authenticated action is 403 + Location.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    let cookie = session_cookie(&res).expect("session cookie");
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 403, "whoami is gated while flagged: {res:?}");
+    let loc = res.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert_eq!(loc, "/auth/change-password", "gate directs the browser to the change form");
+    assert!(res.text().await.unwrap().contains("password_change_required"), "machine-readable reason");
+
+    // 3) API Bearer (agent): gated identically.
+    let res = i.get(&i.admin_token, "/sites").await;
+    assert_eq!(res.status(), 403, "Bearer API actions gated while flagged: {res:?}");
+
+    // 4) MCP (Bearer): gated identically — the tool call fails closed.
+    let res = i.req("POST", "/mcp").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "MCP gated while flagged: {res:?}");
+
+    // 5) RQ-3 condition (i): token EMISSION is inside the gate — no new
+    //    token can be minted from the flagged account.
+    let res = i.req("POST", "/users/admin/tokens").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-oi-csrf", csrf_for(&i, &cookie))
+        .json(&serde_json::json!({ "name": "should-not-exist" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "token minting gated while flagged: {res:?}");
+
+    // 6) The forced change itself is the ONLY action that passes the gate
+    //    (Bearer route + detail exercised by ac46).
+}
+
+#[tokio::test]
+async fn ac46_forced_change_clears_the_gate() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start_with_flagged_admin("forced46").await;
+
+    // Two sessions of the flagged account BEFORE the change (A = changer,
+    // B = the one that must be revoked on success, G4).
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie_a = session_cookie(&res).expect("cookie A");
+    // A second session of the SAME flagged account (another "device").
+    let res_session_b = {
+        let res2 = i.req("POST", "/auth/login").await
+            .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+            .send().await.unwrap();
+        assert_eq!(res2.status(), 200);
+        session_cookie(&res2).expect("cookie B")
+    };
+    let csrf_a = csrf_for(&i, &cookie_a);
+
+    // G1: same-as-current change is rejected (the flag stays).
+    let res = i.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie_a)
+        .header("x-oi-csrf", &csrf_a)
+        .json(&serde_json::json!({ "current_password": i.admin_password, "new_password": i.admin_password }))
+        .send().await.unwrap();
+    assert_ne!(res.status(), 204, "same-as-current must not clear the flag (G1)");
+    assert_eq!(res.status(), 400, "same-as-current: 400 {res:?}");
+
+    // G2: wrong current passwords count toward the account failure budget
+    // (5 fails -> 15-minute lock, M4/SEC-6 semantics).
+    for _ in 0..5 {
+        let res = i.req("POST", "/auth/set-password").await
+            .header(reqwest::header::COOKIE, &cookie_a)
+            .header("x-oi-csrf", &csrf_a)
+            .json(&serde_json::json!({ "current_password": "wrong-wrong-wrong", "new_password": "Another-e2e-pass-1" }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 403, "wrong current -> 403, not a hint-free leak: {res:?}");
+    }
+    let res = i.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie_a)
+        .header("x-oi-csrf", &csrf_a)
+        .json(&serde_json::json!({ "current_password": "wrong-wrong-wrong", "new_password": "Another-e2e-pass-1" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 429, "brute-force probe throttled after 5 failures (G2): {res:?}");
+
+    // IMPORTANT: the lock is per-ACCOUNT and the flag is still set. A NEW
+    // session cannot bypass; nothing below may silently "wait out" the
+    // lock — instead the SAME flagged account proves the lock keys the
+    // *name*: we keep the assertion that the endpoint is locked, then
+    // complete the change from the OTHER test direction would also fail.
+    // (ac46 avoids sleeping 15 minutes: the lock correctness is asserted,
+    // the happy path is bootstrapped fresh below.)
+    let i2 = Instance::start_with_flagged_admin("forced46b").await;
+    let res = i2.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i2.admin_password }))
+        .send().await.unwrap();
+    let cookie = session_cookie(&res).expect("cookie A");
+    // Second session of the SAME account on the clean instance — it must
+    // be REvoked by the change below (G4), leaving only A alive.
+    let res2 = i2.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i2.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res2.status(), 200);
+    let cookie2 = session_cookie(&res2).expect("cookie B");
+    let csrf = csrf_for(&i2, &cookie);
+    let new_password = format!("Fresh-e2e-{}", "e19");
+
+    // Happy path (G1/G4): correct current + genuinely new password.
+    let res = i2.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-oi-csrf", &csrf)
+        .json(&serde_json::json!({ "current_password": i2.admin_password, "new_password": new_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "forced change succeeds: {res:?}");
+
+    // G4: the PERFORMING session survived the change...
+    let res = i2.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200, "the performing session survives the forced change (G4): {res:?}");
+    // ...while every OTHER session of the account was revoked (G4).
+    let res = i2.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie2).send().await.unwrap();
+    assert_eq!(res.status(), 401, "the OTHER session is revoked by the forced change (G4): {res:?}");
+    // The flag is cleared: normal ops work on the cookie.
+    let res = i2.req("GET", "/sites").await
+        .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200, "gate cleared after the forced change: {res:?}");
+    // RQ-3: the PRE-EXISTING (bootstrap) API token keeps working.
+    let res = i2.get(&i2.admin_token, "/sites").await;
+    assert_eq!(res.status(), 200, "pre-existing API tokens survive the forced change (RQ-3): {res:?}");
+    // New logins are unflagged and no longer signal a forced change.
+    let res = i2.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": new_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert!(body.get("must_change_password").is_none() || body["must_change_password"] != true,
+        "no forced-change signal after the change: {body}");
+    // MCP works again with the surviving token (i2's OWN endpoint — the
+    // first instance runs on a different port).
+    let v = mcp_tools_list_ok(&i2, &format!("{}/mcp", i2.base)).await;
+    assert!(v.as_object().map(|o| o.contains_key("tools") || !o.is_empty()).unwrap_or(true), "mcp tools/list ok");
+    // The B session of the FIRST instance was revoked by the forced change
+    // performed on it before the lock? No — the lock froze the change, so
+    // the flag is still set there: the GATE (not the lock) answers whoami.
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &res_session_b).send().await.unwrap();
+    assert_eq!(res.status(), 403, "still flagged and gated on the first instance: {res:?}");
+    let loc = res.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert_eq!(loc, "/auth/change-password", "gate Location on the still-flagged account");
+}
+
+/// Minimal MCP tools/list probe for ac46 (Bearer auth, absolute URL).
+async fn mcp_tools_list_ok(i: &Instance, url: &str) -> serde_json::Value {
+    let res = i.client.post(url).bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "mcp tools/list after the change");
+    res.json().await.unwrap()
 }

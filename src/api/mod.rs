@@ -94,6 +94,22 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// #21 (E2 ops hardening): standalone forced-change form for flagged
+/// accounts. Static, identity-FREE (only /auth/set-password may resolve
+/// a flagged identity), CSRF embedded from the visitor's RAW cookie
+/// (same pattern as the anonymous panel shell — works for the fresh
+/// session the flagged user just opened at login).
+async fn change_password_page(headers: HeaderMap) -> impl IntoResponse {
+    let csrf = crate::csrf_embed(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let html = CHANGE_PASSWORD_HTML.replace("/*__CSRF__*/", &csrf);
+    (
+        [(header::CACHE_CONTROL, "no-store, must-revalidate")],
+        axum::response::Html(html),
+    )
+}
+
+static CHANGE_PASSWORD_HTML: &str = include_str!("../../ui/change-password.html");
+
 /// L'UI n'est JAMAIS mise en cache navigateur (no-store) : les mises à
 /// jour du panel doivent être visibles immédiatement.
 async fn index(headers: HeaderMap) -> impl IntoResponse {
@@ -218,6 +234,9 @@ async fn whoami(
         role: identity.role,
         totp_enabled: enabled,
         totp_required: required,
+        // A flagged account never reaches whoami (the #21 gate 403s it
+        // first with Location: /auth/change-password).
+        must_change_password: false,
         sites_count,
         max_sites,
         default_public,
@@ -253,6 +272,7 @@ async fn set_preferences(
         role: user.role.clone(),
         totp_enabled: user.totp_secret.is_some(),
         totp_required: user.required_totp,
+        must_change_password: false,
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,
@@ -362,6 +382,15 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(users::set_required_totp),
         )
         .route("/auth/set-password", post(auth_routes::set_password))
+        // #21: landing page for a flagged account (the gate Location).
+        // NO Identity extraction on purpose — a flagged session cannot
+        // resolve an identity anywhere but /auth/set-password, so this
+        // static form is served on the raw cookie (CSRF embedded, same
+        // pattern as the anonymous panel shell).
+        .route(
+            "/auth/change-password",
+            get(change_password_page),
+        )
         .route("/auth/email", axum::routing::put(auth_routes::set_email))
         .route("/auth/mcp-login", get(auth_routes::mcp_login))
         .route("/auth/invites", post(auth_routes::create_invite))

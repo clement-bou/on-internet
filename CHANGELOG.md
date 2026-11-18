@@ -41,6 +41,47 @@ versioning follows [SemVer](https://semver.org/).
   - New pins: `dummy_hash_parses_and_rejects`, `dedup_direction`,
     `github_api_allowlist_fails_closed`, e2e ac_oauth 12a/12b/12c
 
+### Security — #21 forced password change on first login (#21, 2026-11-19, ADR-0022)
+- **F7: SPEC-CHANGES verdict recorded in the spec BEFORE code** (doc-repo
+  commit 6b5cd4d; RQ-1/RQ-3 approved, G1-G4 applied).
+- `AuthUser.must_change_password` set at bootstrap: while flagged, EVERY
+  authenticated action except `POST /auth/set-password` is 403 with
+  `Location: /auth/change-password` — gate enforced in the identity
+  extractor, uniformly for cookie (UI), Bearer (REST) and MCP callers;
+  token emission is inside the gate (no minting from a flagged account);
+  scoped-token hosted-content reads stay allowed (ADR-0022 carve-out)
+- forced change (G1): current password required AND the new one must
+  genuinely differ (must FAIL verification against the current hash);
+  flag clear + re-hash in ONE config write; throttled with the shared
+  account-failure budget (G2: LOGIN_FAILS, 5 fails -> 15-min lock)
+- success keeps the PERFORMING session, revokes every OTHER session, and
+  keeps API tokens alive (G4); the voluntary change from the preferences
+  keeps the old M2 semantics (all sessions revoked)
+- **NOTED DEVIATION (RQ-3, condition ii)**: unlike the magic-link reset,
+  the forced change does NOT clear API tokens — a bootstrap agent holding
+  the principal token survives the operator's password change (ADR-0022)
+- new standalone form `/auth/change-password` (identity-free, CSRF embedded
+  from the raw cookie, same pattern as the anonymous panel shell); login
+  response carries `must_change_password` (machine-readable for agents)
+- e2e: the harness performs the forced change at every boot; ac45 pins the
+  gate (UI/Bearer/MCP/token-mint 403 + Location), ac46 pins the change
+  (same-as-current rejected, brute-force throttled, session/token
+  semantics per G4)
+
+### #24 ops notifications — goldfish review F1-F4 fixes (2026-11-19)
+- F1 (BLOCKER): the ops dedup state is now BOUNDED — entries older than the
+  cooldown window are purged on each write, so repeated failed site names
+  cannot grow NOTIFY_STATE without bound
+- F2: interpolated values in alert subjects are CR/LF/NUL-stripped
+  (`mail_safe`) — header injection defense in depth
+- F3: error data in alert bodies is capped at 16 KiB on a char boundary
+  with an explicit `[truncated]` end marker (SEC-11 pattern)
+- F4: the warn log fires after the dedup gate — deduped retries log at
+  debug level only, no more log flooding while emails are deduped
+- (F5/F6 left out of scope on purpose, noted in the PR: ssh quoting of
+  apostrophe paths is admin-config-input only; convert/rename/delete
+  alerts are outside the E2 spec EARS)
+
 ### Added — #24 ops notifications (E2 ops hardening, 2026-11-18)
 - Level-1 alerting (spec E2): email to the admin when a deploy fails, the TLS
   certificate of the default vps environment expires within `ops.cert_warn_days`
