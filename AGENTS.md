@@ -40,7 +40,7 @@ discipline). External vuln reports: private channel only.
    main session coordinates — claims, spec-review orchestration, reviews by
    OTHER subagents, deploy follow-up, owner gates — and does not write story
    code itself. One story per subagent, one subagent per story; reviewers
-   are always a different session than the author (§3.2).
+   are always a different session than the author (§3.3).
 
 ## 2. Priority cascade (ties: oldest issue -> blocks more stories -> smallest -> lowest #)
 1. P0 prod incident / active security hole (label `prio:P0` = owner only)
