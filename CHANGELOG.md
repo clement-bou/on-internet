@@ -6,6 +6,41 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — SEC-batch-1: fail-closed access gate, feedback abuse caps, TOTP throttle (2026-11-19, PR #46, merge 8b7885a)
+- **Audit fix rank 2 (SEC-3 + SEC-5 + SEC-2)**, per specs/SEC-batch-1.md
+  (spec-review apex before code, redteam verdict CLOSED):
+  - SEC-3: `site_access` fail closed — an unset `auth_request_secret`
+    refuses every probe (no enumeration oracle); shared `internal_auth_ok`
+  - SEC-5: feedback abuse caps — 200-char title / 4 KiB details explicit
+    rejects, per-account rolling 3/h limit, dedup in the
+    new-contains-existing direction (vote as `+1` comment)
+  - SEC-2: TOTP throttle — 10 failures / 15 min per account, expiry
+    resets the counter
+  - e2e ac40/ac41 pin the contracts; deployed 2026-11-19 (healthz 200)
+
+### Security — SEC-6..12 low-severity batch + audit follow-ups (PR #49, 995133e)
+- **Audit fix rank 3 (#47)**, per specs/SEC-low-batch.md (spec-review
+  rounds 1+2 approved before code):
+  - SEC-6: dummy argon2 verify on both pre-hash 401 login paths (timing
+    parity, compile-time DUMMY_HASH) + per-IP login gate 10 fails/15 min
+    checked before any lookup or verify, cleared on success
+  - SEC-7: `trusted_ip()` replaces first-entry XFF parsing (X-Real-IP
+    anchor, XFF rightmost as untrusted fallback)
+  - SEC-8: refresh tokens bound to `client_id` (fail closed, one
+    documented re-auth for legacy tokens; a failed probe does not consume
+    the token) + `/oauth/register` throttled per-IP 3/h and global 10/h
+    before any persist
+  - SEC-9: every failure/rate map bounded (24 h sweep + empty-entry
+    removal)
+  - SEC-10: `storage.garage_bin` shell-quoted in remote commands
+  - SEC-11: app tool descriptions capped 1 KiB, app_logs capped 16 KiB,
+    UNTRUSTED framing note
+  - SEC-12: feedback `github_api` allowlist (fail closed) + dedup page-2
+    fetch + REST error body fixed
+  - #47-1: `ns_access` fail closed (was fail-open on unset secret)
+  - New pins: `dummy_hash_parses_and_rejects`, `dedup_direction`,
+    `github_api_allowlist_fails_closed`, e2e ac_oauth 12a/12b/12c
+
 ### Security — SEC-1: same-origin trust boundary + per-session CSRF token (2026-11-18, PR #41, sha c877476)
 - **Audit fix rank 1 (SEC-1)**: hosted content on any user subdomain shared the
   panel's origin and the site-wide cookie — full account takeover. Fix per
