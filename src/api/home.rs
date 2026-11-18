@@ -12,7 +12,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Html,
     Json,
 };
@@ -204,6 +204,7 @@ pub(crate) async fn home_page(
     State(state): State<AppState>,
     identity: Identity,
     Query(q): Query<MeQuery>,
+    headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
     let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
     if user != identity.name && !identity.is_admin() {
@@ -225,17 +226,18 @@ pub(crate) async fn home_page(
     let json = serde_json::to_string(&data).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // Échappement anti-XSS : </script> dans le JSON casserait la page.
     let json = json.replace("</", "<\\/");
-    let api_base = state
-        .cfg
-        .read()
-        .expect("lock config")
-        .server
-        .public_url
-        .clone()
-        .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
+    // Same-origin (ADR-0020): the home page is served by this backend on the
+    // user subdomain; nginx proxies the API prefixes there, so every call is
+    // root-relative to the same origin. The credentialed cross-origin era is
+    // over (SEC-1 fix). The injected base is "/" because home.html template
+    // paths ("auth/...", "i18n-a.js") expect a base ending with a slash.
+    // CSRF per-session (ADR-0020 v2): the home page is the owner surface,
+    // embedded unconditionally — owner or admin only here.
+    let csrf = crate::csrf_embed(headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()));
     let html = HOME_HTML
         .replace("/*__HOME_DATA__*/", &format!("window.__HOME_DATA__ = {json};"))
-        .replace("/*__API_BASE__*/", &format!("{}/", api_base.trim_end_matches('/')));
+        .replace("/*__API_BASE__*/", "/")
+        .replace("/*__CSRF__*/", &csrf);
     // Comme le panel (index/panel) : JAMAIS de cache navigateur — sinon les
     // mises à jour du dashboard ne se voient pas (stale "Manage" etc.).
     Ok((

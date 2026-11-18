@@ -703,12 +703,16 @@ let KIND_FILTER = 'all';   // 'all' | 'static' | 'app'
 let SELECTED_USER = null;
 
 window.__API_BASE__ = "/*__API_BASE__*/";
+// Per-session CSRF token (ADR-0020): required by the backend on credentialed
+// browser mutations; empty when the shell renders without a session.
+window.__CSRF__ = "/*__CSRF__*/";
 window.__PANEL_KIND__ = "/*__PANEL_KIND__*/"; // "user" (à <user>.<domain>/) ou "admin" (api.<domain>)
 async function api(method, path, body) {
   // Auth humaine : cookie de session uniquement (#11 — le token n'est
   // PAS un moyen de connexion à la UI, il vit dans les agents/MCP).
   const opts = { method, headers: {}, credentials: "include" };
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  if (window.__CSRF__) opts.headers['X-OI-CSRF'] = window.__CSRF__;
   const res = await fetch((window.__API_BASE__ || "") + path, opts);
   // 401 : on lit le body — /auth/login y renvoie « totp_required » quand le
   // mot de passe est bon mais le code 2FA manque (sinon l'UI l'écrasait et

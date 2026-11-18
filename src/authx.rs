@@ -279,6 +279,34 @@ fn hmac_hex(secret: &str, payload: &str) -> String {
         .collect()
 }
 
+/// Per-session CSRF token (ADR-0020 v3): HMAC(derived_key, "csrf:" + session id).
+/// Embedded in server-rendered panel surfaces (from the raw cookie, valid or
+/// stale); required by csrf_guard on EVERY cookie-bearing mutating request —
+/// regardless of Fetch Metadata or Origin headers (browsers that never send
+/// Sec-Fetch-* must not fail open), so hosted content on ANY origin,
+/// including the same subdomain, cannot forge panel actions.
+/// CSRF key derived from the internal auth secret (ADR-0020 v3, key
+/// separation per review F2): the browser-facing CSRF token does not share
+/// its key with the X-OI-Internal-Auth infrastructure header.
+pub fn derived_csrf_key(secret: &str) -> String {
+    hmac_hex(secret, "csrf-key-v1")
+}
+
+pub fn session_csrf(secret: &str, sid: &str) -> String {
+    hmac_hex(secret, &format!("csrf:{sid}"))
+}
+
+/// Session id from a raw Cookie header value, if present.
+pub fn session_id_from_cookie_header(cookie_header: &str) -> Option<String> {
+    for pair in cookie_header.split(';') {
+        let pair = pair.trim();
+        if let Some(v) = pair.strip_prefix("on-internet_session=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 /// Valeur signée : "<purpose>:<user>:<exp>:<hmac>".
 pub fn sign_token(secret: &str, purpose: &str, user: &str, ttl_secs: i64) -> String {
     let exp = now_epoch() + ttl_secs;

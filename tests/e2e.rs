@@ -459,6 +459,30 @@ fn session_cookie(res: &reqwest::Response) -> Option<String> {
         })
 }
 
+/// X-OI-CSRF token for a session cookie value (ADR-0020 v3): scripted
+/// cookie clients (the e2e suite) derive it exactly like the backend —
+/// HMAC-SHA256(HMAC(secret, "csrf-key-v1"), "csrf:<sid>") — hex lowercase.
+fn csrf_for(i: &Instance, cookie: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let sid = cookie
+        .split("on-internet_session=")
+        .nth(1)
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let key = {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(i.internal_secret.as_bytes()).unwrap();
+        mac.update(b"csrf-key-v1");
+        mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(format!("csrf:{sid}").as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 async fn create_site(i: &Instance, token: &str, name: &str, html: &str, public: Option<bool>) -> reqwest::Response {
     let mut body = serde_json::json!({ "name": name, "html": html });
     if let Some(p) = public {
@@ -629,7 +653,7 @@ async fn ac02_invite_accept_login_logout() {
     assert_eq!(res.status(), 401);
 
     // logout révoque la session serveur.
-    let res = i.req("POST", "/auth/logout").await.header("cookie", &cookie).send().await.unwrap();
+    let res = i.req("POST", "/auth/logout").await.header("cookie", &cookie).header("x-oi-csrf", &csrf_for(&i, &cookie)).send().await.unwrap();
     assert_eq!(res.status(), 204);
     let res = i.req("GET", "/auth/whoami").await.header("cookie", &cookie).send().await.unwrap();
     assert_eq!(res.status(), 401, "la session révoquée doit être morte");
@@ -1014,21 +1038,20 @@ async fn ac09_security_regressions() {
     let res = i
         .client
         .post(format!("{}/mcp", i.base))
-        .header("cookie", "on-internet_session=forged")
+        .header("cookie", "on-internet_session=forged").header("x-oi-csrf", &csrf_for(&i, "on-internet_session=forged"))
         .header("sec-fetch-site", "same-site")
         .header("content-type", "application/json")
         .body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
         .send()
         .await
         .unwrap();
-    // Sec-Fetch-Site: same-site est accepté par le garde CSRF (même domaine
-    // registrable, ex. <user>.<domaine> -> admin.<domaine>), mais la session
-    // forgée est rejetée par l'auth : 401. Aucun état n'est modifié.
-    assert_eq!(res.status(), 401, "session forgée same-site rejetée par l'auth");
+    // ADR-0020 / SEC-1: same-site is NO LONGER accepted by the CSRF guard.
+    // The guard itself rejects the forged session before auth: 403.
+    assert_eq!(res.status(), 403, "forged same-site session rejected by the CSRF guard (ADR-0020)");
     let res = i
         .client
         .post(format!("{}/mcp", i.base))
-        .header("cookie", "on-internet_session=forged")
+        .header("cookie", "on-internet_session=forged").header("x-oi-csrf", &csrf_for(&i, "on-internet_session=forged"))
         .header("origin", "https://evil.example.com")
         .header("content-type", "application/json")
         .body("{}")
@@ -1097,7 +1120,7 @@ async fn ac10_multi_user_isolation() {
     let res = i
         .req("POST", "/users/carol/tokens")
         .await
-        .header("cookie", &carol_cookie)
+        .header("cookie", &carol_cookie).header("x-oi-csrf", &csrf_for(&i, &carol_cookie))
         .json(&serde_json::json!({ "name": "agent" }))
         .send()
         .await
@@ -1421,7 +1444,7 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/oauth/login", i.base))
         .header("sec-fetch-site", "cross-site")
-        .header(reqwest::header::COOKIE, &_cookie)
+        .header(reqwest::header::COOKIE, &_cookie) .header("x-oi-csrf", &csrf_for(&i, &_cookie))
         .form(&[
             ("login", "mar-ortiz"), ("password", "wrong-password"),
             ("response_type", "code"), ("client_id", client_id.as_str()),
@@ -1436,7 +1459,7 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/auth/preferences", i.base))
         .header("sec-fetch-site", "cross-site")
-        .header(reqwest::header::COOKIE, &_cookie)
+        .header(reqwest::header::COOKIE, &_cookie) .header("x-oi-csrf", &csrf_for(&i, &_cookie))
         .json(&serde_json::json!({ "default_public": true }))
         .send()
         .await
@@ -1499,7 +1522,7 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header("sec-fetch-site", "cross-site")
-        .header(reqwest::header::COOKIE, &_cookie)
+        .header(reqwest::header::COOKIE, &_cookie) .header("x-oi-csrf", &csrf_for(&i, &_cookie))
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
@@ -1513,7 +1536,7 @@ async fn ac_oauth_authorization_code_flow() {
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header("sec-fetch-site", "cross-site")
-        .header(reqwest::header::COOKIE, &_cookie)
+        .header(reqwest::header::COOKIE, &_cookie) .header("x-oi-csrf", &csrf_for(&i, &_cookie))
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
@@ -1528,7 +1551,7 @@ async fn ac_oauth_authorization_code_flow() {
     // 7) Approbation → 303 vers le callback avec code + state.
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
-        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
@@ -1565,7 +1588,7 @@ async fn ac_oauth_authorization_code_flow() {
     // Second cycle approve → code neuf (l'ancien est mort même raté).
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
-        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .form(&[
             ("response_type", "code"), ("client_id", client_id.as_str()),
             ("redirect_uri", redirect_uri.as_str()), ("state", "st123"),
@@ -1749,6 +1772,7 @@ async fn ac_duplicate_session_cookies_authenticate() {
             reqwest::header::COOKIE,
             format!("on-internet_session={fresh}; on-internet_session={fresh2}"),
         )
+        .header("x-oi-csrf", &csrf_for(&i, &format!("on-internet_session={fresh}")))
         .send()
         .await
         .unwrap();
@@ -2162,7 +2186,7 @@ async fn ac16_profiles_quotas() {
         let res = i
             .req("POST", "/sites")
             .await
-            .header(reqwest::header::COOKIE, &cookie)
+            .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
             .json(&serde_json::json!({ "name": format!("s{n}"), "html": "<h1>ok</h1>" }))
             .send()
             .await
@@ -2172,7 +2196,7 @@ async fn ac16_profiles_quotas() {
     let res = i
         .req("POST", "/sites")
         .await
-        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({ "name": "s3", "html": "<h1>ko</h1>" }))
         .send()
         .await
@@ -2241,7 +2265,7 @@ async fn ac17_app_quota_and_exposure() {
     let res = i
         .req("POST", "/sites")
         .await
-        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({ "name": "app1", "kind": "app", "files": files, "expose_mcp": true, "expose_api": true }))
         .send().await.unwrap();
     assert_ne!(res.status(), 403, "1re app dans le quota (pas 403)");
@@ -2250,7 +2274,7 @@ async fn ac17_app_quota_and_exposure() {
     let res = i
         .req("POST", "/sites")
         .await
-        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({ "name": "app2", "kind": "app", "files": files }))
         .send().await.unwrap();
     if podman_ready() {
@@ -2274,7 +2298,7 @@ async fn ac17_app_quota_and_exposure() {
         let res = i
             .req("POST", "/sites")
             .await
-            .header(reqwest::header::COOKIE, &cookie)
+            .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
             .json(&serde_json::json!({ "name": format!("st{n}"), "html": "<h1>s</h1>" }))
             .send().await.unwrap();
         assert_eq!(res.status(), 200, "statique {n} dans le quota");
@@ -2282,7 +2306,7 @@ async fn ac17_app_quota_and_exposure() {
     let res = i
         .req("POST", "/sites")
         .await
-        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({ "name": "st3", "html": "<h1>s</h1>" }))
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "3e statique refusée : quota statique indépendant");
@@ -2594,7 +2618,7 @@ async fn ac21_share_login_with_existing_account() {
     let res = i
         .req("POST", "/sites")
         .await
-        .header("cookie", &alice_cookie)
+        .header("cookie", &alice_cookie).header("x-oi-csrf", &csrf_for(&i, &alice_cookie))
         .json(&serde_json::json!({ "name": "prive", "html": "<h1>privé</h1>", "public": false }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -2617,7 +2641,7 @@ async fn ac21_share_login_with_existing_account() {
     let res = i
         .req("POST", "/auth/share-accept")
         .await
-        .header("cookie", &alice_cookie)
+        .header("cookie", &alice_cookie).header("x-oi-csrf", &csrf_for(&i, &alice_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "accept avec session courante");
@@ -2763,7 +2787,7 @@ async fn ac22_mcp_full_catalog() {
 
     // ---- 9. rapport aux admin tools : un non-admin est refusé.
     let (_, _pw, cookie) = invited_user(&i, "plain", "plain@test.local").await;
-    let r = i.client.post(&url).header("cookie", &cookie)
+    let r = i.client.post(&url).header("cookie", &cookie).header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "create_profile", "arguments": { "name": "x" } }
@@ -2814,7 +2838,7 @@ async fn ac23_shared_channels_self_service() {
     let res = i
         .req("POST", "/auth/share-accept")
         .await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "accept avec session mar");
@@ -2834,7 +2858,7 @@ async fn ac23_shared_channels_self_service() {
     let res = i
         .req("POST", "/sites/shared/admin/teamapp/rollout")
         .await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "rollout granté");
     let body: Value = res.json().await.unwrap();
@@ -2862,7 +2886,7 @@ async fn ac23_shared_channels_self_service() {
     let res = i
         .req("POST", "/sites/shared/admin/teamapp/rollout")
         .await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "rollout #2");
     let body2: Value = res.json().await.unwrap();
@@ -2881,7 +2905,7 @@ async fn ac23_shared_channels_self_service() {
     let res = i
         .req("POST", "/sites/shared/admin/teamapp/rollout")
         .await
-        .header("cookie", &nemo_cookie)
+        .header("cookie", &nemo_cookie).header("x-oi-csrf", &csrf_for(&i, &nemo_cookie))
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "non-granté refusé");
 
@@ -2904,14 +2928,14 @@ async fn ac23_shared_channels_self_service() {
     let res = i
         .req("POST", "/auth/share-accept")
         .await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
     let res = i
         .req("POST", "/sites/shared/admin/pageweb/rollout")
         .await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .send().await.unwrap();
     assert!(res.status() == 400 || res.status() == 403, "statique ui-only : pas de tokens");
 
@@ -2920,7 +2944,7 @@ async fn ac23_shared_channels_self_service() {
     let res = i
         .req("POST", "/mcp")
         .await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "account_info", "arguments": {} }
@@ -2953,7 +2977,7 @@ async fn ac24_update_share_channels() {
     let link = i.smtp.wait_link("/auth/share?token=").await;
     let token = pct_decode(link.split("token=").nth(1).unwrap());
     let res = i.req("POST", "/auth/share-accept").await
-        .header("cookie", &mar_cookie)
+        .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -3024,7 +3048,7 @@ async fn ac24_update_share_channels() {
         let link = i.smtp.wait_link("/auth/share?token=").await;
         let token = pct_decode(link.split("token=").nth(1).unwrap());
         let res = i.req("POST", "/auth/share-accept").await
-            .header("cookie", &mar_cookie)
+            .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
             .json(&serde_json::json!({ "token": token, "use_current_session": true }))
             .send().await.unwrap();
         assert_eq!(res.status(), 200);
@@ -3040,7 +3064,7 @@ async fn ac24_update_share_channels() {
         assert!(res.status() == 401 || res.status() == 403, "placeholder refusé: {}", res.status());
         // Le token scopé a été minté : on le retrouve via le rollout du grantee.
         let res = i.req("POST", "/sites/shared/admin/apidoc/rollout").await
-            .header("cookie", &mar_cookie).send().await.unwrap();
+            .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie)).send().await.unwrap();
         assert_eq!(res.status(), 200);
         let body: Value = res.json().await.unwrap();
         let tok_api = body["tokens"]["api"].as_str().expect("token api minté par update_share").to_string();
@@ -3205,7 +3229,7 @@ async fn ac27_user_panel_split() {
     let res = i.req("GET", "/panel").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__API_BASE__ = \"http"), "base API injectée: {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
+    assert!(html.contains("window.__API_BASE__ = \"\""), "base API same-origin (ADR-0020): {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
     assert!(!html.contains("/*__API_BASE__*/"));
     assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "panel user kind injecté");
     assert!(!html.contains("data-tab=\"home\""), "plus d'onglet Home : le dashboard est servi en page entière à <user>.<domain>/");
@@ -3218,12 +3242,12 @@ async fn ac27_user_panel_split() {
     assert_eq!(res.status(), 200, "panel anonyme = page de login, pas 401");
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonyme: kind user (page de login)");
-    assert!(html.contains("window.__API_BASE__ = \"http"), "anonyme: base API injectée (login POST vers l'hôte API)");
-    // Les assets statiques (i18n, favicon) doivent être préfixés par la base
-    // API : sur <user>.<domain>/ les chemins relatifs 404 (nginx ne proxie
-    // pas /i18n-*.js sur les sous-domaines user) → labels/boutons vides.
-    assert!(html.contains("src=\"http") && html.contains("/i18n-a.js"), "i18n chargé depuis l'hôte API");
-    assert!(html.contains("href=\"http") && html.contains("/favicon.svg"), "favicon depuis l'hôte API");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "anonymous: same-origin base (ADR-0020), login POSTs to its own origin");
+    // ADR-0020: static assets (i18n, favicon) are SAME-ORIGIN root-relative
+    // — nginx proxies /i18n-*.js and /favicon.* on user subdomains since the
+    // same-origin remodel (SEC-1). No absolute host injection remains.
+    assert!(html.contains("src=\"/i18n-a.js\""), "i18n root-relative (same-origin, ADR-0020)");
+    assert!(html.contains("href=\"/favicon.svg\""), "favicon root-relative (same-origin, ADR-0020)");
 
     // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
@@ -3237,7 +3261,7 @@ async fn ac27_user_panel_split() {
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__API_BASE__ = \"http"), "admin -> panel user: base injectée");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "admin -> panel user: base same-origin (ADR-0020)");
     // et ns-access autorise l'admin sur le namespace d'autrui
     let res = i.req("GET", "/auth/ns-access?user=mar").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
@@ -3246,58 +3270,135 @@ async fn ac27_user_panel_split() {
 }
 
 /// AC-28 : CORS same-site — le user panel (<user>.<domain>/) appelle l'API
-/// en cross-origin avec credentials ; l'API n'autorise que les origins du
-/// même domaine registrable (preflight OPTIONS + ACAO/ACAC).
+/// ADR-0020 (SEC-1): credentialed cross-origin CORS NO LONGER EXISTS.
+/// Panels are same-origin consumers; nobody gets an ACAO reflection with
+/// credentials — not even a sibling same-registrable-domain origin.
 #[tokio::test]
 async fn ac28_cors_same_site() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("cors").await;
-    let own_origin = format!("http://127.0.0.1:{}", i.base.rsplit(':').nth(1).unwrap_or("80").split('/').next().unwrap_or("80"));
-    let own_origin = i.base.clone(); // ex. http://127.0.0.1:PORT
-    // Preflight same-site -> autorisée
+    let own_origin = i.base.clone();
+    // Preflight with any Origin -> no credentialed CORS reflection anymore.
     let res = i.client.request(reqwest::Method::OPTIONS, format!("{}/auth/login", i.base))
         .header("Origin", &own_origin)
         .header("Access-Control-Request-Method", "POST")
         .send().await.unwrap();
-    let acao = res.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    assert_eq!(acao.as_deref(), Some(own_origin.as_str()), "ACAO = origin same-site: {acao:?}");
-    assert!(res.headers().get("access-control-allow-credentials").is_some(), "ACAC true");
-    // Réponse simple avec Origin -> ACAO présent
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "no ACAO reflection (ADR-0020)");
+    assert!(res.headers().get("access-control-allow-credentials").is_none(), "no ACAC (ADR-2020 rule: no cross-origin)");
+    // Same-registrable-domain origins are hosted content -> no CORS either.
     let res = i.req("GET", "/auth/whoami").await.header("Origin", &own_origin).send().await.unwrap();
-    assert!(res.headers().get("access-control-allow-origin").is_some(), "ACAO sur GET");
-    // Origin étranger -> rien
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "no ACAO on GET with any origin (ADR-0020)");
+    // Foreign origin -> nothing (as before).
     let res = i.req("GET", "/auth/whoami").await.header("Origin", "https://evil.example.com").send().await.unwrap();
-    assert!(res.headers().get("access-control-allow-origin").is_none(), "pas de CORS pour un domaine étranger");
+    assert!(res.headers().get("access-control-allow-origin").is_none(), "no CORS for a foreign domain");
 }
 
-/// AC-29 : le user panel (<user>.<domain>/) appelle l'API en same-site :
-/// le garde CSRF accepte Sec-Fetch-Site: same-site + Origin sous-domaine
-/// (sinon aucun POST ne passe depuis la page user -> "rien ne se passe").
+/// AC-29 (ADR-0020 v3 / SEC-1): same-origin only is NOT sufficient — content
+/// hosted on the user subdomain shares the panel origin. EVERY cookie-
+/// bearing mutating request requires the per-session CSRF token, including
+/// clients that omit Fetch Metadata entirely (WebKit sends no Sec-Fetch-*)
+/// — failing closed is the point.
 #[tokio::test]
-async fn ac29_csrf_same_site_allowed() {
+async fn ac29_csrf_same_origin_only() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("csrf").await;
     let (_, _pw, cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let origin = i.base.clone();
-    // POST mutante avec cookie + same-site -> PAS bloqué par le CSRF guard
-    // (401/400/422 acceptables selon la route, 403 "cross-site" non).
+    let token = csrf_for(&i, &cookie);
+
+    // Mutating POST with cookie + same-site: blocked even with a valid
+    // token — hosted pages live on sibling hosts, never listed same-site.
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Origin", &origin)
         .header("Sec-Fetch-Site", "same-site")
+        .header("X-OI-CSRF", &token)
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
-    assert_ne!(res.status(), 403, "pas de blocage CSRF same-site: {}", res.status());
-    // cross-site -> toujours bloqué
+    assert_eq!(res.status(), 403, "same-site blocked by the CSRF guard (ADR-0020)");
+
+    // Same-ORIGIN browser POST WITHOUT the token: 403.
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", &origin)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "same-origin browser POST without token blocked");
+
+    // WebKit-shape: Origin present, NO Fetch Metadata, no token: 403 —
+    // omitting Sec-Fetch-Site must not skip the token (review F1).
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", &origin)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "no Fetch Metadata does not skip the token (WebKit)");
+
+    // Legacy shape: neither Origin nor Fetch Metadata, no token: 403
+    // (fail closed).
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "no browser headers at all = fail closed");
+
+    // Cross-site is always blocked, token or not.
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Origin", "https://evil.example.com")
         .header("Sec-Fetch-Site", "cross-site")
+        .header("X-OI-CSRF", &token)
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
-    assert_eq!(res.status(), 403, "cross-site toujours bloqué");
+    assert_eq!(res.status(), 403, "cross-site always blocked");
+
+    // Same-ORIGIN with the token: passes (the panel UI flow).
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", &origin)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-OI-CSRF", &token)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "same-origin with token passes: {}", res.status());
+
+    // Scripted client: cookie + valid token, no browser headers: passes —
+    // presented by ongoing e2e cookie flows and operable runbooks.
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("X-OI-CSRF", &token)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "cookie client WITH token passes: {}", res.status());
+
+    // R1 regression (review round 3): a user whose session expired
+    // server-side still holds the cookie for its Max-Age window — the
+    // anonymous /panel shell must hand them a token so the login POST
+    // passes the guard and reaches the credentials check.
+    let stale = "on-internet_session=stale-sid".to_string();
+    let res = i.req("GET", "/panel?user=mar").await
+        .header("cookie", &stale).send().await.unwrap();
+    assert_eq!(res.status(), 200, "anonymous panel shell");
+    let html = res.text().await.unwrap();
+    let marker = "window.__CSRF__ = \"";
+    let pos = html.find(marker).expect("stale-cookie token embedded in the anonymous shell");
+    let stale_tok = html[pos + marker.len()..].split('"').next().unwrap().to_string();
+    assert!(!stale_tok.is_empty(), "stale cookie still derives a token");
+    assert_eq!(stale_tok, csrf_for(&i, &stale), "token matches the HMAC chain");
+    let res = i.req("POST", "/auth/login").await
+        .header("cookie", &stale)
+        .header("x-oi-csrf", &stale_tok)
+        .json(&serde_json::json!({ "login": "mar", "password": "wrong-password" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "stale-cookie login reaches the credentials check (401), not CSRF 403");
 }
 
 /// AC-30 : namespaces réservés (admin/api/www interdits comme username),
@@ -3381,10 +3482,10 @@ async fn ac31_self_email_change() {
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
     // Email invalide -> 400 ; email inchangé -> 204 (no-op).
-    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "pas-un-email" })).send().await.unwrap();
     assert_eq!(res.status(), 400, "email invalide rejeté");
-    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 204, "email identique = no-op");
 
@@ -3397,13 +3498,13 @@ async fn ac31_self_email_change() {
     assert_eq!(res.status(), 200, "share initial");
     let link = i.smtp.wait_link("/auth/share?token=").await;
     let token = pct_decode(link.split("token=").nth(1).unwrap());
-    let res = i.req("POST", "/auth/share-accept").await.header("cookie", &mar_cookie)
+    let res = i.req("POST", "/auth/share-accept").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "grant appliqué");
 
     // Changement d'email : mar -> mar2@example.com.
-    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "mar2@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 204, "changement d'email 204");
 
@@ -3420,7 +3521,7 @@ async fn ac31_self_email_change() {
 
     // Un autre user possède déjà cette adresse -> 409.
     let (_, _pw, _nemo_cookie) = invited_user(&i, "nemo", "nemo@example.com").await;
-    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie)
+    let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "nemo@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 409, "email déjà pris par un autre compte");
 }
@@ -3823,7 +3924,7 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
         let consent = body.split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
         // approve -> 303 callback avec code
         let res = no_redirect.post(format!("{}/oauth/approve", i.base))
-            .header(reqwest::header::COOKIE, &c)
+            .header(reqwest::header::COOKIE, &c) .header("x-oi-csrf", &csrf_for(&i, &c))
             .form(&[
                 ("response_type", "code"), ("client_id", client_id),
                 ("redirect_uri", redirect_uri), ("state", "st"),

@@ -23,7 +23,13 @@ const FRENCH_WORDS: &[&str] = &[
 ];
 
 fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+    let out = Command::new("git")
+        // Concurrent test binaries may run `git diff` in parallel; without
+        // this the index refresh races on .git/index.lock (observed flake).
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -46,11 +52,12 @@ fn contains_french(line: &str) -> bool {
 }
 
 // Tiny word-boundary matcher without pulling a regex crate: split on
-// non-alphanumeric chars and compare tokens.
+// non-alphanumeric chars (underscore is PART of a token, else assert_ne
+// reads as the French word "ne") and compare tokens.
 fn regex_lite(haystack: &str, pat: &str) -> bool {
     let word = pat.trim_start_matches("\\b").trim_end_matches("\\b");
     haystack
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|tok| tok == word)
 }
 

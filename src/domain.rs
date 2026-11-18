@@ -146,6 +146,24 @@ pub struct SiteActivity {
 /// Namespaces réservés : ce sont des vhosts dédiés (panel admin sur
 /// admin.<domaine>, API sur api.<domaine>, apex www), un user ne peut pas
 /// les prendre — sinon son "page user" écraserait le panel admin.
+/// Site names that collide with backend path prefixes on user subdomains
+/// (ADR-0020): nginx proxies these prefixes to the API, so a hosted site
+/// with such a name would be unreachable — refused up front.
+pub const RESERVED_SITE_PREFIXES: &[&str] = &[
+    "auth", "api", "admin", "users", "sites", "archive", "share", "share-access",
+    "buckets", "home", "panel", "oauth", "mcp", "metrics", "healthz", "i18n-a",
+    "i18n-b", "i18n-c", "favicon", "well-known",
+];
+
+/// Full validation for a site name: DNS form + no reserved prefix.
+pub fn validate_site_name(name: &str) -> Result<()> {
+    validate_name(name)?;
+    if RESERVED_SITE_PREFIXES.contains(&name) {
+        anyhow::bail!("site name is reserved by the platform");
+    }
+    Ok(())
+}
+
 pub const RESERVED_NAMESPACES: &[&str] = &["admin", "api", "www"];
 
 /// Valide un USERNAME (namespace) : DNS-1123 + non réservé.
@@ -260,6 +278,15 @@ pub fn redact_secrets_in_source(path: &str, content: &str) -> (String, Vec<Strin
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reserved_site_prefixes_rejected() {
+        for name in ["auth", "api", "home", "panel", "share", "sites", "archive", "buckets", "mcp", "oauth", "admin", "users", "favicon"] {
+            assert!(crate::domain::validate_site_name(name).is_err(), "{name} must be reserved");
+        }
+        for name in ["todo", "portfolio", "a", "about", "my-auth-page"] {
+            assert!(crate::domain::validate_site_name(name).is_ok(), "{name} must be allowed");
+        }
+    }
+
     fn reserved_usernames_rejected() {
         for bad in ["admin", "api", "www"] {
             assert!(super::validate_username(bad).is_err(), "{bad} doit être réservé");

@@ -16,11 +16,45 @@ mod sessions;
 mod storage;
 mod store;
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::Result;
 use axum::response::IntoResponse;
 use kube::Client;
+
+
+/// Internal auth secret (config auth_request_secret), for the per-session
+/// CSRF token (ADR-0020 v2). Captured once at boot: csrf_guard fails CLOSED
+/// when it is absent.
+static CSRF_SECRET: OnceLock<String> = OnceLock::new();
+
+/// Per-session CSRF token embedded in server-rendered panel surfaces
+/// (ADR-0020 v2). Empty string when no secret or no session cookie: the
+/// placeholder replacement then neutralizes the header in the UI.
+pub(crate) fn csrf_embed(cookie_header: Option<&str>) -> String {
+    match (CSRF_SECRET.get(), cookie_header.and_then(authx::session_id_from_cookie_header)) {
+        (Some(secret), Some(sid)) => authx::session_csrf(secret, &sid),
+        _ => String::new(),
+    }
+}
+
+/// scheme://authority lowercased, with the scheme default port stripped
+/// (:80 for http, :443 for https) so a proxy forwarding `Host: host:port`
+/// matches a browser Origin that omits the default port.
+fn norm_origin(scheme: &str, authority: &str) -> String {
+    let https = scheme.eq_ignore_ascii_case("https");
+    let default_port = if https { ":443" } else { ":80" };
+    let mut a = authority
+        .trim()
+        .trim_start_matches("//")
+        .to_ascii_lowercase();
+    if let Some(stripped) = a.strip_suffix(default_port) {
+        if !stripped.is_empty() {
+            a = stripped.to_string();
+        }
+    }
+    format!("{}://{}", scheme.to_ascii_lowercase(), a)
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -39,12 +73,14 @@ async fn main() -> Result<()> {
         .init();
 
     let (cfg, config_path) = store::Config::load()?;
-    // Hôte public pour le CORS same-site (user panel <user>.<domain>/ -> API).
-    if let Some(p) = cfg.server.public_url.as_ref().filter(|p| !p.is_empty()) {
-        let host = p.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").split(':').next().unwrap_or("").to_string();
-        let _ = PUBLIC_HOST.set(host);
-    }
     let cfg = Arc::new(RwLock::new(cfg));
+
+    // CSRF per-session secret (ADR-0020 v3): derived key (separated from
+    // the X-OI-Internal-Auth header secret per review), fail-closed in
+    // csrf_guard.
+    if let Some(secret) = cfg.read().expect("lock config").auth_request_secret.clone() {
+        let _ = CSRF_SECRET.set(authx::derived_csrf_key(&secret));
+    }
 
     // Seam d'auth : seule la méthode "local" est implémentée. Refuser
     // explicitement les autres plutôt que les ignorer en silence.
@@ -211,7 +247,6 @@ async fn main() -> Result<()> {
         config_path,
     };
     let app = api::router(state)
-        .layer(axum::middleware::from_fn(cors_same_site))
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn(csrf_guard));
 
@@ -226,64 +261,9 @@ async fn main() -> Result<()> {
 }
 
 /// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
-/// CORS restreint : autorise uniquement les origins même site que l'URL
-/// publique (api.<domaine> et <user>.<domaine>), avec credentials — le user
-/// panel servi sur <user>.<domain>/ appelle l'API en cross-origin.
-static PUBLIC_HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-async fn cors_same_site(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    use axum::http::header as H;
-    let origin = req.headers().get(H::ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    let method = req.method().clone();
-    // Preflight
-    if method == axum::http::Method::OPTIONS {
-        let mut res = axum::response::Response::new(axum::body::Body::empty());
-        if let Some(o) = &origin {
-            if origin_same_site(o) {
-                let h = res.headers_mut();
-                h.insert(H::ACCESS_CONTROL_ALLOW_ORIGIN, axum::http::HeaderValue::from_str(o).unwrap());
-                h.insert(H::ACCESS_CONTROL_ALLOW_CREDENTIALS, axum::http::HeaderValue::from_static("true"));
-                h.insert(H::ACCESS_CONTROL_ALLOW_HEADERS, axum::http::HeaderValue::from_static("Content-Type, Authorization"));
-                h.insert(H::ACCESS_CONTROL_ALLOW_METHODS, axum::http::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
-                h.insert(H::ACCESS_CONTROL_MAX_AGE, axum::http::HeaderValue::from_static("600"));
-            }
-        }
-        return res;
-    }
-    let mut res = next.run(req).await;
-    if let Some(o) = &origin {
-        if origin_same_site(o) {
-            let h = res.headers_mut();
-            if let Ok(v) = axum::http::HeaderValue::from_str(o) {
-                h.insert(H::ACCESS_CONTROL_ALLOW_ORIGIN, v);
-                h.insert(H::ACCESS_CONTROL_ALLOW_CREDENTIALS, axum::http::HeaderValue::from_static("true"));
-            }
-        }
-    }
-    res
-}
-
 /// Vrai si l'origin partage le domaine registrable de l'URL publique
 /// (ex. https://clement.on-internet.cloud partage on-internet.cloud avec
 /// https://api.on-internet.cloud).
-fn origin_same_site(origin: &str) -> bool {
-    let Some(host) = origin.split("://").nth(1).map(|s| s.split('/').next().unwrap_or("")) else {
-        return false;
-    };
-    let host = host.split(':').next().unwrap_or("");
-    let registrable = |h: &str| {
-        let parts: Vec<&str> = h.split('.').collect();
-        if parts.len() >= 2 { parts[parts.len()-2..].join(".") } else { h.to_string() }
-    };
-    let api_host = PUBLIC_HOST.get().map(|s| s.as_str()).unwrap_or("");
-    // Sans URL publique configurée (tests), on autorise localhost.
-    if api_host.is_empty() {
-        // Tests/e2e sans URL publique : autoriser localhost / 127.*.
-        return host == "localhost" || host.starts_with("127.");
-    }
-    registrable(host) == registrable(api_host)
-}
-
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let path = req.uri().path().to_string();
     let host = req
@@ -330,18 +310,19 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     res
 }
 
-/// Garde CSRF : toute requête mutante (POST/PUT/DELETE/PATCH) qui porte un
-/// cookie de session doit être same-origin. Les sites hébergés vivent sur le
-/// même site (sous-domaines de on-internet.cloud), donc un site compromis
-/// pourrait sinon forger des requêtes authentifiées (SameSite=Lax ne protège
-/// que contre le cross-site, pas le same-site).
+/// CSRF guard: any mutating request carrying a session cookie must be
+/// same-origin (ADR-0020 — exact Origin match; the registrable-domain
+/// fallback was the SEC-1 hole, closed 2026-11-18). Hosted pages live on the
+/// same site (subdomains of on-internet.cloud), and the session cookie
+/// (Domain=., SameSite=Lax) travels same-site — only same-origin requests
+/// may mutate with a session cookie.
 ///
-/// Règles :
-/// - Sec-Fetch-Site doit être same-origin, none (pas de navigateur), ou absent
-///   (client non navigateur : curl, SDK) ;
-/// - si un header Origin est présent, il doit correspondre exactement au
-///   scheme://host de la requête (scheme lu depuis X-Forwarded-Proto, car
-///   nginx termine le TLS).
+/// Rules:
+/// - Sec-Fetch-Site must be same-origin, none (no browser), or absent
+///   (non-browser client: curl, SDK);
+/// - if an Origin header is present it must match the request's
+///   scheme://host exactly (scheme read from X-Forwarded-Proto since
+///   nginx terminates TLS).
 async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::{Method, StatusCode};
 
@@ -375,32 +356,43 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        // Le user panel est servi sur <user>.<domain>/ et appelle l'API en
-        // cross-origin same-site (PANEL_KIND=user, CORS same-site) : accepter
-        // « same-site » (les sous-domaines partagent le site). Le cross-SITE
-        // reste bloqué (les cookies SameSite=Lax ne partent pas cross-site).
-        let same_origin = matches!(sec_fetch_site.as_str(), "same-origin" | "same-site" | "none" | "");
+        // Same-origin ONLY (ADR-0020): hosted content on any user subdomain
+        // shares the panel's origin, so same-site would re-open the CSRF
+        // hole. The panels are served by the backend on their own host and
+        // call the API relatively (nginx proxies the API prefixes on user
+        // subdomains), so no legitimate cross-origin caller remains.
+        let same_origin = matches!(sec_fetch_site.as_str(), "same-origin" | "none" | "");
 
+        let cookie_raw = req
+            .headers()
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(|c| c.to_string());
         let origin = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
         let origin_ok = match origin {
             Some(o) => {
-                let scheme = req
+                // nginx always sets X-Forwarded-Proto in production; when it
+                // is present, Origin must match scheme://authority EXACTLY
+                // (ADR-0020), with both sides normalized: lowercase + the
+                // scheme default port stripped, so a proxy forwarding
+                // `Host: host:port` matches a browser Origin that omits it.
+                let xf_proto = req
                     .headers()
                     .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("https");
+                    .and_then(|v| v.to_str().ok());
                 let host = req
                     .headers()
                     .get(axum::http::header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .split(':')
-                    .next()
                     .unwrap_or("");
-                !host.is_empty() && {
-                    let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").split(':').next().unwrap_or("");
-                    let reg = |h: &str| { let p: Vec<&str> = h.split('.').collect(); if p.len() >= 2 { p[p.len()-2..].join(".") } else { h.to_string() } };
-                    authx::ct_eq(o, &format!("{scheme}://{host}")) || reg(o_host) == reg(host)
+                let o_scheme = o.split("://").next().unwrap_or("");
+                let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+                if host.is_empty() {
+                    false
+                } else if let Some(proto) = xf_proto {
+                    authx::ct_eq(&norm_origin(proto, host), &norm_origin(o_scheme, o_host))
+                } else {
+                    authx::ct_eq(&o_host.to_ascii_lowercase(), &host.to_ascii_lowercase())
                 }
             }
             None => true,
@@ -412,6 +404,42 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
                 req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok())
             );
             return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+        }
+
+        // ADR-0020 v3 token check: same-origin only is NOT enough — the
+        // user subdomain also hosts the user's own content, which is
+        // SAME-ORIGIN with its own panel API. EVERY cookie-bearing mutating
+        // request must carry the per-session CSRF token embedded in the
+        // panel surfaces. The token cannot be skipped by omitting Fetch
+        // Metadata (WebKit never implemented Sec-Fetch-*, pre-2019
+        // browsers and many WebViews never send it) — the guard fails
+        // CLOSED when the header is missing. Non-browser clients that carry
+        // a session cookie are expected to present the token too (tests and
+        // scripts do); MCP/API bearer flows carry no cookie and are
+        // unaffected.
+        {
+            let Some(secret) = CSRF_SECRET.get() else {
+                tracing::warn!("csrf_guard: CSRF secret missing, failing closed on {path}");
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            };
+            let sid = cookie_raw.as_deref().and_then(authx::session_id_from_cookie_header);
+            let given = req
+                .headers()
+                .get("x-oi-csrf")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let token_ok = match sid {
+                Some(sid) if !given.is_empty() => {
+                    authx::ct_eq(given, &authx::session_csrf(secret, &sid))
+                }
+                _ => false,
+            };
+            if !token_ok {
+                tracing::warn!(
+                    "csrf_guard: missing/invalid CSRF token on {path} (sec-fetch-site={sec_fetch_site:?})"
+                );
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            }
         }
     }
 

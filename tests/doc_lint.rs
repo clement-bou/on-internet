@@ -17,7 +17,13 @@ use std::process::Command;
 const DOC_REPO: &str = "../on-internet-doc";
 
 fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+    let out = Command::new("git")
+        // Concurrent test binaries may run `git diff` in parallel; without
+        // this the index refresh races on .git/index.lock (observed flake).
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() { return None; }
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
