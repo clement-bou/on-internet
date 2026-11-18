@@ -71,6 +71,9 @@ discipline). External vuln reports: private channel only.
 - One git worktree + branch per agent (`agent/<name>`); never a shared checkout.
 - Reviews are FORMAL GitHub reviews (APPROVE / REQUEST CHANGES) posted by
   the reviewer session — internal notes do not count for branch protection.
+  Caveat (2026-11-18, PR #45): GitHub REFUSES blocking-review events from
+  the PR-author identity — the reviewer states the verdict at the top of
+  the review body; the owner merge stays the deciding gate either way.
 - Codemod over hand edits beyond ~5 call sites; keep them under
   `scripts/codemod/` (the 36-site e2e token injection was scripted for
   a reason).

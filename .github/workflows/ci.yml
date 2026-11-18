@@ -15,6 +15,9 @@ jobs:
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       docs_only: ${{ steps.f.outputs.docs_only }}
     steps:
@@ -54,7 +57,7 @@ jobs:
           PR: ${{ github.event.number }}
         run: |
           FILES="$(gh pr diff "$PR" --name-only)"
-          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions)\.rs$|^src/api/(auth_routes|home)\.rs$|^src/mcp/|^deploy/nginx/'; then
+          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store)\.rs$|^src/api/(mod|auth_routes|home|admin|users|sites|buckets|metrics)\.rs$|^deploy/nginx/'; then
             echo "no security/auth/mcp surface touched — gate not applicable"
             exit 0
           fi

@@ -468,9 +468,9 @@ fn session_cookie(res: &reqwest::Response) -> Option<String> {
 ///                   quarantine mark is removed. validated-by cites the
 ///                   blocking pass only (AGENTS.md section 3.2).
 macro_rules! flaky_quarantine {
-    () => {
+    ($name:literal) => {
         if std::env::var("E2E_SKIP_QUARANTINED").is_ok() {
-            eprintln!("FLAKY-QUARANTINE: skipped (issue #44, podman contention) — run solo for the non-blocking pass");
+            eprintln!("FLAKY-QUARANTINE: {} skipped (issue #44, podman contention) — run solo for the non-blocking pass", $name);
             return;
         }
     };
@@ -1824,7 +1824,7 @@ async fn ac_duplicate_session_cookies_authenticate() {
 #[tokio::test]
 async fn ac_app_kind_contract() {
     e2e_skip_if_no_ssh!();
-    flaky_quarantine!();
+    flaky_quarantine!("ac_app_kind_contract");
     // git_mirror = true : le test vérifie AUSSI le snapshot Git des sources
     // d'app (backup de code, ADR-0005/0011).
     let i = Instance::start_with("appkind", true).await;
@@ -2696,7 +2696,7 @@ async fn ac21_share_login_with_existing_account() {
 #[tokio::test]
 async fn ac22_mcp_full_catalog() {
     e2e_skip_if_no_ssh!();
-    flaky_quarantine!();
+    flaky_quarantine!("ac22_mcp_full_catalog");
     let i = Instance::start("mcpcat").await;
     let url = format!("{}/mcp", i.base);
     let tok = i.admin_token.clone();
@@ -3837,7 +3837,7 @@ async fn ac36_get_files_and_partial_update() {
 #[tokio::test]
 async fn ac37_partial_update_keeps_detected_exposure() {
     e2e_skip_if_no_ssh!();
-    flaky_quarantine!();
+    flaky_quarantine!("ac37_partial_update_keeps_detected_exposure");
     if !podman_ready() {
         eprintln!("skip: podman requis pour ac37");
         return;
