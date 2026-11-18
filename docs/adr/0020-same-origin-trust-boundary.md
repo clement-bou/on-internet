@@ -51,9 +51,13 @@ fingerprinting involved.
    (browsers that never send Sec-Fetch-* must not fail open; a missing
    header cannot skip the check). Key separation: derived_key =
    HMAC-SHA256(auth_request_secret, "csrf-key-v1"), distinct from the raw
-   internal-header secret. The token is embedded server-side in the
-   legitimate owner surfaces only (`index`, `panel`, `/home`) via the
-   `__CSRF__` placeholder; it is empty on anonymous shells. The guard
+   internal-header secret. The token is embedded server-side in the panel
+   surfaces (`index`, `panel`, `/home`) via the `__CSRF__` placeholder,
+   derived from the visitor's RAW cookie (valid or stale): a returning
+   user whose session expired server-side still holds the cookie for its
+   Max-Age and must be able to log back in from the anonymous shell —
+   whoever reads the token owns that cookie, so there is no cross-tenant
+   surface; it is empty only when no cookie is present at all. The guard
    FAILS CLOSED when the secret is not configured. Cookie-bearing scripted
    clients (runbooks, tests) present the same token; MCP/API bearer flows
    carry no cookie and are unaffected.
@@ -70,6 +74,15 @@ fingerprinting involved.
   forgery — the actual SEC-1 threat — is closed.
 - Legacy sites named like a reserved prefix must be audited before the
   nginx change ships; discovered at deploy, they hard-fail (visible).
+
+## Review round 3 (final)
+Verdict CLOSED for the security findings (F1, F2, v1-#1, v1-#2 all
+closed). New availability advisory R1 [MED] fixed in the same PR: v3
+initially embedded the token only for valid owner/admin identities, which
+locked stale-cookie holders out of the anonymous login shell — remediated
+by embedding from the raw cookie in every panel branch (guard token check
+binds to the cookie, not to session validity). R2 [INFO]: stale comment
+fixed.
 
 ## Consequences
 - One origin per capability: panels talk to their own origin; nothing shares.

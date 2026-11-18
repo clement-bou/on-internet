@@ -279,10 +279,11 @@ fn hmac_hex(secret: &str, payload: &str) -> String {
         .collect()
 }
 
-/// Per-session CSRF token (ADR-0020 v2): HMAC(secret, "csrf:" + session id).
-/// Embedded only in server-rendered panel surfaces; required by csrf_guard
-/// on any cookie-bearing mutating request that carries Fetch Metadata
-/// (a browser cannot strip Sec-Fetch-Site), so hosted content on ANY origin,
+/// Per-session CSRF token (ADR-0020 v3): HMAC(derived_key, "csrf:" + session id).
+/// Embedded in server-rendered panel surfaces (from the raw cookie, valid or
+/// stale); required by csrf_guard on EVERY cookie-bearing mutating request —
+/// regardless of Fetch Metadata or Origin headers (browsers that never send
+/// Sec-Fetch-* must not fail open), so hosted content on ANY origin,
 /// including the same subdomain, cannot forge panel actions.
 /// CSRF key derived from the internal auth secret (ADR-0020 v3, key
 /// separation per review F2): the browser-facing CSRF token does not share

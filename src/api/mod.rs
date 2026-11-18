@@ -121,15 +121,20 @@ async fn panel(
     axum::extract::Query(q): axum::extract::Query<crate::api::home::MeQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // CSRF per-session (ADR-0020 v2): embedded ONLY for the namespace owner
-    // or an admin viewing it — the token feeds same-origin browser calls on
-    // the user subdomain, which also hosts the user's own content.
+    // CSRF per-session (ADR-0020 v3): embedded from the RAW cookie in every
+    // branch, including the anonymous shell — a returning user whose
+    // session expired server-side (idle TTL) still holds the cookie for
+    // its Max-Age and must be able to log back in: the login POST carries
+    // a session cookie, so the guard requires a token, and this shell is
+    // the only surface that can hand it over. The token binds to the
+    // visitor's own cookie (valid or stale) — no cross-tenant surface:
+    // whoever reads it owns that cookie.
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let own_csrf = crate::csrf_embed(cookie);
     let body = match &identity.0 {
         None => INDEX_HTML
             .replace("/*__API_BASE__*/", "")
-            .replace("/*__CSRF__*/", "")
+            .replace("/*__CSRF__*/", &own_csrf)
             .replace("/*__PANEL_KIND__*/", "user"),
         Some(id) => {
             let user = q.user.as_deref().unwrap_or(&id.name);
@@ -141,7 +146,7 @@ async fn panel(
             } else {
                 INDEX_HTML
                     .replace("/*__API_BASE__*/", "")
-                    .replace("/*__CSRF__*/", "")
+                    .replace("/*__CSRF__*/", &own_csrf)
                     .replace("/*__PANEL_KIND__*/", "admin")
             }
         }

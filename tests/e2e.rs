@@ -3378,6 +3378,27 @@ async fn ac29_csrf_same_origin_only() {
         .body("{}")
         .send().await.unwrap();
     assert_ne!(res.status(), 403, "cookie client WITH token passes: {}", res.status());
+
+    // R1 regression (review round 3): a user whose session expired
+    // server-side still holds the cookie for its Max-Age window — the
+    // anonymous /panel shell must hand them a token so the login POST
+    // passes the guard and reaches the credentials check.
+    let stale = "on-internet_session=stale-sid".to_string();
+    let res = i.req("GET", "/panel?user=mar").await
+        .header("cookie", &stale).send().await.unwrap();
+    assert_eq!(res.status(), 200, "anonymous panel shell");
+    let html = res.text().await.unwrap();
+    let marker = "window.__CSRF__ = \"";
+    let pos = html.find(marker).expect("stale-cookie token embedded in the anonymous shell");
+    let stale_tok = html[pos + marker.len()..].split('"').next().unwrap().to_string();
+    assert!(!stale_tok.is_empty(), "stale cookie still derives a token");
+    assert_eq!(stale_tok, csrf_for(&i, &stale), "token matches the HMAC chain");
+    let res = i.req("POST", "/auth/login").await
+        .header("cookie", &stale)
+        .header("x-oi-csrf", &stale_tok)
+        .json(&serde_json::json!({ "login": "mar", "password": "wrong-password" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "stale-cookie login reaches the credentials check (401), not CSRF 403");
 }
 
 /// AC-30 : namespaces réservés (admin/api/www interdits comme username),
