@@ -949,7 +949,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Ok(kind) = arg_str("kind") else { return tool_error("missing argument: kind (feature|bug)".to_string()); };
             let Ok(title) = arg_str("title") else { return tool_error("missing argument: title".to_string()); };
             let details = args.get("details").and_then(|v| v.as_str()).unwrap_or("");
-            match crate::feedback::report(&cfg, &kind, &title, details, &identity.name).await {
+            match crate::feedback::report(&cfg, &kind, &title, details, &identity.name, "MCP report_feedback").await {
                 Ok(msg) => Ok(serde_json::json!({ "ok": true, "message": msg })),
                 Err(e) => Err(e.to_string()),
             }

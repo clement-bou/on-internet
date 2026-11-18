@@ -251,6 +251,45 @@ async fn set_preferences(
     Ok(Json(out))
 }
 
+/// Feedback utilisateur : poste une issue GitHub (labels `feedback`,
+/// `from:<user>`, `triage`) via `crate::feedback`, comme l'outil MCP
+/// `report_feedback` — les deux alimentent le même framework issue→roadmap.
+#[derive(Deserialize)]
+pub struct FeedbackRequest {
+    kind: String,
+    title: String,
+    #[serde(default)]
+    details: String,
+}
+
+async fn post_feedback(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<FeedbackRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if !crate::feedback::ready(&cfg) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "feedback non configuré".to_string(),
+        ));
+    }
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "titre requis (200 caractères max)".to_string(),
+        ));
+    }
+    match crate::feedback::report(&cfg, &req.kind, title, &req.details, &identity.name, "panel /api/feedback").await {
+        Ok(msg) => Ok(Json(serde_json::json!({ "ok": true, "message": msg }))),
+        Err(e) => {
+            tracing::warn!("post_feedback: {e:#}");
+            Err((StatusCode::BAD_GATEWAY, "envoi GitHub échoué".to_string()))
+        }
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -276,6 +315,7 @@ pub fn router(state: AppState) -> Router {
         .route("/oauth/deny", post(crate::oauth::oauth_deny))
         .route("/oauth/token", post(crate::oauth::token))
         .route("/auth/whoami", get(whoami))
+        .route("/api/feedback", post(post_feedback))
         .route("/api/me/overview", get(home::me_overview))
         .route("/auth/ns-access", get(home::ns_access))
         .route("/home", get(home::home_page))

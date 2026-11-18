@@ -63,9 +63,11 @@ auth:
     token_hash: "sha256$<sha256-hex-du-token>"
     role: user
 
-# Feedback (feature request / bug) posté dans les issues GitHub par le
-# MCP (report_feedback). Token : PAT avec scope "issues" (public_repo si
-# le repo est privé) — ou variable d'environnement OI_GITHUB_TOKEN.
+# Feedback (feature request / bug) posté dans les issues GitHub : exposé par
+# le MCP (report_feedback) ET la route HTTP POST /api/feedback (panel).
+# Labels posés : bug|feature-request + feedback + from:<user> + triage.
+# Token : PAT avec scope "issues" (public_repo si le repo est privé) —
+# ou variable d'environnement OI_GITHUB_TOKEN.
 # feedback:
 #   enabled: true
 #   github_repo: clement-bou/on-internet
