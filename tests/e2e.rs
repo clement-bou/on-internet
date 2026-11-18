@@ -156,6 +156,21 @@ impl SmtpSink {
         self.messages.lock().unwrap().clone()
     }
 
+    /// Wait for any email containing `marker` (body, QP-decoded) and
+    /// return the WHOLE decoded body (ops alerts carry subjects inline).
+    async fn wait_mail(&self, marker: &str) -> String {
+        for _ in 0..150 {
+            for body in self.bodies() {
+                let decoded = qp_decode(&body);
+                if decoded.contains(marker) {
+                    return decoded;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no email containing {marker:?} reached the fake SMTP sink");
+    }
+
     /// Attend un email contenant un magic link et le retourne (URL complète).
     async fn wait_link(&self, what: &str) -> String {
         for _ in 0..100 {
@@ -219,6 +234,16 @@ fn extract_link(body: &str, marker: &str) -> Option<String> {
 
 // ---------- Instance réelle ----------
 
+/// Ops-notifications knobs for the #24 e2e tests.
+#[derive(Clone, Copy)]
+struct OpsCfg {
+    interval: u64,
+    /// When set, a self-signed cert expiring in N days is generated and
+    /// ops.cert_path is pointed at it (the cert check arms).
+    cert_days: Option<u64>,
+    threshold_mb: u64,
+}
+
 struct Instance {
     base: String,
     dir: std::path::PathBuf,
@@ -256,14 +281,22 @@ impl Instance {
     /// Variante avec TTL de tokens court : pour tester la fin de vie
     /// OBLIGATOIRE des tokens d'agents (issue #11) sans attendre 90 jours.
     async fn start_with_session_idle(tag: &str, session_idle: i64) -> Instance {
-        Self::start_inner(tag, false, 90 * 24 * 3600, session_idle).await
+        Self::start_inner(tag, false, 90 * 24 * 3600, session_idle, None).await
     }
 
     async fn start_with_ttl(tag: &str, git_mirror: bool, token_ttl: i64) -> Instance {
-        Self::start_inner(tag, git_mirror, token_ttl, 5 * 3600).await
+        Self::start_inner(tag, git_mirror, token_ttl, 5 * 3600, None).await
     }
 
-    async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64) -> Instance {
+    /// Ops-notifications variant (#24, E2 spec): arms the ops section of
+    /// the config. `cert_days` skips the cert check unless Some (a self-
+    /// signed cert with that many days of validity is generated in the
+    /// instance dir); `threshold_mb` = ops.storage_threshold_mb.
+    async fn start_with_ops(tag: &str, interval: u64, cert_days: Option<u64>, threshold_mb: u64) -> Instance {
+        Self::start_inner(tag, false, 90 * 24 * 3600, 5 * 3600, Some(OpsCfg { interval, cert_days, threshold_mb })).await
+    }
+
+    async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64, ops: Option<OpsCfg>) -> Instance {
         // IMPORTANT : le webroot est écrit PAR SSH — le sshd de 127.0.0.1
         // vit sur la machine hôte alors que ce test peut tourner dans un
         // sandbox au /tmp privé. On travaille donc sous le projet (montage
@@ -292,6 +325,26 @@ impl Instance {
             )
         } else {
             (false, String::new(), String::new())
+        };
+        // Ops section (#24): armed only for the ops tests. The cert (when
+        // requested) is generated BEFORE the config is written so its path
+        // is stable... and the app reads it over SSH to 127.0.0.1.
+        let (ops_enabled, ops_interval, ops_cert_path, ops_threshold) = match ops {
+            None => ("false", 0, String::new(), 0),
+            Some(o) => {
+                let cert_path = o.cert_days.map(|days| {
+                    let cert = dir.join("ops-cert.pem");
+                    assert!(Command::new("openssl")
+                        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                               "-keyout", dir.join("ops-cert.key").to_str().unwrap(),
+                               "-out", cert.to_str().unwrap(), "-days", &days.to_string(),
+                               "-subj", "/CN=ops-e2e.test"])
+                        .status().unwrap().success(),
+                        "openssl self-signed cert generation failed");
+                    cert.display().to_string()
+                }).unwrap_or_default();
+                ("true", o.interval, cert_path, o.threshold_mb)
+            }
         };
         let cfg = format!(
             r#"server:
@@ -327,6 +380,13 @@ smtp:
   username: ""
   password: ""
   from: "on-internet test <no-reply@on-internet.cloud>"
+ops:
+  enabled: {ops_enabled}
+  notify_email: ops-admin@example.test
+  interval_secs: {ops_interval}
+  cert_path: "{ops_cert_path}"
+  storage_threshold_mb: {ops_threshold}
+  cooldown_secs: 900
 git:
   enabled: {git_enabled}
   remote: "{git_remote}"
@@ -4273,4 +4333,97 @@ async fn ac41_totp_lockout() {
         .json(&serde_json::json!({ "login": "mar", "password": &pw, "totp_code": "000000" }))
         .send().await.unwrap();
     assert_eq!(res.status(), 401, "success reset the counter -> wrong code is 401 again, not 429");
+}
+
+// ---------- #24 : notifications ops (E2 spec, ac42–ac44) ----------
+
+/// Count captured emails whose decoded body contains `marker`.
+fn mails_with(i: &Instance, marker: &str) -> usize {
+    i.smtp
+        .bodies()
+        .iter()
+        .filter(|b| qp_decode(b).contains(marker))
+        .count()
+}
+
+#[tokio::test]
+async fn ac42_ops_deploy_failure_email() {
+    e2e_skip_if_no_ssh!();
+    // Periodic checks OFF (interval 0): this test pins the deploy-failure
+    // hook alone — no cert/storage email can pollute the sink.
+    let i = Instance::start_with_ops("opsdeploy", 0, None, 0).await;
+    // html over max_html_bytes (kubernetes.max_html_bytes = 900000) is a
+    // deterministic deploy failure decided INSIDE deploy::create_site.
+    let big = format!("<html>{}x</html>", "x".repeat(1_000_000));
+    let res = create_site(&i, &i.admin_token, "toobig", &big, None).await;
+    assert!(!res.status().is_success(), "the oversized deploy must fail");
+    let mail = i.smtp.wait_mail("on-internet ops: deploy failed").await;
+    // Recipient: the ops.notify_email written by the harness config.
+    assert!(mail.contains("ops-admin@example.test"), "ops email recipient: {mail:?}");
+    // The failed site is named (actionable alert) and the error is carried
+    // AS DATA (plain text quoting, never executed).
+    assert!(mail.contains("toobig"), "alert names the failed site: {mail:?}");
+    assert!(mail.contains("html"), "alert carries the error text as data: {mail:?}");
+    // Cooldown: the same failure again within the 900 s window must NOT
+    // send a second email.
+    let base = mails_with(&i, "on-internet ops: deploy failed");
+    let res = create_site(&i, &i.admin_token, "toobig", &big, None).await;
+    assert!(!res.status().is_success());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        mails_with(&i, "on-internet ops: deploy failed"),
+        base,
+        "cooldown dedups repeated failures of the same site"
+    );
+}
+
+#[tokio::test]
+async fn ac43_ops_cert_expiring_email() {
+    e2e_skip_if_no_ssh!();
+    // Self-signed cert with 7 days of validity (< ops.cert_warn_days = 14
+    // by default): the FIRST periodic pass (run at boot) must alert.
+    let i = Instance::start_with_ops("opscert", 2, Some(7), 0).await;
+    let mail = i.smtp.wait_mail("on-internet ops: TLS certificate expires in").await;
+    // openssl -days 7 counts from issuance: a few seconds elapse before
+    // the boot check, so the remaining FULL days are 6 (floor) — the exact
+    // value must never matter to the alert, only that it is < 14.
+    let days: i64 = mail
+        .split("expires in ")
+        .nth(1)
+        .and_then(|s| s.split(" days").next())
+        .and_then(|s| s.trim().parse().ok())
+        .expect("alert states the days left");
+    assert!(days >= 6 && days <= 7, "days left sane: {days} (mail: {mail:?})");
+    assert!(mail.contains("(threshold: 14 days)"), "alert names the threshold: {mail:?}");
+    assert!(mail.contains("ops-cert.pem"), "alert names the certificate file: {mail:?}");
+    assert!(mail.contains("ops-admin@example.test"), "ops recipient: {mail:?}");
+    // Cooldown: further passes every 2 s must stay silent (900 s window).
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        mails_with(&i, "on-internet ops: TLS certificate expires in"),
+        1,
+        "cert alert deduped while the condition persists"
+    );
+}
+
+#[tokio::test]
+async fn ac44_ops_storage_threshold_email() {
+    e2e_skip_if_no_ssh!();
+    // Threshold 1 MB: any real usage in the webroot trips it. The check
+    // runs at boot and then every 2 s; cooldown 900 s.
+    let i = Instance::start_with_ops("opsstorage", 2, None, 1).await;
+    std::fs::create_dir_all(i.dir.join("www/admin")).unwrap();
+    std::fs::create_dir_all(i.dir.join("apps")).unwrap();
+    std::fs::write(i.dir.join("www/admin/oversize.bin"), vec![b'x'; 3 * 1024 * 1024]).unwrap();
+    let mail = i.smtp.wait_mail("on-internet ops: storage over threshold").await;
+    assert!(mail.contains("ops-admin@example.test"), "ops recipient: {mail:?}");
+    assert!(mail.contains("webroot") || mail.contains("MB used"), "alert carries usage data: {mail:?}");
+    // At least two more passes run before this sleep ends: the storage
+    // condition persists, only ONE email per cooldown window.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        mails_with(&i, "on-internet ops: storage over threshold"),
+        1,
+        "storage alert deduped while the condition persists"
+    );
 }

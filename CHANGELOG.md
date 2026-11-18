@@ -41,6 +41,24 @@ versioning follows [SemVer](https://semver.org/).
   - New pins: `dummy_hash_parses_and_rejects`, `dedup_direction`,
     `github_api_allowlist_fails_closed`, e2e ac_oauth 12a/12b/12c
 
+### Added — #24 ops notifications (E2 ops hardening, 2026-11-18)
+- Level-1 alerting (spec E2): email to the admin when a deploy fails, the TLS
+  certificate of the default vps environment expires within `ops.cert_warn_days`
+  (default 14), or webroot+apps usage exceeds `ops.storage_threshold_mb`
+- new optional `ops:` config section (all keys defaulted — old configs parse
+  unchanged), master switch `ops.enabled` (default false: nothing is armed),
+  recipient `ops.notify_email` (fall back to the first admin's email)
+- deploy-failure hook wraps the deploy-writing entrypoints (create/update/
+  redeploy/publish_preview/discard_preview): fire-and-forget — an ops alert
+  never delays a deploy error response; per-condition 900 s default cooldown
+  latch, cleared on recovery (fresh transition re-notifies)
+- error text is carried as DATA in the email (ADR-0021, two-of-trifecta pair
+  accepted); SMTP disabled / no recipient → warn log, platform never degrades
+- e2e ac42 (deploy failure + cooldown), ac43 (cert < 14 days, self-signed test
+  cert), ac44 (storage threshold + dedup) on the SmtpSink pattern; unit tests
+  cover the dedup state machine, the openssl end-date parser, the disk-usage
+  probe parser and the civil-date math
+
 ### Security — SEC-1: same-origin trust boundary + per-session CSRF token (2026-11-18, PR #41, sha c877476)
 - **Audit fix rank 1 (SEC-1)**: hosted content on any user subdomain shared the
   panel's origin and the site-wide cookie — full account takeover. Fix per

@@ -96,9 +96,48 @@ async fn ensure_host_capacity(_cfg: &Config, env_name: &str, env: &Environment) 
 }
 
 /// Crée un site dans le NAMESPACE de son owner (ADR-0009) :
+// ---------- Ops notifications (#24, E2 spec) ----------
+// Wrap the deploy-writing entrypoints: a failure emails the admin
+// (fire-and-forget, ops.enabled-gated, cooldown-deduped in src/ops.rs).
+// The error text is carried as DATA in the email (ADR-0021).
+
+fn ops_alert(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str, err: &str) {
+    if !cfg.ops.enabled {
+        return; // quick exit: nothing armed, no span, no clone
+    }
+    let env = requested_env
+        .map(str::to_string)
+        .unwrap_or_else(|| cfg.default_environment.clone());
+    crate::ops::deploy_failed_hook(cfg, &env, user, name, err);
+}
+
+
+/// Ops wrapper (#24): failures of a site CREATION alert the admin.
+pub async fn create_site(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    ns_user: &str,
+    name: &str,
+    owner: Option<&str>,
+    html: &str,
+    kind: Option<&str>,
+    files: Option<&std::collections::BTreeMap<String, String>>,
+    public: Option<bool>,
+    icon: Option<&str>,
+    s3_env: Option<&[(String, String)]>,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
+) -> Result<SiteInfo> {
+    let res = create_site_impl(cfg, requested_env, ns_user, name, owner, html, kind, files, public, icon, s3_env, expose_mcp, expose_api).await;
+    if let Err(e) = &res {
+        ops_alert(cfg, requested_env, ns_user, name, &format!("{e:#}"));
+    }
+    res
+}
+
 /// webroot/<user>/<name>. Visibilité : explicite ou défaut de l'owner
 /// (privé — safe default).
-pub async fn create_site(
+async fn create_site_impl(
     cfg: &Config,
     requested_env: Option<&str>,
     ns_user: &str,
@@ -254,8 +293,17 @@ pub async fn create_site(
     Ok(info)
 }
 
-/// Publie le slot preview d'une app (devient le live), puis vide le slot.
+/// Ops wrapper (#24): preview-publish failures alert the admin.
 pub async fn publish_preview(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
+    let res = publish_preview_impl(cfg, requested_env, user, name).await;
+    if let Err(e) = &res {
+        ops_alert(cfg, requested_env, user, name, &format!("{e:#}"));
+    }
+    res
+}
+
+/// Publishes an app's preview slot (it becomes the live site), then clears the slot.
+async fn publish_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
     let env_name = site_status(cfg, user, name).await?.environment;
     let env = resolve_site_env(cfg, requested_env, user, name).await?;
     if env.type_ != ENV_VPS || env.host.is_empty() {
@@ -266,8 +314,17 @@ pub async fn publish_preview(cfg: &Config, requested_env: Option<&str>, user: &s
     Ok(())
 }
 
-/// Vide le slot preview d'une app (conteneur + sources + entrée nginx).
+/// Ops wrapper (#24): preview-discard failures alert the admin.
 pub async fn discard_preview(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
+    let res = discard_preview_impl(cfg, requested_env, user, name).await;
+    if let Err(e) = &res {
+        ops_alert(cfg, requested_env, user, name, &format!("{e:#}"));
+    }
+    res
+}
+
+/// Clears an app's preview slot (container + sources + nginx entry).
+async fn discard_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
     let env_name = site_status(cfg, user, name).await?.environment;
     let env = resolve_site_env(cfg, requested_env, user, name).await?;
     if env.type_ != ENV_VPS || env.host.is_empty() {
@@ -380,7 +437,29 @@ async fn resolve_site_env<'a>(
 
 /// Met à jour le HTML d'un site existant. Sans environnement explicite,
 /// la mise à jour cible l'environnement où le site vit (pas celui par défaut).
+/// Ops wrapper (#24): failures of a site UPDATE alert the admin.
 pub async fn update_site(
+    cfg: &Config,
+    requested_env: Option<&str>,
+    user: &str,
+    name: &str,
+    html: &str,
+    expose_mcp: Option<bool>,
+    expose_api: Option<bool>,
+    preview: bool,
+    files: Option<&std::collections::BTreeMap<String, String>>,
+    partial: bool,
+    icon: Option<&str>,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<()> {
+    let res = update_site_impl(cfg, requested_env, user, name, html, expose_mcp, expose_api, preview, files, partial, icon, s3_env).await;
+    if let Err(e) = &res {
+        ops_alert(cfg, requested_env, user, name, &format!("{e:#}"));
+    }
+    res
+}
+
+async fn update_site_impl(
     cfg: &Config,
     requested_env: Option<&str>,
     user: &str,
@@ -483,7 +562,21 @@ pub async fn update_site(
 /// redéploie à l'identique ; sert aussi à ré-appliquer l'environnement du
 /// conteneur (S3_BUCKET après un link_bucket). Même contrat de santé que
 /// create/update : un crash au démarrage échoue avec les logs.
+/// Ops wrapper (#24): app redeploy failures alert the admin.
 pub async fn redeploy_site(
+    cfg: &Config,
+    user: &str,
+    name: &str,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<()> {
+    let res = redeploy_site_impl(cfg, user, name, s3_env).await;
+    if let Err(e) = &res {
+        ops_alert(cfg, None, user, name, &format!("{e:#}"));
+    }
+    res
+}
+
+async fn redeploy_site_impl(
     cfg: &Config,
     user: &str,
     name: &str,

@@ -9,6 +9,7 @@ mod domain;
 mod git;
 mod mail;
 mod manifest;
+mod ops;
 mod mcp;
 mod oauth;
 mod providers;
@@ -243,6 +244,10 @@ async fn main() -> Result<()> {
 
     let listen = cfg.read().expect("lock config").server.listen.clone();
     let sessions_path = format!("{config_path}.sessions.json");
+    // Ops notifications (#24): periodic cert/storage checks. Must be armed
+    // AFTER config load, BEFORE the serve loop. Deploy-failure alerts
+    // hook inside deploy.rs instead (no task needed).
+    ops::spawn_periodic_task(cfg.clone());
     let state = store::AppState {
         cfg,
         sessions: Arc::new(RwLock::new(sessions::load(&sessions_path))),
