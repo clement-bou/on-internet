@@ -960,14 +960,16 @@ pub async fn app_logs(
     const LOGS_MAX_BYTES: usize = 16 * 1024;
     let truncated = logs.len() > LOGS_MAX_BYTES;
     if truncated {
-        let mut cut = LOGS_MAX_BYTES;
-        while cut > 0 && !logs.is_char_boundary(cut) {
-            cut -= 1;
+        // Keep the TAIL (most recent lines): the start of the overflow is
+        // dropped, a head marker notes the platform cut (redteam F1).
+        let mut cut = logs.len() - LOGS_MAX_BYTES;
+        while cut < logs.len() && !logs.is_char_boundary(cut) {
+            cut += 1;
         }
         logs = format!(
-            "{}[truncated by platform, logs exceeded {} bytes]",
-            &logs[..cut],
-            LOGS_MAX_BYTES
+            "[truncated by platform, logs exceeded {} bytes]{}",
+            LOGS_MAX_BYTES,
+            &logs[cut..]
         );
     }
     Ok(serde_json::json!({

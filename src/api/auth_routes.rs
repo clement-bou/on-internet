@@ -116,10 +116,10 @@ fn sweep_fails(fails: &mut BTreeMap<String, (u32, i64, i64)>) {
     let dead: Vec<String> = fails
         .iter()
         .filter(|(_, (_, blocked, last))| {
-            let anchor = if *blocked != 0 { *blocked - LOGIN_BLOCK_SECS + MAP_SWEEP_SECS } else { 0 };
-            let last_ok = now - *last > MAP_SWEEP_SECS;
-            let block_ok = *blocked != 0 && now > *blocked + MAP_SWEEP_SECS;
-            last_ok || block_ok || (anchor < 0 && false)
+            // Dead when inactive for 24 h, or 24 h past lock expiry — an
+            // ACTIVE lock can never be swept (removal is >= 24 h AFTER
+            // expiry, redteam verified).
+            now - *last > MAP_SWEEP_SECS || (*blocked != 0 && now > *blocked + MAP_SWEEP_SECS)
         })
         .map(|(k, _)| k.clone())
         .collect();
