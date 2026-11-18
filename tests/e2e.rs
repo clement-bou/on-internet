@@ -3268,26 +3268,43 @@ async fn ac28_cors_same_site() {
     assert!(res.headers().get("access-control-allow-origin").is_none(), "no CORS for a foreign domain");
 }
 
-/// AC-29 (ADR-0020 / SEC-1): same-site is BLOCKED by the CSRF guard now.
-/// Only same-origin mutating requests pass; the user panel posts to its own
-/// origin (nginx proxies the API prefixes on user subdomains).
+/// AC-29 (ADR-0020 v2 / SEC-1): same-origin only is NOT sufficient — content
+/// hosted on the user subdomain shares the panel origin, so BROWSER
+/// mutations (Sec-Fetch-Site present) additionally require the per-session
+/// CSRF token embedded in the owner surfaces. Non-browser clients send no
+/// Fetch Metadata and stay governed by the origin checks only.
 #[tokio::test]
-async fn ac29_csrf_same_site_allowed() {
+async fn ac29_csrf_same_origin_only() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("csrf").await;
     let (_, _pw, cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let origin = i.base.clone();
-    // Mutating POST with cookie + same-site -> REJECTED (hosted pages mount
-    // no CSRF regardless of Origin).
+
+    // Harvest the per-session token embedded in the owner home page.
+    let res = i.req("GET", "/home").await
+        .header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200, "owner /home");
+    let html = res.text().await.unwrap();
+    assert!(!html.contains("/*__CSRF__*/"), "csrf placeholder replaced");
+    let marker = "window.__CSRF__ = \"";
+    let pos = html.find(marker).expect("csrf token embedded in home html");
+    let token = html[pos + marker.len()..].split('"').next().unwrap().to_string();
+    assert!(token.len() >= 32, "token is an HMAC: {token}");
+
+    // Mutating POST with cookie + same-site: listed same-site is ALWAYS
+    // blocked — even with a valid token, hosted pages live on sibling hosts.
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Origin", &origin)
         .header("Sec-Fetch-Site", "same-site")
+        .header("X-OI-CSRF", &token)
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "same-site blocked by the CSRF guard (ADR-0020)");
-    // Same-ORIGIN -> passes (panels call their own origin).
+
+    // Same-ORIGIN browser POST WITHOUT the token: 403 (ADR-0020 v2) — a page
+    // hosted on the own subdomain must not forge panel calls.
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Origin", &origin)
@@ -3295,23 +3312,38 @@ async fn ac29_csrf_same_site_allowed() {
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
-    assert_ne!(res.status(), 403, "same-origin passes: {}", res.status());
-    // Still blocked without headers? no-browser clients keep working:
+    assert_eq!(res.status(), 403, "same-origin browser POST without token blocked");
+
+    // Same-ORIGIN browser POST WITH the embedded token: passes.
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", &origin)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-OI-CSRF", &token)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_ne!(res.status(), 403, "same-origin with token passes: {}", res.status());
+
+    // Cross-site is always blocked, token or not.
+    let res = i.req("POST", "/auth/logout").await
+        .header("cookie", &cookie)
+        .header("Origin", "https://evil.example.com")
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("X-OI-CSRF", &token)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "cross-site always blocked");
+
+    // Non-browser client (no Fetch Metadata header): passes without a
+    // token — curl/MCP bearer flows are governed by the origin checks only.
     let res = i.req("POST", "/auth/logout").await
         .header("cookie", &cookie)
         .header("Content-Type", "application/json")
         .body("{}")
         .send().await.unwrap();
     assert_ne!(res.status(), 403, "no Sec-Fetch-Site (non-browser client) passes: {}", res.status());
-    // cross-site still blocked
-    let res = i.req("POST", "/auth/logout").await
-        .header("cookie", &cookie)
-        .header("Origin", "https://evil.example.com")
-        .header("Sec-Fetch-Site", "cross-site")
-        .header("Content-Type", "application/json")
-        .body("{}")
-        .send().await.unwrap();
-    assert_eq!(res.status(), 403, "cross-site always blocked");
 }
 
 /// AC-30 : namespaces réservés (admin/api/www interdits comme username),

@@ -96,10 +96,14 @@ async fn healthz() -> &'static str {
 
 /// L'UI n'est JAMAIS mise en cache navigateur (no-store) : les mises à
 /// jour du panel doivent être visibles immédiatement.
-async fn index() -> impl IntoResponse {
+async fn index(headers: HeaderMap) -> impl IntoResponse {
     // Sur l'hôte API, les appels restent relatifs : __API_BASE__ = "".
+    // CSRF per-session (ADR-0020 v2): embedded only when a session cookie is
+    // present — the apex/admin origin hosts no user content.
+    let csrf = crate::csrf_embed(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     let html = INDEX_HTML
         .replace("/*__API_BASE__*/", "")
+        .replace("/*__CSRF__*/", &csrf)
         .replace("/*__PANEL_KIND__*/", "admin");
     ([(header::CACHE_CONTROL, "no-store, must-revalidate")], Html(html))
 }
@@ -113,24 +117,31 @@ async fn index() -> impl IntoResponse {
 /// (kind=user — it IS the subdomain's login shell; nginx serves /panel
 /// without auth_request); the UI falls back to its login screen (whoami 401).
 async fn panel(
-    State(state): State<AppState>,
     identity: crate::authx::OptionalIdentity,
     axum::extract::Query(q): axum::extract::Query<crate::api::home::MeQuery>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let cfg = state.cfg.read().expect("lock config").clone();
-    let _ = cfg; // API_BASE is relative since ADR-0020
-    let html = INDEX_HTML
-        .replace("/*__API_BASE__*/", "")
-        .replace("/*__PANEL_KIND__*/", "user");
+    // CSRF per-session (ADR-0020 v2): embedded ONLY for the namespace owner
+    // or an admin viewing it — the token feeds same-origin browser calls on
+    // the user subdomain, which also hosts the user's own content.
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let own_csrf = crate::csrf_embed(cookie);
     let body = match &identity.0 {
-        None => html,
+        None => INDEX_HTML
+            .replace("/*__API_BASE__*/", "")
+            .replace("/*__CSRF__*/", "")
+            .replace("/*__PANEL_KIND__*/", "user"),
         Some(id) => {
             let user = q.user.as_deref().unwrap_or(&id.name);
             if user == id.name || id.is_admin() {
-                html
+                INDEX_HTML
+                    .replace("/*__API_BASE__*/", "")
+                    .replace("/*__CSRF__*/", &own_csrf)
+                    .replace("/*__PANEL_KIND__*/", "user")
             } else {
                 INDEX_HTML
                     .replace("/*__API_BASE__*/", "")
+                    .replace("/*__CSRF__*/", "")
                     .replace("/*__PANEL_KIND__*/", "admin")
             }
         }

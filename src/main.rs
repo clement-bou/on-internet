@@ -16,11 +16,45 @@ mod sessions;
 mod storage;
 mod store;
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::Result;
 use axum::response::IntoResponse;
 use kube::Client;
+
+
+/// Internal auth secret (config auth_request_secret), for the per-session
+/// CSRF token (ADR-0020 v2). Captured once at boot: csrf_guard fails CLOSED
+/// when it is absent.
+static CSRF_SECRET: OnceLock<String> = OnceLock::new();
+
+/// Per-session CSRF token embedded in server-rendered panel surfaces
+/// (ADR-0020 v2). Empty string when no secret or no session cookie: the
+/// placeholder replacement then neutralizes the header in the UI.
+pub(crate) fn csrf_embed(cookie_header: Option<&str>) -> String {
+    match (CSRF_SECRET.get(), cookie_header.and_then(authx::session_id_from_cookie_header)) {
+        (Some(secret), Some(sid)) => authx::session_csrf(secret, &sid),
+        _ => String::new(),
+    }
+}
+
+/// scheme://authority lowercased, with the scheme default port stripped
+/// (:80 for http, :443 for https) so a proxy forwarding `Host: host:port`
+/// matches a browser Origin that omits the default port.
+fn norm_origin(scheme: &str, authority: &str) -> String {
+    let https = scheme.eq_ignore_ascii_case("https");
+    let default_port = if https { ":443" } else { ":80" };
+    let mut a = authority
+        .trim()
+        .trim_start_matches("//")
+        .to_ascii_lowercase();
+    if let Some(stripped) = a.strip_suffix(default_port) {
+        if !stripped.is_empty() {
+            a = stripped.to_string();
+        }
+    }
+    format!("{}://{}", scheme.to_ascii_lowercase(), a)
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,6 +74,11 @@ async fn main() -> Result<()> {
 
     let (cfg, config_path) = store::Config::load()?;
     let cfg = Arc::new(RwLock::new(cfg));
+
+    // CSRF per-session secret (ADR-0020 v2): fail-closed in csrf_guard.
+    if let Some(secret) = cfg.read().expect("lock config").auth_request_secret.clone() {
+        let _ = CSRF_SECRET.set(secret);
+    }
 
     // Seam d'auth : seule la méthode "local" est implémentée. Refuser
     // explicitement les autres plutôt que les ignorer en silence.
@@ -322,14 +361,19 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         // subdomains), so no legitimate cross-origin caller remains.
         let same_origin = matches!(sec_fetch_site.as_str(), "same-origin" | "none" | "");
 
+        let cookie_raw = req
+            .headers()
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(|c| c.to_string());
         let origin = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
         let origin_ok = match origin {
             Some(o) => {
                 // nginx always sets X-Forwarded-Proto in production; when it
-                // is present the Origin must match scheme://host EXACTLY
-                // (ADR-0020). Without a proxy header (direct/test), compare
-                // the host only — a scheme mismatch without TLS separation
-                // cannot forge anything browsers would send.
+                // is present, Origin must match scheme://authority EXACTLY
+                // (ADR-0020), with both sides normalized: lowercase + the
+                // scheme default port stripped, so a proxy forwarding
+                // `Host: host:port` matches a browser Origin that omits it.
                 let xf_proto = req
                     .headers()
                     .get("x-forwarded-proto")
@@ -339,13 +383,14 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
                     .get(axum::http::header::HOST)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
+                let o_scheme = o.split("://").next().unwrap_or("");
                 let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
                 if host.is_empty() {
                     false
                 } else if let Some(proto) = xf_proto {
-                    authx::ct_eq(o, &format!("{proto}://{host}"))
+                    authx::ct_eq(&norm_origin(proto, host), &norm_origin(o_scheme, o_host))
                 } else {
-                    authx::ct_eq(o_host, host)
+                    authx::ct_eq(&o_host.to_ascii_lowercase(), &host.to_ascii_lowercase())
                 }
             }
             None => true,
@@ -357,6 +402,38 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
                 req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok())
             );
             return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+        }
+
+        // ADR-0020 v2 token check: same-origin only is NOT enough — the user
+        // subdomain also hosts the user's own content, which is SAME-ORIGIN
+        // with its own panel API. Any request a BROWSER makes (Sec-Fetch-Site
+        // present; browsers cannot strip Fetch Metadata on fetch/XHR) must
+        // carry the per-session CSRF token embedded in the panel surfaces.
+        // Non-browser clients (curl, MCP bearer) send no Fetch Metadata and
+        // stay governed by the origin checks above.
+        if !sec_fetch_site.is_empty() {
+            let Some(secret) = CSRF_SECRET.get() else {
+                tracing::warn!("csrf_guard: CSRF secret missing, failing closed on {path}");
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            };
+            let sid = cookie_raw.as_deref().and_then(authx::session_id_from_cookie_header);
+            let given = req
+                .headers()
+                .get("x-oi-csrf")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let token_ok = match sid {
+                Some(sid) if !given.is_empty() => {
+                    authx::ct_eq(given, &authx::session_csrf(secret, &sid))
+                }
+                _ => false,
+            };
+            if !token_ok {
+                tracing::warn!(
+                    "csrf_guard: missing/invalid CSRF token on {path} (sec-fetch-site={sec_fetch_site:?})"
+                );
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            }
         }
     }
 

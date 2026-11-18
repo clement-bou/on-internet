@@ -12,7 +12,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Html,
     Json,
 };
@@ -204,6 +204,7 @@ pub(crate) async fn home_page(
     State(state): State<AppState>,
     identity: Identity,
     Query(q): Query<MeQuery>,
+    headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
     let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
     if user != identity.name && !identity.is_admin() {
@@ -230,10 +231,13 @@ pub(crate) async fn home_page(
     // root-relative to the same origin. The credentialed cross-origin era is
     // over (SEC-1 fix). The injected base is "/" because home.html template
     // paths ("auth/...", "i18n-a.js") expect a base ending with a slash.
-    let _ = state;
+    // CSRF per-session (ADR-0020 v2): the home page is the owner surface,
+    // embedded unconditionally — owner or admin only here.
+    let csrf = crate::csrf_embed(headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()));
     let html = HOME_HTML
         .replace("/*__HOME_DATA__*/", &format!("window.__HOME_DATA__ = {json};"))
-        .replace("/*__API_BASE__*/", "/");
+        .replace("/*__API_BASE__*/", "/")
+        .replace("/*__CSRF__*/", &csrf);
     // Comme le panel (index/panel) : JAMAIS de cache navigateur — sinon les
     // mises à jour du dashboard ne se voient pas (stale "Manage" etc.).
     Ok((

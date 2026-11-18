@@ -279,6 +279,26 @@ fn hmac_hex(secret: &str, payload: &str) -> String {
         .collect()
 }
 
+/// Per-session CSRF token (ADR-0020 v2): HMAC(secret, "csrf:" + session id).
+/// Embedded only in server-rendered panel surfaces; required by csrf_guard
+/// on any cookie-bearing mutating request that carries Fetch Metadata
+/// (a browser cannot strip Sec-Fetch-Site), so hosted content on ANY origin,
+/// including the same subdomain, cannot forge panel actions.
+pub fn session_csrf(secret: &str, sid: &str) -> String {
+    hmac_hex(secret, &format!("csrf:{sid}"))
+}
+
+/// Session id from a raw Cookie header value, if present.
+pub fn session_id_from_cookie_header(cookie_header: &str) -> Option<String> {
+    for pair in cookie_header.split(';') {
+        let pair = pair.trim();
+        if let Some(v) = pair.strip_prefix("on-internet_session=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 /// Valeur signée : "<purpose>:<user>:<exp>:<hmac>".
 pub fn sign_token(secret: &str, purpose: &str, user: &str, ttl_secs: i64) -> String {
     let exp = now_epoch() + ttl_secs;
