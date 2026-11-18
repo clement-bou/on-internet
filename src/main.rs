@@ -75,9 +75,11 @@ async fn main() -> Result<()> {
     let (cfg, config_path) = store::Config::load()?;
     let cfg = Arc::new(RwLock::new(cfg));
 
-    // CSRF per-session secret (ADR-0020 v2): fail-closed in csrf_guard.
+    // CSRF per-session secret (ADR-0020 v3): derived key (separated from
+    // the X-OI-Internal-Auth header secret per review), fail-closed in
+    // csrf_guard.
     if let Some(secret) = cfg.read().expect("lock config").auth_request_secret.clone() {
-        let _ = CSRF_SECRET.set(secret);
+        let _ = CSRF_SECRET.set(authx::derived_csrf_key(&secret));
     }
 
     // Seam d'auth : seule la méthode "local" est implémentée. Refuser
@@ -404,14 +406,18 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
             return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
         }
 
-        // ADR-0020 v2 token check: same-origin only is NOT enough — the user
-        // subdomain also hosts the user's own content, which is SAME-ORIGIN
-        // with its own panel API. Any request a BROWSER makes (Sec-Fetch-Site
-        // present; browsers cannot strip Fetch Metadata on fetch/XHR) must
-        // carry the per-session CSRF token embedded in the panel surfaces.
-        // Non-browser clients (curl, MCP bearer) send no Fetch Metadata and
-        // stay governed by the origin checks above.
-        if !sec_fetch_site.is_empty() {
+        // ADR-0020 v3 token check: same-origin only is NOT enough — the
+        // user subdomain also hosts the user's own content, which is
+        // SAME-ORIGIN with its own panel API. EVERY cookie-bearing mutating
+        // request must carry the per-session CSRF token embedded in the
+        // panel surfaces. The token cannot be skipped by omitting Fetch
+        // Metadata (WebKit never implemented Sec-Fetch-*, pre-2019
+        // browsers and many WebViews never send it) — the guard fails
+        // CLOSED when the header is missing. Non-browser clients that carry
+        // a session cookie are expected to present the token too (tests and
+        // scripts do); MCP/API bearer flows carry no cookie and are
+        // unaffected.
+        {
             let Some(secret) = CSRF_SECRET.get() else {
                 tracing::warn!("csrf_guard: CSRF secret missing, failing closed on {path}");
                 return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();

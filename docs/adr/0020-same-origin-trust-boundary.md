@@ -22,13 +22,21 @@ Origin-based discrimination between panels and hosted pages is impossible,
 since they share origins by design.
 
 ## Reviews (2026-11-18)
-Two adversarial reviews of the v1 fix reached the same HIGH finding:
-proxying the API on subdomains that also host content makes a malicious page
-SAME-ORIGIN with the API on its own subdomain — the exact-origin guard
-passes and the cookie rides along, recreating SEC-1. Same-origin alone is
-therefore NOT a trust boundary when the origin hosts user content.
+Round 1 (two adversarial reviews of the v1 fix) reached the same HIGH
+finding: proxying the API on subdomains that also host content makes a
+malicious page SAME-ORIGIN with the API on its own subdomain — the
+exact-origin guard passes and the cookie rides along, recreating SEC-1.
+Same-origin alone is therefore NOT a trust boundary when the origin hosts
+user content. v2 keyed the token requirement on the PRESENCE of
+Sec-Fetch-Site.
+Round 2 (redteam re-review of v2) found the same-site hole again for
+browsers without Fetch Metadata: WebKit has never implemented Sec-Fetch-*,
+and pre-2019 browsers or many embedded WebViews never send it — those
+clients skipped the token entirely (fail-open). v3 closes it: the token is
+required for EVERY cookie-bearing mutating request, no browser
+fingerprinting involved.
 
-## Decision (v2)
+## Decision (v3)
 1. User panels become SAME-ORIGIN consumers: nginx proxies the API prefixes
    on every user subdomain to the backend, and `__API_BASE__` renders as ""
    (relative) for `PANEL_KIND=user` pages.
@@ -36,16 +44,19 @@ therefore NOT a trust boundary when the origin hosts user content.
    exact origin match (Sec-Fetch-Site same-origin/none + Origin == host,
    both sides normalized: lowercase + scheme default port stripped), and
    the credentialed CORS reflection layer is removed.
-3. Per-session CSRF token on top of the origin checks (v2): every mutating
-   request that carries a session cookie AND a Fetch Metadata header
-   (Sec-Fetch-Site — browsers cannot strip it on fetch/XHR) must present
-   `X-OI-CSRF == HMAC-SHA256(auth_request_secret, "csrf:<session_id>")`,
-   compared in constant time. The token is embedded server-side in the
+3. Per-session CSRF token on top of the origin checks (v3): EVERY mutating
+   request that carries a session cookie must present
+   `X-OI-CSRF == HMAC-SHA256(derived_key, "csrf:<session_id>")`, compared
+   in constant time — regardless of Fetch Metadata or Origin headers
+   (browsers that never send Sec-Fetch-* must not fail open; a missing
+   header cannot skip the check). Key separation: derived_key =
+   HMAC-SHA256(auth_request_secret, "csrf-key-v1"), distinct from the raw
+   internal-header secret. The token is embedded server-side in the
    legitimate owner surfaces only (`index`, `panel`, `/home`) via the
    `__CSRF__` placeholder; it is empty on anonymous shells. The guard
-   FAILS CLOSED when the secret is not configured. Non-browser clients
-   (curl, MCP bearer) send no Fetch Metadata and are governed by the
-   origin checks only.
+   FAILS CLOSED when the secret is not configured. Cookie-bearing scripted
+   clients (runbooks, tests) present the same token; MCP/API bearer flows
+   carry no cookie and are unaffected.
 4. Site names colliding with backend path prefixes on user subdomains are
    refused at creation and rename (auth, api, home, panel, share, sites,
    archive, buckets, mcp, oauth, admin, users, i18n-a/b/c.js, favicon,
@@ -57,8 +68,6 @@ therefore NOT a trust boundary when the origin hosts user content.
 - Content hosted on a user's OWN subdomain can read that user's token
   (same-origin by definition): self-compromise of the owner. Cross-tenant
   forgery — the actual SEC-1 threat — is closed.
-- Browsers without Fetch Metadata (pre-Safari 16.4) omit Sec-Fetch-Site:
-  those requests are governed by the origin checks alone (partial coverage).
 - Legacy sites named like a reserved prefix must be audited before the
   nginx change ships; discovered at deploy, they hard-fail (visible).
 

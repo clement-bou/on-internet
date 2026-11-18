@@ -284,6 +284,13 @@ fn hmac_hex(secret: &str, payload: &str) -> String {
 /// on any cookie-bearing mutating request that carries Fetch Metadata
 /// (a browser cannot strip Sec-Fetch-Site), so hosted content on ANY origin,
 /// including the same subdomain, cannot forge panel actions.
+/// CSRF key derived from the internal auth secret (ADR-0020 v3, key
+/// separation per review F2): the browser-facing CSRF token does not share
+/// its key with the X-OI-Internal-Auth infrastructure header.
+pub fn derived_csrf_key(secret: &str) -> String {
+    hmac_hex(secret, "csrf-key-v1")
+}
+
 pub fn session_csrf(secret: &str, sid: &str) -> String {
     hmac_hex(secret, &format!("csrf:{sid}"))
 }
