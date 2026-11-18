@@ -1,3 +1,9 @@
+---
+date: 2026-11-01
+author: clement-bou
+status: proposed
+---
+
 # ADR-0018: Contextual UI link from MCP — one-shot magic login
 
 ## Status

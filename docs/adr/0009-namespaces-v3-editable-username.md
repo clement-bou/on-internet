@@ -1,3 +1,9 @@
+---
+date: 2026-10-27
+author: clement-bou
+status: accepted
+---
+
 # ADR-0009: v3 namespace model — user-owned namespaces, editable username
 
 ## Status

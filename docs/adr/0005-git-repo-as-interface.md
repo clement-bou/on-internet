@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0005: The Git repository is the interface, not the engine
 
 - Status: Accepted

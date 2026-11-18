@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0002: Path-based site URLs over wildcard subdomains
 
 - Status: Accepted

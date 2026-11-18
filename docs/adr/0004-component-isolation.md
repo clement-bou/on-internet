@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0004: Component isolation (domain / providers / access / authx / store)
 
 - Status: Accepted

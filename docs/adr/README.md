@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # Architecture Decision Records
 
 ADR entries live here, one file per decision, numbered in decision order.

@@ -1,3 +1,9 @@
+---
+date: 2026-10-27
+author: clement-bou
+status: accepted
+---
+
 # ADR-0010: OAuth 2.1 provider for hosted MCP clients (claude.ai et al.)
 
 ## Status

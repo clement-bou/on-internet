@@ -1,3 +1,9 @@
+---
+date: 2026-10-31
+author: clement-bou
+status: accepted
+---
+
 # ADR-0012 — Quota profiles per user
 
 **Status**: accepted (implemented 2026-10-30)

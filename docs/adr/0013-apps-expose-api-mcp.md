@@ -1,3 +1,9 @@
+---
+date: 2026-10-31
+author: clement-bou
+status: accepted
+---
+
 # ADR-0013 — Apps expose API & MCP endpoints; quotas split static/apps
 
 **Status**: accepted (implemented 2026-10-31)

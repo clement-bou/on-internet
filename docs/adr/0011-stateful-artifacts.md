@@ -1,3 +1,9 @@
+---
+date: 2026-10-29
+author: clement-bou
+status: accepted
+---
+
 # ADR-0011: Stateful artifacts — apps, APIs and MCP servers
 
 ## Status

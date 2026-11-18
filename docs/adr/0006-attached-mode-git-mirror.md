@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0006: Attached-mode Git mirror (no platform-managed repo creation)
 
 - Status: Accepted

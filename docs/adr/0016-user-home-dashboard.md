@@ -1,3 +1,9 @@
+---
+date: 2026-10-31
+author: clement-bou
+status: accepted
+---
+
 # ADR-0016: User home dashboard — `<user>.<domain>/` as a personal command center
 
 ## Status

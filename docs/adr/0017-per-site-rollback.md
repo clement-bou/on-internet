@@ -1,3 +1,9 @@
+---
+date: 2026-10-31
+author: clement-bou
+status: proposed
+---
+
 # ADR-0017: Per-site rollback via selective git history
 
 ## Status

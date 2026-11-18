@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0001: Config-driven host-agnostic deployment targets
 
 - Status: Accepted

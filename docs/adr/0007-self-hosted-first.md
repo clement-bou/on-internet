@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0007: Self-hosted first; a managed SaaS would be one full-option deployment plus pricing
 
 - Status: Accepted

@@ -1,3 +1,9 @@
+---
+date: 2026-10-31
+author: clement-bou
+status: accepted
+---
+
 # ADR-0015: Per-app internal networks — zero runtime egress, no host loopback
 
 ## Status

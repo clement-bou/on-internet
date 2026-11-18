@@ -1,3 +1,9 @@
+---
+date: 2026-10-25
+author: clement-bou
+status: accepted
+---
+
 # ADR-0003: Local auth backend now, SSO/LDAP as a seam only
 
 - Status: Accepted

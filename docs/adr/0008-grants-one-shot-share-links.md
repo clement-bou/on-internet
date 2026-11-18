@@ -1,3 +1,9 @@
+---
+date: 2026-10-26
+author: clement-bou
+status: accepted
+---
+
 # ADR-0008: Page sharing via email grants (one-shot links)
 
 Date: 2026-10-26
