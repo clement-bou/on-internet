@@ -45,6 +45,14 @@ versioning follows [SemVer](https://semver.org/).
 - Strict front-matter (date/author/status/links) on all ADRs; ADR-0010
   amended for the MCP 2026-07-28 spec (DCR deprecated -> CIMD); ADR-0020
   proposed (same-origin trust boundary, audit SEC-1)
+- **Factory hardening (retro + SOTA watch, #42/#43/#44 / PR #45)**:
+  AGENTS.md v3 — spec-review gate BEFORE code on security (3.1), lane:light
+  fast cycle (3.0), formal GitHub reviews, codemod rule, flake-quarantine
+  discipline; CI spec-review-gate job (security-surface PRs must link a
+  spec review), CI changes filter (docs-only PRs skip heavy jobs);
+  e2e flaky_quarantine! (E2E_SKIP_QUARANTINED=1 blocking pass); cycle
+  metrics in the journal/ROADMAP; root cause of the e2e flakes diagnosed
+  (harness leaks oi-app-* containers — issue #44, SLA 2 weeks)
 
 ### Added
 - **Private by default + sharing (grants, ADR-0008)**: new sites are
