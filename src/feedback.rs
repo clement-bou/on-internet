@@ -27,8 +27,33 @@ pub fn token(cfg: &Config) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// SEC-12: every authenticated GitHub call in this module leads with
+/// {github_api} from operator config. A misconfigured or hostile value
+/// would turn the bearer token into a credential exfiltration vector
+/// (SSRF-shaped). Fail CLOSED: anything outside this allowlist makes the
+/// whole feedback feature not-ready — no call is ever constructed.
+pub const GITHUB_API_ALLOWED: [&str; 1] = ["https://api.github.com"];
+
 pub fn ready(cfg: &Config) -> bool {
-    cfg.feedback.enabled && !cfg.feedback.github_repo.is_empty() && token(cfg).is_some()
+    feedback_ready(&cfg.feedback, token(cfg).as_deref())
+}
+
+/// Pure check over the feedback sub-config (unit-testable without a full
+/// Config): allowlist gate lives here, fail closed.
+fn feedback_ready(fb: &crate::store::FeedbackConfig, tok: Option<&str>) -> bool {
+    let api_allowed = GITHUB_API_ALLOWED.contains(&fb.github_api.trim_end_matches('/'));
+    if fb.enabled && !api_allowed {
+        // Distinctive log: operator misconfiguration, not a transient error.
+        tracing::error!(
+            "feedback misconfigured: github_api \"{}\" is not allowlisted (allowed: {:?}) — feature disabled, fail closed",
+            fb.github_api,
+            GITHUB_API_ALLOWED
+        );
+    }
+    fb.enabled
+        && api_allowed
+        && !fb.github_repo.is_empty()
+        && tok.is_some()
 }
 
 /// Normalizes a title for dedup: lowercase, alphanumeric only.
@@ -198,11 +223,40 @@ pub async fn report(cfg: &Config, kind: &str, title: &str, details: &str, report
     }
     let page: serde_json::Value =
         search.json().await.map_err(|e| FeedbackError::Other(anyhow!("github search json: {e}")))?;
-    let issues: Vec<serde_json::Value> = page
+    let mut issues: Vec<serde_json::Value> = page
         .get("items")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    // #47-2: a full first page means the candidate list is not exhaustive —
+    // fetch page 2 (search caps pagination at 2 with 100 per page) and
+    // merge before the dedup test, else a duplicate lands past page 1.
+    if issues.len() == 100 {
+        let search2 = client
+            .get(format!("{api}/search/issues"))
+            .query(&[
+                ("q", format!("repo:{repo} is:issue is:open")),
+                ("sort", "updated".to_string()),
+                ("order", "desc".to_string()),
+                ("per_page", "100".to_string()),
+                ("page", "2".to_string()),
+            ])
+            .header("Authorization", &auth)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| FeedbackError::Other(anyhow!("github search page 2: {e}")))?;
+        if search2.status().is_success() {
+            if let Ok(p2) = search2.json::<serde_json::Value>().await {
+                issues.extend(
+                    p2.get("items")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+            }
+        }
+    }
     let existing = issues.iter().find(|i| {
         i.get("pull_request").is_none()
             && is_duplicate(&norm, i["title"].as_str().unwrap_or(""))
@@ -259,6 +313,47 @@ mod tests {
     fn normalize_dedup() {
         assert_eq!(normalize_title("  Partager via QR Code ! "), "partager via qr code");
         assert_eq!(normalize_title("QR  code"), "qr code");
+    }
+
+    /// #47-7: pin the dedup direction. A short NEW title is NOT a vote on
+    /// an unrelated longer existing issue; the NEW title containing the
+    /// normalized EXISTING title is the one and only duplicate case.
+    #[test]
+    fn dedup_direction() {
+        // new contains existing -> duplicate
+        assert!(is_duplicate("add qr code sharing for websites", "QR  Code sharing"));
+        // short new title, unrelated longer existing -> NOT a duplicate
+        assert!(!is_duplicate("+1", "add qr code sharing for websites"));
+        // exact normalized equality -> duplicate (contains trivially)
+        assert!(is_duplicate("hello the world", "hello  THE world"));
+        // empty existing -> never a duplicate
+        assert!(!is_duplicate("anything", "  "));
+    }
+
+    /// SEC-12: non-allowlisted github_api -> ready() false (fail closed),
+    /// the feature can never construct an authenticated call.
+    #[test]
+    fn github_api_allowlist_fails_closed() {
+        let mut fb = crate::store::FeedbackConfig::default();
+        assert!(!feedback_ready(&fb, None)); // disabled, no token
+        fb.enabled = true;
+        fb.github_repo = "clement-bou/on-internet".to_string();
+        fb.github_token = Some("gh_token".to_string());
+        // empty origin (derive Default, not serde default) -> fail closed too
+        assert!(!feedback_ready(&fb, Some("gh_token")));
+        fb.github_api = "https://api.github.com".to_string();
+        assert!(feedback_ready(&fb, Some("gh_token")));
+        // allowlisted origin, trailing slash tolerated
+        fb.github_api = "https://api.github.com/".to_string();
+        assert!(feedback_ready(&fb, Some("gh_token")));
+        fb.github_api = "https://api.github.com/".to_string();
+        assert!(feedback_ready(&fb, Some("gh_token")));
+        // any other origin -> fail closed, never ready
+        fb.github_api = "https://evil.example.com".to_string();
+        assert!(!feedback_ready(&fb, Some("gh_token")));
+        // and a look-alike origin is not the allowed one either
+        fb.github_api = "https://api.github.com.evil.example.com".to_string();
+        assert!(!feedback_ready(&fb, Some("gh_token")));
     }
 
     #[test]

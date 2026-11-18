@@ -12,6 +12,7 @@
 //! Pas de refresh en clair au repos : seuls les hashes sont persistés, et le
 //! refresh token est roté à chaque usage (l'ancien est invalidé).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use axum::extract::{Form, Query, State};
@@ -126,10 +127,53 @@ pub struct RegisterRequest {
     pub redirect_uris: Vec<String>,
 }
 
+/// SEC-8/F6: dynamic-client-registration is an UNAUTHENTICATED write
+/// endpoint (each call persists a client into config) — unthrottled it is
+/// a config-churn / persist-spam DoS. Bounded by per-IP (3/h) and global
+/// (10/h) gates, checked BEFORE any validation side effect or persist;
+/// the maps are swept on every hit (SEC-9, 24 h retention).
+static REGISTER_IP_HITS: Mutex<BTreeMap<String, Vec<i64>>> = Mutex::new(BTreeMap::new());
+static REGISTER_GLOBAL_HITS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+const REGISTER_IP_MAX_HITS: usize = 3;
+const REGISTER_GLOBAL_MAX_HITS: usize = 10;
+const REGISTER_WINDOW_SECS: i64 = 3600;
+const REGISTER_SWEEP_SECS: i64 = 24 * 3600;
+
+fn register_throttled(ip: &str) -> bool {
+    let now = authx::now_epoch();
+    {
+        let mut m = REGISTER_IP_HITS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mm = std::mem::take(&mut *m);
+        mm.retain(|_, v| v.iter().any(|t| now - *t < REGISTER_SWEEP_SECS));
+        *m = mm;
+        let v = m.entry(ip.to_string()).or_default();
+        v.retain(|t| now - *t < REGISTER_WINDOW_SECS);
+        if v.len() >= REGISTER_IP_MAX_HITS {
+            return true;
+        }
+        v.push(now);
+    }
+    let mut g = REGISTER_GLOBAL_HITS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|t| now - *t < REGISTER_WINDOW_SECS);
+    if g.len() >= REGISTER_GLOBAL_MAX_HITS {
+        return true;
+    }
+    g.push(now);
+    false
+}
+
 pub(crate) async fn register(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let ip = crate::api::auth_routes::trusted_ip(&headers);
+    if register_throttled(&ip) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many registrations, try again later".to_string(),
+        ));
+    }
     if req.redirect_uris.is_empty() || req.redirect_uris.len() > 5 {
         return Err((StatusCode::BAD_REQUEST, "redirect_uris: 1 à 5 URIs requis".into()));
     }
@@ -672,6 +716,7 @@ fn mint_agent_token(
     state: &AppState,
     user_name: &str,
     base_name: &str,
+    client_id: &str,
 ) -> Result<(String, String), (StatusCode, String)> {
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let user = cfg
@@ -702,6 +747,7 @@ fn mint_agent_token(
         refresh_hash: Some(authx::hash_token(&refresh)),
         expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
         scope: None,
+        client_id: Some(client_id.to_string()),
     });
     persist(state, cfg)?;
     Ok((access, refresh))
@@ -748,8 +794,9 @@ pub(crate) async fn token(
                     }
                 }
             }
-            let (access, refresh) = mint_agent_token(&state, &rec.user, &base_name)
-                .map_err(|(s, m)| token_err(s, &m))?;
+            let (access, refresh) =
+                mint_agent_token(&state, &rec.user, &base_name, &rec.client_id)
+                    .map_err(|(s, m)| token_err(s, &m))?;
             tracing::info!("oauth: token '{base_name}' minté pour {}", rec.user);
             Ok(Json(serde_json::json!({
                 "access_token": access,
@@ -762,12 +809,29 @@ pub(crate) async fn token(
             if req.refresh_token.is_empty() {
                 return Err(token_err(StatusCode::BAD_REQUEST, "invalid_request"));
             }
+            // SEC-8/F5: a refresh token is BOUND to the client it was
+            // issued to. A request without client_id, or presenting a
+            // refresh token minted for ANOTHER client (mismatch), is
+            // rejected with invalid_grant (fail closed: no rotation, the
+            // legitimate holder re-authorizes from /oauth/authorize).
+            if req.client_id.is_empty() {
+                return Err(token_err(StatusCode::BAD_REQUEST, "invalid_request"));
+            }
             let rhash = authx::hash_token(&req.refresh_token);
             let mut cfg2 = cfg.clone();
             let mut found: Option<String> = None;
             for user in cfg2.auth.users.iter_mut() {
                 for t in user.tokens.iter_mut() {
                     if t.refresh_hash.as_deref() == Some(rhash.as_str()) {
+                        if t.client_id.as_deref() != Some(req.client_id.as_str()) {
+                            // Fail closed on mismatch OR legacy token with no
+                            // binding: one documented re-auth, no rotation for
+                            // the attacker.
+                            tracing::warn!(
+                                "oauth refresh: client_id mismatch or unbound token, rejected"
+                            );
+                            return Err(token_err(StatusCode::BAD_REQUEST, "invalid_grant"));
+                        }
                         // Rotation : nouveaux access + refresh, l'ancien
                         // couple est invalidé (détention d'un refresh volé
                         // détectable côté légitime au prochain refresh).

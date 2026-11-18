@@ -188,7 +188,8 @@ pub(crate) async fn create_user(
             refresh_hash: None,
             expires_at: Some(authx::now_epoch() + token_ttl),
             scope: None,
-    }],
+                        client_id: None,
+}],
         token_hash: None,
         reset_token_hash: None,
         mcp_login_hash: None,
@@ -326,7 +327,8 @@ pub(crate) async fn create_token(
         refresh_hash: None,
         expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
         scope: None,
-    });
+                        client_id: None,
+});
     persist(&state, cfg)?;
     Ok((StatusCode::CREATED, Json(TokenCreated {
         name: token_name,

@@ -923,7 +923,8 @@ pub(crate) fn mint_scoped_site_token(
             refresh_hash: None,
             expires_at: Some(now + ttl),
             scope: Some(scope),
-        });
+                            client_id: None,
+});
     }
     crate::store::persist(state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
     Ok(token)
@@ -1079,7 +1080,8 @@ pub(crate) async fn rollout_share_token(
                 refresh_hash: None,
                 expires_at: Some(now + ttl),
                 scope: Some(format!("{prefix}{ch}")),
-            });
+                                client_id: None,
+});
             out.insert(ch.to_string(), serde_json::Value::String(token));
         }
     }

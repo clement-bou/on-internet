@@ -1723,30 +1723,85 @@ async fn ac_oauth_authorization_code_flow() {
         .map(|t| t["name"].as_str().unwrap().to_string()).collect();
     assert!(names.iter().any(|n| n == "claude-test"), "token nommé claude-test attendu: {names:?}");
 
-    // 12) Refresh : rotation (nouveau couple), l'ancien refresh est mort.
+    // 12a) SEC-8/F5: refresh WITHOUT client_id -> invalid_request (fail
+    // closed, the bearer must identify the client it was issued to).
     let res = i
         .req("POST", "/oauth/token")
         .await
         .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "refresh sans client_id -> invalid_request");
+
+    // 12) Refresh : rotation (nouveau couple), l'ancien refresh est mort.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 200, "refresh doit réussir");
     let tok2: Value = res.json().await.unwrap();
     let access2 = tok2["access_token"].as_str().unwrap().to_string();
+    let refresh2 = tok2["refresh_token"].as_str().unwrap().to_string();
     assert_ne!(access2, access, "l'access token doit être roté");
+
+    // 12b) SEC-8/F5: refresh with the WRONG client_id -> invalid_grant,
+    // fail closed: a stolen refresh token cannot be rotated under a
+    // different client identity.
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh2.as_str()),
+            ("client_id", "cc-not-the-right-client"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "refresh avec mauvais client_id -> invalid_grant");
+
+    // 12c) The legitimate holder can still rotate after the failed probe
+    // (the mismatch did NOT consume the refresh token — no DoS of the
+    // victim by attacker probes).
+    let res = i
+        .req("POST", "/oauth/token")
+        .await
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh2.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "refresh légitime après une sonde échouée");
+    let tok3: Value = res.json().await.unwrap();
+    let access3 = tok3["access_token"].as_str().unwrap().to_string();
 
     // Le refresh réutilisée (vol/bug) → invalid_grant.
     let res = i
         .req("POST", "/oauth/token")
         .await
-        .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())])
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 400, "refresh token à usage unique");
 
-    // Le nouveau token marche toujours sur /mcp, l'ancien access est mort.
+    // Le token issu de la DERNIÈRE rotation marche sur /mcp ; tous les
+    // access précédents sont révoqués par leurs rotations successives.
     let res = i
         .req("POST", "/mcp")
         .await
@@ -1760,7 +1815,22 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "le token rafraîchi doit marcher");
+    assert_eq!(res.status(), 401, "l'access roté deux fois doit être révoqué par la dernière rotation");
+    let res = i
+        .req("POST", "/mcp")
+        .await
+        .bearer_auth(&access3)
+        .header("accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "claude-test", "version": "1.0"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "l'access issu de la dernière rotation doit marcher");
+    // Et le tout premier access est bien révoqué par ses rotations successives.
     let res = i
         .req("POST", "/mcp")
         .await
