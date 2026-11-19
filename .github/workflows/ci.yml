@@ -20,6 +20,7 @@ jobs:
       pull-requests: read
     outputs:
       docs_only: ${{ steps.f.outputs.docs_only }}
+      docs_touched: ${{ steps.f.outputs.docs_touched }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,18 +30,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.number }}
         run: |
-          FILES="$(gh pr diff "$PR" --name-only)"
-          echo "--- changed files ---"; printf '%s\n' "$FILES"
+          # R2-F4: gh pr diff hides renames — use git diff --no-renames against
+          # the merge base so a renamed src file cannot dodge the filters.
+          # R2-F5: core.quotepath=false so non-ASCII filenames are not C-quoted
+          # (would break the .md match). R2-F8/R3-F4: escape before echoing.
+          esc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g' -e 's/^:/%3A/'; }
+          FILES="$(git -c core.quotepath=false diff --no-renames --name-only origin/main...HEAD)"
+          echo "--- changed files ---"; echo "$(esc "$FILES")"
           # docs-only = every changed file is a doc/template artifact
           if printf '%s\n' "$FILES" | grep -qvE '\.(md)$|^\.github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)'; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           else
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
+          # docs_touched (issue #58; redteam F5: case-insensitive, covers Docs/)
+          # = ANY changed file is a doc/ADR/template/workflow artifact
+          if printf '%s\n' "$FILES" | grep -qiE '\.md$|^docs/|^\.github/'; then
+            echo "docs_touched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_touched=false" >> "$GITHUB_OUTPUT"
+          fi
 
-  # F7 (issue #42): spec-review gate — a PR touching a security surface MUST
-  # carry a spec-review link in its body, dated before the first code commit
-  # (AGENTS.md 3.1; order verified by the reviewer, presence verified here).
+  # F7 (issue #42) hardened by #60 + redteam R2/R3 on PR #64:
+  # spec-review gate — a PR touching a security surface MUST carry a
+  # `spec-review: <url-or-path>` line in its body, dated before the first
+  # code commit (AGENTS.md 3.1; order verified by the reviewer). The gate
+  # validates that the link TARGET resolves, not just the string:
+  #  - R2-F1: ALL local resolution (file paths AND blob URLs) goes through
+  #    resolve_file = realpath confined to $GITHUB_WORKSPACE or the
+  #    ../on-internet-doc sibling (no ../../../../etc/hostname escape)
+  #  - R2-F3/R3-F7: URLs must be https://github.com/clement-bou/... only;
+  #    percent-decoded FIRST, then dot-segments rejected before any check
+  #  - R3-F2: URL must point at a real target (blob/<ref>/<path>, /issues/N,
+  #    /pull/N[/files|#discussion_r], comment ids) — repo ROOT fails
+  #  - R3-F6: the spec-review line regex is anchored (^spec-review:)
+  #  - R2-F4/R3-F1: security-surface list extended (incl. Cargo.toml, scripts/,
+  #    tests/); file list from git diff --no-renames (merge base) — renames
+  #    cannot dodge the gate
+  #  - R2-F8/R3-F4: every variable echoed into stdout goes through esc()
   spec-review-gate:
     if: github.event_name == 'pull_request'
     runs-on: [self-hosted, linux]
@@ -51,23 +78,206 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Enforce spec-review on security surfaces
+      # Doc repo as SIBLING ../on-internet-doc (what the gate file checks and
+      # tests/doc_lint.rs expect). Redteam F2/R2-F2/R3-F5: NEVER the owner
+      # ssh-agent, NEVER a token in the clone URL (it would persist in the
+      # sibling .git/config) — HTTPS clone with the read-only PAT passed via
+      # PREFIX-ENV git config (GIT_CONFIG_COUNT applies to the clone command
+      # only => minimal exposure window; residual: same-user /proc/<pid>/environ
+      # during the clone is unavoidable, documented in journal + ops/).
+      # Post-clone self-check: .git/config must stay credential-free.
+      # The PAT secret DOC_REPO_READ_PAT is an owner action, scoped
+      # contents:read on on-internet-doc ONLY. actions/checkout is not usable
+      # here: it refuses paths outside GITHUB_WORKSPACE and resolves the PR
+      # ref in the target repo on pull_request events (observed on #64).
+      - name: Clone on-internet-doc as sibling ../on-internet-doc (best effort; gh api fallback below)
+        env:
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
+        run: |
+          rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
+          if [ -z "${DOC_PAT}" ]; then
+            echo "::warning::DOC_REPO_READ_PAT secret not available (fork PR, or owner has not created it yet — redteam F2) — doc-repo sibling not cloned; doc-repo targets fall back to gh api"
+            exit 0
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64 | tr -d '\n')" \
+          git clone --depth 1 https://github.com/clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
+            || echo "::warning::doc repo clone failed — doc-repo targets fall back to gh api only"
+          if [ -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" ]; then
+            # R2-F2 self-check: the credential must NOT persist in git config
+            if grep -q "extraheader" "${GITHUB_WORKSPACE}/../on-internet-doc/.git/config" 2>/dev/null; then
+              echo "::error::credential persisted in sibling .git/config (R2-F2) — aborting"
+              exit 1
+            fi
+          fi
+      - name: Enforce spec-review on security surfaces (link must resolve — #60 + redteam R2/R3)
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.number }}
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
         run: |
-          FILES="$(gh pr diff "$PR" --name-only)"
-          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store)\.rs$|^src/api/(mod|auth_routes|home|admin|users|sites|buckets|metrics)\.rs$|^deploy/nginx/'; then
+          # R2-F8/R3-F4: escape anything echoed into a workflow command (%, CR, LF, leading ':')
+          esc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g' -e 's/^:/%3A/'; }
+          # R2-F4/F5: merge-base diff, no renames, no C-quoting of paths
+          FILES="$(git -c core.quotepath=false diff --no-renames --name-only origin/main...HEAD)"
+          echo "changed files: $(esc "$FILES")"
+          # R2-F4/R3-F1: extended security/auth/mcp surface list
+          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store|mail|deploy|git|cli|domain|storage|ops|feedback|manifest)\.rs$|^src/(api|providers)/|^deploy/|^k8s/|^Dockerfile$|^Cargo\.lock$|^Cargo\.toml$|^build\.rs$|^.cargo/|^src/bin/|^ui/|^scripts/|^tests/|^\.github/workflows/'; then
             echo "no security/auth/mcp surface touched — gate not applicable"
             exit 0
           fi
-          echo "security surface touched — spec-review required (AGENTS.md 3.1)"
-          if gh pr view "$PR" --json body -q .body | grep -q 'spec-review:'; then
-            echo "spec-review link present"
-            exit 0
+          echo "security surface touched — spec-review required (AGENTS.md 3.1, #42; link must resolve per #60)"
+          BODY="$(gh pr view "$PR" --json body -q .body)"
+          EXPECTED='spec-review: <url-or-path>'
+          # R3-F6: anchored — only a line STARTING with spec-review: counts
+          LINE="$(printf '%s\n' "$BODY" | grep -oE '^spec-review:[[:space:]]*[^[:space:]]+' | head -n 1 || true)"
+          if [ -z "$LINE" ]; then
+            echo "::error::security-surface PR is missing the required line. Expected exactly: ${EXPECTED} — e.g. spec-review: specs/P0p2-process-audit.md (file in the on-internet-doc sibling) or spec-review: https://github.com/clement-bou/on-internet-doc/blob/main/specs/P0p2-process-audit.md (AGENTS.md 3.1, #42, #60)"
+            exit 1
           fi
-          echo "::error::security-surface PR without a spec-review link (AGENTS.md 3.1, issue #42): review the spec BEFORE code, link it in the PR body"
-          exit 1
+          TARGET="${LINE#spec-review:}"
+          TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"
+          echo "spec-review target: $(esc "$TARGET")"
+          DOC_DIR="$(realpath "${GITHUB_WORKSPACE}/../on-internet-doc" 2>/dev/null || echo "${GITHUB_WORKSPACE}/../on-internet-doc")"
+          # R2-F1: resolve a local file target and confine it (realpath) to the
+          # workspace or the doc-repo sibling — no escapes via .. or absolute paths
+          resolve_file() {
+            local t="$1" cand rp
+            for cand in "$t" "${t#../}" "../on-internet-doc/$t" "../on-internet-doc/${t#../}" "on-internet-doc/$t" "on-internet-doc/${t#../}"; do
+              [ -e "$cand" ] || continue
+              rp="$(realpath -- "$cand" 2>/dev/null)" || continue
+              case "$rp" in
+                "$GITHUB_WORKSPACE"|"$GITHUB_WORKSPACE"/*|"$DOC_DIR"|"$DOC_DIR"/*)
+                  printf '%s' "$rp"; return 0 ;;
+              esac
+            done
+            return 1
+          }
+          case "$TARGET" in
+            https://github.com/clement-bou/*)
+              # R3-F7: percent-decode BEFORE the dot-segment rejection
+              DECODED="$(printf '%b' "${TARGET//%/\\x}")"
+              if printf '%s' "$DECODED" | grep -qE '(^|/)\.\.(/|$)|(^|/)\.(/|$)'; then
+                echo "::error::spec-review URL contains dot-segments (after percent-decoding) — rejected '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} (redteam R2-F3/R3-F7)"
+                exit 1
+              fi
+              P="${DECODED#https://github.com/}"
+              # R3-F2: URL must point at a REAL target — blob/<ref>/<path...>,
+              # /issues/N, /issues/comments/N, /pull/N (or /pull/N/files,
+              # #discussion_rN). Repo root or bare repo URL FAILS.
+              case "$P" in
+                */blob/*/*|*/issues/[0-9]*|*/issues/comments/[0-9]*|*/pull/[0-9]*) ;;
+                *)
+                  echo "::error::spec-review URL must point at a blob path (blob/<ref>/<file>) or an issue/PR/comment id — got '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} (redteam R3-F2)"
+                  exit 1 ;;
+              esac
+              # R2-F1: blob URLs resolve through the same realpath confinement
+              case "$P" in
+                clement-bou/on-internet-doc/blob/*)
+                  REST="${P#*/blob/}"; FP="${REST#*/}"
+                  if rp="$(resolve_file "$FP")"; then echo "spec-review link resolves (doc sibling file, confined): $(esc "$TARGET") -> $(esc "$rp")"; exit 0; fi ;;
+                clement-bou/on-internet/blob/*)
+                  REST="${P#*/blob/}"; FP="${REST#*/}"
+                  if rp="$(resolve_file "$FP")"; then echo "spec-review link resolves (workspace file, confined): $(esc "$TARGET") -> $(esc "$rp")"; exit 0; fi ;;
+              esac
+              case "$P" in
+                *#issuecomment-*)
+                  N="${P##*#issuecomment-}"
+                  case "$P" in
+                    */pull/*) API="repos/${P%%/pull/*}/issues/comments/${N}" ;;
+                    *) API="repos/${P%%/issues/*}/issues/comments/${N}" ;;
+                  esac ;;
+                */pull/*#discussion_r*)
+                  API="repos/${P%%/pull/*}/pulls/comments/${P##*#discussion_r}" ;;
+                */issues/comments/*)
+                  API="repos/${P%%/issues/*}/issues/comments/${P##*/issues/comments/}" ;;
+                */pull/*)
+                  N="${P##*/pull/}"; N="${N%%/*}"; N="${N%%#*}"
+                  API="repos/${P%%/pull/*}/pulls/${N}" ;;
+                */issues/*)
+                  N="${P##*/issues/}"; N="${N%%/*}"
+                  API="repos/${P%%/issues/*}/issues/${N}" ;;
+                */blob/*)
+                  REST="${P#*/blob/}"; REF="${REST%%/*}"; FP="${REST#*/}"
+                  API="repos/${P%%/blob/*}/contents/${FP}?ref=${REF}" ;;
+                *)
+                  API="repos/${P}" ;;
+              esac
+              if gh api "$API" > /dev/null 2>&1; then
+                echo "spec-review link resolves (GitHub API): $(esc "$TARGET")"
+                exit 0
+              fi
+              echo "::error::spec-review target does not resolve on GitHub: '$(esc "$TARGET")' (tried API: $(esc "$API")). Expected exactly: ${EXPECTED} — target MUST be a https://github.com/clement-bou/ blob/issue/PR/comment URL or an existing file in this repo / on-internet-doc (#60; redteam F1/F3/R2-F1/R3-F2)"
+              exit 1
+              ;;
+            https://*|http://*)
+              # R2-F3: https scheme only, clement-bou org only
+              echo "::error::spec-review URL must be https://github.com/clement-bou/... — got '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} (redteam R2-F3)"
+              exit 1
+              ;;
+            *)
+              if rp="$(resolve_file "$TARGET")"; then
+                echo "spec-review link resolves (file, confined): $(esc "$TARGET") -> $(esc "$rp")"
+                exit 0
+              fi
+              # fallback: doc-repo file target via the API (doc repo is private)
+              T2="${TARGET#../}"
+              if gh api "repos/clement-bou/on-internet-doc/contents/${T2}?ref=main" > /dev/null 2>&1; then
+                echo "spec-review link resolves (gh api, on-internet-doc): $(esc "$TARGET")"
+                exit 0
+              fi
+              echo "::error::spec-review target is not a file inside this repo or the on-internet-doc sibling (realpath-checked, redteam F1/R2-F1): '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} — target MUST resolve under the workspace or ../on-internet-doc, or be a https://github.com/clement-bou/ URL (#60)"
+              exit 1
+              ;;
+          esac
+
+  # P1-1 (issue #58): doc_lint in CI — the doc repo is cloned as a SIBLING
+  # (../on-internet-doc) so tests/doc_lint.rs lints the real on-internet-doc
+  # artifacts; a doc artifact lacking front-matter FAILS the CI (#54 class).
+  # Redteam F2/R2-F2/R3-F5: HTTPS clone with the read-only PAT via PREFIX-ENV
+  # git config (minimal exposure window), post-clone self-check that
+  # .git/config carries no credential, never the owner ssh-agent, never a
+  # token in the URL. Redteam F5: the job FAILS loudly when doc_lint is
+  # expected but the sibling checkout is missing (same-repo PRs / pushes);
+  # fork PRs skip with a warning (secrets are unavailable to fork PRs).
+  doc_lint:
+    needs: [changes]
+    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.docs_touched == 'true') }}
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Clone on-internet-doc as sibling ../on-internet-doc (tests/doc_lint.rs expects it)
+        env:
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
+        run: |
+          rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
+          if [ -z "${DOC_PAT}" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name != github.repository }}" = "true" ]; then
+              echo "::warning::fork PR — repo secrets unavailable by design; doc_lint sibling skipped (F5)"
+              exit 0
+            fi
+            echo "::error::secret DOC_REPO_READ_PAT is not set — OWNER ACTION (redteam F2): create a dedicated read-only PAT (contents:read on on-internet-doc ONLY — NOT the deploy key) and store it as repo secret DOC_REPO_READ_PAT"
+            exit 1
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64 | tr -d '\n')" \
+          git clone --depth 1 https://github.com/clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
+            || { echo "::error::doc-repo clone failed while doc_lint is expected (redteam F5)"; exit 1; }
+          # R2-F2 self-check: no credential persisted in git config
+          if grep -q "extraheader" "${GITHUB_WORKSPACE}/../on-internet-doc/.git/config" 2>/dev/null; then
+            echo "::error::credential persisted in sibling .git/config (R2-F2) — aborting"
+            exit 1
+          fi
+          # F5: never silently skip — sibling must exist when doc_lint runs
+          test -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" \
+            || { echo "::error::doc-repo sibling missing after clone (redteam F5)"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --test doc_lint
 
   build:
     needs: [changes]
@@ -75,6 +285,32 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure doc-repo sibling when docs were touched (the doc_lint test inside the suite must not silently skip — redteam F5)
+        if: ${{ needs.changes.result == 'skipped' || needs.changes.outputs.docs_touched == 'true' }}
+        env:
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
+        run: |
+          if [ -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" ]; then echo "doc-repo sibling already present"; exit 0; fi
+          rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
+          if [ -z "${DOC_PAT}" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name != github.repository }}" = "true" ]; then
+              echo "::warning::fork PR — secrets unavailable; the doc_lint portion will skip (redteam F5)"
+              exit 0
+            fi
+            echo "::error::DOC_REPO_READ_PAT secret not set (owner action, redteam F2) — docs touched on this PR, doc_lint expected, sibling checkout missing (F5)"
+            exit 1
+          fi
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64 | tr -d '\n')" \
+          git clone --depth 1 https://github.com/clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
+            || { echo "::error::doc-repo clone failed while doc_lint expected (redteam F5)"; exit 1; }
+          if grep -q "extraheader" "${GITHUB_WORKSPACE}/../on-internet-doc/.git/config" 2>/dev/null; then
+            echo "::error::credential persisted in sibling .git/config (R2-F2) — aborting"
+            exit 1
+          fi
+          test -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" \
+            || { echo "::error::doc-repo sibling missing while doc_lint expected (redteam F5)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
