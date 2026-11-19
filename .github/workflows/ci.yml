@@ -37,6 +37,12 @@ jobs:
           else
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
+          # docs_touched (issue #58) = ANY changed file is a doc/ADR/template/workflow artifact
+          if printf '%s\n' "$FILES" | grep -qE '\.md$|^docs/|^\.github/'; then
+            echo "docs_touched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_touched=false" >> "$GITHUB_OUTPUT"
+          fi
 
   # F7 (issue #42) hardened by #60: spec-review gate — a PR touching a
   # security surface MUST carry a `spec-review: <url-or-path>` line in its
@@ -117,6 +123,28 @@ jobs:
               exit 1
               ;;
           esac
+
+  # P1-1 (issue #58): doc_lint in CI — the doc repo is checked out as a
+  # SIBLING (../on-internet-doc, actions/checkout x2 with path:) so
+  # tests/doc_lint.rs lints the real on-internet-doc artifacts; a doc
+  # artifact lacking front-matter FAILS the CI (#54 class, already fixed
+  # on doc main in 9c26eb4). Runs on PRs touching docs/ADRs/templates and
+  # on pushes to main.
+  doc_lint:
+    needs: [changes]
+    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.docs_touched == 'true') }}
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: clement-bou/on-internet-doc
+          path: ../on-internet-doc
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --test doc_lint
 
   build:
     needs: [changes]
