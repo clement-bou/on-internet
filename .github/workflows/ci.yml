@@ -79,7 +79,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
       - run: cargo clippy
-      - run: cargo test
+      # e2e is EXCLUDED from CI on purpose: on the self-hosted runner the
+      # machine HAS podman + the deploy SSH key (hosted runners skipped e2e
+      # via the no-ssh guard, so this was invisible there), so the suite
+      # would spawn throwaway containers and probe the VPS on every push.
+      # The blocking e2e pass stays a mandatory LOCAL DoD step.
+      - run: cargo test --bin on-internet --test conf_lint --test no_french --test doc_lint
 
   audit:
     needs: [changes]
