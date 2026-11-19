@@ -6,6 +6,18 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E3-S1 — bucket management + quota visibility UI (#15, epic E3 first story)
+- Storage card (Resources page) is now a management UI: create-bucket form
+  (name + optional app link) with quota feedback (create button disabled at
+  the bucket-count quota, `x / y buckets` summary, 429 surfaced), per-bucket
+  app-link select and delete button with confirmation. The UI calls the SAME
+  REST endpoints as the MCP tools: `POST /buckets`, `GET /buckets`,
+  `DELETE /buckets/{name}`, `PATCH /buckets/{name}` (409 live-app guard
+  retried with `force:true`). No new endpoint. Quota visibility: aggregate
+  used/quota bytes + bucket count bar and per-bucket used/quota.
+- New strings in ui/i18n-c.js (I18N_C14, en + fr). e2e ac51 (served panel
+  pins), ac52 (REST roundtrip + quota 429), ac53 (link/409 force guard).
+
 ### E1 phase 3 — public vitrine on the apex + panel skeletons + i18n onboarding (#53)
 - Public vitrine page (ui/vitrine.html, liquid-glass) served on the apex root
   for ANONYMOUS visitors (positioning, use cases, CTA to sign-in); logged-in

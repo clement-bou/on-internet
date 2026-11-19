@@ -4858,3 +4858,309 @@ async fn ac50_panel_skeletons_and_onboarding_i18n_pins() {
     assert!(html.contains("renderSetup(ONBOARD.key, ONBOARD.token)"), "agent-setup step re-renders on language switch");
     assert!(html.contains("if (ONBOARD.view === 'usage') renderUsage();"), "usage step re-renders on language switch");
 }
+
+// ---------- E3-S1 (#15): bucket management UI parity (agent/e3-parity) ----------
+// Appended only: the harness internals above (start_inner/Drop/prune) are
+// owned by agent/f9-rootcause (#44) and are NOT modified here.
+
+/// Storage-enabled instance for E3-S1: same boot shape as start_inner plus a
+/// `storage:` section whose garage_bin is a FAKE garage CLI script (the test
+/// dir lives on the shared mount, so ssh 127.0.0.1 executes it). This drives
+/// the REAL REST bucket endpoints the storage-card UI calls.
+async fn start_storage_instance(tag: &str) -> Instance {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // fake garage: answers `key create` (Key ID/Secret key lines) and
+    // `bucket info` (Size line); everything else succeeds silently.
+    let fake = dir.join("fake-garage");
+    std::fs::write(&fake, "#!/bin/sh\ncase \"$*\" in\n  *\"key create\"*)\n    echo \"Key ID:       GKfake0000000000aa\"\n    echo \"Secret key:   fakeSecret0123456789abcdef\"\n    ;;\n  *\"bucket info\"*)\n    echo \"Size:            0 B (0 B)\"\n    ;;\nesac\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("garage.toml"), "# fake garage config for e2e\n").unwrap();
+    let port = free_port();
+    let smtp = SmtpSink::start().await;
+    let internal_secret = rand_hex(32);
+    let session_secret = rand_hex(32);
+    let user = whoami();
+    let cfg = format!(
+        r#"server:
+  listen: 127.0.0.1:{port}
+  public_url: http://127.0.0.1:{port}
+kubernetes:
+  namespace: mssf
+  site_image: nginx:alpine
+  node_ip: 127.0.0.1
+  max_html_bytes: 900000
+auth:
+  session_secret: {session_secret}
+  default_max_sites: 50
+  token_ttl_secs: 3600
+  session_idle_ttl_secs: 3600
+  users: []
+default_environment: vps-test
+environments:
+  vps-test:
+    type: vps
+    host: 127.0.0.1
+    user: {user}
+    webroot: {webroot}
+    apps_root: {apps_root}
+    path_base: http://127.0.0.1:{port}
+    subdomain_base: e2e.local
+auth_request_secret: {internal_secret}
+smtp:
+  enabled: true
+  host: 127.0.0.1
+  port: {smtp_port}
+  encryption: none
+  username: ""
+  password: ""
+  from: "on-internet test <no-reply@on-internet.cloud>"
+ops:
+  enabled: false
+  notify_email: ops-admin@example.test
+  interval_secs: 0
+  cert_path: ""
+  storage_threshold_mb: 0
+  cooldown_secs: 900
+git:
+  enabled: false
+  remote: ""
+  branch: main
+  workdir: {workdir}
+  identity_file: ""
+storage:
+  backend: hosted
+  garage_config: {garage_toml}
+  garage_bin: {garage_bin}
+  max_buckets_per_user: 2
+  bucket_quota_mb: 1
+"#,
+        webroot = dir.join("www").display(),
+        apps_root = dir.join("apps").display(),
+        workdir = dir.join("repo-work").display(),
+        smtp_port = smtp.port,
+        garage_toml = dir.join("garage.toml").display(),
+        garage_bin = fake.display(),
+    );
+    let cfg_path = dir.join("config.yaml");
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let stdout_file = std::fs::File::create(dir.join("stdout.log")).unwrap();
+    let stderr_file = std::fs::File::create(dir.join("stderr.log")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
+        .env("ON_INTERNET_CONFIG", &cfg_path)
+        .env("RUST_LOG", "on_internet=debug,info")
+        .stdout(stdout_file)
+        .stderr(stderr_file)
+        .spawn()
+        .expect("spawn on-internet (storage instance)");
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let mut up = false;
+    for _ in 0..150 {
+        if let Ok(r) = client.get(format!("{base}/healthz")).send().await {
+            if r.status().is_success() { up = true; break; }
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            panic!("binary died before listening (see {:?})", dir.join("stderr.log"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "healthz never reached (storage instance)");
+    let admin_token = std::fs::read_to_string(dir.join("config.yaml.bootstrap-token")).unwrap().trim().to_string();
+    let bootstrap_password = std::fs::read_to_string(dir.join("config.yaml.bootstrap-password")).unwrap().trim().to_string();
+    let mut i = Instance {
+        base,
+        dir: dir.clone(),
+        child,
+        client,
+        smtp,
+        admin_token,
+        admin_password: bootstrap_password.clone(),
+        internal_secret,
+    };
+    // same #21 bootstrap dance as start_inner: forced password change, then
+    // roll the principal token so the bearer used below is fresh.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": bootstrap_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "bootstrap admin login (storage harness)");
+    let cookie = session_cookie(&res).expect("bootstrap session cookie");
+    let csrf = csrf_for(&i, &cookie);
+    let new_password = format!("E2e-{}", rand_hex(24));
+    let res = i.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-oi-csrf", &csrf)
+        .json(&serde_json::json!({ "current_password": bootstrap_password, "new_password": new_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "forced password change (storage harness)");
+    i.admin_password = new_password.clone();
+    let mut res = i.req("POST", "/users/admin/tokens/principal/rotate").await
+        .bearer_auth(&i.admin_token)
+        .send().await.unwrap();
+    if res.status() != 200 {
+        let res2 = i.req("POST", "/auth/login").await
+            .json(&serde_json::json!({ "login": "admin", "password": new_password }))
+            .send().await.unwrap();
+        assert_eq!(res2.status(), 200, "re-login for token rollout (storage harness)");
+        let cookie2 = session_cookie(&res2).expect("session for rollout");
+        let csrf2 = csrf_for(&i, &cookie2);
+        res = i.req("POST", "/users/admin/tokens/principal/rotate").await
+            .header(reqwest::header::COOKIE, &cookie2)
+            .header("x-oi-csrf", &csrf2)
+            .send().await.unwrap();
+    }
+    assert_eq!(res.status(), 200, "token rollout (storage harness)");
+    let rotated: Value = res.json().await.unwrap();
+    i.admin_token = rotated["token"].as_str().unwrap_or("").to_string();
+    assert!(!i.admin_token.is_empty());
+    i
+}
+
+/// AC-51 (E3-S1, #15): the served panel HTML carries the storage-card
+/// management UI — create form, per-row link/delete actions, quota feedback —
+/// wired to the same REST endpoints the MCP bucket tools use.
+#[tokio::test]
+async fn ac51_storage_card_management_ui_served() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s1-ui").await;
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    // storage card + create form markers
+    assert!(html.contains("id=\"storage-card\""), "storage card served");
+    assert!(html.contains("id=\"bk-create-row\""), "create row served");
+    assert!(html.contains("id=\"bk-name\""), "bucket name input served");
+    assert!(html.contains("id=\"bk-site\""), "app-link select served");
+    assert!(html.contains("id=\"btn-bk-create\""), "create button served");
+    assert!(html.contains("data-i18n=\"create_bucket\""), "create button i18n key");
+    assert!(html.contains("data-i18n-placeholder=\"bucket_name_ph\""), "name placeholder i18n key");
+    // quota visibility markers (summary + bar + quota-reached feedback)
+    assert!(html.contains("id=\"storage-summary\""), "quota summary served");
+    assert!(html.contains("id=\"storage-bar\""), "quota bar served");
+    assert!(html.contains("t('buckets_quota_reached'"), "quota-reached feedback wired on the create button");
+    // per-row actions rendered by loadStorage()
+    assert!(html.contains("data-bkdel=\""), "per-row delete button rendered");
+    assert!(html.contains("data-bklink=\""), "per-row app-link select rendered");
+    // the UI calls the SAME REST endpoints as the MCP bucket tools
+    assert!(html.contains("api('GET', '/buckets')"), "list calls GET /buckets");
+    assert!(html.contains("api('POST', '/buckets'"), "create calls POST /buckets");
+    assert!(html.contains("api('DELETE', '/buckets/'"), "delete calls DELETE /buckets/<name>");
+    assert!(html.contains("api('PATCH', '/buckets/'"), "link calls PATCH /buckets/<name>");
+    assert!(html.contains("force: true"), "409 live-app guard retries with force:true");
+}
+
+/// AC-52 (E3-S1): the REST endpoints behind the storage-card UI — create 201
+/// with quota fields, list payload (quota visibility), invalid/duplicate 400,
+/// over-quota 429, delete 204 then gone.
+#[tokio::test]
+async fn ac52_bucket_rest_roundtrip_and_quota() {
+    e2e_skip_if_no_ssh!();
+    let i = start_storage_instance("e3-s1-rest").await;
+    // quota visibility payload on an empty registry
+    let res = i.admin("GET", "/buckets").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["quota_buckets"], 2, "harness storage cfg caps buckets at 2/user");
+    assert_eq!(body["quota_bytes"], 2 * 1024 * 1024, "quota_bytes = max_buckets * bucket_quota_mb");
+    assert_eq!(body["buckets"].as_array().unwrap().len(), 0);
+    assert!(body["used_bytes"].is_u64(), "aggregate usage field present");
+    // create -> 201 with the fields the UI renders
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "data-one" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "create bucket");
+    let b: Value = res.json().await.unwrap();
+    assert_eq!(b["full_name"], "admin-data-one");
+    assert_eq!(b["owner"], "admin");
+    assert_eq!(b["quota_mb"], 1, "per-bucket quota in MB");
+    assert_eq!(b["used_bytes"], 0);
+    // list shows it with usage + quota fields
+    let res = i.admin("GET", "/buckets").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let arr = body["buckets"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["full_name"], "admin-data-one");
+    assert!(arr[0]["used_bytes"].is_u64(), "per-bucket usage present");
+    // invalid name -> 400, duplicate -> 400
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "UP" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 400, "invalid bucket name refused");
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "data-one" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 400, "duplicate bucket refused");
+    // second bucket fits, third hits the count quota -> 429 (UI disables the
+    // create button at quota and surfaces this message)
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "data-two" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "data-three" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 429, "over-quota create answered 429");
+    // delete by full name (admin path) -> 204, then absent from the list
+    let res = i.admin("DELETE", "/buckets/admin-data-one").await.send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i.admin("GET", "/buckets").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let arr = body["buckets"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["full_name"], "admin-data-two");
+    let res = i.admin("DELETE", "/buckets/admin-data-one").await.send().await.unwrap();
+    assert_eq!(res.status(), 404, "deleting a gone bucket is 404");
+}
+
+/// AC-53 (E3-S1 / #34): the link/unlink PATCH the UI issues — moving or
+/// unlinking a bucket owned by a LIVE app is refused 409 without force:true,
+/// then accepted with it; unknown bucket -> 404.
+#[tokio::test]
+async fn ac53_bucket_link_force_guard() {
+    e2e_skip_if_no_ssh!();
+    let i = start_storage_instance("e3-s1-link").await;
+    // two live sites owned by admin (static deploys write webroot meta via ssh)
+    let r1 = create_site(&i, &i.admin_token, "app-one", "<h1>1</h1>", None).await;
+    assert_eq!(r1.status(), 200);
+    let r2 = create_site(&i, &i.admin_token, "app-two", "<h1>2</h1>", None).await;
+    assert_eq!(r2.status(), 200);
+    // create a bucket linked to app-one
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "state", "site": "app-one" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let b: Value = res.json().await.unwrap();
+    assert_eq!(b["site"], "app-one");
+    // move it to app-two without force -> 409 (app-one is live)
+    let res = i.admin("PATCH", "/buckets/state").await
+        .json(&serde_json::json!({ "site": "app-two" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "moving off a live app requires force");
+    // with force -> 200 and the link moved
+    let res = i.admin("PATCH", "/buckets/state").await
+        .json(&serde_json::json!({ "site": "app-two", "force": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let b: Value = res.json().await.unwrap();
+    assert_eq!(b["site"], "app-two");
+    // unlink (site null) from live app-two without force -> 409
+    let res = i.admin("PATCH", "/buckets/state").await
+        .json(&serde_json::json!({ "site": null }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "unlinking from a live app requires force");
+    // unlink with force -> 200, site null
+    let res = i.admin("PATCH", "/buckets/state").await
+        .json(&serde_json::json!({ "site": null, "force": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let b: Value = res.json().await.unwrap();
+    assert!(b["site"].is_null());
+    // unknown bucket -> 404
+    let res = i.admin("PATCH", "/buckets/admin-nope").await
+        .json(&serde_json::json!({ "site": null }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404);
+}
