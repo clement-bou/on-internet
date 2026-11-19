@@ -6,6 +6,23 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E3-S3 — role change (admin <-> user) from the panel + MCP parity (#68, epic E3)
+- Users tab: role select in each user card (admin only, never rendered on the
+  caller's own card — UI self-lockout protection, same convention as the
+  delete button) with confirmation, calling the SAME endpoint as the MCP
+  `set_user_role` tool: `PUT /admin/users/{name}/role`. Guards pinned:
+  non-admin 403 (self-elevation impossible), last-admin 409 (preserved — a
+  hard 400 self-block was rejected: it would make the 409 unreachable),
+  invalid role 400, unknown user 404.
+- `set_user_role` now emits an audit-event line (actor, target, old -> new,
+  epoch) in the server log — who/what/when; the queryable audit-log UI is
+  E3-S4. MCP parity: the MCP tool dispatches to the same handler, so guards
+  and audit apply to both surfaces.
+- New strings in ui/i18n-c.js (I18N_C17, en + fr). e2e ac57 pins the served
+  panel, the REST contract, the guards, the audit lines (harness stdout.log)
+  and adds an MCP cross-check; ac30 already pinned the MCP admin/non-admin
+  side.
+
 ### Process audit P0-P2 batch (#56-#60) — 2026-11-19, PR #64, merge 6b63d30
 - Merged via PR #64 (squash 6b63d30, owner go). CI 5/5 green on head 4f41f0c
   (changes / spec-review-gate / build / doc_lint / audit). CD green on the

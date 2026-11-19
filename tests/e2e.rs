@@ -5531,3 +5531,91 @@ async fn ac56_session_endpoints_authorization() {
     assert!(mine.as_array().unwrap().iter().any(|s| s["current"] == true), "bob sees his current session");
     let _ = uname;
 }
+
+// ---------- E3-S3 (#68): role change UI parity (agent/e3-s3-role-change) ----------
+// Appended only; harness internals untouched.
+
+/// AC-57 (E3-S3, #68): role change from the panel — served pins (role select,
+/// confirm, self-lockout protection on the caller's own card), REST contract
+/// on PUT /admin/users/{name}/role (the SAME endpoint as MCP set_user_role),
+/// 403 for a non-admin self-elevation, last-admin 409, 400/404, audit-event
+/// lines in the server log, and a binding MCP cross-check.
+#[tokio::test]
+async fn ac57_role_change_panel_and_guards() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s3-role").await;
+    // served panel pins
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("data-urole=\""), "role select rendered in user cards");
+    assert!(html.contains("const roleSel = (ME.role === 'admin' && u.name !== ME.name)"), "role select never rendered on the caller's own card (UI self-lockout protection)");
+    assert!(html.contains("t('confirm_role_change'"), "confirm dialog wired");
+    assert!(html.contains("t('role_saved')"), "saved toast wired");
+    assert!(html.contains("api('PUT', '/admin/users/'"), "panel calls PUT /admin/users/<name>/role (same endpoint as MCP set_user_role)");
+    // handle prolog: create a regular user with a bearer token
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-agent" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // REST happy path: promote -> 204, role visible, audit line
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "promote mia");
+    let res = i.admin("GET", "/users").await.send().await.unwrap();
+    let users: Value = res.json().await.unwrap();
+    assert_eq!(users.as_array().unwrap().iter().find(|u| u["name"] == "mia").unwrap()["role"], "admin", "role visible after promote");
+    // demote back -> 204, audit lines for both changes
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "demote mia");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] role_change actor=admin target=mia old=user new=admin"), "audit line on promote: who/what/when");
+    assert!(log.contains("[audit] role_change actor=admin target=mia old=admin new=user"), "audit line on demote");
+    // 403: a non-admin cannot elevate themselves (AdminOnly)
+    let res = i.req("PUT", &format!("/admin/users/{uname}/role")).await
+        .bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin self-elevation refused");
+    let res = i.admin("GET", "/users").await.send().await.unwrap();
+    let users: Value = res.json().await.unwrap();
+    assert_eq!(users.as_array().unwrap().iter().find(|u| u["name"] == "mia").unwrap()["role"], "user", "role unchanged after the refused attempt");
+    // 400 invalid role / 404 unknown user
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "superuser" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 400, "invalid role refused");
+    let res = i.admin("PUT", "/admin/users/nobody/role").await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404, "unknown user refused");
+    // last-admin 409: the harness admin is the only one at this point
+    let res = i.admin("PUT", "/admin/users/admin/role").await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "the last admin cannot be demoted (even self)");
+    let res = i.admin("GET", "/auth/whoami").await.send().await.unwrap();
+    let me: Value = res.json().await.unwrap();
+    assert_eq!(me["role"], "admin", "last-admin role unchanged after the refused demotion");
+    // MCP parity cross-check: set_user_role works on the SAME surface
+    let res = i.req("POST", "/mcp").await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "set_user_role", "arguments": { "name": "mia", "role": "admin" } } }))
+        .send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_user_role parity call: {v}");
+    let res = i.admin("GET", "/users").await.send().await.unwrap();
+    let users: Value = res.json().await.unwrap();
+    assert_eq!(users.as_array().unwrap().iter().find(|u| u["name"] == "mia").unwrap()["role"], "admin", "MCP change visible on the same surface");
+    // revert mia for cleanliness
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let _ = (pw, ucookie);
+}

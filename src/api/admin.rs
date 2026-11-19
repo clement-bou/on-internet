@@ -505,7 +505,7 @@ pub struct SetRoleRequest {
 /// Change le rôle d'un user (admin <-> user). AdminOnly. Garde-fou : on ne
 /// peut pas se retirer soi-même le rôle admin s'il ne reste qu'un admin.
 pub(crate) async fn set_user_role(
-    _admin: AdminOnly,
+    admin: AdminOnly,
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(req): Json<SetRoleRequest>,
@@ -519,6 +519,16 @@ pub(crate) async fn set_user_role(
         if u.role == "admin" && req.role == "user" && admins <= 1 {
             return Err((StatusCode::CONFLICT, "dernier admin — impossible de retirer le rôle admin".into()));
         }
+        // E3-S3 (#68) audit event — who/what/when; the queryable audit-log
+        // UI is E3-S4, this is the event line the service record starts from.
+        tracing::info!(
+            "[audit] role_change actor={} target={} old={} new={} at={}",
+            admin.0.name,
+            u.name,
+            u.role,
+            req.role,
+            crate::authx::now_epoch()
+        );
         u.role = req.role.clone();
     } else {
         return Err((StatusCode::NOT_FOUND, "user introuvable".into()));
