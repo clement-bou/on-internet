@@ -5574,8 +5574,8 @@ async fn ac57_role_change_panel_and_guards() {
         .send().await.unwrap();
     assert_eq!(res.status(), 204, "demote mia");
     let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
-    assert!(log.contains("[audit] role_change actor=admin target=mia old=user new=admin"), "audit line on promote: who/what/when");
-    assert!(log.contains("[audit] role_change actor=admin target=mia old=admin new=user"), "audit line on demote");
+    assert!(log.contains("[audit] role_change actor=admin target=mia old=user new=admin at="), "audit line on promote: who/what/when (at= pinned, PR #69 L3)");
+    assert!(log.contains("[audit] role_change actor=admin target=mia old=admin new=user at="), "audit line on demote (at= pinned, PR #69 L3)");
     // 403: a non-admin cannot elevate themselves (AdminOnly)
     let res = i.req("PUT", &format!("/admin/users/{uname}/role")).await
         .bearer_auth(&mia_tok)
@@ -5602,6 +5602,13 @@ async fn ac57_role_change_panel_and_guards() {
     let res = i.admin("GET", "/auth/whoami").await.send().await.unwrap();
     let me: Value = res.json().await.unwrap();
     assert_eq!(me["role"], "admin", "last-admin role unchanged after the refused demotion");
+    // PR #69 review fix (F3): every REFUSED attempt is audited too — actor,
+    // target, reason — same service record as the success lines.
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] role_change_denied actor=mia target=mia reason=non_admin at="), "403 non-admin self-elevation audited (F3)");
+    assert!(log.contains("[audit] role_change_denied actor=admin target=mia reason=invalid_role at="), "400 invalid role audited (F3)");
+    assert!(log.contains("[audit] role_change_denied actor=admin target=nobody reason=unknown_user at="), "404 unknown user audited (F3)");
+    assert!(log.contains("[audit] role_change_denied actor=admin target=admin reason=last_admin at="), "409 last-admin demotion audited (F3)");
     // MCP parity cross-check: set_user_role works on the SAME surface
     let res = i.req("POST", "/mcp").await
         .bearer_auth(&i.admin_token)
@@ -5618,4 +5625,66 @@ async fn ac57_role_change_panel_and_guards() {
         .send().await.unwrap();
     assert_eq!(res.status(), 204);
     let _ = (pw, ucookie);
+}
+
+/// E3-S3 (#68) + PR #69 review fix (R1): two PARALLEL demotions must not both
+/// pass the last-admin guard (the old read-clone/persist window let both
+/// requests read "2 admins", both demote, and reach ZERO admins). The whole
+/// guard+update+persist critical section now runs under the WRITE lock, so
+/// exactly one request lands (204) and the other is refused (409): the
+/// deployment always keeps at least one admin.
+#[tokio::test]
+async fn ac58_parallel_demote_cannot_leave_zero_admins() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s3-race").await;
+    // two fresh users created AS admins, with their principal tokens
+    let mut toks: Vec<String> = Vec::new();
+    for name in ["race-mia", "race-zed"] {
+        let res = i.admin("POST", "/users").await
+            .json(&serde_json::json!({ "name": name, "role": "admin" }))
+            .send().await.unwrap();
+        assert_eq!(res.status(), 201, "create {name} as admin");
+        let v: Value = res.json().await.unwrap();
+        toks.push(v["token"].as_str().unwrap().to_string());
+    }
+    // demote the harness admin so exactly TWO admins remain: the last-admin
+    // guard is now one demotion away, which is what the race below exploits
+    let res = i.admin("PUT", "/admin/users/admin/role").await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "self-demotion of the harness admin (2 admins remain)");
+    // fire BOTH remaining demotions at the same instant — each one is a
+    // SELF-demotion (the redteam R1 scenario: with the old read-clone/persist
+    // window both read "2 admins", both demote, ZERO admins remain). With
+    // the WRITE-locked critical section the two requests serialize: the
+    // first lands (204), the second is the new last admin hitting the 409.
+    let b1 = i.req("PUT", "/admin/users/race-mia/role").await
+        .bearer_auth(&toks[0])
+        .json(&serde_json::json!({ "role": "user" }));
+    let b2 = i.req("PUT", "/admin/users/race-zed/role").await
+        .bearer_auth(&toks[1])
+        .json(&serde_json::json!({ "role": "user" }));
+    let (r1, r2) = tokio::join!(b1.send(), b2.send());
+    let (s1, s2) = (r1.unwrap().status(), r2.unwrap().status());
+    let mut statuses = vec![s1.as_u16(), s2.as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, vec![204, 409], "exactly ONE demotion lands — the other one hits the last-admin guard (R1): got {statuses:?}");
+    // invariants: exactly one admin remains, and the refuser is audited
+    let mut have_admin = false;
+    for tok in &toks {
+        let res = i.req("GET", "/users").await.bearer_auth(tok).send().await.unwrap();
+        let s = res.status().as_u16();
+        if s == 200 {
+            have_admin = true;
+            let users: Value = res.json().await.unwrap();
+            let n = users.as_array().unwrap().iter().filter(|u| u["role"] == "admin").count();
+            assert_eq!(n, 1, "exactly one admin survives the parallel demotion (R1)");
+        } else {
+            assert_eq!(s, 403, "the demoted principal lost admin (R1): got {s}");
+        }
+    }
+    assert!(have_admin, "one of the two principals is still admin");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] role_change_denied"), "the refused parallel demotion is audited (F3)");
+    assert!(log.contains("reason=last_admin at="), "the refused parallel demotion is a last-admin refusal (F3)");
 }
