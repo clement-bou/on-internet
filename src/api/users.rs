@@ -215,7 +215,10 @@ pub(crate) async fn create_user(
         return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
     }
     cfg.auth.users.push(user.clone());
-    super::persist_locked(&state, &cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        c.auth.users.retain(|u| u.name != user.name);
+    })?;
     drop(cfg);
 
     Ok((
@@ -245,12 +248,23 @@ pub(crate) async fn delete_user(
     // async Send analysis needs the scope to END, not just a drop()).
     {
         let mut cfg = state.cfg.write().expect("lock config");
-        let before = cfg.auth.users.len();
-        cfg.auth.users.retain(|u| u.name != name);
-        if cfg.auth.users.len() == before {
+        let removed: Vec<_> = cfg
+            .auth
+            .users
+            .iter()
+            .filter(|u| u.name == name)
+            .cloned()
+            .collect();
+        if removed.is_empty() {
             return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
         }
-        super::persist_locked(&state, &cfg)?;
+        cfg.auth.users.retain(|u| u.name != name);
+        // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            for u in removed.clone() {
+                c.auth.users.push(u);
+            }
+        })?;
     }
     // #14 : la clé S3 du compte supprimé est révoquée côté store (les
     // buckets restent, administrables par l'admin).
@@ -347,7 +361,14 @@ pub(crate) async fn create_token(
         scope: None,
                         client_id: None,
 });
-    super::persist_locked(&state, &cfg)?;
+    // PR #69 round-2 (N1): a failed disk write NEVER leaves an authenticating
+    // token alive in memory (goldfish example) — the push is reverted.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.tokens.retain(|t| t.name != token_name);
+        }
+    })?;
+    drop(cfg);
     Ok((StatusCode::CREATED, Json(TokenCreated {
         name: token_name,
         token,
@@ -375,12 +396,25 @@ pub(crate) async fn delete_token(
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    let before = user.tokens.len();
-    user.tokens.retain(|t| t.name != token_name);
-    if user.tokens.len() == before {
+    let removed: Vec<authx::AuthToken> = user
+        .tokens
+        .iter()
+        .filter(|t| t.name == token_name)
+        .cloned()
+        .collect();
+    if removed.is_empty() {
         return Err((StatusCode::NOT_FOUND, "token introuvable".into()));
     }
-    super::persist_locked(&state, &cfg)?;
+    user.tokens.retain(|t| t.name != token_name);
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            for t in removed.clone() {
+                u.tokens.push(t);
+            }
+        }
+    })?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -414,13 +448,22 @@ pub(crate) async fn rotate_token(
         .iter_mut()
         .find(|t| t.name == token_name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "token introuvable".into()))?;
+    // PR #69 round-2 (N1): snapshot BEFORE the mutation — a failed disk
+    // write reverts the live rotation (the OLD token value stays valid).
+    let old_tok = tok.clone();
     tok.token_hash = authx::hash_token(&token);
     tok.created_at = Some(authx::now_epoch());
     tok.last_used_at = None;
     // Le rollout RENOUVELLE la fin de vie (#11) : c'est le moyen prévu
     // de prolonger un agent — pas de token permanent, un nouveau bail.
     tok.expires_at = Some(authx::now_epoch() + token_ttl);
-    super::persist_locked(&state, &cfg)?;
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            if let Some(t) = u.tokens.iter_mut().find(|t| t.name == token_name) {
+                *t = old_tok.clone();
+            }
+        }
+    })?;
     Ok(Json(TokenCreated {
         name: token_name,
         token,
@@ -443,8 +486,15 @@ pub(crate) async fn set_max_sites(
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_max = user.max_sites;
     user.max_sites = req.max_sites;
-    super::persist_locked(&state, &cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.max_sites = old_max;
+        }
+    })?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -471,8 +521,15 @@ pub(crate) async fn set_required_totp(
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_required = user.required_totp;
     user.required_totp = req.required;
-    super::persist_locked(&state, &cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.required_totp = old_required;
+        }
+    })?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -131,9 +131,13 @@ pub(crate) async fn update_git(
         },
         ..cfg.git.clone()
     };
+    let old_git = cfg.git.clone();
     cfg.git = git;
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| c.git = old_git.clone()) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     let out = admin_status(&cfg);
     drop(cfg);
     Ok(Json(out))
@@ -220,6 +224,9 @@ pub(crate) async fn update_smtp(
         Some("") | None => cfg.smtp.password.clone(),
         Some(p) => p.to_string(),
     };
+    // PR #69 round-2 (N1): snapshot BEFORE the mutation; a failed disk write
+    // reverts the live change too.
+    let old_smtp = cfg.smtp.clone();
     cfg.smtp = crate::store::SmtpConfig {
         enabled: req.enabled.unwrap_or(cfg.smtp.enabled),
         host: req.host.unwrap_or_else(|| cfg.smtp.host.clone()),
@@ -229,8 +236,10 @@ pub(crate) async fn update_smtp(
         password,
         from: req.from.unwrap_or_else(|| cfg.smtp.from.clone()),
     };
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| c.smtp = old_smtp.clone()) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     let out = smtp_status(&cfg);
     drop(cfg);
     Ok(Json(out))
@@ -341,6 +350,9 @@ pub(crate) async fn update_environment(
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
     // disk persist — closes the read-clone/persist lost-update window.
     let mut cfg = state.cfg.write().expect("lock config");
+    // PR #69 round-2 (N1): snapshot BEFORE the mutation; a failed disk write
+    // reverts the live change too.
+    let old_env = cfg.environments.get(&name).cloned();
     let env = cfg
         .environments
         .get_mut(&name)
@@ -379,8 +391,14 @@ pub(crate) async fn update_environment(
         env.min_free_disk_mb = req.min_free_disk_mb;
     }
     let out = env_admin(&name, env);
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(old) = &old_env {
+            c.environments.insert(name.clone(), old.clone());
+        }
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     drop(cfg);
     Ok(Json(out))
 }
@@ -445,8 +463,13 @@ pub(crate) async fn create_profile(
         max_apps: req.max_apps,
         storage_mb: req.storage_mb,
     });
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+        c.auth.profiles.retain(|p| p.name != name);
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     drop(cfg);
     Ok(Json(serde_json::json!({ "created": name })))
 }
@@ -466,6 +489,12 @@ pub(crate) async fn update_profile(
         .iter_mut()
         .find(|p| p.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "profil introuvable".to_string()))?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    let old = (
+        p.max_sites_static,
+        p.max_apps,
+        p.storage_mb,
+    );
     if let Some(m) = req.max_sites_static {
         p.max_sites_static = Some(m);
     }
@@ -475,8 +504,16 @@ pub(crate) async fn update_profile(
     if let Some(m) = req.storage_mb {
         p.storage_mb = Some(m);
     }
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(p) = c.auth.profiles.iter_mut().find(|p| p.name == name) {
+            p.max_sites_static = old.0;
+            p.max_apps = old.1;
+            p.storage_mb = old.2;
+        }
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     drop(cfg);
     Ok(Json(serde_json::json!({ "updated": name })))
 }
@@ -506,13 +543,21 @@ pub(crate) async fn delete_profile(
             "des utilisateurs utilisent ce profil — réassignez-les d'abord".into(),
         ));
     }
-    let before = cfg.auth.profiles.len();
-    cfg.auth.profiles.retain(|p| p.name != name);
-    if cfg.auth.profiles.len() == before {
+    let removed = cfg.auth.profiles.iter().find(|p| p.name == name).cloned();
+    if removed.is_none() {
         return Err((StatusCode::NOT_FOUND, "profil introuvable".into()));
     }
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    cfg.auth.profiles.retain(|p| p.name != name);
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too
+    // (the EXACT removed profile comes back — count and fields preserved).
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(p) = removed.clone() {
+            c.auth.profiles.push(p);
+        }
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -582,11 +627,13 @@ pub(crate) async fn set_user_role(
         }
         let old = u.role.clone();
         u.role = req.role.clone();
-        if let Err(m) = crate::store::persist_locked(&state, &cfg) {
-            // failed disk write: roll the live change back, memory == disk
-            if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == name) {
-                u.role = old;
+        // N1 (PR #69 round 2): on a failed disk write the live change is
+        // rolled back too (memory == disk) — via the shared helper.
+        if let Err(m) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+                u.role = old.clone();
             }
+        }) {
             drop(cfg);
             return Err((StatusCode::INTERNAL_SERVER_ERROR, m));
         }
@@ -616,7 +663,9 @@ pub(crate) async fn set_user_role(
 
 /// R7-L (PR #69 review): defense in depth — keep only printable ASCII in the
 /// audit fields, so a hostile value can never smuggle log-forging payloads.
-fn audit_field(s: &str) -> String {
+/// pub(crate) so the MCP dispatch site (mcp.rs) audits its refusals in the
+/// same format (M3, PR #69 round 2).
+pub(crate) fn audit_field(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
         .collect()
@@ -642,9 +691,17 @@ pub(crate) async fn set_user_profile(
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_profile = user.profile.clone();
     user.profile = req.profile;
-    crate::store::persist_locked(&state, &cfg)
-        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.profile = old_profile.clone();
+        }
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
     drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }

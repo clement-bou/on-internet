@@ -41,6 +41,21 @@ pub(crate) fn persist_locked(state: &AppState, cfg: &Config) -> Result<(), (Stat
     crate::store::persist_locked(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
+/// PR #69 round-2 fix (N1): persist + revert — on a failed disk write the
+/// `revert` closure undoes the live mutation (memory == disk again), then
+/// the mapped error propagates. Same WRITE-guard contract as persist_locked.
+pub(crate) fn persist_or_revert<F>(
+    state: &AppState,
+    cfg: &mut Config,
+    revert: F,
+) -> Result<(), (StatusCode, String)>
+where
+    F: FnOnce(&mut Config),
+{
+    crate::store::persist_or_revert(state, cfg, revert)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
 pub(crate) fn secure_request(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
@@ -312,6 +327,7 @@ async fn set_preferences(
         .iter_mut()
         .find(|u| u.name == identity.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_public = user.default_public;
     if let Some(p) = req.default_public {
         user.default_public = p;
     }
@@ -326,7 +342,12 @@ async fn set_preferences(
         default_public: user.default_public,
         max_tokens,
     };
-    persist_locked(&state, &cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+            u.default_public = old_public;
+        }
+    })?;
     drop(cfg);
     Ok(Json(out))
 }
