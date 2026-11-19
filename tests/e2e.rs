@@ -4776,3 +4776,85 @@ async fn ac47_voluntary_change_keeps_m2_semantics() {
     assert!(body.get("must_change_password").is_none() || body["must_change_password"] != true,
         "voluntary change never raises the flag: {body}");
 }
+
+// ---------- E1 phase 3 (#53): vitrine apex + skeletons + i18n onboarding ----------
+
+/// AC-48: the apex root (backend route /vitrine) serves the PUBLIC vitrine to
+/// an anonymous visitor: 200, key sections (hero, use cases, sign-in CTA),
+/// placeholders substituted, per-session CSRF embedded, no panel marker.
+#[tokio::test]
+async fn ac48_vitrine_anonymous_apex() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("vitrine-anon").await;
+    let res = i.req("GET", "/vitrine").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "anonymous /vitrine serves the vitrine page");
+    assert_eq!(
+        res.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store, must-revalidate"),
+        "vitrine is never browser-cached, same as the panel"
+    );
+    let html = res.text().await.unwrap();
+    assert!(html.contains("id=\"vitrine\""), "vitrine root marker");
+    assert!(html.contains("id=\"vitrine-hero\""), "positioning hero section");
+    assert!(html.contains("id=\"use-cases\""), "use-cases section");
+    assert!(html.contains("id=\"signin\""), "CTA sign-in section");
+    assert!(html.contains("data-i18n=\"vitrine_hero_title\""), "hero copy goes through i18n keys");
+    assert!(html.contains("src=\"/i18n-a.js\""), "i18n scripts loaded same-origin");
+    assert!(!html.contains("/*__API_BASE__*/"), "API base placeholder substituted");
+    assert!(!html.contains("/*__CSRF__*/"), "CSRF placeholder substituted");
+    assert!(html.contains("window.__CSRF__ = \""), "per-session CSRF token embedded so the login POST passes the guard");
+    assert!(!html.contains("__PANEL_KIND__"), "the vitrine is not a panel shell");
+}
+
+/// AC-49: a LOGGED-IN session on the apex root keeps today's behavior — the
+/// same user panel shell as /panel (kind=user, client-side redirect to
+/// https://<user>.<domain>/). The anonymous subdomain /panel login shell is
+/// unchanged (ac27 contract).
+#[tokio::test]
+async fn ac49_vitrine_logged_in_keeps_panel_behavior() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("vitrine-auth").await;
+    // real session cookie (harness admin account, no CSRF needed pre-session)
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "admin login");
+    let cookie = session_cookie(&res).expect("admin session cookie");
+
+    let res = i.req("GET", "/vitrine").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "logged-in apex root keeps the user panel shell (today's behavior)");
+    assert!(!html.contains("id=\"vitrine\""), "no vitrine for a logged-in session");
+    assert!(!html.contains("/*__API_BASE__*/"), "placeholders substituted on the panel shell too");
+
+    // anonymous /panel on a user namespace: still the login shell, not the vitrine
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonymous /panel still the login shell (ac27)");
+    assert!(!html.contains("id=\"vitrine\""), "the subdomain login shell is not the vitrine");
+}
+
+/// AC-50 (with AC-1/AC-2): the served panel HTML pins the phase-3 behaviors —
+/// skeleton placeholders on every list loader while data is in flight, and
+/// the language switch re-rendering ALL onboarding steps (agent grid included).
+#[tokio::test]
+async fn ac50_panel_skeletons_and_onboarding_i18n_pins() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("panel-phase3").await;
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    // AC-1: skeleton helper + skeleton calls in every list loader
+    assert!(html.contains(".skel {"), "skeleton CSS served");
+    assert!(html.contains("function skel("), "skeleton helper served");
+    assert!(html.contains("list.innerHTML = skel(3);"), "sites list skeleton");
+    assert!(html.matches("skelOnce(").count() >= 7, "users/sessions/storage/shared/requests/profiles/tokens lists all show skeletons while loading");
+    // AC-2: language switch re-renders every onboarding step in the new language
+    assert!(html.contains("if (ONBOARD.view === 'grid') renderAgentGrid();"), "agent-grid step re-renders on language switch");
+    assert!(html.contains("renderSetup(ONBOARD.key, ONBOARD.token)"), "agent-setup step re-renders on language switch");
+    assert!(html.contains("if (ONBOARD.view === 'usage') renderUsage();"), "usage step re-renders on language switch");
+}

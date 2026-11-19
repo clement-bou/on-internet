@@ -22,6 +22,7 @@ use crate::store::{persist as persist_cfg, AppState, Config};
 use crate::api::auth_routes::Whoami;
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
+const VITRINE_HTML: &str = include_str!("../../ui/vitrine.html");
 const I18N_JS_A: &str = include_str!("../../ui/i18n-a.js");
 const I18N_JS_B: &str = include_str!("../../ui/i18n-b.js");
 const I18N_JS_C: &str = include_str!("../../ui/i18n-c.js");
@@ -166,6 +167,38 @@ async fn panel(
                     .replace("/*__PANEL_KIND__*/", "admin")
             }
         }
+    };
+    (
+        [
+            (header::CACHE_CONTROL, "no-store, must-revalidate"),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        ],
+        Html(body),
+    )
+}
+
+/// Public vitrine served on the apex root (E1 phase 3, issue #53): nginx
+/// proxies `location = /` of the apex vhost to this route. ANONYMOUS visitors
+/// get the product page (ui/vitrine.html — positioning, use cases, CTA to
+/// sign-in); a LOGGED-IN session keeps today's behavior: the same user panel
+/// shell as /panel (kind=user), which client-side redirects to
+/// https://<user>.<domain>/. The subdomain /panel login shell is untouched
+/// (ac27). CSRF embedded from the raw cookie in both branches so the login
+/// POST on the vitrine passes the guard (same pattern as the panel shell).
+async fn vitrine(
+    identity: crate::authx::OptionalIdentity,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let csrf = crate::csrf_embed(cookie);
+    let body = match &identity.0 {
+        None => VITRINE_HTML
+            .replace("/*__API_BASE__*/", "")
+            .replace("/*__CSRF__*/", &csrf),
+        Some(_) => INDEX_HTML
+            .replace("/*__API_BASE__*/", "")
+            .replace("/*__CSRF__*/", &csrf)
+            .replace("/*__PANEL_KIND__*/", "user"),
     };
     (
         [
@@ -359,6 +392,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/ns-access", get(home::ns_access))
         .route("/home", get(home::home_page))
         .route("/panel", get(panel))
+        .route("/vitrine", get(vitrine))
         .route("/auth/preferences", axum::routing::put(set_preferences))
         .route("/auth/rename-username", axum::routing::put(users::rename_self_username))
         .route("/mcp", post(crate::mcp::post_mcp))
@@ -495,4 +529,21 @@ pub fn router(state: AppState) -> Router {
         .route("/archive/{name}/restore", post(sites::restore_site))
         .route("/archive/{name}", axum::routing::delete(sites::purge_archive))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vitrine_html_has_root_marker_and_placeholders() {
+        // E1 phase 3 (#53): the vitrine page served on the apex root must
+        // carry its root marker (e2e ac48) and the placeholders the handler
+        // substitutes (API base + per-session CSRF token).
+        assert!(super::VITRINE_HTML.contains("id=\"vitrine\""));
+        assert!(super::VITRINE_HTML.contains("id=\"use-cases\""));
+        assert!(super::VITRINE_HTML.contains("id=\"signin\""));
+        assert!(super::VITRINE_HTML.contains("/*__API_BASE__*/"));
+        assert!(super::VITRINE_HTML.contains("/*__CSRF__*/"));
+        // never the panel marker: the vitrine is not a panel shell
+        assert!(!super::VITRINE_HTML.contains("/*__PANEL_KIND__*/"));
+    }
 }

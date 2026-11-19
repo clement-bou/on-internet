@@ -96,10 +96,12 @@ fn home_dashboard_root_wired() {
 fn apex_entry_wired() {
     // L'apex est la porte d'entrée publique : login (/ -> /panel), magic
     // links (/auth/), endpoint MCP canonique (/mcp) ; le reste -> admin.
+    // E1 phase 3 (#53): the apex root now proxies to /vitrine — the public
+    // vitrine for anonymous visitors, the user panel shell when logged in.
     let apex = include_str!("../deploy/nginx/on-internet-apex.conf");
     assert!(apex.contains("server_name on-internet.cloud www.on-internet.cloud;"));
     assert!(apex.contains("location = / {"));
-    assert!(apex.contains("proxy_pass http://127.0.0.1:8180/panel;"));
+    assert!(apex.contains("proxy_pass http://127.0.0.1:8180/vitrine;"));
     assert!(apex.contains("location /auth/ {"));
     assert!(apex.contains("location = /mcp {"));
     assert!(apex.contains("location = /.well-known/oauth-authorization-server {"));
@@ -147,6 +149,7 @@ fn ensure_net_self_heals_garage_on_all_app_networks() {
 /// Refonte panel admin (2026-11-03) : la navigation est une sidebar à 5
 /// pages, plus d'onglets horizontaux. Verrouille la structure.
 const INDEX_HTML: &str = include_str!("../ui/index.html");
+const VITRINE_HTML: &str = include_str!("../ui/vitrine.html");
 
 #[test]
 fn admin_panel_sidebar_structure() {
@@ -158,6 +161,26 @@ fn admin_panel_sidebar_structure() {
     assert!(INDEX_HTML.contains("data-ureset"), "bouton reset password par user disparu");
     // placeholders « bientôt » dans les réglages
     assert!(INDEX_HTML.contains("setup_coming_soon"), "placeholders setup manquants");
+}
+
+const APEX_CONF: &str = include_str!("../deploy/nginx/on-internet-apex.conf");
+
+/// E1 phase 3 (#53): the apex root proxies to the /vitrine route, the vitrine
+/// page carries its key sections + substitutable placeholders, static assets
+/// stay same-origin on the apex, and the panel pins skeletons + the onboarding
+/// re-render on language switch (e2e ac48/ac50 pin the same markers).
+#[test]
+fn apex_vitrine_and_panel_phase3_structure() {
+    assert!(APEX_CONF.contains("proxy_pass http://127.0.0.1:8180/vitrine;"), "apex / must proxy to /vitrine");
+    assert!(APEX_CONF.contains("^/i18n-[abc]"), "i18n assets proxied same-origin on the apex");
+    for id in ["id=\"vitrine\"", "id=\"vitrine-hero\"", "id=\"use-cases\"", "id=\"signin\""] {
+        assert!(VITRINE_HTML.contains(id), "missing in vitrine.html: {id}");
+    }
+    assert!(VITRINE_HTML.contains("/*__API_BASE__*/") && VITRINE_HTML.contains("/*__CSRF__*/"), "vitrine placeholders must be substituted by the handler");
+    assert!(!VITRINE_HTML.contains("/*__PANEL_KIND__*/"), "vitrine is not a panel shell");
+    assert!(INDEX_HTML.contains("function skel("), "skeleton helper missing from the panel");
+    assert!(INDEX_HTML.contains("skelOnce("), "list loaders must show skeletons while loading");
+    assert!(INDEX_HTML.contains("ONBOARD.view === 'grid'"), "agent-grid step must re-render on language switch");
 }
 
 /// Les fichiers i18n sont des Object.assign/I18N mergés à la main : une
@@ -262,6 +285,7 @@ fn i18n_keys_used_by_ui_exist() {
     let en = en_blocks(&[a, b, c]);
     let mut keys = ui_keys(include_str!("../ui/index.html"));
     keys.extend(ui_keys(include_str!("../ui/home.html")));
+    keys.extend(ui_keys(include_str!("../ui/vitrine.html"))); // E1 phase 3 (#53): the vitrine is scanned too
     keys.sort();
     keys.dedup();
     let mut missing: Vec<String> = keys

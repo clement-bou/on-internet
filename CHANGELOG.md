@@ -6,6 +6,21 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E1 phase 3 — public vitrine on the apex + panel skeletons + i18n onboarding (#53)
+- Public vitrine page (ui/vitrine.html, liquid-glass) served on the apex root
+  for ANONYMOUS visitors (positioning, use cases, CTA to sign-in); logged-in
+  sessions keep today's behavior (user panel shell -> redirect to
+  `<user>.<domain>/`). Backend: new `/vitrine` route (src/api/mod.rs, minimal
+  Rust touch); apex nginx `location = /` now proxies to `/vitrine`, i18n +
+  favicon assets proxied same-origin on the apex. Subdomain `/panel` login
+  shell unchanged (ac27).
+- Panel skeletons (`.skel`) on every list loader while data is in flight
+  (sites, users, sessions, storage, shared, invite requests, profiles, tokens).
+- Language switch re-renders EVERY onboarding step in the chosen language
+  (agent grid included — setup/usage already were).
+- All new user-facing strings via ui/i18n-c.js (en + fr), vitrine keys scanned
+  by conf_lint. e2e ac48/ac49/ac50 pin the contracts.
+
 ### Security — SEC-batch-1: fail-closed access gate, feedback abuse caps, TOTP throttle (2026-11-19, PR #46, merge 8b7885a)
 - **Audit fix rank 2 (SEC-3 + SEC-5 + SEC-2)**, per specs/SEC-batch-1.md
   (spec-review apex before code, redteam verdict CLOSED):
