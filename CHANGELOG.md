@@ -6,6 +6,26 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Process audit P0-P2 batch (#56-#60) — 2026-11-19, PR #64, merge 6b63d30
+- Merged via PR #64 (squash 6b63d30, owner go). CI 5/5 green on head 4f41f0c
+  (changes / spec-review-gate / build / doc_lint / audit). CD green on the
+  self-hosted runner, prod smoke healthz 200 (systemd restart 18:54:43 UTC).
+- AGENTS.md + PR template: formal GitHub APPROVE reviews required (>=1 from a
+  different identity than the PR author; >=2 goldfish+redteam on security
+  surfaces; doc-repo verdicts must also be posted on GitHub) — #56.
+- Branch-protection checklist + test-PR plan delivered in on-internet-doc
+  ops/branch-protection-checklist.md; the Settings change is an owner action
+  — #57 stays open.
+- ci.yml: doc_lint job with on-internet-doc cloned as sibling ../on-internet-doc
+  (read-only PAT secret DOC_REPO_READ_PAT, prefix-env git config, base64
+  newline-stripped); fails loudly when the sibling is missing — #58.
+- ROADMAP claims table: immutable Since (UTC) + new Released (UTC) column,
+  enforced structurally by doc_lint — #59.
+- spec-review-gate hardened: link target must resolve (realpath-confined to
+  the workspace/doc sibling, or https://github.com/clement-bou/ URL with real
+  blob/issue/PR/comment target), extended security-surface list, merge-base
+  diff with --no-renames and core.quotepath=false — #60.
+
 ### E3-S2 — session revocation UI (#15): user self-service + admin per-user
 - Account page session rows now show user-agent + created/last-seen dates
   alongside the existing per-session revoke and revoke-all.
