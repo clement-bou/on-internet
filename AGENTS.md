@@ -35,6 +35,8 @@ discipline). External vuln reports: private channel only.
 4. Claim: edit the claims table (story, agent, UTC time, handoff link) AND
    PUSH the doc repo — the push IS the claim. Open the draft PR (or work
    branch) immediately. Never start a story someone else has claimed.
+   On release: NEVER edit the `Since (UTC)` cell — fill the `Released (UTC)`
+   column instead; cycle-time metrics are computed as Released − Since (#59).
 5. Execution dispatch (owner rule, 2026-11-19): ALL story/epic development
    happens in a DEDICATED SUBAGENT (fresh session, per-story worktree). The
    main session coordinates — claims, spec-review orchestration, reviews by
