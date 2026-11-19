@@ -142,40 +142,50 @@ fn doc_artifacts_carry_front_matter() {
         }
     }
 
-    // --- claims-table structure (#59, redteam F7 on PR #64): the claims
+    // --- claims-table structure (#59, redteam F7/R2-F7 on PR #64): the claims
     // table MUST carry a "Since (UTC)" column (immutable by rule, AGENTS.md
     // 1.4 — immutability itself is procedural; here we check structure) and
     // a "Released (UTC)" column. Since cells must be full UTC timestamps
     // (YYYY-MM-DD HH:MM); Released cells empty or UTC date/datetime.
-    if let Ok(content) = std::fs::read_to_string(format!("{DOC_REPO}/ROADMAP.md")) {
-        let rel = format!("{DOC_REPO}/ROADMAP.md");
-        match content.find("## Claims in progress") {
-            None => problems.push(format!("{rel}: '## Claims in progress' section missing")),
-            Some(start) => {
-                let rest = &content[start..];
-                let end = rest.find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
-                let section = &rest[..end];
-                if !section.contains("| Since (UTC) | Released (UTC) |") {
-                    problems.push(format!("{rel}: claims table header must contain '| Since (UTC) | Released (UTC) |' (#59)"));
-                }
-                let mut seen_header = false;
-                for l in section.lines() {
-                    if !l.starts_with('|') { continue; }
-                    if l.contains("Since (UTC)") { seen_header = true; continue; }
-                    // separator row: only |, -, space, :
-                    if l.chars().all(|c| c == '|' || c == '-' || c == ' ' || c == ':') { continue; }
-                    if !seen_header { continue; }
-                    let cells: Vec<&str> = l.split('|').map(|c| c.trim()).collect();
-                    // ['', story, claimed, since, released, state, '']
-                    if cells.len() < 6 {
-                        problems.push(format!("{rel}: claims row has {} cells, expected >= 6 (Story/Claimed/Since/Released/State)", cells.len()));
-                        continue;
+    // R2-F7: fail LOUD when ROADMAP.md is unreadable (no silent skip), and
+    // inside the table (after the header) any non-empty line that does not
+    // start with '|' at column 0 is flagged.
+    let rel = format!("{DOC_REPO}/ROADMAP.md");
+    match std::fs::read_to_string(&rel) {
+        Err(e) => problems.push(format!("{rel}: unreadable ({e}) — claims-table check cannot run (redteam R2-F7)")),
+        Ok(content) => {
+            match content.find("## Claims in progress") {
+                None => problems.push(format!("{rel}: '## Claims in progress' section missing")),
+                Some(start) => {
+                    let rest = &content[start..];
+                    let end = rest.find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
+                    let section = &rest[..end];
+                    if !section.contains("| Since (UTC) | Released (UTC) |") {
+                        problems.push(format!("{rel}: claims table header must contain '| Since (UTC) | Released (UTC) |' (#59)"));
                     }
-                    if !is_utc_datetime(cells[3]) {
-                        problems.push(format!("{rel}: claims row Since (UTC) must be 'YYYY-MM-DD HH:MM', got '{}'", cells[3]));
-                    }
-                    if !cells[4].is_empty() && !is_utc_date(cells[4]) && !is_utc_datetime(cells[4]) {
-                        problems.push(format!("{rel}: claims row Released (UTC) must be empty or a UTC date/datetime, got '{}'", cells[4]));
+                    let mut seen_header = false;
+                    for l in section.lines() {
+                        if l.contains("Since (UTC)") && l.starts_with('|') { seen_header = true; continue; }
+                        // separator row: starts with '|' and only |, -, space, :
+                        if l.starts_with('|') && l.chars().all(|c| c == '|' || c == '-' || c == ' ' || c == ':') { continue; }
+                        // R2-F7: inside the table, a non-empty line must be a row at column 0
+                        if seen_header && !l.trim().is_empty() && !l.starts_with('|') {
+                            problems.push(format!("{rel}: non-empty line inside the claims table does not start with '|' at column 0: '{}'", &l[..l.len().min(80)]));
+                            continue;
+                        }
+                        if !l.starts_with('|') { continue; }
+                        let cells: Vec<&str> = l.split('|').map(|c| c.trim()).collect();
+                        // ['', story, claimed, since, released, state, '']
+                        if cells.len() < 6 {
+                            problems.push(format!("{rel}: claims row has {} cells, expected >= 6 (Story/Claimed/Since/Released/State)", cells.len()));
+                            continue;
+                        }
+                        if !is_utc_datetime(cells[3]) {
+                            problems.push(format!("{rel}: claims row Since (UTC) must be 'YYYY-MM-DD HH:MM', got '{}'", cells[3]));
+                        }
+                        if !cells[4].is_empty() && !is_utc_date(cells[4]) && !is_utc_datetime(cells[4]) {
+                            problems.push(format!("{rel}: claims row Released (UTC) must be empty or a UTC date/datetime, got '{}'", cells[4]));
+                        }
                     }
                 }
             }
