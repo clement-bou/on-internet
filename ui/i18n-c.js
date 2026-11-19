@@ -795,3 +795,42 @@ const I18N_C13 = {
 for (const [code, dict] of Object.entries(I18N_C13)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- public vitrine on the apex (E1 phase 3, #53) ---
+const I18N_C14 = {
+  en: { vitrine_hero_title: 'One platform to publish, share and drive with your agents',
+    vitrine_hero_sub: 'on-internet gives every page and app its own live subdomain, with in-place editing, versioning, access sharing and an MCP endpoint your AI agents can call.',
+    vitrine_uc_title: 'What people build on it',
+    vitrine_uc1: 'Personal sites and portfolios',
+    vitrine_uc1d: 'Publish any HTML page and get a clean https://<name>.on-internet.cloud URL in seconds.',
+    vitrine_uc2: 'Team microsites and previews',
+    vitrine_uc2d: 'Share a private preview link with the accounts you choose, no deploy pipeline needed.',
+    vitrine_uc3: 'Agent-driven apps',
+    vitrine_uc3d: 'Expose an MCP endpoint so your AI agents create, update and monitor your sites on their own.',
+    vitrine_cta_signin: 'Sign in to publish',
+    vitrine_signin_title: 'Sign in to your space',
+    vitrine_invite_hint: 'No account yet? Ask an administrator for an invitation.',
+    vitrine_footer: 'on-internet — your corner of the internet' },
+  fr: { vitrine_hero_title: 'Une plateforme pour publier, partager et piloter avec tes agents',
+    vitrine_hero_sub: 'on-internet donne à chaque page et app son propre sous-domaine live, avec édition en place, versioning, partage d\'accès et un endpoint MCP appelable par tes agents IA.',
+    vitrine_uc_title: 'Ce qu\'on y construit',
+    vitrine_uc1: 'Sites perso et portfolios',
+    vitrine_uc1d: 'Publie n\'importe quelle page HTML et reçois une URL propre https://<name>.on-internet.cloud en quelques secondes.',
+    vitrine_uc2: 'Microsites d\'équipe et previews',
+    vitrine_uc2d: 'Partage un lien de preview privé avec les comptes de ton choix, sans pipeline de déploiement.',
+    vitrine_uc3: 'Apps pilotées par agents',
+    vitrine_uc3d: 'Expose un endpoint MCP pour que tes agents IA créent, mettent à jour et surveillent tes sites en autonomie.',
+    vitrine_cta_signin: 'Connecte-toi pour publier',
+    vitrine_signin_title: 'Connecte-toi à ton espace',
+    vitrine_invite_hint: 'Pas encore de compte ? Demande une invitation à un administrateur.',
+    vitrine_footer: 'on-internet — ton coin d\'internet' }
+};
+for (const [code, dict] of Object.entries(I18N_C14)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
+
+// --- shared language-menu metadata (flags + native names), E1 phase 3 (#53).
+// Defined here (ui/i18n-* is the only French-tolerant place) so that pages
+// without the panel's inline copy (the public vitrine) can reuse them.
+const LANG_FLAGS = { en: '\u{1F1EC}\u{1F1E7}', fr: '\u{1F1EB}\u{1F1F7}', de: '\u{1F1E9}\u{1F1EA}', es: '\u{1F1EA}\u{1F1F8}', it: '\u{1F1EE}\u{1F1F9}', pt: '\u{1F1E5}\u{1F1F9}', nl: '\u{1F1F3}\u{1F1F1}', pl: '\u{1F1F5}\u{1F1F1}', sv: '\u{1F1F8}\u{1F1EA}', da: '\u{1F1E9}\u{1F1B0}', fi: '\u{1F1EB}\u{1F1EE}', nb: '\u{1F1F3}\u{1F1F4}', cs: '\u{1F1E8}\u{1F1FF}', sk: '\u{1F1F8}\u{1F1F0}', hu: '\u{1F1ED}\u{1F1FA}', ro: '\u{1F1F7}\u{1F1F4}', bg: '\u{1F1E7}\u{1F1EC}', el: '\u{1F1EC}\u{1F1F7}', hr: '\u{1F1ED}\u{1F1F7}', sl: '\u{1F1F8}\u{1F1EE}', et: '\u{1F1EA}\u{1F1EA}', lv: '\u{1F1F1}\u{1F1FB}', lt: '\u{1F1F1}\u{1F1F9}', mt: '\u{1F1F2}\u{1F1F9}', ga: '\u{1F1EE}\u{1F1EA}' };
+const LANG_NAMES = { en: 'English', fr: 'Fran\u00e7ais', de: 'Deutsch', es: 'Espa\u00f1ol', it: 'Italiano', pt: 'Portugu\u00eas', nl: 'Nederlands', pl: 'Polski', sv: 'Svenska', da: 'Dansk', fi: 'Suomi', nb: 'Norsk', cs: '\u010ce\u0161tina', sk: 'Sloven\u010dina', hu: 'Magyar', ro: 'Rom\u00e2n\u0103', bg: '\u0411\u044a\u043b\u0433\u0430\u0440\u0441\u043a\u0438', el: '\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac', hr: 'Hrvatski', sl: 'Sloven\u0161\u010dina', et: 'Eesti', lv: 'Latvie\u0161u', lt: 'Lietuvi\u0173', mt: 'Malti', ga: 'Gaeilge' };

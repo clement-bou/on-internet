@@ -676,6 +676,9 @@ function applyI18n() {
       applyI18n();
       // re-rendu des vues dynamiques dans la nouvelle langue
       if (!$('app').classList.contains('hidden') && ME) { refresh(); return; }
+      // E1 phase 3 (AC-2): every onboarding step re-renders on language
+      // switch, including the agent grid (setup/usage were already covered).
+      if (ONBOARD.view === 'grid') renderAgentGrid();
       if (ONBOARD.view === 'setup' && ONBOARD.key) renderSetup(ONBOARD.key, ONBOARD.token);
       if (ONBOARD.view === 'usage') renderUsage();
     });
@@ -750,6 +753,11 @@ async function busy(sel, fn) {
   try { return await fn(); } finally { b.disabled = false; b.classList.remove('busy'); }
 }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// Skeleton placeholders shown in a list container while its API call is in
+// flight (E1 phase 3, AC-1). The data-loaded guard keeps search-keystroke
+// refetches from flashing skeletons after the first render.
+function skel(n) { return Array.from({ length: n || 3 }, () => '<div class="skel"></div>').join(''); }
+function skelOnce(box, n) { if (box && !box.dataset.loaded) box.innerHTML = skel(n); }
 function fmtDate(ep) { return ep ? new Date(ep * 1000).toLocaleDateString(LANG + '-' + LANG.toUpperCase(), { day:'numeric', month:'short', year:'numeric' }) : '—'; }
 function fmtDateTime(ep) { return ep ? new Date(ep * 1000).toLocaleString(LANG + '-' + LANG.toUpperCase(), { day:'numeric', month:'short', hour:'2-digit', minute:'2-digit' }) : t('never'); }
 function fmtBytes(b) {
@@ -825,8 +833,10 @@ async function refresh() {
 
 async function loadRequests() {
   const card = $('requests-card'), box = $('requests-list');
+  if (!box.dataset.loaded) { card.classList.remove('hidden'); skelOnce(box, 2); }
   try {
     const all = await api('GET', '/auth/invite-requests');
+    box.dataset.loaded = '1';
     const reqs = all.filter(x => matchQ(Q.req, x));
     card.classList.toggle('hidden', !all.length);
     if (!all.length) return;
@@ -862,8 +872,10 @@ async function loadRequests() {
 
 async function loadStorage() {
   const card = $('storage-card'), box = $('storage-list');
+  skelOnce(box, 3);
   try {
     const r = await api('GET', '/buckets');
+    box.dataset.loaded = '1';
     const pct = r.quota_bytes ? Math.min(100, Math.round(100 * r.used_bytes / r.quota_bytes)) : 0;
     $('storage-summary').textContent = fmtBytes(r.used_bytes) + ' / ' + fmtBytes(r.quota_bytes) + ' \u00b7 ' + r.buckets.length + ' / ' + r.quota_buckets + ' ' + t('buckets_count');
     $('storage-bar').style.width = pct + '%';
@@ -878,8 +890,10 @@ async function loadStorage() {
 
 async function loadShared() {
   const card = $('shared-card'), box = $('shared-list');
+  if (!box.dataset.loaded) { card.classList.remove('hidden'); skelOnce(box, 3); }
   try {
     const all = await api('GET', '/sites/shared');
+    box.dataset.loaded = '1';
     const sites = all.filter(x => matchQ(Q.shared, x));
     card.classList.toggle('hidden', !all.length);
     if (!all.length) return;
@@ -1295,7 +1309,7 @@ async function loadArchive() {
 
 async function loadSites() {
   const list = $('sites-list');
-  list.innerHTML = '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
+  list.innerHTML = skel(3);
   try {
     if (ME.role === 'admin') {
       const [sites, activity, hostm] = await Promise.all([
@@ -1878,6 +1892,8 @@ function gitLinkFor(s) {
 }
 
 async function loadUsers() {
+  const wrap = $('users-table-wrap');
+  skelOnce(wrap, 4);
   try {
     if (ME.role === 'admin') {
       if (!PROFILES || !PROFILES.length) { try { await loadProfiles(); } catch (e) {} }
@@ -1885,6 +1901,7 @@ async function loadUsers() {
       try { const g = await api('GET', '/admin/git'); GIT_REMOTE = g.remote || ''; GIT_BRANCH = g.branch || 'main'; } catch (e) {}
     }
     USERS = await api('GET', '/users');
+    wrap.dataset.loaded = '1';
     const sel = $('uf-profile');
     if (sel && !sel.dataset.bound) {
       sel.dataset.bound = '1';
@@ -2189,8 +2206,10 @@ $('btn-username-save').onclick = async () => {
 // ---------- sessions actives (B1a) ----------
 async function loadSessions() {
   const box = $('sessions-list');
+  skelOnce(box, 2);
   try {
     const all = await api('GET', '/auth/sessions');
+    box.dataset.loaded = '1';
     const ss = all.filter(x => matchQ(Q.sessions, x));
     box.innerHTML = ss.map(sess =>
       '<div class="urow"><div><code>' + esc(sess.id.slice(0, 12)) + '</code>'
@@ -2349,8 +2368,10 @@ async function loadEnvironments() {
 let PROFILES = [];
 async function loadProfiles() {
   const box = $('profiles-list');
+  skelOnce(box, 2);
   try {
     const r = await api('GET', '/admin/profiles');
+    box.dataset.loaded = '1';
     PROFILES = r.profiles || [];
     const shown = PROFILES.filter(x => matchQ(Q.profiles, x));
     box.innerHTML = '<table class="ptable"><tr><th>' + esc(t('profile_name')) + '</th><th>' + esc(t('col_static')) + '</th><th>' + esc(t('col_apps')) + '</th><th>' + esc(t('col_storage')) + '</th><th>' + esc(t('col_users')) + '</th><th></th></tr>'
@@ -2453,8 +2474,10 @@ $('btn-pw').onclick = async () => {
 };
 async function loadMyTokens() {
   const box = $('my-tokens');
+  skelOnce(box, 2);
   try {
     const all = await api('GET', '/users/' + encodeURIComponent(ME.name) + '/tokens');
+    box.dataset.loaded = '1';
     const tokens = all.filter(x => matchQ(Q.tokens, x));
     const q = $('tokens-quota');
     if (q) q.textContent = all.length + ' / ' + (ME.max_tokens || 10) + ' ' + t('tokens_count');

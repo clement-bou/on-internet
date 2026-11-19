@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>on-internet</title>
+<link rel="icon" type="image/svg+xml" href="/*__API_BASE__*//favicon.svg">
+<style>
+  :root { color-scheme: light; --bg:#f2f2f7; --bg2:#e9e9ee; --card:rgba(255,255,255,.38); --card2:rgba(255,255,255,.30);
+          --line:rgba(60,60,67,.12); --line2:rgba(60,60,67,.22);
+          --txt:#1d1d1f; --mut:#86868b; --acc:#0071e3; --acc2:#0062d6;
+          --ok:#34c759; --bad:#ff3b30; --warn:#ff9500; --radius:20px;
+          --glass:rgba(242,242,247,.82);
+          --inv-bg:#1c1c1e; --inv-txt:#ffffff;
+          --toast-bg:rgba(255,255,255,.95); }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html { -webkit-text-size-adjust:100%; }
+  html[data-theme="dark"] body { background:
+           radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.66), transparent 62%),
+           radial-gradient(800px 600px at 95% 8%, rgba(191,90,242,.60), transparent 62%),
+           radial-gradient(900px 700px at 85% 95%, rgba(255,45,150,.54), transparent 62%),
+           radial-gradient(700px 500px at 5% 90%, rgba(64,200,255,.56), transparent 62%),
+           linear-gradient(160deg,#0b1220 0%,#1a1230 45%,#2a1220 100%); background-attachment:fixed; }
+  html[data-theme="dark"] .card, html[data-theme="dark"] header.top { box-shadow:inset 0 1px 0 rgba(255,255,255,.07), 0 8px 28px rgba(0,0,0,.35); }
+  html[data-theme="dark"] { color-scheme: dark; --bg:#0b0b0d; --bg2:#1c1c1e; --card:rgba(22,22,26,.34); --card2:rgba(28,28,32,.28);
+          --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.17); --txt:#f2f2f7; --mut:#98989f;
+          --acc:#0a84ff; --acc2:#0a84ff; --ok:#30d158; --bad:#ff453a; --warn:#ff9f0a;
+          --glass:rgba(11,11,13,.78); --inv-bg:#f2f2f7; --inv-txt:#111113;
+          --toast-bg:rgba(28,28,30,.95); }
+  body { color:var(--txt);
+         background:
+           radial-gradient(900px 600px at 12% -5%, rgba(0,113,227,.52), transparent 62%),
+           radial-gradient(800px 600px at 95% 8%, rgba(191,90,242,.48), transparent 62%),
+           radial-gradient(900px 700px at 85% 95%, rgba(255,45,150,.44), transparent 62%),
+           radial-gradient(700px 500px at 5% 90%, rgba(64,200,255,.40), transparent 62%),
+           linear-gradient(160deg,#dbe7ff 0%,#efe4ff 45%,#ffe6f0 100%);
+         background-attachment:fixed;
+         font-family:-apple-system,'Segoe UI',Roboto,system-ui;
+         font-size:15px; line-height:1.5; min-height:100vh; padding:16px 16px 60px;
+         -webkit-font-smoothing:antialiased; }
+  .wrap { max-width:920px; margin:0 auto; }
+  h1 { font-size:1.6rem; letter-spacing:-.025em; font-weight:700; }
+  h2 { font-size:1.25rem; margin-bottom:10px; letter-spacing:-.02em; font-weight:700; }
+  h3 { font-size:1rem; letter-spacing:-.01em; font-weight:650; }
+  .mut { color:var(--mut); font-size:.87rem; }
+  .small { font-size:.8rem; }
+  .card, header.top, #lang-menu {
+          box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 10px 32px rgba(0,0,0,.08);
+          backdrop-filter:blur(22px) saturate(1.7); -webkit-backdrop-filter:blur(22px) saturate(1.7); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:20px; padding:20px 22px;
+          margin-bottom:14px; }
+  .dcard { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px;
+           box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 10px 32px rgba(0,0,0,.08);
+           backdrop-filter:blur(22px) saturate(1.7); -webkit-backdrop-filter:blur(22px) saturate(1.7);
+           transition:transform .15s ease-out, box-shadow .15s ease-out; }
+  .dcard:hover { transform:translateY(-2px); }
+  header.top { display:flex; justify-content:space-between; align-items:center; gap:12px;
+          position:sticky; top:12px; z-index:10; padding:12px 18px; margin:0 0 18px;
+          background:var(--card); border:1px solid var(--line); border-radius:20px; }
+  .brand { display:flex; align-items:center; gap:9px; font-weight:700; font-size:1.05rem; letter-spacing:-.02em; }
+  .brand .dot { width:14px; height:14px; border-radius:5px; background:linear-gradient(135deg,#007aff,#5856d6);
+          display:inline-block; }
+  label { display:block; font-size:.83rem; color:var(--mut); margin:13px 0 6px; font-weight:400; }
+  input { width:100%; background:rgba(118,118,128,.08); border:1px solid transparent;
+         color:var(--txt); border-radius:11px; padding:11px 13px; font-size:.95rem; font-family:inherit;
+         outline:none; transition:border-color .15s, box-shadow .15s; }
+  input:focus { border-color:var(--acc); box-shadow:0 0 0 3.5px rgba(0,122,255,.15); background:var(--card); }
+  button, .btn-primary { background:var(--acc); border:none; color:#fff; border-radius:12px; padding:11px 18px;
+           font-size:.95rem; font-weight:600; cursor:pointer; margin-top:14px; width:100%;
+           font-family:inherit; text-decoration:none; display:inline-block; text-align:center;
+           transition:filter .15s, transform .06s; }
+  button:hover, .btn-primary:hover { filter:brightness(1.07); }
+  button:active, .btn-primary:active { transform:scale(.985); filter:brightness(.95); }
+  button:disabled { opacity:.4; cursor:default; }
+  button.busy { opacity:.5; }
+  button.busy::after { content:''; display:inline-block; width:12px; height:12px; margin-left:8px;
+           border:2px solid rgba(255,255,255,.35); border-top-color:#fff; border-radius:50%;
+           animation:spin .7s linear infinite; vertical-align:-2px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .error { color:var(--bad); font-size:.87rem; margin-top:8px; min-height:1em; }
+  .lang { position:fixed; top:12px; right:14px; width:auto; padding:0 10px; margin:0;
+          height:34px; line-height:34px; font-size:.85rem; background:var(--glass);
+          backdrop-filter:blur(10px); border:none; color:var(--txt);
+          border-radius:10px; z-index:20; box-shadow:0 1px 3px rgba(0,0,0,.1); cursor:pointer; }
+  #backdrop { position:fixed; inset:0; background:rgba(10,10,14,.38); z-index:50; }
+  #lang-menu { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); z-index:60;
+           background:var(--card); border:1px solid var(--line); border-radius:20px;
+           padding:14px; width:min(300px, 92vw); max-height:70vh; overflow-y:auto; }
+  #lang-menu .lopt { display:flex; align-items:center; gap:10px; padding:8px 12px;
+           border-radius:9px; cursor:pointer; font-size:.88rem; }
+  #lang-menu .lopt:hover { background:rgba(118,118,128,.12); }
+  #lang-menu .lopt.on { background:rgba(0,122,255,.12); color:var(--acc); font-weight:600; }
+  .hidden { display:none; }
+  .hero { text-align:center; padding:46px 16px 22px; max-width:640px; margin:0 auto; }
+  .hero h1 { font-size:2.15rem; margin:14px 0 10px; letter-spacing:-.04em;
+             font-family:-apple-system,'SF Pro Display',system-ui; }
+  .hero .sub { color:var(--mut); font-size:.98rem; }
+  .feats { text-align:left; margin:22px auto 8px; max-width:440px; }
+  .feat { display:flex; gap:11px; align-items:flex-start; padding:7px 0; font-size:.93rem; }
+  .feat i { flex:none; width:9px; height:9px; border-radius:99px; margin-top:7px;
+            background:linear-gradient(135deg,#007aff,#5856d6); }
+  .cta-row { margin-top:22px; display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
+  .cta-row .btn-primary { width:auto; margin-top:0; padding:12px 26px; }
+  .vgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px; margin-top:6px; }
+  .vsec { margin:26px 0 10px; }
+  #signin { max-width:440px; margin:30px auto 0; }
+  #toasts { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); z-index:100;
+            display:flex; flex-direction:column; gap:8px; width:min(92vw,420px); }
+  .toast { background:var(--toast-bg); backdrop-filter:blur(14px); border-radius:14px;
+           padding:12px 16px; font-size:.87rem; box-shadow:0 8px 30px rgba(0,0,0,.18); }
+  .toast.err { color:#d0261d; }
+  .toast.ok { color:#1e9e43; }
+  @media (max-width:600px) {
+    body { padding:12px 12px 60px; font-size:14px; }
+    .hero { padding:30px 8px 14px; }
+    .hero h1 { font-size:1.55rem; }
+    .card { padding:14px; border-radius:14px; }
+  }
+</style>
+<script>
+(function () {
+  // theme: oi_theme cookie first (shared across subdomains), then
+  // localStorage, then the system preference
+  var m = document.cookie.match(/(?:^|;\s*)oi_theme=(dark|light)/);
+  var t = m ? m[1] : localStorage.getItem('on-internet_theme');
+  if (!t) t = (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t;
+})();
+function setTheme(v) {
+  localStorage.setItem('on-internet_theme', v);
+  var reg = location.hostname.split('.').slice(-2).join('.');
+  if (/[a-z]/i.test(reg) && !/^\d+(\.\d+)+$/.test(reg))
+    document.cookie = 'oi_theme=' + v + '; Domain=.' + reg + '; Path=/; SameSite=Lax; Max-Age=31536000';
+}
+</script>
+</head>
+<body>
+
+<button id="theme-btn" class="lang" style="right:14px" aria-label="Toggle theme"></button>
+<button id="lang-btn" class="lang" style="right:56px" aria-label="Language"></button>
+<div id="lang-menu" class="hidden"></div>
+<div id="backdrop" class="hidden"></div>
+<div id="toasts"></div>
+
+<div id="vitrine">
+<header class="top wrap">
+  <div class="brand"><span class="dot"></span> on-internet</div>
+  <a class="btn-primary" style="width:auto;margin-top:0;padding:8px 16px" href="#signin" data-i18n="vitrine_cta_signin"></a>
+</header>
+
+<main class="wrap">
+  <!-- hero: positioning -->
+  <section class="hero" id="vitrine-hero">
+    <h1 data-i18n="vitrine_hero_title"></h1>
+    <p class="sub" data-i18n="vitrine_hero_sub"></p>
+    <div class="feats">
+      <div class="feat"><i></i><span data-i18n="hero_f1"></span></div>
+      <div class="feat"><i></i><span data-i18n="hero_f2"></span></div>
+      <div class="feat"><i></i><span data-i18n="hero_f3"></span></div>
+    </div>
+    <div class="cta-row"><a class="btn-primary" href="#signin" data-i18n="vitrine_cta_signin"></a></div>
+  </section>
+
+  <!-- use cases -->
+  <section class="vsec" id="use-cases">
+    <h2 data-i18n="vitrine_uc_title"></h2>
+    <div class="vgrid">
+      <div class="dcard"><h3 data-i18n="vitrine_uc1"></h3><p class="mut" style="margin-top:6px" data-i18n="vitrine_uc1d"></p></div>
+      <div class="dcard"><h3 data-i18n="vitrine_uc2"></h3><p class="mut" style="margin-top:6px" data-i18n="vitrine_uc2d"></p></div>
+      <div class="dcard"><h3 data-i18n="vitrine_uc3"></h3><p class="mut" style="margin-top:6px" data-i18n="vitrine_uc3d"></p></div>
+    </div>
+  </section>
+
+  <!-- CTA: sign in -->
+  <section class="card" id="signin">
+    <h2 data-i18n="vitrine_signin_title"></h2>
+    <label for="login-id" data-i18n="login_id"></label>
+    <input id="login-id" autocomplete="username" autocorrect="off" spellcheck="false">
+    <label for="login-pw" data-i18n="password"></label>
+    <input id="login-pw" type="password" autocomplete="current-password">
+    <div id="login-2fa" class="hidden">
+      <label for="login-code" data-i18n="totp_code_label"></label>
+      <input id="login-code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+    </div>
+    <button id="btn-login" data-i18n="login_btn"></button>
+    <div class="error" id="login-err"></div>
+    <p class="mut" style="margin-top:12px" data-i18n="vitrine_invite_hint"></p>
+  </section>
+
+  <footer class="mut small" style="text-align:center;margin:28px 0 8px" data-i18n="vitrine_footer"></footer>
+</main>
+</div>
+
+<script src="/*__API_BASE__*//i18n-a.js"></script>
+<script src="/*__API_BASE__*//i18n-b.js"></script>
+<script src="/*__API_BASE__*//i18n-c.js"></script>
+<script>
+// ---------- i18n ----------
+const $ = id => document.getElementById(id);
+const LANG_ALIASES = { no: 'nb', nn: 'nb' };
+function detectLang() {
+  const langs = navigator.languages || [navigator.language || 'en'];
+  for (const l of langs) {
+    const raw = String(l).slice(0, 2).toLowerCase();
+    const code = LANG_ALIASES[raw] || raw;
+    if (I18N[code]) return code;
+  }
+  return 'en';
+}
+let LANG = localStorage.getItem('on-internet_lang') || detectLang();
+const t = (k, ...a) => {
+  let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k;
+  a.forEach((v, i) => { s = s.split('{' + i + '}').join(esc(v)); });
+  return s;
+};
+function esc(s) { return String(s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c])); }
+// Language-menu metadata lives in i18n-c.js (LANG_FLAGS / LANG_NAMES) so this
+// page does not need its own copy (E1 phase 3, #53).
+const FLAGS = LANG_FLAGS, NAMES = LANG_NAMES;
+function applyI18n() {
+  document.documentElement.lang = LANG;
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
+  $('lang-btn').textContent = (FLAGS[LANG] || LANG.toUpperCase()) + ' \u25be';
+}
+function renderLangMenu() {
+  const menu = $('lang-menu');
+  menu.innerHTML = Object.keys(I18N).map(c =>
+    '<div class="lopt' + (c === LANG ? ' on' : '') + '" data-lang="' + c + '">'
+    + (FLAGS[c] || c.toUpperCase()) + ' <span>' + esc(NAMES[c] || c) + '</span></div>').join('');
+  menu.querySelectorAll('[data-lang]').forEach(o => o.onclick = () => {
+    LANG = o.dataset.lang;
+    localStorage.setItem('on-internet_lang', LANG);
+    closePops();
+    applyI18n();
+  });
+}
+function closePops() {
+  document.querySelectorAll('#lang-menu').forEach(m => m.classList.add('hidden'));
+  const bd = $('backdrop'); if (bd) bd.classList.add('hidden');
+}
+$('lang-btn').onclick = e => {
+  e.stopPropagation();
+  if ($('lang-menu').classList.contains('hidden')) { renderLangMenu(); $('lang-menu').classList.remove('hidden'); const bd = $('backdrop'); if (bd) bd.classList.remove('hidden'); }
+  else closePops();
+};
+document.addEventListener('click', e => { if (!e.target.closest('#lang-menu')) closePops(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closePops(); });
+
+// ---------- theme ----------
+function updateThemeBtn() {
+  $('theme-btn').textContent = document.documentElement.dataset.theme === 'dark' ? '\u2600' : '\u263e';
+}
+$('theme-btn').onclick = () => {
+  const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  setTheme(cur);
+  document.documentElement.dataset.theme = cur;
+  updateThemeBtn();
+};
+updateThemeBtn();
+
+// ---------- api (same-origin on the apex: /auth/* is proxied by nginx) ----------
+window.__API_BASE__ = "/*__API_BASE__*/";
+// Per-session CSRF token (ADR-0020): required by the backend on the login POST.
+window.__CSRF__ = "/*__CSRF__*/";
+async function api(method, path, body) {
+  const opts = { method, headers: {}, credentials: "include" };
+  if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  if (window.__CSRF__) opts.headers['X-OI-CSRF'] = window.__CSRF__;
+  const res = await fetch((window.__API_BASE__ || "") + path, opts);
+  if (!res.ok) {
+    // status kept on the error so callers can branch on it (e.g. 429 throttle)
+    // without matching on the (localized) body text
+    const err = new Error(res.status === 401 ? ((await res.text()) || t('err_required')) : ((await res.text()) || String(res.status)));
+    err.status = res.status;
+    throw err;
+  }
+  return res.status === 204 ? null : res.json();
+}
+async function busy(sel, fn) {
+  const b = $(sel);
+  if (!b) return fn();
+  b.disabled = true; b.classList.add('busy');
+  try { return await fn(); } finally { b.disabled = false; b.classList.remove('busy'); }
+}
+
+// ---------- sign in ----------
+let LOGIN_2FA = false;
+async function doLogin() {
+  $('login-err').textContent = '';
+  return busy('btn-login', async () => {
+    const body = { login: $('login-id').value.trim(), password: $('login-pw').value };
+    if (LOGIN_2FA) body.totp_code = $('login-code').value.trim();
+    try {
+      const me = await api('POST', '/auth/login', body);
+      // #21: a flagged account lands on its forced-change form first.
+      if (me.must_change_password) { location.href = '/auth/change-password'; return; }
+      // Apex behavior (same as the panel): a logged-in user goes to their
+      // own namespace https://<user>.<domain>/.
+      const reg = location.hostname.split('.').slice(-2).join('.');
+      if (location.hostname === reg && /[a-z]/i.test(reg) && !/^\d+(\.\d+)+$/.test(reg))
+        location.href = 'https://' + me.name + '.' + reg + '/';
+      else location.href = '/';
+    } catch (e) {
+      const msg = String(e.message);
+      if (msg.includes('totp_required')) {
+        LOGIN_2FA = true;
+        $('login-2fa').classList.remove('hidden');
+        $('login-code').focus();
+        $('login-err').textContent = t('err_totp_required');
+      } else if (e.status === 429) {
+        // throttle: do not mask it as invalid credentials
+        $('login-err').textContent = t('err_too_many');
+      } else { $('login-err').textContent = t('err_credentials'); }
+    }
+  });
+}
+$('btn-login').onclick = doLogin;
+$('login-pw').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+
+applyI18n();
+</script>
+</body>
+</html>
