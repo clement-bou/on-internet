@@ -296,3 +296,47 @@ fn i18n_keys_used_by_ui_exist() {
     missing.sort();
     assert!(missing.is_empty(), "clés utilisées par l'UI mais absentes du bloc en (affichage brut garanti): {missing:?}");
 }
+
+/// Parse guard for the hand-merged i18n files (goldfish review of PR #62, F1):
+/// a duplicated top-level `const I18N_Cxx` is an early SyntaxError — the whole
+/// file fails to parse and every page (index/home/vitrine) loses its language
+/// menu. node --check is not available on every runner, so the invariant is
+/// pinned here: unique block names per file, and every merge loop
+/// `Object.entries(I18N_X)` references a block declared in the same file.
+#[test]
+fn i18n_blocks_unique_and_wired() {
+    for rel in ["ui/i18n-a.js", "ui/i18n-b.js", "ui/i18n-c.js"] {
+        let s = std::fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut decls: Vec<&str> = Vec::new();
+        let mut rest = s.as_str();
+        while let Some(p) = rest.find("const I18N_") {
+            let after = &rest[p + "const I18N_".len()..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            decls.push(&after[..end]);
+            rest = &after[end..];
+        }
+        let mut uniq = decls.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(
+            decls.len(),
+            uniq.len(),
+            "{rel}: duplicate top-level i18n block declaration (early SyntaxError, whole file unparseable): {decls:?}"
+        );
+        let mut rest = s.as_str();
+        while let Some(p) = rest.find("Object.entries(I18N_") {
+            let after = &rest[p + "Object.entries(I18N_".len()..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let name = &after[..end];
+            assert!(
+                decls.contains(&name),
+                "{rel}: merge loop references undeclared block I18N_{name}"
+            );
+            rest = &after[end..];
+        }
+    }
+}

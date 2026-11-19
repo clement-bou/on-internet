@@ -485,6 +485,12 @@ function setTheme(v) {
       <h2 data-i18n="storage_title"></h2>
       <p class="mut" data-i18n="storage_hint"></p>
       <div class="row-actions" style="margin:10px 0"><input id="q-storage" type="search" style="min-width:200px" data-i18n-placeholder="search_ph"></div>
+      <div class="row-actions" style="margin:10px 0" id="bk-create-row">
+        <input id="bk-name" style="min-width:170px" autocapitalize="off" spellcheck="false" data-i18n-placeholder="bucket_name_ph">
+        <select id="bk-site" class="mini"></select>
+        <button id="btn-bk-create" data-i18n="create_bucket"></button>
+      </div>
+      <div class="error" id="bk-err"></div>
       <p class="mut small" id="storage-summary" style="margin-top:8px"></p>
       <div class="bar" style="margin:10px 0 14px"><i id="storage-bar" style="width:0%"></i></div>
       <div id="storage-list"></div>
@@ -879,13 +885,84 @@ async function loadStorage() {
     const pct = r.quota_bytes ? Math.min(100, Math.round(100 * r.used_bytes / r.quota_bytes)) : 0;
     $('storage-summary').textContent = fmtBytes(r.used_bytes) + ' / ' + fmtBytes(r.quota_bytes) + ' \u00b7 ' + r.buckets.length + ' / ' + r.quota_buckets + ' ' + t('buckets_count');
     $('storage-bar').style.width = pct + '%';
+    const meName = (ME && ME.name) || '';
+    const isAdmin = !!(ME && ME.role === 'admin');
+    // #15 quota feedback on the create form: the quota is PER USER, so count
+    // only the caller's buckets (an admin lists every bucket of the instance).
+    const createBtn = $('btn-bk-create');
+    if (createBtn) {
+      const myCount = r.buckets.filter(b => b.owner === meName).length;
+      const atQuota = myCount >= r.quota_buckets;
+      createBtn.disabled = atQuota;
+      createBtn.title = atQuota ? t('buckets_quota_reached', myCount, r.quota_buckets) : t('create_bucket');
+    }
+    // Create-form link select: the caller's own apps (POST /buckets links to the caller).
+    const siteSel = $('bk-site');
+    if (siteSel) {
+      siteSel.title = t('link_to_app');
+      const myApps = SITES.filter(s => (s.owner === meName || s.user === meName) && s.kind === 'app');
+      siteSel.innerHTML = '<option value="">' + esc(t('no_app_link')) + '</option>'
+        + myApps.map(s => '<option value="' + esc(s.name) + '">' + esc(s.name) + '</option>').join('');
+    }
     const bk = r.buckets.filter(x => matchQ(Q.storage, x));
-    box.innerHTML = bk.length ? bk.map(b =>
-      '<div class="urow"><div><code>' + esc(b.full_name) + '</code>'
-      + ' <span class="badge dim">' + esc(b.owner) + '</span>'
-      + (b.site ? ' <span class="badge ok">' + esc(b.site) + '</span>' : '')
-      + '</div><div class="mut small">' + fmtBytes(b.used_bytes) + ' / ' + fmtBytes(b.quota_mb * 1000 * 1000) + '</div></div>').join('') : '';
+    box.innerHTML = bk.length ? bk.map(b => {
+      // Admin targets the full <owner>-<name> (may act on another user's bucket); a user targets the short name.
+      const target = isAdmin ? b.full_name : b.name;
+      // PATCH /buckets/{name} resolves <caller>-<name>: the link select uses the short name (same as MCP link_bucket).
+      const ownerApps = SITES.filter(s => (s.owner === b.owner || s.user === b.owner) && s.kind === 'app');
+      const linkSel = '<select class="mini" data-bklink="' + esc(b.name) + '" title="' + esc(t('link_to_app')) + '">'
+        + '<option value="">' + esc(t('no_app_link')) + '</option>'
+        + ownerApps.map(s => '<option value="' + esc(s.name) + '"' + (b.site === s.name ? ' selected' : '') + '>' + esc(s.name) + '</option>').join('')
+        + '</select>';
+      return '<div class="urow"><div><code>' + esc(b.full_name) + '</code>'
+        + ' <span class="badge dim">' + esc(b.owner) + '</span>'
+        + (b.site ? ' <span class="badge ok">' + esc(b.site) + '</span>' : '')
+        + '</div><div class="mut small">' + fmtBytes(b.used_bytes || 0) + ' / ' + fmtBytes(b.quota_mb * 1000 * 1000) + '</div>'
+        + '<div class="row-actions">' + linkSel
+        + '<button class="danger mini" data-bkdel="' + esc(target) + '">' + esc(t('delete')) + '</button></div></div>';
+    }).join('') : '<p class="mut" style="padding:8px 0">' + esc(t('no_buckets')) + '</p>';
+    box.querySelectorAll('[data-bkdel]').forEach(btn => { btn.onclick = () => deleteBucket(btn.dataset.bkdel); });
+    box.querySelectorAll('[data-bklink]').forEach(sel => { sel.onchange = () => linkBucket(sel.dataset.bklink, sel.value); });
   } catch (e) { card.classList.add('hidden'); }
+}
+
+// #15 — create a bucket from the UI: same REST endpoint as MCP create_bucket.
+$('btn-bk-create').onclick = () => busy('btn-bk-create', async () => {
+  $('bk-err').textContent = '';
+  const name = $('bk-name').value.trim();
+  if (!name) { $('bk-err').textContent = t('bucket_name_ph'); return; }
+  try {
+    await api('POST', '/buckets', { name, site: $('bk-site').value || null });
+    $('bk-name').value = '';
+    toast(t('bucket_created'), 'ok');
+    loadStorage();
+  } catch (e) { $('bk-err').textContent = e.message; }
+});
+
+async function deleteBucket(target) {
+  if (!confirm(t('confirm_delete_bucket', target))) return;
+  try {
+    await api('DELETE', '/buckets/' + encodeURIComponent(target));
+    toast(t('bucket_deleted'), 'ok');
+    loadStorage();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+// #15 / #34 — link/unlink a bucket to an app: PATCH /buckets/{name}; on 409
+// (bucket owned by a LIVE app) ask for force and retry with force:true.
+async function linkBucket(target, site) {
+  try {
+    await api('PATCH', '/buckets/' + encodeURIComponent(target), { site: site || null });
+    toast(t('link_saved'), 'ok');
+  } catch (e) {
+    if (String(e.message || '').indexOf('force') !== -1 && confirm(t('force_link_confirm', target))) {
+      try {
+        await api('PATCH', '/buckets/' + encodeURIComponent(target), { site: site || null, force: true });
+        toast(t('link_saved'), 'ok');
+      } catch (e2) { toast(e2.message, 'err'); loadStorage(); return; }
+    } else { toast(e.message, 'err'); loadStorage(); return; }
+  }
+  loadStorage();
 }
 
 async function loadShared() {
