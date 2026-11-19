@@ -160,9 +160,21 @@ pub async fn create_bucket(
         created_at: crate::authx::now_epoch(),
         site: site.map(str::to_string),
     };
-    let mut cfg = cfg0;
-    cfg.storage.buckets.push(entry.clone());
-    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // PR #69 round-2 fix (R1/N1): register the bucket under the WRITE lock,
+    // RE-validated after the slow Garage steps (which run WITHOUT the lock);
+    // a failed disk write reverts the in-memory push (memory == disk).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if cfg.storage.buckets.iter().any(|b| b.full_name == entry.full_name) {
+            return Err(anyhow!("this bucket already exists"));
+        }
+        cfg.storage.buckets.push(entry.clone());
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            c.storage.buckets.retain(|b| b.full_name != entry.full_name);
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+    }
     Ok(entry)
 }
 
@@ -260,23 +272,32 @@ pub async fn link_bucket_site(
             }
         }
     }
-    let mut cfg = cfg0;
-    if let Some(b) = cfg
-        .storage
-        .buckets
-        .iter_mut()
-        .find(|b| b.full_name == full_name)
-    {
+    // PR #69 round-2 fix (R1/N1): re-link the bucket under the WRITE lock,
+    // RE-validated after the slow Garage steps (which run WITHOUT the lock);
+    // a failed disk write reverts the in-memory link (memory == disk).
+    let entry = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let b = match cfg
+            .storage
+            .buckets
+            .iter_mut()
+            .find(|b| b.full_name == full_name)
+        {
+            Some(b) => b,
+            None => return Err(anyhow!("bucket introuvable")),
+        };
+        let old_link = b.site.clone();
         b.site = site.map(str::to_string);
-    }
-    let entry = cfg
-        .storage
-        .buckets
-        .iter()
-        .find(|b| b.full_name == full_name)
-        .cloned()
-        .ok_or_else(|| anyhow!("bucket introuvable"))?;
-    crate::store::persist(state, cfg).map_err(|e| anyhow!("persistance config : {e}"))?;
+        let entry = b.clone();
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            if let Some(b) = c.storage.buckets.iter_mut().find(|b| b.full_name == full_name) {
+                b.site = old_link;
+            }
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+        entry
+    };
     // Nouvelle liaison : grant la clé par app si elle existe déjà (sinon
     // ce sera fait à sa création).
     if let Some(s) = site {
@@ -313,9 +334,18 @@ pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<
         ),
     )
     .await?;
-    let mut cfg = cfg0;
-    cfg.storage.buckets.retain(|b| b.full_name != full_name);
-    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // PR #69 round-2 fix (R1/N1): purge the registry under the WRITE lock
+    // (after the slow Garage delete, which runs WITHOUT the lock); a failed
+    // disk write restores the in-memory entry (memory == disk).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        cfg.storage.buckets.retain(|b| b.full_name != full_name);
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            c.storage.buckets.push(entry);
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -523,9 +553,22 @@ pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry
         )
         .await?;
     }
-    let mut cfg = cfg0;
-    cfg.storage.user_keys.push(entry.clone());
-    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // PR #69 round-2 fix (R1/N1): register the key under the WRITE lock,
+    // RE-validated after the slow Garage steps (no lock held there); a
+    // failed disk write reverts the in-memory push (memory == disk).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if let Some(existing) = cfg.storage.user_keys.iter().find(|k| k.owner == owner).cloned() {
+            // a concurrent request created the key first — keep that entry
+            return Ok(existing);
+        }
+        cfg.storage.user_keys.push(entry.clone());
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            c.storage.user_keys.retain(|k| k.access_key != entry.access_key);
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+    }
     tracing::info!("clé S3 créée pour {owner}");
     Ok(entry)
 }
@@ -638,9 +681,28 @@ pub async fn ensure_app_key(
         secret_key: Some(secret),
         created_at: crate::authx::now_epoch(),
     };
-    let mut cfg = cfg0;
-    cfg.storage.app_keys.push(entry.clone());
-    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // PR #69 round-2 fix (R1/N1): register the key under the WRITE lock,
+    // RE-validated after the slow Garage steps (no lock held there); a
+    // failed disk write reverts the in-memory push (memory == disk).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if let Some(existing) = cfg
+            .storage
+            .app_keys
+            .iter()
+            .find(|k| k.owner == owner && k.site == site)
+            .cloned()
+        {
+            // a concurrent request created the key first — keep that entry
+            return Ok(existing);
+        }
+        cfg.storage.app_keys.push(entry.clone());
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            c.storage.app_keys.retain(|k| k.access_key != entry.access_key);
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+    }
     tracing::info!("clé S3 par app créée pour {owner}/{site}");
     Ok(entry)
 }
@@ -758,11 +820,20 @@ pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result
             tracing::warn!("key delete garage définitivement échoué ({owner}/{site}) — clé orpheline à purger manuellement");
         }
     }
-    let mut cfg = cfg0;
-    cfg.storage
-        .app_keys
-        .retain(|k| !(k.owner == owner && k.site == site));
-    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // PR #69 round-2 fix (R1/N1): purge the registry under the WRITE lock
+    // (after the slow Garage key delete, no lock held there); a failed disk
+    // write restores the in-memory entry (memory == disk).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        cfg.storage
+            .app_keys
+            .retain(|k| !(k.owner == owner && k.site == site));
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            c.storage.app_keys.push(entry);
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -779,9 +850,28 @@ pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
             let _ = garage(env, &cfg0, &format!("key delete --yes {}", crate::providers::vps::shq(&app_key.access_key))).await;
         }
     }
-    let mut cfg = cfg0;
-    cfg.storage.user_keys.retain(|k| k.owner != owner);
-    cfg.storage.app_keys.retain(|k| k.owner != owner);
-    crate::store::persist(state, cfg.clone()).map_err(|e| anyhow!("persistance config : {e}"))?;
+    // PR #69 round-2 fix (R1/N1): purge the registry under the WRITE lock
+    // (after the slow Garage key deletes, no lock held there); a failed disk
+    // write restores the in-memory entries (memory == disk).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let removed_apps: Vec<crate::store::AppS3KeyEntry> = cfg
+            .storage
+            .app_keys
+            .iter()
+            .filter(|k| k.owner == owner)
+            .cloned()
+            .collect();
+        cfg.storage.user_keys.retain(|k| k.owner != owner);
+        cfg.storage.app_keys.retain(|k| k.owner != owner);
+        if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            c.storage.user_keys.push(entry);
+            for k in removed_apps {
+                c.storage.app_keys.push(k);
+            }
+        }) {
+            return Err(anyhow!("persistance config : {e}"));
+        }
+    }
     Ok(())
 }
