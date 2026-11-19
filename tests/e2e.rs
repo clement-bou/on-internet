@@ -5050,6 +5050,15 @@ async fn ac51_storage_card_management_ui_served() {
     assert!(html.contains("api('DELETE', '/buckets/'"), "delete calls DELETE /buckets/<name>");
     assert!(html.contains("api('PATCH', '/buckets/'"), "link calls PATCH /buckets/<name>");
     assert!(html.contains("force: true"), "409 live-app guard retries with force:true");
+    // F1 guard (goldfish review PR #62): the served i18n-c.js must parse —
+    // exactly one I18N_C14 (E1 vitrine block) and the E3-S1 block is I18N_C15.
+    let res = i.req("GET", "/i18n-c.js").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let js = res.text().await.unwrap();
+    assert_eq!(js.matches("const I18N_C14").count(), 1, "exactly one I18N_C14 block (a duplicate const is a SyntaxError)");
+    assert!(js.contains("const I18N_C15"), "E3-S1 bucket-keys block served as I18N_C15");
+    assert!(js.contains("create_bucket:"), "E3-S1 keys present in the served i18n file");
+    assert!(js.contains("Object.entries(I18N_C15)"), "I18N_C15 merge loop wired");
 }
 
 /// AC-52 (E3-S1): the REST endpoints behind the storage-card UI — create 201

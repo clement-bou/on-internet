@@ -887,12 +887,14 @@ async function loadStorage() {
     $('storage-bar').style.width = pct + '%';
     const meName = (ME && ME.name) || '';
     const isAdmin = !!(ME && ME.role === 'admin');
-    // #15 quota feedback on the create form: disabled once the bucket-count quota is hit.
+    // #15 quota feedback on the create form: the quota is PER USER, so count
+    // only the caller's buckets (an admin lists every bucket of the instance).
     const createBtn = $('btn-bk-create');
     if (createBtn) {
-      const atQuota = r.buckets.length >= r.quota_buckets;
+      const myCount = r.buckets.filter(b => b.owner === meName).length;
+      const atQuota = myCount >= r.quota_buckets;
       createBtn.disabled = atQuota;
-      createBtn.title = atQuota ? t('buckets_quota_reached', r.buckets.length, r.quota_buckets) : t('create_bucket');
+      createBtn.title = atQuota ? t('buckets_quota_reached', myCount, r.quota_buckets) : t('create_bucket');
     }
     // Create-form link select: the caller's own apps (POST /buckets links to the caller).
     const siteSel = $('bk-site');

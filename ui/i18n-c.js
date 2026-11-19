@@ -836,7 +836,7 @@ const LANG_FLAGS = { en: '\u{1F1EC}\u{1F1E7}', fr: '\u{1F1EB}\u{1F1F7}', de: '\u
 const LANG_NAMES = { en: 'English', fr: 'Fran\u00e7ais', de: 'Deutsch', es: 'Espa\u00f1ol', it: 'Italiano', pt: 'Portugu\u00eas', nl: 'Nederlands', pl: 'Polski', sv: 'Svenska', da: 'Dansk', fi: 'Suomi', nb: 'Norsk', cs: '\u010ce\u0161tina', sk: 'Sloven\u010dina', hu: 'Magyar', ro: 'Rom\u00e2n\u0103', bg: '\u0411\u044a\u043b\u0433\u0430\u0440\u0441\u043a\u0438', el: '\u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac', hr: 'Hrvatski', sl: 'Sloven\u0161\u010dina', et: 'Eesti', lv: 'Latvie\u0161u', lt: 'Lietuvi\u0173', mt: 'Malti', ga: 'Gaeilge' };
 
 // --- E3-S1 (#15): bucket management on the Storage card ---
-const I18N_C14 = {
+const I18N_C15 = {
   en: { create_bucket: 'Create bucket', bucket_name_ph: 'bucket name (a-z0-9-)', no_app_link: 'no app link', link_to_app: 'Link to app',
     buckets_quota_reached: 'Bucket quota reached ({0}/{1})', confirm_delete_bucket: 'Delete bucket {0}? Its data is destroyed.',
     bucket_created: 'Bucket created', bucket_deleted: 'Bucket deleted', link_saved: 'Link saved',
@@ -848,6 +848,6 @@ const I18N_C14 = {
     force_link_confirm: 'Ce bucket est li\u00e9 \u00e0 une app EN LIGNE — d\u00e9placer ou d\u00e9lier coupera son acc\u00e8s S3. Forcer ?',
     no_buckets: 'Aucun bucket pour le moment.' }
 };
-for (const [code, dict] of Object.entries(I18N_C14)) {
+for (const [code, dict] of Object.entries(I18N_C15)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }

@@ -15,7 +15,7 @@ versioning follows [SemVer](https://semver.org/).
   `DELETE /buckets/{name}`, `PATCH /buckets/{name}` (409 live-app guard
   retried with `force:true`). No new endpoint. Quota visibility: aggregate
   used/quota bytes + bucket count bar and per-bucket used/quota.
-- New strings in ui/i18n-c.js (I18N_C14, en + fr). e2e ac51 (served panel
+- New strings in ui/i18n-c.js (I18N_C15, en + fr). e2e ac51 (served panel
   pins), ac52 (REST roundtrip + quota 429), ac53 (link/409 force guard).
 
 ### E1 phase 3 — public vitrine on the apex + panel skeletons + i18n onboarding (#53)
