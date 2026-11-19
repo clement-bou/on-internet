@@ -1395,8 +1395,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !identity.is_admin() {
                     return tool_error("admin role required".to_string());
                 }
+                // PR #69 review fix (F5): set_user_role takes Identity and
+                // audits denials itself; this is_admin check stays as the
+                // dispatch-site guard (parity with the REST layer).
                 let r = crate::api::admin::set_user_role(
-                    crate::authx::AdminOnly(identity.clone()),
+                    identity.clone(),
                     axum::extract::State(state.clone()),
                     axum::extract::Path(name.clone()),
                     axum::Json(crate::api::admin::SetRoleRequest { role: role.clone() }),

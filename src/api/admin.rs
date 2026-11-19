@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::authx::AdminOnly;
-use crate::store::{persist, AppState, Config, GitConfig};
+use crate::authx::{AdminOnly, Identity};
+use crate::store::{AppState, Config, GitConfig};
 
 // ---------- Validation des champs host (MEDIUM-8) ----------
 // Ces champs sont éditables par l'admin et finissent interpolés dans des
@@ -110,7 +110,9 @@ pub(crate) async fn update_git(
     State(state): State<AppState>,
     Json(req): Json<GitAdminUpdate>,
 ) -> Result<Json<GitAdminStatus>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     if let Some(remote) = &req.remote {
         crate::git::validate_remote(remote)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -130,8 +132,11 @@ pub(crate) async fn update_git(
         ..cfg.git.clone()
     };
     cfg.git = git;
-    persist(&state, cfg.clone()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(admin_status(&cfg)))
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let out = admin_status(&cfg);
+    drop(cfg);
+    Ok(Json(out))
 }
 
 pub(crate) async fn test_git(
@@ -203,7 +208,9 @@ pub(crate) async fn update_smtp(
     State(state): State<AppState>,
     Json(req): Json<SmtpAdminUpdate>,
 ) -> Result<Json<SmtpAdminStatus>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     if let Some(enc) = &req.encryption {
         if enc != "starttls" && enc != "tls" {
             return Err((StatusCode::BAD_REQUEST, "encryption: starttls ou tls".to_string()));
@@ -222,8 +229,11 @@ pub(crate) async fn update_smtp(
         password,
         from: req.from.unwrap_or_else(|| cfg.smtp.from.clone()),
     };
-    persist(&state, cfg.clone()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(smtp_status(&cfg)))
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let out = smtp_status(&cfg);
+    drop(cfg);
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -328,7 +338,9 @@ pub(crate) async fn update_environment(
     Path(name): Path<String>,
     Json(req): Json<EnvAdminUpdate>,
 ) -> Result<Json<EnvAdmin>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     let env = cfg
         .environments
         .get_mut(&name)
@@ -367,7 +379,9 @@ pub(crate) async fn update_environment(
         env.min_free_disk_mb = req.min_free_disk_mb;
     }
     let out = env_admin(&name, env);
-    persist(&state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    drop(cfg);
     Ok(Json(out))
 }
 
@@ -419,7 +433,9 @@ pub(crate) async fn create_profile(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let name = req.name.unwrap_or_default();
     validate_profile_name(&name)?;
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     if cfg.auth.profile_of(&name).is_some() {
         return Err((StatusCode::CONFLICT, "ce profil existe déjà".into()));
     }
@@ -429,7 +445,9 @@ pub(crate) async fn create_profile(
         max_apps: req.max_apps,
         storage_mb: req.storage_mb,
     });
-    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    drop(cfg);
     Ok(Json(serde_json::json!({ "created": name })))
 }
 
@@ -439,7 +457,9 @@ pub(crate) async fn update_profile(
     Path(name): Path<String>,
     Json(req): Json<ProfileRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     let p = cfg
         .auth
         .profiles
@@ -455,7 +475,9 @@ pub(crate) async fn update_profile(
     if let Some(m) = req.storage_mb {
         p.storage_mb = Some(m);
     }
-    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    drop(cfg);
     Ok(Json(serde_json::json!({ "updated": name })))
 }
 
@@ -464,7 +486,9 @@ pub(crate) async fn delete_profile(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     if name == cfg.auth.default_profile {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -487,7 +511,9 @@ pub(crate) async fn delete_profile(
     if cfg.auth.profiles.len() == before {
         return Err((StatusCode::NOT_FOUND, "profil introuvable".into()));
     }
-    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -502,39 +528,98 @@ pub struct SetRoleRequest {
     pub role: String,
 }
 
-/// Change le rôle d'un user (admin <-> user). AdminOnly. Garde-fou : on ne
-/// peut pas se retirer soi-même le rôle admin s'il ne reste qu'un admin.
+/// Change a user's role (admin <-> user). Guard: the last remaining admin
+/// cannot lose the admin role.
+/// PR #69 review fixes: this handler takes Identity (NOT AdminOnly) and does
+/// the admin check itself so DENIED attempts are auditable here — the
+/// AdminOnly extractor would 403 in `authx.rs` before any handler code runs
+/// (F3/F5). R1: the whole critical section (guard + update + persist) holds
+/// the WRITE lock — no read-clone/persist window, two parallel demotions can
+/// no longer both pass the last-admin check (and no self-service
+/// clone-based persist can resurrect `role: admin`). F2: the audit line is
+/// emitted only AFTER a successful persist.
 pub(crate) async fn set_user_role(
-    admin: AdminOnly,
+    identity: Identity,
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(req): Json<SetRoleRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // R7-L (PR #69 review): audit fields are charset-defanged defensively —
+    // actor/target are captured through the audit path even if a future
+    // caller skips validation upstream.
+    let actor = audit_field(&identity.name);
+    let target = audit_field(&name);
+    if !identity.is_admin() {
+        tracing::info!(
+            "[audit] role_change_denied actor={} target={} reason=non_admin at={}",
+            actor,
+            target,
+            crate::authx::now_epoch()
+        );
+        return Err((StatusCode::FORBIDDEN, "admin privileges required".into()));
+    }
     if !["user", "admin"].contains(&req.role.as_str()) {
+        tracing::info!(
+            "[audit] role_change_denied actor={} target={} reason=invalid_role at={}",
+            actor,
+            target,
+            crate::authx::now_epoch()
+        );
         return Err((StatusCode::BAD_REQUEST, "rôle invalide (user|admin)".into()));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let mut cfg = state.cfg.write().expect("lock config");
     let admins = cfg.auth.users.iter().filter(|u| u.role == "admin").count();
     if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == name) {
         if u.role == "admin" && req.role == "user" && admins <= 1 {
+            drop(cfg);
+            tracing::info!(
+                "[audit] role_change_denied actor={} target={} reason=last_admin at={}",
+                actor,
+                target,
+                crate::authx::now_epoch()
+            );
             return Err((StatusCode::CONFLICT, "dernier admin — impossible de retirer le rôle admin".into()));
         }
-        // E3-S3 (#68) audit event — who/what/when; the queryable audit-log
-        // UI is E3-S4, this is the event line the service record starts from.
+        let old = u.role.clone();
+        u.role = req.role.clone();
+        if let Err(m) = crate::store::persist_locked(&state, &cfg) {
+            // failed disk write: roll the live change back, memory == disk
+            if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == name) {
+                u.role = old;
+            }
+            drop(cfg);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, m));
+        }
+        drop(cfg);
+        // F2 (PR #69 review): audit only after a successful persist.
+        // E3-S3 (#68) who/what/when; the queryable audit-log UI is E3-S4.
         tracing::info!(
             "[audit] role_change actor={} target={} old={} new={} at={}",
-            admin.0.name,
-            u.name,
-            u.role,
-            req.role,
+            actor,
+            target,
+            audit_field(&old),
+            audit_field(&req.role),
             crate::authx::now_epoch()
         );
-        u.role = req.role.clone();
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        return Err((StatusCode::NOT_FOUND, "user introuvable".into()));
+        drop(cfg);
+        tracing::info!(
+            "[audit] role_change_denied actor={} target={} reason=unknown_user at={}",
+            actor,
+            target,
+            crate::authx::now_epoch()
+        );
+        Err((StatusCode::NOT_FOUND, "user introuvable".into()))
     }
-    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
-    Ok(StatusCode::NO_CONTENT)
+}
+
+/// R7-L (PR #69 review): defense in depth — keep only printable ASCII in the
+/// audit fields, so a hostile value can never smuggle log-forging payloads.
+fn audit_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
+        .collect()
 }
 
 pub(crate) async fn set_user_profile(
@@ -543,7 +628,9 @@ pub(crate) async fn set_user_profile(
     Path(name): Path<String>,
     Json(req): Json<SetProfileRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
+    // disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     if let Some(p) = &req.profile {
         if cfg.auth.profile_of(p).is_none() {
             return Err((StatusCode::BAD_REQUEST, "profil inconnu".into()));
@@ -556,6 +643,8 @@ pub(crate) async fn set_user_profile(
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
     user.profile = req.profile;
-    persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    crate::store::persist_locked(&state, &cfg)
+        .map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
