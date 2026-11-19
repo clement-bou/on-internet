@@ -101,7 +101,7 @@ jobs:
           fi
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64)" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64 | tr -d '\n')" \
           git clone --depth 1 https://github.com/clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
             || echo "::warning::doc repo clone failed — doc-repo targets fall back to gh api only"
           if [ -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" ]; then
@@ -264,7 +264,7 @@ jobs:
           fi
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64)" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64 | tr -d '\n')" \
           git clone --depth 1 https://github.com/clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
             || { echo "::error::doc-repo clone failed while doc_lint is expected (redteam F5)"; exit 1; }
           # R2-F2 self-check: no credential persisted in git config
@@ -302,7 +302,7 @@ jobs:
           fi
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64)" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${DOC_PAT}" | base64 | tr -d '\n')" \
           git clone --depth 1 https://github.com/clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
             || { echo "::error::doc-repo clone failed while doc_lint expected (redteam F5)"; exit 1; }
           if grep -q "extraheader" "${GITHUB_WORKSPACE}/../on-internet-doc/.git/config" 2>/dev/null; then
