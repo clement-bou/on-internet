@@ -5688,3 +5688,54 @@ async fn ac58_parallel_demote_cannot_leave_zero_admins() {
     assert!(log.contains("[audit] role_change_denied"), "the refused parallel demotion is audited (F3)");
     assert!(log.contains("reason=last_admin at="), "the refused parallel demotion is a last-admin refusal (F3)");
 }
+
+/// E3-S3 (#68) + PR #69 round-2 fix (R1 extension): a user-reachable
+/// full-config write (bucket create — post-SSH registry persist, no admin
+/// gate) fired at the same instant as a demotion CANNOT write a stale
+/// snapshot back. The old clone-based persist could resurrect `role: admin`
+/// for the demoted user; every persisting writer now runs under the WRITE
+/// lock, so the demotion sticks.
+#[tokio::test]
+async fn ac59_concurrent_bucket_create_cannot_resurrect_role() {
+    e2e_skip_if_no_ssh!();
+    let i = start_storage_instance("e3-s3-res").await;
+    // a second user with their own principal token, promoted to admin
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "res-mia" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "create res-mia");
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.admin("PUT", "/admin/users/res-mia/role").await
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "promote res-mia");
+    // fire the DEMOTION and the user-reachable full-config write (bucket
+    // create: slow Garage steps, then a registry persist) at the same
+    // instant — the old read-clone/persist window let the bucket persist
+    // write a pre-demotion config back, resurrecting `role: admin`.
+    let b1 = i.admin("PUT", "/admin/users/res-mia/role").await
+        .json(&serde_json::json!({ "role": "user" }));
+    let b2 = i.req("POST", "/buckets").await
+        .bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "name": "race-bucket" }));
+    let (r1, r2) = tokio::join!(b1.send(), b2.send());
+    let s1 = r1.unwrap().status();
+    let s2 = r2.unwrap().status();
+    assert_eq!(s1, 204, "demote res-mia (the harness admin alone remains admin)");
+    assert_eq!(s2, 201, "the bucket create still lands — quota fresh, user path, no admin gate");
+    // INVARIANT: the demotion sticks; the concurrent persist cannot roll
+    // the config back to a world where res-mia is admin.
+    let res = i.admin("GET", "/users").await.send().await.unwrap();
+    let users: Value = res.json().await.unwrap();
+    assert_eq!(
+        users.as_array().unwrap().iter().find(|u| u["name"] == "res-mia").unwrap()["role"],
+        "user",
+        "a concurrent user-reachable full-config write CANNOT resurrect role: admin (R1 round 2)"
+    );
+    // and res-mia is really a plain user now: the admin surface is closed
+    let res = i.req("PUT", "/admin/users/res-mia/role").await
+        .bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "the demoted principal cannot self-elevate");
+}
