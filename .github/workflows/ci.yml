@@ -115,6 +115,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.number }}
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
         run: |
           # R2-F8/R3-F4: escape anything echoed into a workflow command (%, CR, LF, leading ':')
           esc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g' -e 's/^:/%3A/'; }
@@ -127,6 +128,7 @@ jobs:
             exit 0
           fi
           echo "security surface touched — spec-review required (AGENTS.md 3.1, #42; link must resolve per #60)"
+          echo "DEBUG pat_len=${#DOC_PAT} event=${{ github.event_name }} ref=${{ github.ref }}"
           BODY="$(gh pr view "$PR" --json body -q .body)"
           EXPECTED='spec-review: <url-or-path>'
           # R3-F6: anchored — only a line STARTING with spec-review: counts
