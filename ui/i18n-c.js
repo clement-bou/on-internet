@@ -851,3 +851,18 @@ const I18N_C15 = {
 for (const [code, dict] of Object.entries(I18N_C15)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- E3-S2 (#15): session revocation (account page + admin per-user view) ---
+const I18N_C16 = {
+  en: { sessions_btn: 'Sessions', sess_created: 'created', sess_last_seen: 'last seen',
+    revoke_all_sessions: 'Revoke all sessions', confirm_revoke_session: 'Revoke this session? That device will be logged out.',
+    confirm_revoke_all_sessions: 'Revoke ALL sessions of {0}? Every device of this account will be logged out.',
+    session_revoked: 'Session revoked', sessions_revoked: '{0} session(s) revoked' },
+  fr: { sessions_btn: 'Sessions', sess_created: 'cr\u00e9\u00e9e le', sess_last_seen: 'vue le',
+    revoke_all_sessions: 'R\u00e9voquer toutes les sessions', confirm_revoke_session: 'R\u00e9voquer cette session ? Cet appareil sera d\u00e9connect\u00e9.',
+    confirm_revoke_all_sessions: 'R\u00e9voquer TOUTES les sessions de {0} ? Tous les appareils de ce compte seront d\u00e9connect\u00e9s.',
+    session_revoked: 'Session r\u00e9voqu\u00e9e', sessions_revoked: '{0} session(s) r\u00e9voqu\u00e9e(s)' }
+};
+for (const [code, dict] of Object.entries(I18N_C16)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

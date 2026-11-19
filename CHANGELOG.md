@@ -6,6 +6,22 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E3-S2 — session revocation UI (#15): user self-service + admin per-user
+- Account page session rows now show user-agent + created/last-seen dates
+  alongside the existing per-session revoke and revoke-all.
+- New admin-only REST surface for E3-S2 (src/api/mod.rs routes + handlers in
+  src/api/users.rs, reusing sessions::list_for/revoke/revoke_all):
+  `GET /users/{name}/sessions`, `DELETE /users/{name}/sessions/{id}`,
+  `DELETE /users/{name}/sessions` (revoke all, returns {revoked: n}, does
+  NOT clear the caller's cookie). The self-service `/auth/sessions*` in
+  auth_routes.rs is untouched. 403 for non-admins, 404 unknown user/session.
+- Users tab: each user card gets a Sessions view (admin) listing that user's
+  active sessions with per-session revoke and revoke-all.
+- i18n: new I18N_C16 block (en + fr). e2e ac54 (self list/revoke -> 401),
+  ac55 (admin list/revoke one/all -> 401s), ac56 (403/401/404 authz).
+- Also fixes a compile break of the e2e test target on main (start_storage_instance
+  missing the #44 `salt` field added by PR #65 after PR #62 squashed in).
+
 ### E3-S1 — bucket management + quota visibility UI (#15, epic E3 first story)
 - Storage card (Resources page) is now a management UI: create-bucket form
   (name + optional app link) with quota feedback (create button disabled at

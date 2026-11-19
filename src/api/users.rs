@@ -514,3 +514,60 @@ pub(crate) async fn rename_user_username(
     crate::git::schedule_sync(&state);
     Ok(StatusCode::NO_CONTENT)
 }
+
+// ---------- Sessions of a user, viewed by the admin — E3-S2 (#15) ----------
+// The self-service surface (/auth/sessions*) lives in auth_routes.rs and is
+// untouched; these admin-only routes reuse the session store directly.
+
+/// Active sessions of any user, admin only (E3-S2). `current` only means
+/// something for the caller's own sessions, so it is false here.
+pub(crate) async fn admin_list_sessions(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<crate::api::auth_routes::PublicSession>>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.auth.users.iter().any(|u| u.name == name) {
+        return Err((StatusCode::NOT_FOUND, "user not found".into()));
+    }
+    Ok(Json(
+        crate::sessions::list_for(&state, &name)
+            .into_iter()
+            .map(|s| crate::api::auth_routes::PublicSession {
+                current: false,
+                id: s.id,
+                created_at: s.created_at,
+                last_seen_at: s.last_seen_at,
+                user_agent: s.user_agent,
+            })
+            .collect(),
+    ))
+}
+
+/// Revoke ONE session of any user, admin only (E3-S2).
+pub(crate) async fn admin_revoke_session(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if crate::sessions::revoke(&state, &name, &id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "session not found".into()))
+    }
+}
+
+/// Revoke ALL sessions of any user, admin only (E3-S2). Unlike
+/// /auth/sessions/logout-all this does NOT clear the caller's cookie.
+pub(crate) async fn admin_revoke_all_sessions(
+    State(state): State<AppState>,
+    _admin: AdminOnly,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if !cfg.auth.users.iter().any(|u| u.name == name) {
+        return Err((StatusCode::NOT_FOUND, "user not found".into()));
+    }
+    let revoked = crate::sessions::revoke_all(&state, &name);
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
+}
