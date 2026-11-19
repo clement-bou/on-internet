@@ -862,12 +862,18 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let max_sites = args.get("max_sites_static").and_then(|v| v.as_u64()).map(|v| v as usize);
             let max_apps = args.get("max_apps").and_then(|v| v.as_u64()).map(|v| v as usize);
             let storage_mb = args.get("storage_mb").and_then(|v| v.as_u64());
-            let mut cfg = state.cfg.read().expect("lock config").clone();
-            if cfg.auth.profile_of(&name).is_some() {
-                return tool_error("profile already exists".to_string());
+            // PR #69 round-2 fix (R1/N1): the mutation + persist run under
+            // the WRITE lock; a failed disk write reverts the live change.
+            {
+                let mut cfg = state.cfg.write().expect("lock config");
+                if cfg.auth.profile_of(&name).is_some() {
+                    return tool_error("profile already exists".to_string());
+                }
+                cfg.auth.profiles.push(crate::store::Profile { name: name.clone(), max_sites_static: max_sites, max_apps, storage_mb });
+                if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                    c.auth.profiles.retain(|p| p.name != name);
+                }) { return tool_error(e); }
             }
-            cfg.auth.profiles.push(crate::store::Profile { name: name.clone(), max_sites_static: max_sites, max_apps, storage_mb });
-            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
             Ok(serde_json::json!({ "created": name }))
         }
         "update_profile" => {
@@ -875,14 +881,25 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 return tool_error("admin role required".to_string());
             }
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
-            let mut cfg = state.cfg.read().expect("lock config").clone();
-            let Some(p) = cfg.auth.profiles.iter_mut().find(|p| p.name == name) else {
-                return tool_error("profile not found".to_string());
-            };
-            if let Some(v) = args.get("max_sites_static").and_then(|v| v.as_u64()) { p.max_sites_static = Some(v as usize); }
-            if let Some(v) = args.get("max_apps").and_then(|v| v.as_u64()) { p.max_apps = Some(v as usize); }
-            if let Some(v) = args.get("storage_mb").and_then(|v| v.as_u64()) { p.storage_mb = Some(v); }
-            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
+            // PR #69 round-2 fix (R1/N1): the mutation + persist run under
+            // the WRITE lock; a failed disk write reverts the live change.
+            {
+                let mut cfg = state.cfg.write().expect("lock config");
+                let Some(p) = cfg.auth.profiles.iter_mut().find(|p| p.name == name) else {
+                    return tool_error("profile not found".to_string());
+                };
+                let old = (p.max_sites_static, p.max_apps, p.storage_mb);
+                if let Some(v) = args.get("max_sites_static").and_then(|v| v.as_u64()) { p.max_sites_static = Some(v as usize); }
+                if let Some(v) = args.get("max_apps").and_then(|v| v.as_u64()) { p.max_apps = Some(v as usize); }
+                if let Some(v) = args.get("storage_mb").and_then(|v| v.as_u64()) { p.storage_mb = Some(v); }
+                if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                    if let Some(p) = c.auth.profiles.iter_mut().find(|p| p.name == name) {
+                        p.max_sites_static = old.0;
+                        p.max_apps = old.1;
+                        p.storage_mb = old.2;
+                    }
+                }) { return tool_error(e); }
+            }
             Ok(serde_json::json!({ "updated": name }))
         }
         "delete_profile" => {
@@ -890,19 +907,27 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 return tool_error("admin role required".to_string());
             }
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
-            let mut cfg = state.cfg.read().expect("lock config").clone();
-            if name == cfg.auth.default_profile {
-                return tool_error("cannot delete the default profile".to_string());
+            // PR #69 round-2 fix (R1/N1): the mutation + persist run under
+            // the WRITE lock; a failed disk write reverts the live change.
+            {
+                let mut cfg = state.cfg.write().expect("lock config");
+                if name == cfg.auth.default_profile {
+                    return tool_error("cannot delete the default profile".to_string());
+                }
+                if cfg.auth.users.iter().any(|u| u.profile.as_deref() == Some(name.as_str())) {
+                    return tool_error("users still assigned to this profile".to_string());
+                }
+                let removed = cfg.auth.profiles.iter().find(|p| p.name == name).cloned();
+                if removed.is_none() {
+                    return tool_error("profile not found".to_string());
+                }
+                cfg.auth.profiles.retain(|p| p.name != name);
+                if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                    if let Some(p) = removed {
+                        c.auth.profiles.push(p);
+                    }
+                }) { return tool_error(e); }
             }
-            if cfg.auth.users.iter().any(|u| u.profile.as_deref() == Some(name.as_str())) {
-                return tool_error("users still assigned to this profile".to_string());
-            }
-            let before = cfg.auth.profiles.len();
-            cfg.auth.profiles.retain(|p| p.name != name);
-            if cfg.auth.profiles.len() == before {
-                return tool_error("profile not found".to_string());
-            }
-            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
             Ok(serde_json::json!({ "deleted": name }))
         }
         "set_user_profile" => {
@@ -917,12 +942,21 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     return tool_error("unknown profile".to_string());
                 }
             }
-            let mut cfg = state.cfg.read().expect("lock config").clone();
-            let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user) else {
-                return tool_error("user not found".to_string());
-            };
-            u.profile = profile.clone();
-            if let Err(e) = crate::store::persist(state, cfg) { return tool_error(e); }
+            // PR #69 round-2 fix (R1/N1): the mutation + persist run under
+            // the WRITE lock; a failed disk write reverts the live change.
+            {
+                let mut cfg = state.cfg.write().expect("lock config");
+                let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user) else {
+                    return tool_error("user not found".to_string());
+                };
+                let old = u.profile.clone();
+                u.profile = profile.clone();
+                if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                    if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user) {
+                        u.profile = old;
+                    }
+                }) { return tool_error(e); }
+            }
             Ok(serde_json::json!({ "user": user, "profile": profile }))
         }
         "publish_preview" => {
@@ -1031,16 +1065,27 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         } else {
                             // App : minte la clé S3 du nouveau nom + re-linke les buckets (F3).
                             let new_s3 = crate::storage::app_s3_env(state, &identity.name, &new_name).await;
+                            // PR #69 round-2 fix (R1/N1): WRITE-locked
+                            // re-link; on a failed disk write the links are
+                            // rolled back (memory == disk). Best effort.
                             {
-                                let mut cfg2 = state.cfg.read().expect("lock config").clone();
-                                let mut relinked = false;
-                                for b in cfg2.storage.buckets.iter_mut() {
+                                let mut cfg = state.cfg.write().expect("lock config");
+                                let mut touched: Vec<(String, Option<String>)> = Vec::new();
+                                for b in cfg.storage.buckets.iter_mut() {
                                     if b.owner == identity.name && b.site.as_deref() == Some(name.as_str()) {
+                                        touched.push((b.full_name.clone(), b.site.clone()));
                                         b.site = Some(new_name.clone());
-                                        relinked = true;
                                     }
                                 }
-                                if relinked { let _ = crate::store::persist(state, cfg2); }
+                                if !touched.is_empty() {
+                                    let _ = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                                        for (full, old) in touched.clone() {
+                                            if let Some(b) = c.storage.buckets.iter_mut().find(|b| b.full_name == full) {
+                                                b.site = old;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             let renamed = crate::deploy::rename_site(&cfg, Some(&st.environment), &identity.name, &name, &new_name, new_s3.as_deref()).await;
                             match renamed {
@@ -1234,15 +1279,30 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !identity.is_admin() {
                     return tool_error("admin only".to_string());
                 }
-                let mut cfg2 = cfg.clone();
-                let before = cfg2.auth.invite_requests.len();
-                cfg2.auth.invite_requests.retain(|r| r.id != id);
-                if cfg2.auth.invite_requests.len() == before {
-                    Err("request not found".to_string())
-                } else {
-                    match crate::store::persist(state, cfg2) {
-                        Ok(()) => Ok(serde_json::json!({ "rejected": true })),
-                        Err(e) => Err(e),
+                // PR #69 round-2 fix (R1/N1): WRITE-locked removal +
+                // persist; a failed disk write restores the request
+                // (memory == disk).
+                {
+                    let mut cfg = state.cfg.write().expect("lock config");
+                    let removed: Vec<_> = cfg
+                        .auth
+                        .invite_requests
+                        .iter()
+                        .filter(|r| r.id == id)
+                        .cloned()
+                        .collect();
+                    if removed.is_empty() {
+                        Err("request not found".to_string())
+                    } else {
+                        cfg.auth.invite_requests.retain(|r| r.id != id);
+                        match crate::store::persist_or_revert(state, &mut cfg, |c| {
+                            for r in removed {
+                                c.auth.invite_requests.push(r);
+                            }
+                        }) {
+                            Ok(()) => Ok(serde_json::json!({ "rejected": true })),
+                            Err(e) => Err(e),
+                        }
                     }
                 }
             }
@@ -1250,11 +1310,19 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "set_default_visibility" => match args.get("public").and_then(|v| v.as_bool()) {
             Some(public) => {
-                let mut cfg2 = cfg.clone();
-                match cfg2.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                // PR #69 round-2 fix (R1/N1): self-service mutation under
+                // the WRITE lock; a failed disk write reverts the live
+                // change (memory == disk).
+                let mut cfg = state.cfg.write().expect("lock config");
+                match cfg.auth.users.iter_mut().find(|u| u.name == identity.name) {
                     Some(u) => {
+                        let old = u.default_public;
                         u.default_public = public;
-                        match crate::store::persist(state, cfg2) {
+                        match crate::store::persist_or_revert(state, &mut cfg, |c| {
+                            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                                u.default_public = old;
+                            }
+                        }) {
                             Ok(()) => Ok(serde_json::json!({ "default_public": public })),
                             Err(e) => Err(e),
                         }
@@ -1296,7 +1364,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !identity.is_admin() {
                     return tool_error("admin role required to invite a user".to_string());
                 }
-                let mut cfg = state.cfg.read().expect("lock config").clone();
+                let cfg = state.cfg.read().expect("lock config").clone();
                 if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
                     return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
@@ -1321,42 +1389,63 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if role != "user" && role != "admin" {
                     return tool_error(format!("unknown role: {role}"));
                 }
-                cfg.auth.users.push(crate::authx::AuthUser {
-                    name: name.clone(),
-                    email: Some(email.clone()),
-                    role: role.clone(),
-                    password_hash: None,
-                    tokens: vec![],
-                    token_hash: None,
-                    reset_token_hash: None,
-                    mcp_login_hash: None,
-                    max_sites: Some(cfg.auth.default_max_sites),
-                    profile: None,
-                    totp_secret: None,
-                    totp_pending_secret: None,
-                    totp_recovery: vec![],
-                    required_totp: false,
-                    must_change_password: false,
-                    totp_last_counter: None,
-
-                    invited_by: None,
-
-                    default_public: false,
-
-                });
                 let secret = match crate::authx::session_secret(&cfg) {
                     Some(s) => s,
                     None => return tool_error("server misconfigured: missing session secret".to_string()),
                 };
                 let token = crate::authx::sign_token(&secret, "invite", &name, crate::authx::INVITE_TTL_SECS);
-                if let Err(e) = crate::store::persist(state, cfg.clone()) {
-                    return tool_error(e);
-                }
-                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
+                // PR #69 round-2 fix (R1/N1): register the invited user
+                // under the WRITE lock, duplicates RE-CHECKED there (the
+                // read snapshot went stale during validation); a failed disk
+                // write reverts the live push. The mail task takes its own
+                // clone snapshot INSIDE the guard; the guard drops before
+                // the spawn (RwLockWriteGuard is !Send across .await).
+                let (base, cfg_snapshot) = {
+                    let mut wcfg = state.cfg.write().expect("lock config");
+                    if wcfg.auth.users.iter().any(|u| u.name == name) {
+                        return tool_error("user already exists".to_string());
+                    }
+                    if wcfg.auth.users.iter().any(|u| u.email.as_deref() == Some(email.as_str())) {
+                        return tool_error("email already in use".to_string());
+                    }
+                    let default_max_sites = wcfg.auth.default_max_sites;
+                    wcfg.auth.users.push(crate::authx::AuthUser {
+                        name: name.clone(),
+                        email: Some(email.clone()),
+                        role: role.clone(),
+                        password_hash: None,
+                        tokens: vec![],
+                        token_hash: None,
+                        reset_token_hash: None,
+                        mcp_login_hash: None,
+                        max_sites: Some(default_max_sites),
+                        profile: None,
+                        totp_secret: None,
+                        totp_pending_secret: None,
+                        totp_recovery: vec![],
+                        required_totp: false,
+                        must_change_password: false,
+                        totp_last_counter: None,
+
+                        invited_by: None,
+
+                        default_public: false,
+
+                    });
+                    if let Err(e) = crate::store::persist_or_revert(state, &mut wcfg, |c| {
+                        c.auth.users.retain(|u| u.name != name);
+                    }) {
+                        return tool_error(e);
+                    }
+                    (
+                        wcfg.server.public_url.clone().unwrap_or_else(|| "https://admin.on-internet.cloud".to_string()),
+                        (*wcfg).clone(),
+                    )
+                };
                 let invite_url = format!("{base}/auth/accept?token={token}");
                 let to = email.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = crate::mail::send_invite(&cfg, &to, &invite_url).await {
+                    if let Err(e) = crate::mail::send_invite(&cfg_snapshot, &to, &invite_url).await {
                         tracing::warn!("invite email: {e}");
                     }
                 });
@@ -1377,14 +1466,28 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if name == identity.name {
                     return tool_error("you cannot delete your own account".to_string());
                 }
-                let mut cfg = state.cfg.read().expect("lock config").clone();
-                let before = cfg.auth.users.len();
-                cfg.auth.users.retain(|u| u.name != name);
-                if cfg.auth.users.len() == before {
-                    return tool_error("user not found".to_string());
-                }
-                if let Err(e) = crate::store::persist(state, cfg) {
-                    return tool_error(e);
+                // PR #69 round-2 fix (R1/N1): the mutation + persist run under
+                // the WRITE lock; a failed disk write reverts the live change.
+                {
+                    let mut cfg = state.cfg.write().expect("lock config");
+                    let removed: Vec<_> = cfg
+                        .auth
+                        .users
+                        .iter()
+                        .filter(|u| u.name == name)
+                        .cloned()
+                        .collect();
+                    if removed.is_empty() {
+                        return tool_error("user not found".to_string());
+                    }
+                    cfg.auth.users.retain(|u| u.name != name);
+                    if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                        for u in removed {
+                            c.auth.users.push(u);
+                        }
+                    }) {
+                        return tool_error(e);
+                    }
                 }
                 Ok(serde_json::json!({ "deleted": name }))
             }
@@ -1393,6 +1496,18 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "set_user_role" => match (arg_str("name"), arg_str("role")) {
             (Ok(name), Ok(role)) => {
                 if !identity.is_admin() {
+                    // PR #69 round-2 fix (M3): the REST refusal path audits
+                    // (F3) — the MCP dispatch guard leaves the SAME service
+                    // record. Single emission guaranteed: this returns BEFORE
+                    // the handler runs, and the handler's own non-admin line
+                    // only fires on the REST route (the MCP path reaches it
+                    // as admin, where the check passes).
+                    tracing::info!(
+                        "[audit] role_change_denied actor={} target={} reason=non_admin at={} source=mcp",
+                        crate::api::admin::audit_field(&identity.name),
+                        crate::api::admin::audit_field(&name),
+                        crate::authx::now_epoch()
+                    );
                     return tool_error("admin role required".to_string());
                 }
                 // PR #69 review fix (F5): set_user_role takes Identity and
@@ -1424,19 +1539,28 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     },
                     _ => return tool_error("max_sites must be an integer or null".to_string()),
                 };
-                let mut cfg = state.cfg.read().expect("lock config").clone();
-                let user = match cfg
-                    .auth
-                    .users
-                    .iter_mut()
-                    .find(|u| u.name == name)
+                // PR #69 round-2 fix (R1/N1): the mutation + persist run under
+                // the WRITE lock; a failed disk write reverts the live change.
                 {
-                    Some(u) => u,
-                    None => return tool_error("user not found".to_string()),
-                };
-                user.max_sites = max;
-                if let Err(e) = crate::store::persist(state, cfg) {
-                    return tool_error(e);
+                    let mut cfg = state.cfg.write().expect("lock config");
+                    let user = match cfg
+                        .auth
+                        .users
+                        .iter_mut()
+                        .find(|u| u.name == name)
+                    {
+                        Some(u) => u,
+                        None => return tool_error("user not found".to_string()),
+                    };
+                    let old = user.max_sites;
+                    user.max_sites = max;
+                    if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+                            u.max_sites = old;
+                        }
+                    }) {
+                        return tool_error(e);
+                    }
                 }
                 Ok(serde_json::json!({ "user": name, "max_sites": max }))
             }
@@ -1464,32 +1588,49 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !identity.is_admin() {
                     return tool_error("admin role required to send a password reset".to_string());
                 }
-                let mut cfg = state.cfg.read().expect("lock config").clone();
-                if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+                let cfg0 = state.cfg.read().expect("lock config").clone();
+                if !cfg0.smtp.enabled || cfg0.smtp.host.is_empty() {
                     return tool_error("email delivery disabled — configure SMTP in the admin panel".to_string());
                 }
-                let secret = match crate::authx::session_secret(&cfg) {
+                let secret = match crate::authx::session_secret(&cfg0) {
                     Some(s) => s,
                     None => return tool_error("server misconfigured: missing session secret".to_string()),
                 };
-                let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
-                    Some(u) => u,
-                    None => return tool_error("user not found".to_string()),
-                };
-                let to = match user.email.clone() {
+                let to = match cfg0.auth.users.iter().find(|u| u.name == name).and_then(|u| u.email.clone()) {
                     Some(e) => e,
-                    None => return tool_error("this user has no email on file".to_string()),
+                    None => return tool_error("user not found or has no email on file".to_string()),
                 };
                 let token = crate::authx::sign_token(&secret, "reset", &name, crate::authx::RESET_TTL_SECS);
-                user.reset_token_hash = Some(crate::authx::hash_token(&token));
-                if let Err(e) = crate::store::persist(state, cfg.clone()) {
-                    return tool_error(e);
-                }
-                let base = cfg.server.public_url.clone().unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
+                let reset_hash = crate::authx::hash_token(&token);
+                // PR #69 round-2 fix (R1/N1): store the reset hash under the
+                // WRITE lock; a failed disk write reverts the live change.
+                // The mail task takes its own clone snapshot INSIDE the
+                // guard; the guard drops before the spawn (a guard is
+                // !Send across .await).
+                let (base, cfg_snapshot) = {
+                    let mut wcfg = state.cfg.write().expect("lock config");
+                    let user = match wcfg.auth.users.iter_mut().find(|u| u.name == name) {
+                        Some(u) => u,
+                        None => return tool_error("user not found".to_string()),
+                    };
+                    let old_hash = user.reset_token_hash.clone();
+                    user.reset_token_hash = Some(reset_hash);
+                    if let Err(e) = crate::store::persist_or_revert(state, &mut wcfg, |c| {
+                        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+                            u.reset_token_hash = old_hash;
+                        }
+                    }) {
+                        return tool_error(e);
+                    }
+                    (
+                        wcfg.server.public_url.clone().unwrap_or_else(|| "https://admin.on-internet.cloud".to_string()),
+                        (*wcfg).clone(),
+                    )
+                };
                 let reset_url = format!("{base}/auth/accept?token={token}");
                 let sent_to = to.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = crate::mail::send_reset(&cfg, &to, &reset_url).await {
+                    if let Err(e) = crate::mail::send_reset(&cfg_snapshot, &to, &reset_url).await {
                         tracing::warn!("reset email: {e}");
                     }
                 });
@@ -1524,21 +1665,34 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !identity.is_admin() && identity.name != name {
                     return tool_error("admin role required to manage a user's tokens".to_string());
                 }
-                let mut cfg = state.cfg.read().expect("lock config").clone();
-                let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
-                    Some(u) => u,
-                    None => return tool_error("user not found".to_string()),
-                };
-                let tok = match user.tokens.iter_mut().find(|t| t.name == token_name) {
-                    Some(t) => t,
-                    None => return tool_error("token not found".to_string()),
-                };
-                let new_token = crate::authx::generate_token();
-                tok.token_hash = crate::authx::hash_token(&new_token);
-                tok.created_at = Some(crate::authx::now_epoch());
-                tok.last_used_at = None;
-                if let Err(e) = crate::store::persist(state, cfg) {
-                    return tool_error(e);
+                // PR #69 round-2 fix (R1/N1): the rotation runs under the
+                // WRITE lock; a failed disk write reverts the live rotation
+                // (the OLD token value stays the valid one — memory == disk).
+                let new_token;
+                {
+                    let mut cfg = state.cfg.write().expect("lock config");
+                    let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
+                        Some(u) => u,
+                        None => return tool_error("user not found".to_string()),
+                    };
+                    let tok = match user.tokens.iter_mut().find(|t| t.name == token_name) {
+                        Some(t) => t,
+                        None => return tool_error("token not found".to_string()),
+                    };
+                    let old_tok = tok.clone();
+                    new_token = crate::authx::generate_token();
+                    tok.token_hash = crate::authx::hash_token(&new_token);
+                    tok.created_at = Some(crate::authx::now_epoch());
+                    tok.last_used_at = None;
+                    if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+                            if let Some(t) = u.tokens.iter_mut().find(|t| t.name == token_name) {
+                                *t = old_tok.clone();
+                            }
+                        }
+                    }) {
+                        return tool_error(e);
+                    }
                 }
                 Ok(serde_json::json!({
                     "user": name,
@@ -1555,18 +1709,35 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if !identity.is_admin() && identity.name != name {
                     return tool_error("admin role required to manage a user's tokens".to_string());
                 }
-                let mut cfg = state.cfg.read().expect("lock config").clone();
-                let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
-                    Some(u) => u,
-                    None => return tool_error("user not found".to_string()),
-                };
-                let before = user.tokens.len();
-                user.tokens.retain(|t| t.name != token_name);
-                if user.tokens.len() == before {
-                    return tool_error("token not found".to_string());
-                }
-                if let Err(e) = crate::store::persist(state, cfg) {
-                    return tool_error(e);
+                // PR #69 round-2 fix (R1/N1): the revocation runs under the
+                // WRITE lock; a failed disk write restores the token
+                // (memory == disk — an authenticating token never survives
+                // a failed save).
+                {
+                    let mut cfg = state.cfg.write().expect("lock config");
+                    let user = match cfg.auth.users.iter_mut().find(|u| u.name == name) {
+                        Some(u) => u,
+                        None => return tool_error("user not found".to_string()),
+                    };
+                    let removed: Vec<_> = user
+                        .tokens
+                        .iter()
+                        .filter(|t| t.name == token_name)
+                        .cloned()
+                        .collect();
+                    if removed.is_empty() {
+                        return tool_error("token not found".to_string());
+                    }
+                    user.tokens.retain(|t| t.name != token_name);
+                    if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+                        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+                            for t in removed {
+                                u.tokens.push(t);
+                            }
+                        }
+                    }) {
+                        return tool_error(e);
+                    }
                 }
                 Ok(serde_json::json!({ "revoked": token_name, "user": name }))
             }
