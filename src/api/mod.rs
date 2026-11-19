@@ -34,6 +34,13 @@ pub(crate) fn persist(state: &AppState, cfg: Config) -> Result<(), (StatusCode, 
     persist_cfg(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
+/// PR #69 review fix (R1): disk persist for callers already holding the
+/// state.cfg WRITE guard — same error mapping as `persist`, touches NO lock
+/// so the whole critical section runs under one write lock.
+pub(crate) fn persist_locked(state: &AppState, cfg: &Config) -> Result<(), (StatusCode, String)> {
+    crate::store::persist_locked(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
 pub(crate) fn secure_request(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
@@ -294,7 +301,11 @@ async fn set_preferences(
     identity: Identity,
     Json(req): Json<PreferencesRequest>,
 ) -> Result<Json<Whoami>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window
+    // (a stale clone could previously clobber a concurrent role change).
+    let mut cfg = state.cfg.write().expect("lock config");
+    let max_tokens = cfg.auth.max_tokens_per_user;
     let user = cfg
         .auth
         .users
@@ -313,9 +324,10 @@ async fn set_preferences(
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,
-        max_tokens: cfg.auth.max_tokens_per_user,
+        max_tokens,
     };
-    persist(&state, cfg)?;
+    persist_locked(&state, &cfg)?;
+    drop(cfg);
     Ok(Json(out))
 }
 
