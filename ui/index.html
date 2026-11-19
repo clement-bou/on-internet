@@ -2183,11 +2183,13 @@ function renderUsers() {
       + live + ' ' + esc(t('live')) + ' · ' + arch + ' ' + esc(t('archived')) + ' ' + (open ? '▴' : '▾') + '</button>'
       + '<div class="sites-wrap' + (open ? '' : ' hidden') + '" data-sites="' + esc(u.name) + '">'
       + '</div>'
+      + '<div class="sites-wrap hidden" data-sessbox="' + esc(u.name) + '"></div>'
       + '<div class="row-actions" style="margin-top:8px">'
       + '<button class="ghost mini" data-utok="' + esc(u.name) + '">' + esc(t('add_token')) + '</button>'
       + '<button class="warn mini" data-ureset="' + esc(u.name) + '">' + esc(t('reset_pw')) + '</button>'
       + '<button class="ghost mini" data-uquota="' + esc(u.name) + '">' + esc(t('quota_btn')) + '</button>'
       + '<button class="ghost mini" data-u2fa="' + esc(u.name) + '" data-on="' + (u.required_totp ? 1 : 0) + '">' + esc(u.required_totp ? t('totp_unrequire') : t('totp_require')) + '</button>'
+      + (ME.role === 'admin' ? '<button class="ghost mini" data-usess="' + esc(u.name) + '">' + esc(t('sessions_btn')) + ' (' + u.sessions_count + ')</button>' : '')
       + (u.name !== ME.name ? '<button class="danger mini" data-udel="' + esc(u.name) + '">' + esc(t('delete_user')) + '</button>' : '')
       + '</div><div class="user-out"></div></div>';
   }
@@ -2291,8 +2293,8 @@ async function loadSessions() {
     box.innerHTML = ss.map(sess =>
       '<div class="urow"><div><code>' + esc(sess.id.slice(0, 12)) + '</code>'
       + (sess.current ? ' <span class="badge role">' + esc(t('current_session')) + '</span>' : '')
-      + '<div class="mut small">' + esc(sess.user_agent || '—') + ' · ' + esc(fmtDateTime(sess.last_seen_at)) + '</div></div>'
-      + (sess.current ? '' : '<button data-revsess="' + esc(sess.id) + '" title="' + t('delete') + '">×</button>')
+      + '<div class="mut small">' + esc(sess.user_agent || '—') + ' · ' + esc(t('sess_created') + ' ' + fmtDateTime(sess.created_at)) + ' · ' + esc(t('sess_last_seen') + ' ' + fmtDateTime(sess.last_seen_at)) + '</div></div>'
+      + (sess.current ? '' : '<button data-revsess="' + esc(sess.id) + '" title="' + t('revoke') + '">×</button>')
       + '</div>').join('')
       || '<p class="mut">' + t('no_sessions') + '</p>';
   } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
@@ -2306,6 +2308,54 @@ $('btn-logout-all').onclick = async () => {
   try { await api('POST', '/auth/sessions/logout-all'); } catch (e) {}
   location.href = '/';
 };
+
+// ---------- E3-S2 (#15): per-user sessions viewed/revoked by the admin ----------
+// Same REST surface as the panel: GET/DELETE /users/{name}/sessions[/{id}].
+async function loadUserSessions(name, box) {
+  try {
+    const all = await api('GET', '/users/' + encodeURIComponent(name) + '/sessions');
+    box.innerHTML = (all.length ? all.map(s =>
+      '<div class="urow"><div><code>' + esc(s.id.slice(0, 12)) + '</code>'
+      + '<div class="mut small">' + esc(s.user_agent || '—') + ' · ' + esc(t('sess_created') + ' ' + fmtDateTime(s.created_at)) + ' · ' + esc(t('sess_last_seen') + ' ' + fmtDateTime(s.last_seen_at)) + '</div></div>'
+      + '<button class="danger mini" data-arevsess="' + esc(name) + '|' + esc(s.id) + '">' + esc(t('revoke')) + '</button>'
+      + '</div>').join('')
+      : '<p class="mut">' + esc(t('no_sessions')) + '</p>')
+      + '<div class="row-actions" style="margin-top:8px"><button class="danger mini" data-usessall="' + esc(name) + '">' + esc(t('revoke_all_sessions')) + '</button></div>';
+  } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
+}
+document.addEventListener('click', async e => {
+  const tg = e.target.closest && e.target.closest('[data-usess]');
+  if (tg) {
+    const box = document.querySelector('[data-sessbox="' + CSS.escape(tg.dataset.usess) + '"]');
+    if (box && box.classList.toggle('hidden') === false) loadUserSessions(tg.dataset.usess, box);
+    return;
+  }
+  const ar = e.target.dataset && e.target.dataset.arevsess;
+  if (ar) {
+    const i = ar.indexOf('|');
+    const user = ar.slice(0, i), id = ar.slice(i + 1);
+    if (!confirm(t('confirm_revoke_session'))) return;
+    try {
+      await api('DELETE', '/users/' + encodeURIComponent(user) + '/sessions/' + encodeURIComponent(id));
+      toast(t('session_revoked'), 'ok');
+    } catch (e2) { toast(e2.message, 'err'); }
+    const box = document.querySelector('[data-sessbox="' + CSS.escape(user) + '"]');
+    if (box && !box.classList.contains('hidden')) loadUserSessions(user, box);
+    loadUsers();
+    return;
+  }
+  const all = e.target.dataset && e.target.dataset.usessall;
+  if (all) {
+    if (!confirm(t('confirm_revoke_all_sessions', all))) return;
+    try {
+      const r = await api('DELETE', '/users/' + encodeURIComponent(all) + '/sessions');
+      toast(t('sessions_revoked', r.revoked), 'ok');
+    } catch (e2) { toast(e2.message, 'err'); }
+    const box = document.querySelector('[data-sessbox="' + CSS.escape(all) + '"]');
+    if (box && !box.classList.contains('hidden')) loadUserSessions(all, box);
+    loadUsers();
+  }
+});
 
 // ---------- 2FA TOTP (B1b) ----------
 async function loadTotp() {

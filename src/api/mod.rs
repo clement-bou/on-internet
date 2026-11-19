@@ -468,6 +468,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/users/{name}/max-sites", axum::routing::put(users::set_max_sites))
         .route("/users/{name}/username", axum::routing::put(users::rename_user_username))
+        // E3-S2 (#15): sessions of a user, viewed/revoked by the admin.
+        .route(
+            "/users/{name}/sessions",
+            get(users::admin_list_sessions).delete(users::admin_revoke_all_sessions),
+        )
+        .route(
+            "/users/{name}/sessions/{id}",
+            axum::routing::delete(users::admin_revoke_session),
+        )
         .route("/admin/git", get(admin::get_git).put(admin::update_git))
         .route(
             "/admin/environments",

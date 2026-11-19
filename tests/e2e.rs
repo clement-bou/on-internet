@@ -5141,6 +5141,7 @@ storage:
     assert!(up, "healthz never reached (storage instance)");
     let admin_token = std::fs::read_to_string(dir.join("config.yaml.bootstrap-token")).unwrap().trim().to_string();
     let bootstrap_password = std::fs::read_to_string(dir.join("config.yaml.bootstrap-password")).unwrap().trim().to_string();
+    let salt = env_salt(&dir.join("www").display().to_string());
     let mut i = Instance {
         base,
         dir: dir.clone(),
@@ -5150,6 +5151,7 @@ storage:
         admin_token,
         admin_password: bootstrap_password.clone(),
         internal_secret,
+        salt,
     };
     // same #21 bootstrap dance as start_inner: forced password change, then
     // roll the principal token so the bearer used below is fresh.
@@ -5342,4 +5344,190 @@ async fn ac53_bucket_link_force_guard() {
         .json(&serde_json::json!({ "site": null }))
         .send().await.unwrap();
     assert_eq!(res.status(), 404);
+}
+
+// ---------- E3-S2 (#15): session revocation UI parity (agent/e3-parity) ----------
+// Appended only; harness internals untouched. New admin-only REST surface:
+// GET/DELETE /users/{name}/sessions[/{id}] (src/api/users.rs), self-service
+// /auth/sessions* unchanged.
+
+/// AC-54 (E3-S2): account-page session management — served panel wiring
+/// (per-session revoke, revoke-all, created/last-seen dates) and the
+/// self-service REST flow: list shows the current session, revoking another
+/// OWN session by id -> 204 and that cookie stops authenticating (401).
+#[tokio::test]
+async fn ac54_self_sessions_list_and_revoke() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s2-self").await;
+    // served panel pins (account sessions card)
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("id=\"sessions-list\""), "sessions list container served");
+    assert!(html.contains("data-revsess=\""), "per-session revoke button rendered");
+    assert!(html.contains("id=\"btn-logout-all\""), "revoke-all button served");
+    assert!(html.contains("t('sess_created')"), "creation date rendered per session");
+    assert!(html.contains("t('sess_last_seen')"), "last-seen date rendered per session");
+    assert!(html.contains("api('GET', '/auth/sessions')"), "list calls GET /auth/sessions");
+    assert!(html.contains("api('DELETE', '/auth/sessions/'"), "revoke calls DELETE /auth/sessions/<id>");
+    assert!(html.contains("api('POST', '/auth/sessions/logout-all')"), "revoke-all calls POST /auth/sessions/logout-all");
+    // two extra admin sessions (the harness boot already left one alive)
+    let res = i.req("POST", "/auth/login").await
+        .header("user-agent", "e2e-ac54/1.0")
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie1 = session_cookie(&res).expect("cookie 1");
+    let res = i.req("POST", "/auth/login").await
+        .header("user-agent", "e2e-ac54/1.0")
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie2 = session_cookie(&res).expect("cookie 2");
+    assert_ne!(cookie1, cookie2);
+    // list with cookie1: exactly one flagged current, our two carry the UA
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie1)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let list: Value = res.json().await.unwrap();
+    let arr = list.as_array().unwrap();
+    assert!(arr.len() >= 2, "at least our two sessions are listed");
+    assert_eq!(arr.iter().filter(|s| s["current"] == true).count(), 1, "exactly one current session");
+    assert!(arr.iter().all(|s| s["created_at"].is_i64() && s["last_seen_at"].is_i64()), "dates present per session");
+    assert_eq!(arr.iter().filter(|s| s["user_agent"] == "e2e-ac54/1.0").count(), 2, "user-agent captured on login");
+    // cookie2's own session id = the one flagged current when listing WITH cookie2
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie2)
+        .send().await.unwrap();
+    let other = res.json::<Value>().await.unwrap().as_array().unwrap()
+        .iter().find(|s| s["current"] == true).unwrap()["id"].as_str().unwrap().to_string();
+    // revoke the non-current (cookie2) session from cookie1
+    let csrf = csrf_for(&i, &cookie1);
+    let res = i.req("DELETE", &format!("/auth/sessions/{other}")).await
+        .header(reqwest::header::COOKIE, &cookie1)
+        .header("x-oi-csrf", &csrf)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "revoke own session by id");
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie2).send().await.unwrap();
+    assert_eq!(res.status(), 401, "revoked session cookie is rejected");
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie1).send().await.unwrap();
+    assert_eq!(res.status(), 200, "the caller session survives");
+    // list now has one less, and re-revoking the same id -> 404
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie1).send().await.unwrap();
+    assert_eq!(res.json::<Value>().await.unwrap().as_array().unwrap().len(), arr.len() - 1);
+    let res = i.req("DELETE", &format!("/auth/sessions/{other}")).await
+        .header(reqwest::header::COOKIE, &cookie1)
+        .header("x-oi-csrf", &csrf)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404, "revoking an already-gone id is 404");
+}
+
+/// AC-55 (E3-S2): the admin sees and revokes ANY user's sessions via
+/// GET/DELETE /users/{name}/sessions[/{id}] — revoked sessions 401 at once;
+/// served panel pins for the Users-tab per-user sessions view.
+#[tokio::test]
+async fn ac55_admin_sessions_of_any_user() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s2-admin").await;
+    // served panel pins (Users-tab per-user sessions view)
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("data-usess=\""), "per-user sessions toggle in user cards");
+    assert!(html.contains("data-sessbox=\""), "per-user sessions container");
+    assert!(html.contains("data-arevsess=\""), "admin per-session revoke button");
+    assert!(html.contains("data-usessall=\""), "admin revoke-all button");
+    assert!(html.contains("api('GET', '/users/'"), "admin list calls GET /users/<name>/sessions");
+    assert!(html.contains("'/sessions/'"), "admin per-session DELETE path");
+    assert!(html.contains("'/sessions')"), "admin revoke-all DELETE path");
+    // a regular user with two sessions
+    let (uname, pw, ucookie1) = invited_user(&i, "alice", "alice@test.local").await;
+    let res = i.req("POST", "/auth/login").await
+        .header("user-agent", "e2e-alice/1.0")
+        .json(&serde_json::json!({ "login": "alice@test.local", "password": pw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let ucookie2 = session_cookie(&res).expect("alice cookie 2");
+    // admin lists alice's sessions (bearer)
+    let res = i.admin("GET", &format!("/users/{uname}/sessions")).await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let arr: Value = res.json().await.unwrap();
+    let a = arr.as_array().unwrap();
+    assert_eq!(a.len(), 2, "alice's two sessions visible to the admin");
+    assert!(a.iter().all(|s| s["current"] == false), "current is false for a foreign user");
+    assert!(a.iter().all(|s| s["user_agent"].is_string() || s["user_agent"].is_null()), "user-agent field present (string when sent)");
+    assert!(a.iter().any(|s| s["user_agent"] == "e2e-alice/1.0"), "user-agent captured on login");
+    assert!(a.iter().all(|s| s["created_at"].is_i64() && s["last_seen_at"].is_i64()), "dates present");
+    // revoke ONE by id -> 204, exactly one of alice's cookies dies
+    let sid = a[0]["id"].as_str().unwrap().to_string();
+    let res = i.admin("DELETE", &format!("/users/{uname}/sessions/{sid}")).await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "admin revokes one session of alice");
+    let r1 = i.req("GET", "/auth/whoami").await.header(reqwest::header::COOKIE, &ucookie1).send().await.unwrap().status().as_u16();
+    let r2 = i.req("GET", "/auth/whoami").await.header(reqwest::header::COOKIE, &ucookie2).send().await.unwrap().status().as_u16();
+    let mut st = vec![r1, r2];
+    st.sort();
+    assert_eq!(st, vec![200, 401], "exactly the revoked session is rejected");
+    // revoke ALL -> {revoked: 1}, the remaining cookie 401s too
+    let res = i.admin("DELETE", &format!("/users/{uname}/sessions")).await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["revoked"], 1, "one session remained");
+    for c in [&ucookie1, &ucookie2] {
+        let res = i.req("GET", "/auth/whoami").await.header(reqwest::header::COOKIE, c.as_str()).send().await.unwrap();
+        assert_eq!(res.status(), 401, "all of alice's sessions are dead");
+    }
+    // admin's own session is untouched by alice's revocation
+    let res = i.admin("GET", "/auth/whoami").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "admin session unaffected");
+    // unknown user -> 404, unknown session id -> 404
+    let res = i.admin("GET", "/users/nobody/sessions").await.send().await.unwrap();
+    assert_eq!(res.status(), 404);
+    let res = i.admin("DELETE", &format!("/users/{uname}/sessions/deadbeef")).await.send().await.unwrap();
+    assert_eq!(res.status(), 404);
+}
+
+/// AC-56 (E3-S2): /users/{name}/sessions* is admin-only (403 for a regular
+/// user, 401 anonymous) and /auth/sessions/{id} stays self-scoped (404 for a
+/// foreign session id).
+#[tokio::test]
+async fn ac56_session_endpoints_authorization() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s2-authz").await;
+    let (uname, _pw, ucookie) = invited_user(&i, "bob", "bob@test.local").await;
+    // non-admin GET/DELETE on admin's sessions -> 403
+    let res = i.req("GET", "/users/admin/sessions").await
+        .header(reqwest::header::COOKIE, &ucookie).send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin cannot list another user's sessions");
+    let csrf = csrf_for(&i, &ucookie);
+    let res = i.req("DELETE", "/users/admin/sessions").await
+        .header(reqwest::header::COOKIE, &ucookie).header("x-oi-csrf", &csrf)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403);
+    let res = i.req("DELETE", "/users/admin/sessions/abcdef").await
+        .header(reqwest::header::COOKIE, &ucookie).header("x-oi-csrf", &csrf)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403);
+    // anonymous -> 401
+    let res = i.req("GET", "/users/admin/sessions").await.send().await.unwrap();
+    assert_eq!(res.status(), 401, "anonymous is rejected");
+    // self-scope of /auth/sessions/{id}: bob cannot revoke the admin's session
+    let res = i.admin("GET", "/auth/sessions").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let admin_sessions: Value = res.json().await.unwrap();
+    let admin_sid = admin_sessions.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let res = i.req("DELETE", &format!("/auth/sessions/{admin_sid}")).await
+        .header(reqwest::header::COOKIE, &ucookie).header("x-oi-csrf", &csrf)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404, "foreign session id stays 404 on the self endpoint");
+    // bob's own session list still works and shows his session
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &ucookie).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let mine: Value = res.json().await.unwrap();
+    assert!(mine.as_array().unwrap().iter().any(|s| s["current"] == true), "bob sees his current session");
+    let _ = uname;
 }
