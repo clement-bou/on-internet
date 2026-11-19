@@ -1336,6 +1336,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     totp_pending_secret: None,
                     totp_recovery: vec![],
                     required_totp: false,
+                    must_change_password: false,
                     totp_last_counter: None,
 
                     invited_by: None,

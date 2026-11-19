@@ -75,3 +75,17 @@ auth:
 #   enabled: true
 #   github_repo: clement-bou/on-internet
 #   github_token: <PAT>
+
+# Ops notifications (#24, E2 spec): level-1 alerting — one email to the
+# admin, nothing else. Every check is opt-in; when any of these is armed,
+# deploy failures also email the admin (cooldown-deduped, error text is
+# carried as data, ADR-0021). Recipient: notify_email, else the first
+# admin user with an email. SMTP must be enabled (see above).
+# ops:
+#   enabled: true
+#   notify_email: ops@on-internet.cloud
+#   interval_secs: 600        # periodic cert/storage checks (0 = off)
+#   cert_warn_days: 14        # alert when the TLS cert expires within N days
+#   cert_path: /etc/letsencrypt/live/on-internet-wildcard/fullchain.pem
+#   storage_threshold_mb: 5120  # alert when webroot+apps usage exceeds N MB (0 = off)
+#   cooldown_secs: 900        # at most one email per condition per window

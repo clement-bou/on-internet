@@ -57,6 +57,10 @@ pub struct Whoami {
     pub totp_enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub totp_required: bool,
+    /// #21: set in the LOGIN response only (a flagged account never
+    /// reaches whoami — the gate 403s it first).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub must_change_password: bool,
     /// Sites de l'utilisateur (admin : total de l'instance).
     #[serde(default)]
     pub sites_count: usize,
@@ -125,6 +129,30 @@ fn sweep_fails(fails: &mut BTreeMap<String, (u32, i64, i64)>) {
         .collect();
     for k in dead {
         fails.remove(&k);
+    }
+}
+
+/// #21 / G2 (E2 ops hardening, F7 SPEC-CHANGES): shared account-failure
+/// PRECHECK for the password-verification paths of set_password —
+/// the login path keeps its inline precheck (it also consults the
+/// per-IP SEC-6 gate). Same (count, blocked_until, last_fail) tuple and
+/// the same semantics as login: live lock refuses, expiry FREES the
+/// entry (reset to zero, spec F5), and the SEC-9 24 h sweep keeps the
+/// map bounded. The lock is only consulted for a RESOLVED account name
+/// here (the caller holds the identity), so no per-IP dimension exists.
+fn account_locked(account: &str) -> bool {
+    let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    sweep_fails(&mut fails);
+    match fails.get(account) {
+        Some((_, blocked_until, _)) if *blocked_until != 0 => {
+            if authx::now_epoch() < *blocked_until {
+                true
+            } else {
+                fails.remove(account);
+                false
+            }
+        }
+        _ => false,
     }
 }
 
@@ -254,6 +282,7 @@ pub(crate) async fn login(
             role: ok.role,
             totp_enabled: ok.totp_enabled,
             totp_required: ok.totp_required,
+            must_change_password: ok.must_change_password,
             sites_count: 0,
             max_sites: None,
             default_public: false,
@@ -268,6 +297,11 @@ pub(crate) struct LoginSuccess {
     pub role: String,
     pub totp_enabled: bool,
     pub totp_required: bool,
+    /// #21: true while the account owes its forced password change —
+    /// carried in the login response so both the UI (redirect to
+    /// /auth/change-password) and agents (surface "the operator must
+    /// change the password") can act on it.
+    pub must_change_password: bool,
     /// Quota de tokens d'agents (affiché par la UI).
     pub max_tokens: usize,
     /// Valeur du cookie de session à renvoyer tel quel en Set-Cookie.
@@ -336,7 +370,21 @@ pub(crate) fn login_core(
                 || u.name.to_lowercase() == login
         });
     let user = match user {
-        Some(u) if u.password_hash.is_some() => u,
+        Some(u) if u.password_hash.is_some() => {
+            // F4 (goldfish round 2 on PR #48): the account-failure budget
+            // is keyed by the RESOLVED ACCOUNT NAME from here on (SEC-2
+            // normalized TOTP the same way). A lock raised via name
+            // logins — or via set_password, which shares this map —
+            // holds for email logins too: the budget cannot be doubled
+            // by switching identifiers.
+            if account_locked(&u.name) {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many attempts, try again later".to_string(),
+                ));
+            }
+            u
+        }
         _ => {
             // SEC-6 (review F2): BOTH pre-argon2 401 paths pay the same
             // cost as a real verify — a fixed compile-time dummy hash with
@@ -350,12 +398,16 @@ pub(crate) fn login_core(
         }
     };
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
-        record_login_fail(&login);
+        // F4: resolved account -> the failure counts against the NAME key
+        // (an unknown login keeps the raw-login key: nothing to resolve).
+        let acct = user.name.clone();
+        record_login_fail(&acct);
         record_login_ip_fail(&ip);
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
     // Copie de ce dont on a besoin ensuite, avant d'emprunter cfg en mutable.
-    let (user_name, user_role) = (user.name.clone(), user.role.clone());
+    let (user_name, user_role, must_change) =
+        (user.name.clone(), user.role.clone(), user.must_change_password);
     let totp_secret = user.totp_secret.clone();
     let totp_enabled = totp_secret.is_some();
     let required_totp = user.required_totp;
@@ -414,11 +466,15 @@ pub(crate) fn login_core(
         }
         persist(state, cfg2)?;
     }
-    // Success: both failure counters reset (password + TOTP, SEC-2).
-    LOGIN_FAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&login);
+    // Success: failure counters reset (password + TOTP, SEC-2) — the
+    // password budget under BOTH keys of this account (F4): the raw
+    // identifier a previous unknown-account probe may have singled out,
+    // and the resolved name every known-account failure now counts on.
+    {
+        let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+        fails.remove(&login);
+        fails.remove(&user_name);
+    }
     TOTP_FAILS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -442,6 +498,7 @@ pub(crate) fn login_core(
         role: user_role,
         totp_enabled,
         totp_required: required_totp,
+        must_change_password: must_change,
         max_tokens: cfg.auth.max_tokens_per_user,
         cookie: authx::session_cookie(&session.id, secure, domain.as_deref()),
     })
@@ -602,12 +659,23 @@ pub(crate) async fn set_email(
 
 pub(crate) async fn set_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
     identity: Identity,
     Json(req): Json<SetPasswordRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {    if req.new_password.len() < 8 {
+) -> Result<StatusCode, (StatusCode, String)> {
+    if req.new_password.len() < 8 {
         return Err((
             StatusCode::BAD_REQUEST,
             "mot de passe trop court (8 caractères minimum)".into(),
+        ));
+    }
+    // G2 (#21): the current-password verification follows the throttle
+    // semantics of login (LOGIN_FAILS, M4/SEC-6): a stolen flagged session
+    // does NOT get an unthrottled brute-force probe on this endpoint.
+    if account_locked(&identity.name) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later".to_string(),
         ));
     }
     let mut cfg = state.cfg.read().expect("lock config").clone();
@@ -617,6 +685,22 @@ pub(crate) async fn set_password(
         .iter_mut()
         .find(|u| u.name == identity.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let was_flagged = user.must_change_password;
+    // F3 (goldfish round 2): a FLAGGED account without a password hash
+    // must never be able to clear the flag through this endpoint (the
+    // G1 obligationFall_guards the hash, not the flag). Unreachable
+    // today — the only flag-setter (bootstrap) always writes a hash —
+    // but the reviewer asked for exactly this fail-closed guard.
+    if was_flagged && user.password_hash.is_none() {
+        tracing::error!(
+            "set_password: account {} carries must_change_password without a password hash — refusing (F3)",
+            identity.name
+        );
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "account state inconsistent: flagged without a password hash, contact the administrator".to_string(),
+        ));
+    }
     if let Some(existing) = &user.password_hash {
         let ok = req
             .current_password
@@ -624,9 +708,20 @@ pub(crate) async fn set_password(
             .map(|c| authx::verify_password(existing, c))
             .unwrap_or(false);
         if !ok {
+            record_login_fail(&identity.name);
             return Err((
                 StatusCode::FORBIDDEN,
                 "mot de passe actuel incorrect".into(),
+            ));
+        }
+        // G1 (#21): the flag must never be cleared without a REAL change —
+        // the new password must FAIL verification against the CURRENT hash.
+        // Same-password "changes" are rejected (also covers the voluntary
+        // flow, defense in depth).
+        if authx::verify_password(existing, &req.new_password) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "the new password must be different from the current one".into(),
             ));
         }
     }
@@ -634,10 +729,28 @@ pub(crate) async fn set_password(
         authx::hash_password(&req.new_password)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     );
+    // G1 atomicity: the flag clear and the re-hash ride the SAME config
+    // write below — no intermediate persisted state can keep the old
+    // password with the flag gone (or the reverse).
+    user.must_change_password = false;
     persist(&state, cfg)?;
-    // M2 : un changement de mot de passe révoque toutes les sessions
-    // (y compris celle-ci) — un voleur de session ne survit pas au reset.
-    crate::sessions::revoke_all(&state, &identity.name);
+    // Success resets the account-failure counter (G2).
+    LOGIN_FAILS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&identity.name);
+    // G4 (#21): FORCED change (flagged account): the performing session
+    // SURVIVES, every OTHER session of the account is revoked; existing
+    // API tokens stay valid (RQ-3 approved deviation — an agent holding a
+    // token survives the human's password change, ADR-0022).
+    // Voluntary change from the preferences: M2 semantics unchanged
+    // (every session incl. this one is revoked).
+    if was_flagged {
+        let keep = current_session_ids(&headers);
+        crate::sessions::revoke_all_except(&state, &identity.name, &keep);
+    } else {
+        crate::sessions::revoke_all(&state, &identity.name);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -699,6 +812,7 @@ pub(crate) async fn create_invite(
         totp_pending_secret: None,
         totp_recovery: vec![],
         required_totp: false,
+        must_change_password: false,
         totp_last_counter: None,
         default_public: false,
 
@@ -1104,6 +1218,7 @@ pub(crate) async fn accept_invite(
             role,
             totp_enabled: false,
             totp_required: false,
+            must_change_password: false,
             sites_count: 0,
             max_sites: None,
             default_public: false,
@@ -1609,6 +1724,7 @@ pub(crate) async fn share_accept(
                 totp_pending_secret: None,
                 totp_recovery: vec![],
                 required_totp: false,
+                must_change_password: false,
                 totp_last_counter: None,
                 default_public: false,
             });
@@ -1867,6 +1983,7 @@ pub(crate) async fn approve_invite_core(
         totp_pending_secret: None,
         totp_recovery: vec![],
         required_totp: false,
+        must_change_password: false,
         totp_last_counter: None,
         default_public: false,
     });

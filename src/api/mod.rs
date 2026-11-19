@@ -94,6 +94,22 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// #21 (E2 ops hardening): standalone forced-change form for flagged
+/// accounts. Static, identity-FREE (only /auth/set-password may resolve
+/// a flagged identity), CSRF embedded from the visitor's RAW cookie
+/// (same pattern as the anonymous panel shell — works for the fresh
+/// session the flagged user just opened at login).
+async fn change_password_page(headers: HeaderMap) -> impl IntoResponse {
+    let csrf = crate::csrf_embed(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let html = CHANGE_PASSWORD_HTML.replace("/*__CSRF__*/", &csrf);
+    (
+        [(header::CACHE_CONTROL, "no-store, must-revalidate")],
+        axum::response::Html(html),
+    )
+}
+
+static CHANGE_PASSWORD_HTML: &str = include_str!("../../ui/change-password.html");
+
 /// L'UI n'est JAMAIS mise en cache navigateur (no-store) : les mises à
 /// jour du panel doivent être visibles immédiatement.
 async fn index(headers: HeaderMap) -> impl IntoResponse {
@@ -190,7 +206,7 @@ async fn whoami(
     identity: Identity,
 ) -> Json<Whoami> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let (enabled, required, max_sites, default_public) = cfg
+    let (enabled, required, max_sites, default_public, must_change) = cfg
         .auth
         .users
         .iter()
@@ -201,9 +217,15 @@ async fn whoami(
                 u.required_totp,
                 u.max_sites,
                 u.default_public,
+                // F6 (goldfish round 2): carry the REAL flag, not a hard
+                // false — an account fresh out of its forced change (or a
+                // future admin-assigned flag) reports its actual state;
+                // a flagged session still cannot REACH whoami (the gate
+                // 403s first), but the value is honest by construction.
+                u.must_change_password,
             )
         })
-        .unwrap_or((false, false, None, false));
+        .unwrap_or((false, false, None, false, false));
     let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
     let sites_count = if identity.is_admin() {
         sites.len()
@@ -218,6 +240,7 @@ async fn whoami(
         role: identity.role,
         totp_enabled: enabled,
         totp_required: required,
+        must_change_password: must_change,
         sites_count,
         max_sites,
         default_public,
@@ -253,6 +276,7 @@ async fn set_preferences(
         role: user.role.clone(),
         totp_enabled: user.totp_secret.is_some(),
         totp_required: user.required_totp,
+        must_change_password: user.must_change_password,
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,
@@ -362,6 +386,15 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(users::set_required_totp),
         )
         .route("/auth/set-password", post(auth_routes::set_password))
+        // #21: landing page for a flagged account (the gate Location).
+        // NO Identity extraction on purpose — a flagged session cannot
+        // resolve an identity anywhere but /auth/set-password, so this
+        // static form is served on the raw cookie (CSRF embedded, same
+        // pattern as the anonymous panel shell).
+        .route(
+            "/auth/change-password",
+            get(change_password_page),
+        )
         .route("/auth/email", axum::routing::put(auth_routes::set_email))
         .route("/auth/mcp-login", get(auth_routes::mcp_login))
         .route("/auth/invites", post(auth_routes::create_invite))

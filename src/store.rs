@@ -22,6 +22,12 @@ pub struct Config {
     pub smtp: SmtpConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    /// Ops notifications (#24): email alerts to the admin on deploy
+    /// failures, TLS certificate expiry and storage overflow. Disabled
+    /// by default — every check is opt-in via this section (see
+    /// ../on-internet-doc/specs/E2-ops-hardening.md).
+    #[serde(default)]
+    pub ops: OpsConfig,
     /// Environnement utilisé quand la requête n'en précise pas.
     #[serde(default = "default_environment")]
     pub default_environment: String,
@@ -82,6 +88,54 @@ fn default_smtp_port() -> u16 {
 
 fn default_smtp_encryption() -> String {
     "starttls".to_string()
+}
+
+/// Ops notifications (#24, specs/E2-ops-hardening.md). Level-1 alerting
+/// only: minimal checks + one email, no APM. All keys defaulted so any
+/// existing config keeps parsing byte-identical; with `ops.enabled`
+/// false (the default) nothing is armed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpsConfig {
+    /// Master switch. Nothing is armed or sent when false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Alert recipient. Empty = fall back to the first admin user that
+    /// has an email address; if none is resolvable, alerts are logged
+    /// (warn) and dropped — they never crash or block the platform.
+    #[serde(default)]
+    pub notify_email: String,
+    /// Periodic-check cadence in seconds (0 = periodic checks off; the
+    /// deploy-failure hook stays armed). Default 10 min.
+    #[serde(default = "default_ops_interval")]
+    pub interval_secs: u64,
+    /// Warn when the TLS certificate expires within this many days.
+    /// The EARS constant for #24 is 14.
+    #[serde(default = "default_ops_cert_warn_days")]
+    pub cert_warn_days: u64,
+    /// Certificate file checked ON THE DEFAULT VPS ENVIRONMENT over SSH.
+    /// Empty = cert check off (never a false alert on envs without it).
+    #[serde(default)]
+    pub cert_path: String,
+    /// Alert when the combined webroot + apps-root usage exceeds this
+    /// many megabytes. 0 = storage check off.
+    #[serde(default)]
+    pub storage_threshold_mb: u64,
+    /// Per-condition e-mail dedup window, in seconds: while a condition
+    /// stays active, at most one alert per window. Default 15 min.
+    #[serde(default = "default_ops_cooldown")]
+    pub cooldown_secs: u64,
+}
+
+fn default_ops_interval() -> u64 {
+    600
+}
+
+fn default_ops_cert_warn_days() -> u64 {
+    14
+}
+
+fn default_ops_cooldown() -> u64 {
+    900
 }
 
 /// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
@@ -664,6 +718,7 @@ mod profile_tests {
             totp_pending_secret: None,
             totp_recovery: vec![],
             required_totp: false,
+        must_change_password: false,
             totp_last_counter: None,
             invited_by: None,
             default_public: false,

@@ -144,6 +144,23 @@ pub fn revoke(state: &AppState, user: &str, id: &str) -> bool {
     removed
 }
 
+/// #21 (G4, E2 ops hardening): forced-change revocation — every session
+/// of the account EXCEPT the ones the current request carries (the
+/// performing session must survive the change so the user stays logged
+/// in). `keep` carries the cookie session ids of the changing request.
+pub fn revoke_all_except(state: &AppState, user: &str, keep: &[String]) -> usize {
+    let mut file = store(state).write().expect("lock sessions");
+    let before = file.sessions.len();
+    let keep: Vec<&str> = keep.iter().map(|s| s.as_str()).collect();
+    file.sessions
+        .retain(|s| !(s.user == user && !keep.contains(&s.id.as_str())));
+    let removed = before - file.sessions.len();
+    if removed > 0 {
+        persist(state, &file);
+    }
+    removed
+}
+
 /// Révoque toutes les sessions d'un user (« me déconnecter partout »).
 /// Retourne le nombre révoqué.
 pub fn revoke_all(state: &AppState, user: &str) -> usize {
