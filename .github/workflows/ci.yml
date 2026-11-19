@@ -128,7 +128,6 @@ jobs:
             exit 0
           fi
           echo "security surface touched — spec-review required (AGENTS.md 3.1, #42; link must resolve per #60)"
-          echo "DEBUG pat_len=${#DOC_PAT} event=${{ github.event_name }} ref=${{ github.ref }}"
           BODY="$(gh pr view "$PR" --json body -q .body)"
           EXPECTED='spec-review: <url-or-path>'
           # R3-F6: anchored — only a line STARTING with spec-review: counts
