@@ -869,8 +869,8 @@ for (const [code, dict] of Object.entries(I18N_C16)) {
 
 // --- E3-S3 (#68): role change from the panel (user card) ---
 const I18N_C17 = {
-  en: { confirm_role_change: 'Change the role of {0} to {1}? They gain/lose admin privileges immediately.', role_saved: 'Role saved' },
-  fr: { confirm_role_change: 'Changer le r\u00f4le de {0} en {1} ? Ils gagnent/perdent les droits admin imm\u00e9diatement.', role_saved: 'R\u00f4le enregistr\u00e9' }
+  en: { role: 'Role', confirm_role_change: 'Change the role of {0} to {1}? They gain/lose admin privileges immediately.', role_saved: 'Role saved' },
+  fr: { role: 'R\u00f4le', confirm_role_change: 'Changer le r\u00f4le de {0} en {1} ? Ils gagnent/perdent les droits admin imm\u00e9diatement.', role_saved: 'R\u00f4le enregistr\u00e9' }
 };
 for (const [code, dict] of Object.entries(I18N_C17)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
