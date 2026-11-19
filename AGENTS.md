@@ -100,8 +100,12 @@ validated-by + HISTORY + journal (metrics) -> close the claim.
 - Reviews (P0-1, #56): a merged PR carries >=1 formal GitHub APPROVE review
   authored by a GitHub account DIFFERENT from the PR author — GitHub refuses
   self-APPROVE from the author identity (verified empirically 2026-11-19,
-  see journal/2026-11-19-process-audit.md in on-internet-doc); the mechanism
-  is a subagent session identity or a Copilot review as the second.
+  see journal/2026-11-19-process-audit.md in on-internet-doc). The mechanism
+  is a DIFFERENT real GitHub account (e.g. a subagent session identity).
+  NOTE (redteam F6, PR #64): a Copilot review request only yields COMMENTS —
+  it never posts an APPROVE review state (verified on test PR #63) and does
+  NOT count toward this rule. CI enforcement of the required review count
+  arrives with #57 branch protection (owner action).
   security/auth/mcp surfaces need >=2 APPROVE reviews (goldfish + redteam).
   A verdict recorded only in on-internet-doc MUST also be posted as a
   GitHub review — doc repo = trace narrative, GitHub = enforceable gate.

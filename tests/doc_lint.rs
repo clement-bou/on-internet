@@ -59,6 +59,22 @@ fn has_front_matter(s: &str) -> bool {
     fm.contains("date:") && fm.contains("author:") && fm.contains("status:") && fm.contains("links:")
 }
 
+/// YYYY-MM-DD (UTC date)
+fn is_utc_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-' && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// YYYY-MM-DD HH:MM (full UTC timestamp)
+fn is_utc_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 16
+        && b[4] == b'-' && b[7] == b'-' && b[10] == b' ' && b[13] == b':'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || i == 10 || i == 13 || c.is_ascii_digit())
+}
+
 #[test]
 fn doc_artifacts_carry_front_matter() {
     let Some(base) = baseline() else { eprintln!("doc_lint: no baseline, skipping"); return; };
@@ -122,6 +138,46 @@ fn doc_artifacts_carry_front_matter() {
             }
             if low.contains("2026-10-2") && low.contains("delivered") {
                 problems.push(format!("{rel}: delivered-history content regrown (HISTORY.md is the home)"));
+            }
+        }
+    }
+
+    // --- claims-table structure (#59, redteam F7 on PR #64): the claims
+    // table MUST carry a "Since (UTC)" column (immutable by rule, AGENTS.md
+    // 1.4 — immutability itself is procedural; here we check structure) and
+    // a "Released (UTC)" column. Since cells must be full UTC timestamps
+    // (YYYY-MM-DD HH:MM); Released cells empty or UTC date/datetime.
+    if let Ok(content) = std::fs::read_to_string(format!("{DOC_REPO}/ROADMAP.md")) {
+        let rel = format!("{DOC_REPO}/ROADMAP.md");
+        match content.find("## Claims in progress") {
+            None => problems.push(format!("{rel}: '## Claims in progress' section missing")),
+            Some(start) => {
+                let rest = &content[start..];
+                let end = rest.find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
+                let section = &rest[..end];
+                if !section.contains("| Since (UTC) | Released (UTC) |") {
+                    problems.push(format!("{rel}: claims table header must contain '| Since (UTC) | Released (UTC) |' (#59)"));
+                }
+                let mut seen_header = false;
+                for l in section.lines() {
+                    if !l.starts_with('|') { continue; }
+                    if l.contains("Since (UTC)") { seen_header = true; continue; }
+                    // separator row: only |, -, space, :
+                    if l.chars().all(|c| c == '|' || c == '-' || c == ' ' || c == ':') { continue; }
+                    if !seen_header { continue; }
+                    let cells: Vec<&str> = l.split('|').map(|c| c.trim()).collect();
+                    // ['', story, claimed, since, released, state, '']
+                    if cells.len() < 6 {
+                        problems.push(format!("{rel}: claims row has {} cells, expected >= 6 (Story/Claimed/Since/Released/State)", cells.len()));
+                        continue;
+                    }
+                    if !is_utc_datetime(cells[3]) {
+                        problems.push(format!("{rel}: claims row Since (UTC) must be 'YYYY-MM-DD HH:MM', got '{}'", cells[3]));
+                    }
+                    if !cells[4].is_empty() && !is_utc_date(cells[4]) && !is_utc_datetime(cells[4]) {
+                        problems.push(format!("{rel}: claims row Released (UTC) must be empty or a UTC date/datetime, got '{}'", cells[4]));
+                    }
+                }
             }
         }
     }

@@ -19,7 +19,7 @@ links: [Closes #n, specs/<slug>.md, ADR-00XX]
 
 ## Review
 - Reviewer: <different agent session, goldfish, read-only> — POSTS a FORMAL GitHub review (APPROVE / REQUEST CHANGES), not just a comment: plain comments do NOT count for branch protection (#56)
-- The reviewer MUST be a DIFFERENT GitHub identity than the PR author — GitHub refuses self-APPROVE from the author account (verified empirically 2026-11-19, journal/2026-11-19-process-audit.md); use a subagent session identity, or a Copilot review as the second (#56)
+- The reviewer MUST be a DIFFERENT real GitHub account than the PR author — GitHub refuses self-APPROVE from the author account (verified empirically 2026-11-19, journal/2026-11-19-process-audit.md); use a subagent session identity. A Copilot review only comments (never APPROVE — verified on test PR #63) and does NOT count (#56); CI enforcement of the review count lands with #57 branch protection (owner action)
 - security/auth/mcp touch: [ ] >=2 APPROVE reviews required (goldfish + redteam) (#56)
 - A verdict recorded only in on-internet-doc MUST also be posted here as a GitHub review — doc repo = trace narrative, GitHub = enforceable gate (#56)
 

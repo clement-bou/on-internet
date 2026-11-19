@@ -38,20 +38,25 @@ jobs:
           else
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
-          # docs_touched (issue #58) = ANY changed file is a doc/ADR/template/workflow artifact
-          if printf '%s\n' "$FILES" | grep -qE '\.md$|^docs/|^\.github/'; then
+          # docs_touched (issue #58; redteam F5: case-insensitive, covers Docs/)
+          # = ANY changed file is a doc/ADR/template/workflow artifact
+          if printf '%s\n' "$FILES" | grep -qiE '\.md$|^docs/|^\.github/'; then
             echo "docs_touched=true" >> "$GITHUB_OUTPUT"
           else
             echo "docs_touched=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # F7 (issue #42) hardened by #60: spec-review gate — a PR touching a
-  # security surface MUST carry a `spec-review: <url-or-path>` line in its
-  # body, dated before the first code commit (AGENTS.md 3.1; order verified
-  # by the reviewer). #60: the gate now validates that the link TARGET
-  # resolves (file in this repo or in the on-internet-doc sibling checkout,
-  # or a GitHub issue/PR/comment/blob URL via the API), not just the string,
-  # and the error message shows the exact expected line.
+  # F7 (issue #42) hardened by #60, redteam round on PR #64 (F1/F3/F4/F8):
+  # spec-review gate — a PR touching a security surface MUST carry a
+  # `spec-review: <url-or-path>` line in its body, dated before the first
+  # code commit (AGENTS.md 3.1; order verified by the reviewer). The gate
+  # validates that the link TARGET resolves, not just the string:
+  #  - file targets: realpath-checked to stay INSIDE $GITHUB_WORKSPACE or the
+  #    ../on-internet-doc sibling checkout (F1 — /etc/hostname must NOT pass)
+  #  - URL targets: constrained to github.com/clement-bou/ (F3); blob URLs of
+  #    the two known repos resolve locally against the checkouts first, then
+  #    via `gh api`; error messages escape the target before ::error:: (F8)
+  #  - the security-surface list is extended (F4)
   spec-review-gate:
     if: github.event_name == 'pull_request'
     runs-on: [self-hosted, linux]
@@ -63,48 +68,75 @@ jobs:
         with:
           fetch-depth: 0
       # Doc repo as SIBLING ../on-internet-doc (what the gate file checks and
-      # tests/doc_lint.rs expect). NOT via actions/checkout with path ../…:
-      # checkout refuses paths outside GITHUB_WORKSPACE, and with a
-      # repository: input on a pull_request event it resolves the PR ref in
-      # the TARGET repo (does not exist in on-internet-doc) — both observed
-      # failing on PR #64. Clone with the runner host SSH key instead
-      # (self-hosted runner on the owner machine; same key used for pushes).
+      # tests/doc_lint.rs expect). Redteam F2: NEVER via the owner ssh-agent
+      # (SSH_AUTH_SOCK) — a fork PR must not reach the push/VPS deploy keys.
+      # Clone the PRIVATE doc repo over HTTPS with the dedicated read-only PAT
+      # stored as repo secret DOC_REPO_READ_PAT (owner action to create it).
+      # actions/checkout is not usable here: it refuses paths outside
+      # GITHUB_WORKSPACE, and on pull_request events with a repository: input
+      # it resolves the PR ref in the TARGET repo (observed failing on #64).
       - name: Clone on-internet-doc as sibling ../on-internet-doc (best effort; gh api fallback below)
         env:
-          # self-hosted runner runs in the owner's user session (uid 1000);
-          # the GitHub key is loaded in the session ssh-agent but the runner
-          # env does not export SSH_AUTH_SOCK (plain git@ clone => exit 128,
-          # and the workflow token cannot read the private doc repo on
-          # pull_request events). Export the agent socket explicitly.
-          SSH_AUTH_SOCK: /run/user/1000/ssh-agent.socket
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
         run: |
           rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
-          git clone --depth 1 git@github.com:clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
-            || echo "::warning::doc repo clone failed — doc-repo file links will be validated via gh api only"
-      - name: Enforce spec-review on security surfaces (link must resolve — #60)
+          if [ -z "${DOC_PAT}" ]; then
+            echo "::warning::DOC_REPO_READ_PAT secret not available (fork PR, or owner has not created it yet — redteam F2) — doc-repo sibling not cloned; doc-repo targets fall back to gh api"
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${DOC_PAT}@github.com/clement-bou/on-internet-doc.git" "${GITHUB_WORKSPACE}/../on-internet-doc" \
+            || echo "::warning::doc repo clone failed — doc-repo targets fall back to gh api only"
+      - name: Enforce spec-review on security surfaces (link must resolve — #60 + redteam F1/F3/F4/F8)
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.number }}
         run: |
+          # F4: extended security/auth/mcp surface list (#56-#60 redteam)
           FILES="$(gh pr diff "$PR" --name-only)"
-          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store)\.rs$|^src/api/(mod|auth_routes|home|admin|users|sites|buckets|metrics)\.rs$|^deploy/nginx/'; then
+          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store|mail|deploy|git)\.rs$|^src/api/(mod|auth_routes|home|admin|users|sites|buckets|metrics)\.rs$|^src/providers/|^deploy/nginx/|^deploy/[^/]*\.sh$|^Cargo\.lock$|^\.github/workflows/'; then
             echo "no security/auth/mcp surface touched — gate not applicable"
             exit 0
           fi
           echo "security surface touched — spec-review required (AGENTS.md 3.1, #42; link must resolve per #60)"
           BODY="$(gh pr view "$PR" --json body -q .body)"
           EXPECTED='spec-review: <url-or-path>'
+          # F8: escape anything echoed into a workflow command (%, CR, LF)
+          esc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g'; }
           LINE="$(printf '%s\n' "$BODY" | grep -oE 'spec-review:[[:space:]]*[^[:space:]]+' | head -n 1 || true)"
           if [ -z "$LINE" ]; then
-            echo "::error::security-surface PR is missing the required line. Expected exactly: ${EXPECTED} — e.g. spec-review: specs/P0p2-process-audit.md (file in the on-internet-doc sibling checkout) or spec-review: https://github.com/clement-bou/on-internet-doc/blob/main/specs/P0p2-process-audit.md (AGENTS.md 3.1, #42, #60)"
+            echo "::error::security-surface PR is missing the required line. Expected exactly: ${EXPECTED} — e.g. spec-review: specs/P0p2-process-audit.md (file in the on-internet-doc sibling) or spec-review: https://github.com/clement-bou/on-internet-doc/blob/main/specs/P0p2-process-audit.md (AGENTS.md 3.1, #42, #60)"
             exit 1
           fi
           TARGET="${LINE#spec-review:}"
           TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"
-          echo "spec-review target: ${TARGET}"
+          echo "spec-review target: $(esc "$TARGET")"
+          DOC_DIR="$(realpath "${GITHUB_WORKSPACE}/../on-internet-doc" 2>/dev/null || echo "${GITHUB_WORKSPACE}/../on-internet-doc")"
+          # F1: resolve a file target and confine it to the workspace or the
+          # doc-repo sibling (realpath — no /etc/hostname-style escapes)
+          resolve_file() {
+            local t="$1" cand rp
+            for cand in "$t" "${t#../}" "../on-internet-doc/$t" "../on-internet-doc/${t#../}" "on-internet-doc/$t" "on-internet-doc/${t#../}"; do
+              [ -e "$cand" ] || continue
+              rp="$(realpath -- "$cand" 2>/dev/null)" || continue
+              case "$rp" in
+                "$GITHUB_WORKSPACE"|"$GITHUB_WORKSPACE"/*|"$DOC_DIR"|"$DOC_DIR"/*)
+                  printf '%s' "$rp"; return 0 ;;
+              esac
+            done
+            return 1
+          }
           case "$TARGET" in
-            https://github.com/*|http://github.com/*)
+            https://github.com/clement-bou/*|http://github.com/clement-bou/*)
               P="${TARGET#*://github.com/}"
+              # blob URLs of the two known repos resolve locally first
+              case "$P" in
+                clement-bou/on-internet-doc/blob/*)
+                  REST="${P#*/blob/}"; FP="${REST#*/}"
+                  if [ -e "${DOC_DIR}/${FP}" ]; then echo "spec-review link resolves (doc sibling file): $(esc "$TARGET")"; exit 0; fi ;;
+                clement-bou/on-internet/blob/*)
+                  REST="${P#*/blob/}"; FP="${REST#*/}"
+                  if rp="$(resolve_file "$FP")"; then echo "spec-review link resolves (workspace file): $(esc "$TARGET") -> $rp"; exit 0; fi ;;
+              esac
               case "$P" in
                 */pull/*#discussion_r*)
                   API="repos/${P%%/pull/*}/pulls/comments/${P##*#discussion_r}" ;;
@@ -121,34 +153,40 @@ jobs:
                   API="repos/${P}" ;;
               esac
               if gh api "$API" > /dev/null 2>&1; then
-                echo "spec-review link resolves (GitHub API): ${TARGET}"
+                echo "spec-review link resolves (GitHub API): $(esc "$TARGET")"
                 exit 0
               fi
-              echo "::error::spec-review target does not resolve on GitHub: '${TARGET}' (tried API: ${API}). Expected exactly: ${EXPECTED} — the target MUST be a GitHub issue/PR/comment/blob URL or an existing file in this repo / on-internet-doc (#60)"
+              echo "::error::spec-review target does not resolve on GitHub: '$(esc "$TARGET")' (tried API: ${API}). Expected exactly: ${EXPECTED} — target MUST be a github.com/clement-bou/ issue/PR/comment/blob URL or an existing file in this repo / on-internet-doc (#60; redteam F1/F3)"
+              exit 1
+              ;;
+            https://*|http://*)
+              echo "::error::spec-review URL must be under github.com/clement-bou/ — got '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} (#60; redteam F3)"
               exit 1
               ;;
             *)
-              T2="${TARGET#../}"
-              if [ -e "$TARGET" ] || [ -e "$T2" ] || [ -e "../on-internet-doc/$TARGET" ] || [ -e "../on-internet-doc/$T2" ] || [ -e "on-internet-doc/$TARGET" ] || [ -e "on-internet-doc/$T2" ]; then
-                echo "spec-review link resolves (file): ${TARGET}"
+              if rp="$(resolve_file "$TARGET")"; then
+                echo "spec-review link resolves (file, confined): ${TARGET} -> $rp"
                 exit 0
               fi
               # fallback: doc-repo file target via the API (doc repo is private)
+              T2="${TARGET#../}"
               if gh api "repos/clement-bou/on-internet-doc/contents/${T2}?ref=main" > /dev/null 2>&1; then
-                echo "spec-review link resolves (gh api, on-internet-doc): ${TARGET}"
+                echo "spec-review link resolves (gh api, on-internet-doc): $(esc "$TARGET")"
                 exit 0
               fi
-              echo "::error::spec-review target is not an existing file: '${TARGET}'. Expected exactly: ${EXPECTED} — the target MUST resolve to a file in this repo or in on-internet-doc/ (sibling checkout), or a GitHub URL (#60)"
+              echo "::error::spec-review target is not a file inside this repo or the on-internet-doc sibling (realpath-checked, redteam F1): '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} — target MUST resolve under the workspace or ../on-internet-doc, or be a github.com/clement-bou/ URL (#60)"
               exit 1
               ;;
           esac
 
-  # P1-1 (issue #58): doc_lint in CI — the doc repo is checked out as a
-  # SIBLING (../on-internet-doc, actions/checkout x2 with path:) so
-  # tests/doc_lint.rs lints the real on-internet-doc artifacts; a doc
-  # artifact lacking front-matter FAILS the CI (#54 class, already fixed
-  # on doc main in 9c26eb4). Runs on PRs touching docs/ADRs/templates and
-  # on pushes to main.
+  # P1-1 (issue #58): doc_lint in CI — the doc repo is cloned as a SIBLING
+  # (../on-internet-doc) so tests/doc_lint.rs lints the real on-internet-doc
+  # artifacts; a doc artifact lacking front-matter FAILS the CI (#54 class).
+  # Redteam F2: clone over HTTPS with the read-only PAT secret
+  # DOC_REPO_READ_PAT (never the owner ssh-agent). Redteam F5: the job FAILS
+  # loudly when doc_lint is expected but the sibling checkout is missing
+  # (same-repo PRs / pushes); fork PRs skip with a warning (secrets are
+  # unavailable to fork PRs by design).
   doc_lint:
     needs: [changes]
     if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.docs_touched == 'true') }}
@@ -157,12 +195,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Clone on-internet-doc as sibling ../on-internet-doc (tests/doc_lint.rs expects it; see spec-review-gate for why not actions/checkout)
+      - name: Clone on-internet-doc as sibling ../on-internet-doc (tests/doc_lint.rs expects it)
         env:
-          SSH_AUTH_SOCK: /run/user/1000/ssh-agent.socket
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
         run: |
           rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
-          git clone --depth 1 git@github.com:clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc"
+          if [ -z "${DOC_PAT}" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name != github.repository }}" = "true" ]; then
+              echo "::warning::fork PR — repo secrets unavailable by design; doc_lint sibling skipped (F5)"
+              exit 0
+            fi
+            echo "::error::secret DOC_REPO_READ_PAT is not set — OWNER ACTION (redteam F2): create a dedicated read-only PAT (contents:read on on-internet-doc ONLY — NOT the deploy key) and store it as repo secret DOC_REPO_READ_PAT"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${DOC_PAT}@github.com/clement-bou/on-internet-doc.git" "${GITHUB_WORKSPACE}/../on-internet-doc" \
+            || { echo "::error::doc-repo clone failed while doc_lint is expected (redteam F5)"; exit 1; }
+          # F5: never silently skip — sibling must exist when doc_lint runs
+          test -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" \
+            || { echo "::error::doc-repo sibling missing after clone (redteam F5)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --test doc_lint
@@ -173,6 +223,25 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure doc-repo sibling when docs were touched (the doc_lint test inside the suite must not silently skip — redteam F5)
+        if: ${{ needs.changes.result == 'skipped' || needs.changes.outputs.docs_touched == 'true' }}
+        env:
+          DOC_PAT: ${{ secrets.DOC_REPO_READ_PAT }}
+        run: |
+          if [ -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" ]; then echo "doc-repo sibling already present"; exit 0; fi
+          rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
+          if [ -z "${DOC_PAT}" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name != github.repository }}" = "true" ]; then
+              echo "::warning::fork PR — secrets unavailable; the doc_lint portion will skip (redteam F5)"
+              exit 0
+            fi
+            echo "::error::DOC_REPO_READ_PAT secret not set (owner action, redteam F2) — docs touched on this PR, doc_lint expected, sibling checkout missing (F5)"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${DOC_PAT}@github.com/clement-bou/on-internet-doc.git" "${GITHUB_WORKSPACE}/../on-internet-doc" \
+            || { echo "::error::doc-repo clone failed while doc_lint expected (redteam F5)"; exit 1; }
+          test -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" \
+            || { echo "::error::doc-repo sibling missing while doc_lint expected (redteam F5)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
