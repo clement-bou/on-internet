@@ -35,6 +35,12 @@ discipline). External vuln reports: private channel only.
 4. Claim: edit the claims table (story, agent, UTC time, handoff link) AND
    PUSH the doc repo — the push IS the claim. Open the draft PR (or work
    branch) immediately. Never start a story someone else has claimed.
+5. Execution dispatch (owner rule, 2026-11-19): ALL story/epic development
+   happens in a DEDICATED SUBAGENT (fresh session, per-story worktree). The
+   main session coordinates — claims, spec-review orchestration, reviews by
+   OTHER subagents, deploy follow-up, owner gates — and does not write story
+   code itself. One story per subagent, one subagent per story; reviewers
+   are always a different session than the author (§3.3).
 
 ## 2. Priority cascade (ties: oldest issue -> blocks more stories -> smallest -> lowest #)
 1. P0 prod incident / active security hole (label `prio:P0` = owner only)
