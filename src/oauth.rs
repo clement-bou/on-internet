@@ -406,7 +406,13 @@ pub(crate) async fn authorize(
     headers: HeaderMap,
     OptionalIdentity(identity): OptionalIdentity,
     Query(p): Query<AuthorizeParams>,
-) -> Html<String> {
+) -> axum::response::Response {
+    // Return type widens to Response in the forced-change era (#21/F2,
+    // goldfish round 2): a flagged session gets the SAME gate as every
+    // other authenticated surface — 403 + Location — instead of the
+    // consent page (whose SIGNED token must not be handed out while the
+    // account still owes its own password).
+
     let fr = lang_fr(&headers);
     let cfg = state.cfg.read().expect("lock config").clone();
     let client = match validate_authorize(&cfg, &p) {
@@ -417,12 +423,33 @@ pub(crate) async fn authorize(
                 fr,
                 if fr { "Connexion impossible" } else { "Cannot connect" },
                 &format!("<p>{}</p>", esc(&e)),
-            );
+            )
+            .into_response();
         }
     };
     match identity {
-        None => login_form(&p, fr, None, None, false),
+        None => login_form(&p, fr, None, None, false).into_response(),
         Some(id) => {
+            // #21/F2 (goldfish round 2 on PR #48): the gate applies HERE
+            // too — a flagged session must not receive the consent page
+            // (the signed consent token is an authenticator grant). The
+            // mint itself cannot proceed afterwards, but the EARS letter
+            // and the browser UX both demand the same refusal everywhere.
+            let flagged = cfg
+                .auth
+                .users
+                .iter()
+                .find(|u| u.name == id.name)
+                .map(|u| u.must_change_password)
+                .unwrap_or(false);
+            if flagged {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(axum::http::header::LOCATION, authx::FORCED_CHANGE_PAGE)],
+                    "password_change_required: set your own password via POST /auth/set-password before authorizing third-party clients",
+                )
+                    .into_response();
+            }
             // Session valide : page de consentement. Le formulaire porte
             // un token de consentement signé : seul un client qui a LU
             // cette page (donc avec la session) peut soumettre l'approve.
@@ -461,6 +488,7 @@ pub(crate) async fn authorize(
                     hidden = hidden_params(&p),
                 ),
             )
+            .into_response()
         }
     }
 }

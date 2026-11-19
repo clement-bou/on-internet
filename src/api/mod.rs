@@ -206,7 +206,7 @@ async fn whoami(
     identity: Identity,
 ) -> Json<Whoami> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    let (enabled, required, max_sites, default_public) = cfg
+    let (enabled, required, max_sites, default_public, must_change) = cfg
         .auth
         .users
         .iter()
@@ -217,9 +217,15 @@ async fn whoami(
                 u.required_totp,
                 u.max_sites,
                 u.default_public,
+                // F6 (goldfish round 2): carry the REAL flag, not a hard
+                // false — an account fresh out of its forced change (or a
+                // future admin-assigned flag) reports its actual state;
+                // a flagged session still cannot REACH whoami (the gate
+                // 403s first), but the value is honest by construction.
+                u.must_change_password,
             )
         })
-        .unwrap_or((false, false, None, false));
+        .unwrap_or((false, false, None, false, false));
     let sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
     let sites_count = if identity.is_admin() {
         sites.len()
@@ -234,9 +240,7 @@ async fn whoami(
         role: identity.role,
         totp_enabled: enabled,
         totp_required: required,
-        // A flagged account never reaches whoami (the #21 gate 403s it
-        // first with Location: /auth/change-password).
-        must_change_password: false,
+        must_change_password: must_change,
         sites_count,
         max_sites,
         default_public,
@@ -272,7 +276,7 @@ async fn set_preferences(
         role: user.role.clone(),
         totp_enabled: user.totp_secret.is_some(),
         totp_required: user.required_totp,
-        must_change_password: false,
+        must_change_password: user.must_change_password,
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,

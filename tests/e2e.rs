@@ -4568,7 +4568,29 @@ async fn ac45_forced_change_gates_every_action() {
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "token minting gated while flagged: {res:?}");
 
-    // 6) The forced change itself is the ONLY action that passes the gate
+    // 6) F2 (goldfish round 2): /oauth/authorize honors the gate — a
+    //    flagged session gets 403 + Location instead of the consent
+    //    page (the signed consent token is an authenticator grant).
+    let res = i.req("POST", "/oauth/register").await
+        .json(&serde_json::json!({ "client_name": "proctor", "redirect_uris": ["https://proctor.test/cb"] }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "dynamic client registration (public)");
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri=https%3A%2F%2Fproctor.test%2Fcb&state=st&code_challenge=a&code_challenge_method=S256",
+        client_id
+    );
+    let res = i.req("GET", &auth_url).await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "oauth authorize gated while flagged (F2): {res:?}");
+    let loc = res.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert_eq!(loc, "/auth/change-password", "authorize redirects a flagged session to the change form (F2)");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("password_change_required"), "machine-readable reason on authorize (F2)");
+
+    // 7) The forced change itself is the ONLY action that passes the gate
     //    (Bearer route + detail exercised by ac46).
 }
 
@@ -4694,4 +4716,63 @@ async fn mcp_tools_list_ok(i: &Instance, url: &str) -> serde_json::Value {
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "mcp tools/list after the change");
     res.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn ac47_voluntary_change_keeps_m2_semantics() {
+    e2e_skip_if_no_ssh!();
+    // F5 (goldfish round 2): the VOLUNTARY change (an unflagged account,
+    // preferred password change from the panel) is a DIFFERENT contract
+    // from the forced one — M2 has always revoked ALL sessions, including
+    // the performing one. This pins it so the G4 exception stays the
+    // exception.
+    let i = Instance::start("voluntary").await;
+    let (name, pw, _cookie_a) = invited_user(&i, "vol", "vol@example.test").await;
+
+    // Two sessions of the (unflagged) account.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": name, "password": pw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie_a = session_cookie(&res).expect("session cookie A");
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": name, "password": pw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie_b = session_cookie(&res).expect("session cookie B");
+    let csrf_a = csrf_for(&i, &cookie_a);
+
+    // G1 defense-in-depth applies to the voluntary flow as well: the new
+    // password must genuinely differ from the current one.
+    let res = i.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie_a)
+        .header("x-oi-csrf", &csrf_a)
+        .json(&serde_json::json!({ "current_password": pw, "new_password": pw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 400, "same-as-current rejected on the voluntary path too (G1): {res:?}");
+
+    // Voluntary change succeeds and revokes EVERY session (M2) —
+    // including the performer (contrast with G4's forced path).
+    let newpw = format!("Vol-e2e-{}", rand_hex(16));
+    let res = i.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie_a)
+        .header("x-oi-csrf", &csrf_a)
+        .json(&serde_json::json!({ "current_password": pw, "new_password": newpw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "voluntary change: {res:?}");
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie_a).send().await.unwrap();
+    assert_eq!(res.status(), 401, "the PERFORMING session is revoked on the voluntary path (M2): {res:?}");
+    let res = i.req("GET", "/auth/whoami").await
+        .header(reqwest::header::COOKIE, &cookie_b).send().await.unwrap();
+    assert_eq!(res.status(), 401, "the OTHER session is revoked too (M2): {res:?}");
+
+    // The new password logs in; no forced-change signal.
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": name, "password": newpw }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "login with the voluntary new password");
+    let body: Value = res.json().await.unwrap();
+    assert!(body.get("must_change_password").is_none() || body["must_change_password"] != true,
+        "voluntary change never raises the flag: {body}");
 }

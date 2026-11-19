@@ -655,7 +655,15 @@ impl FromRequestParts<crate::store::AppState> for OptionalIdentity {
     ) -> Result<Self, Self::Rejection> {
         match Identity::from_request_parts(parts, state).await {
             Ok(id) => Ok(OptionalIdentity(Some(id))),
-            Err(_) => Ok(OptionalIdentity(None)),
+            // ANONYMOUS (401) stays anonymous — the whole point of the
+            // optional extractor (site visibility, anonymous panel shell).
+            Err(e) if e.status == StatusCode::UNAUTHORIZED => Ok(OptionalIdentity(None)),
+            // F2 (goldfish round 2 on PR #48): every OTHER refusal —
+            // today the #21 gate 403 — PROPAGATES. Swallowing it made
+            // /oauth/authorize serve the login form to a flagged session
+            // and handed the rest of the optional surfaces a silent
+            // None; the EARS letter demands the same gate everywhere.
+            Err(e) => Err(e),
         }
     }
 }

@@ -133,22 +133,27 @@ fn sweep_fails(fails: &mut BTreeMap<String, (u32, i64, i64)>) {
 }
 
 /// #21 / G2 (E2 ops hardening, F7 SPEC-CHANGES): shared account-failure
-/// PRECHECK for every password-verification path (login_core inline block
-/// and set_password). While the per-account lock is live, refuse; when it
-/// has expired, clear the entry (reset to zero) — same semantics spec F5.
-fn account_locked(login: &str) -> bool {
+/// PRECHECK for the password-verification paths of set_password —
+/// the login path keeps its inline precheck (it also consults the
+/// per-IP SEC-6 gate). Same (count, blocked_until, last_fail) tuple and
+/// the same semantics as login: live lock refuses, expiry FREES the
+/// entry (reset to zero, spec F5), and the SEC-9 24 h sweep keeps the
+/// map bounded. The lock is only consulted for a RESOLVED account name
+/// here (the caller holds the identity), so no per-IP dimension exists.
+fn account_locked(account: &str) -> bool {
     let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, blocked_until)) = fails.get(login) {
-        if *blocked_until != 0 {
+    sweep_fails(&mut fails);
+    match fails.get(account) {
+        Some((_, blocked_until, _)) if *blocked_until != 0 => {
             if authx::now_epoch() < *blocked_until {
-                return true;
-            }
-            if (*blocked_until != 0) && (authx::now_epoch() >= *blocked_until) {
-                fails.remove(login);
+                true
+            } else {
+                fails.remove(account);
+                false
             }
         }
+        _ => false,
     }
-    false
 }
 
 fn record_login_fail(login: &str) {
@@ -365,7 +370,21 @@ pub(crate) fn login_core(
                 || u.name.to_lowercase() == login
         });
     let user = match user {
-        Some(u) if u.password_hash.is_some() => u,
+        Some(u) if u.password_hash.is_some() => {
+            // F4 (goldfish round 2 on PR #48): the account-failure budget
+            // is keyed by the RESOLVED ACCOUNT NAME from here on (SEC-2
+            // normalized TOTP the same way). A lock raised via name
+            // logins — or via set_password, which shares this map —
+            // holds for email logins too: the budget cannot be doubled
+            // by switching identifiers.
+            if account_locked(&u.name) {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many attempts, try again later".to_string(),
+                ));
+            }
+            u
+        }
         _ => {
             // SEC-6 (review F2): BOTH pre-argon2 401 paths pay the same
             // cost as a real verify — a fixed compile-time dummy hash with
@@ -379,7 +398,10 @@ pub(crate) fn login_core(
         }
     };
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
-        record_login_fail(&login);
+        // F4: resolved account -> the failure counts against the NAME key
+        // (an unknown login keeps the raw-login key: nothing to resolve).
+        let acct = user.name.clone();
+        record_login_fail(&acct);
         record_login_ip_fail(&ip);
         return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
     }
@@ -444,11 +466,15 @@ pub(crate) fn login_core(
         }
         persist(state, cfg2)?;
     }
-    // Success: both failure counters reset (password + TOTP, SEC-2).
-    LOGIN_FAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&login);
+    // Success: failure counters reset (password + TOTP, SEC-2) — the
+    // password budget under BOTH keys of this account (F4): the raw
+    // identifier a previous unknown-account probe may have singled out,
+    // and the resolved name every known-account failure now counts on.
+    {
+        let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+        fails.remove(&login);
+        fails.remove(&user_name);
+    }
     TOTP_FAILS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -660,6 +686,21 @@ pub(crate) async fn set_password(
         .find(|u| u.name == identity.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
     let was_flagged = user.must_change_password;
+    // F3 (goldfish round 2): a FLAGGED account without a password hash
+    // must never be able to clear the flag through this endpoint (the
+    // G1 obligationFall_guards the hash, not the flag). Unreachable
+    // today — the only flag-setter (bootstrap) always writes a hash —
+    // but the reviewer asked for exactly this fail-closed guard.
+    if was_flagged && user.password_hash.is_none() {
+        tracing::error!(
+            "set_password: account {} carries must_change_password without a password hash — refusing (F3)",
+            identity.name
+        );
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "account state inconsistent: flagged without a password hash, contact the administrator".to_string(),
+        ));
+    }
     if let Some(existing) = &user.password_hash {
         let ok = req
             .current_password

@@ -41,6 +41,25 @@ versioning follows [SemVer](https://semver.org/).
   - New pins: `dummy_hash_parses_and_rejects`, `dedup_direction`,
     `github_api_allowlist_fails_closed`, e2e ac_oauth 12a/12b/12c
 
+### Review round 2 (goldfish, PR #48) — rebase + hardening (2026-11-19)
+- branch rebased on main (ca6b0cd, PR #49): `account_locked` rewritten for
+  the new `(count, blocked_until, last_fail)` LOGIN_FAILS tuple + SEC-9
+  sweep — the merged-branch compile break is resolved on the branch
+- F2: `/oauth/authorize` (and every OptionalIdentity surface) now honors
+  the forced-change gate — the optional extractor swallows only
+  UNAUTHENTICATED (anonymous) errors and propagates the 403, so a flagged
+  session can no longer obtain the OAuth login form or consent page
+  (pinned in ac45: authorize -> 403 + Location)
+- F4: the account-failure budget is keyed by the RESOLVED account name
+  (SEC-2 pattern): a locked account cannot double its budget by switching
+  between email/name logins, and set_password shares the same budget
+- F3 (unreachable hardening): a flagged account WITHOUT a password hash can
+  never clear the flag via set_password (fail-closed 500 + error log)
+- F5: e2e ac47 pins the VOLUNTARY change (M2: ALL sessions revoked,
+  including the performer — G4 stays the exception for the forced path
+  only, G1 same-as-current applies to both)
+- F6: whoami + preferences carry the REAL must_change_password value
+
 ### Security — #21 forced password change on first login (#21, 2026-11-19, ADR-0022)
 - **F7: SPEC-CHANGES verdict recorded in the spec BEFORE code** (doc-repo
   commit 6b5cd4d; RQ-1/RQ-3 approved, G1-G4 applied).
