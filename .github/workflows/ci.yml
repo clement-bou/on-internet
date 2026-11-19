@@ -120,7 +120,7 @@ jobs:
           FILES="$(git -c core.quotepath=false diff --no-renames --name-only origin/main...HEAD)"
           echo "changed files: $(esc "$FILES")"
           # R2-F4: extended security/auth/mcp surface list
-          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store|mail|deploy|git|cli|domain|storage|ops)\.rs$|^src/(api|providers)/|^deploy/|^k8s/|^Dockerfile$|^Cargo\.lock$|^\.github/workflows/'; then
+          if ! printf '%s\n' "$FILES" | grep -qE '^src/(main|authx|oauth|sessions|mcp|access|store|mail|deploy|git|cli|domain|storage|ops|feedback|manifest)\.rs$|^src/(api|providers)/|^deploy/|^k8s/|^Dockerfile$|^Cargo\.lock$|^\.github/workflows/'; then
             echo "no security/auth/mcp surface touched — gate not applicable"
             exit 0
           fi
