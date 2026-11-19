@@ -15,7 +15,8 @@ versioning follows [SemVer](https://semver.org/).
   surfaces; doc-repo verdicts must also be posted on GitHub) — #56.
 - Branch-protection checklist + test-PR plan delivered in on-internet-doc
   ops/branch-protection-checklist.md; the Settings change is an owner action
-  — #57 stays open.
+  — #57 closed (auto-closed by the PR #64 merge; owner decision: rule
+  declared but unenforced on the free private plan, risk accepted).
 - ci.yml: doc_lint job with on-internet-doc cloned as sibling ../on-internet-doc
   (read-only PAT secret DOC_REPO_READ_PAT, prefix-env git config, base64
   newline-stripped); fails loudly when the sibling is missing — #58.
@@ -81,7 +82,7 @@ versioning follows [SemVer](https://semver.org/).
     resets the counter
   - e2e ac40/ac41 pin the contracts; deployed 2026-11-19 (healthz 200)
 
-### Security — SEC-6..12 low-severity batch + audit follow-ups (PR #49, 995133e)
+### Security — SEC-6..12 low-severity batch + audit follow-ups (PR #49, ca6b0cd)
 - **Audit fix rank 3 (#47)**, per specs/SEC-low-batch.md (spec-review
   rounds 1+2 approved before code):
   - SEC-6: dummy argon2 verify on both pre-hash 401 login paths (timing
@@ -228,7 +229,8 @@ versioning follows [SemVer](https://semver.org/).
   spec review), CI changes filter (docs-only PRs skip heavy jobs);
   e2e flaky_quarantine! (E2E_SKIP_QUARANTINED=1 blocking pass); cycle
   metrics in the journal/ROADMAP; root cause of the e2e flakes diagnosed
-  (harness leaks oi-app-* containers — issue #44, SLA 2 weeks)
+  (harness leaks oi-app-* containers — issue #44, root cause fixed same day:
+  PR #65 fdb3fd4, 2026-11-19 14:17 UTC, flakes un-quarantined)
 
 ### Added
 - **Private by default + sharing (grants, ADR-0008)**: new sites are
