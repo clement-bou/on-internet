@@ -442,6 +442,7 @@ mod tests {
 
     #[test]
     fn gate_keys_are_independent() {
+        let _guard = STATEFUL.lock().unwrap_or_else(|e| e.into_inner());
         reset_notify_state();
         assert!(gate_notification("cert:enva:/p", true, 900));
         assert!(gate_notification("cert:envb:/p", true, 900));
