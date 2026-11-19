@@ -358,8 +358,14 @@ pub fn spawn_periodic_task(cfg: Arc<RwLock<Config>>) {
 mod tests {
     use super::*;
 
+    /// NOTIFY_STATE is process-global: the stateful tests below must not
+    /// run concurrently or one test's reset wipes another's entries (a
+    /// parallel-run race caught by the self-hosted CI).
+    static STATEFUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn dedup_transitions_and_cooldown() {
+        let _guard = STATEFUL.lock().unwrap_or_else(|e| e.into_inner());
         reset_notify_state();
         let cd = 900;
         // fresh condition -> fire
@@ -377,6 +383,7 @@ mod tests {
 
     #[test]
     fn gate_latches_and_recovers() {
+        let _guard = STATEFUL.lock().unwrap_or_else(|e| e.into_inner());
         reset_notify_state();
         assert!(gate_notification("k", true, 900));
         assert!(!gate_notification("k", true, 900)); // inside cooldown
@@ -388,6 +395,7 @@ mod tests {
     fn gate_purges_stale_entries_f1() {
         // F1 (#48 review): an unbounded set of deploy keys cannot leak:
         // entries older than the cooldown window are dropped on write.
+        let _guard = STATEFUL.lock().unwrap_or_else(|e| e.into_inner());
         reset_notify_state();
         assert!(should_fire(None, 1000, true, 900));
         // purge path: pretend an entry was written long ago — the next
@@ -434,6 +442,7 @@ mod tests {
 
     #[test]
     fn gate_keys_are_independent() {
+        let _guard = STATEFUL.lock().unwrap_or_else(|e| e.into_inner());
         reset_notify_state();
         assert!(gate_notification("cert:enva:/p", true, 900));
         assert!(gate_notification("cert:envb:/p", true, 900));
