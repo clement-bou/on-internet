@@ -71,15 +71,15 @@ jobs:
       # (self-hosted runner on the owner machine; same key used for pushes).
       - name: Clone on-internet-doc as sibling ../on-internet-doc (best effort; gh api fallback below)
         env:
-          GH_TOKEN: ${{ github.token }}
+          # self-hosted runner runs in the owner's user session (uid 1000);
+          # the GitHub key is loaded in the session ssh-agent but the runner
+          # env does not export SSH_AUTH_SOCK (plain git@ clone => exit 128,
+          # and the workflow token cannot read the private doc repo on
+          # pull_request events). Export the agent socket explicitly.
+          SSH_AUTH_SOCK: /run/user/1000/ssh-agent.socket
         run: |
-          # HTTPS + workflow token (contents: read covers same-owner private
-          # repos; on-internet-doc is private). NOT actions/checkout with
-          # repository: on a pull_request event — it resolves the PR ref in
-          # the TARGET repo (absent in on-internet-doc) and fails; and not
-          # plain SSH — the runner env has no ssh-agent (exit 128 observed).
           rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/clement-bou/on-internet-doc.git" "${GITHUB_WORKSPACE}/../on-internet-doc" \
+          git clone --depth 1 git@github.com:clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
             || echo "::warning::doc repo clone failed — doc-repo file links will be validated via gh api only"
       - name: Enforce spec-review on security surfaces (link must resolve — #60)
         env:
@@ -159,10 +159,10 @@ jobs:
           fetch-depth: 0
       - name: Clone on-internet-doc as sibling ../on-internet-doc (tests/doc_lint.rs expects it; see spec-review-gate for why not actions/checkout)
         env:
-          GH_TOKEN: ${{ github.token }}
+          SSH_AUTH_SOCK: /run/user/1000/ssh-agent.socket
         run: |
           rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/clement-bou/on-internet-doc.git" "${GITHUB_WORKSPACE}/../on-internet-doc"
+          git clone --depth 1 git@github.com:clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --test doc_lint
