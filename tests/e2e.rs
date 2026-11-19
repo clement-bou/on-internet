@@ -56,21 +56,165 @@ fn ssh_ready() -> bool {
         .unwrap_or(false)
 }
 
-/// Prérequis des tests kind=app : podman rootless utilisable par l'utilisateur
-/// courant (le runtime conteneur, ADR-0011). Absent (CI, conteneurs de dev)
-/// → le test d'app se SKIPPROUVE, les tests de contrat restent valides.
-fn podman_ready() -> bool {
+/// Run a shell snippet on the e2e host over the same SSH channel the vps
+/// provider tests use (rootless podman needs XDG_RUNTIME_DIR, set inline).
+/// #44: also used by the container teardown / preflight prune paths.
+fn ssh_host_out(snippet: &str) -> Option<String> {
     std::process::Command::new("ssh")
         .args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
             "-o", "StrictHostKeyChecking=accept-new",
             "127.0.0.1",
-            "export XDG_RUNTIME_DIR=/run/user/$(id -u); podman info >/dev/null 2>&1",
+            snippet,
         ])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Same as ssh_host_out but only reports success.
+fn ssh_host(snippet: &str) -> bool {
+    ssh_host_out(snippet).is_some()
+}
+
+/// Prereq for kind=app tests: rootless podman usable by the current user on
+/// the e2e host (the container runtime, ADR-0011). Absent (CI, dev
+/// containers) -> app tests skip cleanly, contract tests stay valid.
+fn podman_ready() -> bool {
+    ssh_host("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman info >/dev/null 2>&1")
+}
+
+/// #44 root cause — environment salt, an exact mirror of
+/// `src/providers/vps.rs::env_salt` (FNV-1a 32 over the trimmed webroot):
+/// container/image names are `oi-app-<salt8hex>-<user>-<name>`, so the salt
+/// computed here tags EXACTLY the podman artifacts one e2e instance spawned
+/// (each instance gets a unique webroot under target/e2e).
+fn env_salt(webroot: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in webroot.trim_end_matches('/').bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    h
+}
+
+/// #44 root cause: remove on the host the podman artifacts this instance
+/// spawned (containers survive the server process: --restart=always).
+/// Containers/images are matched by the salt tag (exact, instance-unique).
+/// Networks `oi-net-<user>-<app>` are NOT salted — they are shared by name
+/// across instances — so only the networks of THIS instance's own apps
+/// (read from its apps_root) are removed, and never with --force: podman
+/// refuses while a container is attached, so a parallel instance's network
+/// is never pulled from under it (that exact race broke ac26 in run5:
+/// a global oi-net-* sweep deleted a just-created network in the window
+/// between `network create` and `podman run --network`).
+fn prune_instance_podman(salt: u32, apps_root: &std::path::Path) {
+    if !ssh_ready() {
+        return;
+    }
+    let tag = format!("oi-app-{salt:08x}-");
+    // Networks of this instance's own apps: apps_root/<user>/<app>.
+    let mut nets: Vec<String> = Vec::new();
+    if let Ok(users) = std::fs::read_dir(apps_root) {
+        for u in users.flatten() {
+            let user = u.file_name().to_string_lossy().to_string();
+            if let Ok(apps) = std::fs::read_dir(u.path()) {
+                for a in apps.flatten() {
+                    nets.push(format!("oi-net-{user}-{}", a.file_name().to_string_lossy()));
+                }
+            }
+        }
+    }
+    let net_loop = if nets.is_empty() {
+        String::new()
+    } else {
+        let list = nets.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(" ");
+        format!(
+            "for n in {list}; do \
+               podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \
+               podman network rm \"$n\" 2>/dev/null || true; \
+             done; "
+        )
+    };
+    let snippet = format!(
+        "export XDG_RUNTIME_DIR=/run/user/$(id -u); \
+         podman ps -aq --filter 'name={tag}' | xargs -r podman rm -f 2>/dev/null; \
+         podman images -q --filter 'reference={tag}*' | xargs -r podman rmi -f 2>/dev/null; \
+         {net_loop}true"
+    );
+    let _ = ssh_host(&snippet);
+}
+
+/// #44: env-gated preflight prune of orphaned oi-app-* artifacts left by
+/// killed runs (SIGKILL bypasses Drop). Solo / full-suite runs only — NEVER
+/// set this while another e2e suite runs in parallel on the same host.
+fn prune_orphan_podman() {
+    if std::env::var("OI_E2E_PRUNE_ORPHANS").is_err() || !ssh_ready() {
+        return;
+    }
+    eprintln!("[e2e] OI_E2E_PRUNE_ORPHANS=1: pruning orphaned oi-app-* containers/images and unused oi-net-* networks");
+    let snippet = "export XDG_RUNTIME_DIR=/run/user/$(id -u); \
+        podman ps -aq --filter 'name=oi-app-' | xargs -r podman rm -f 2>/dev/null; \
+        podman images -q --filter 'reference=oi-app-*' | xargs -r podman rmi -f 2>/dev/null; \
+        for n in $(podman network ls --format '{{.Name}}' | grep '^oi-net-'); do \
+          podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \
+          podman network rm \"$n\" 2>/dev/null || true; \
+        done; true";
+    let _ = ssh_host(snippet);
+}
+
+/// #44 root cause: serialize podman-heavy tests across threads AND e2e
+/// processes via a lockdir ON THE E2E HOST itself (every podman op goes
+/// over SSH to 127.0.0.1, so the host /tmp is the one shared serialization
+/// point: build CPU contention, port allocation on 127.0.0.2, oi-net
+/// create/rm races between parallel instances/runs). `mkdir` is atomic on
+/// the host, so exactly one acquirer wins; a stale lock (holder killed,
+/// e.g. SIGKILLed cargo) is broken after 15 min.
+const PODMAN_LOCK_REMOTE: &str = "/tmp/oi-e2e-podman-op.lock";
+
+struct PodmanLock {
+    owner: String,
+}
+
+impl PodmanLock {
+    async fn acquire() -> PodmanLock {
+        if !ssh_ready() {
+            // No host channel (CI): no podman ops can happen, nothing to lock.
+            return PodmanLock { owner: String::new() };
+        }
+        let owner = format!("{}-{}", std::process::id(), chrono_util_epoch());
+        let deadline = std::time::Instant::now() + Duration::from_secs(900);
+        loop {
+            if ssh_host(&format!(
+                "mkdir {PODMAN_LOCK_REMOTE} 2>/dev/null && echo {owner} > {PODMAN_LOCK_REMOTE}/owner"
+            )) {
+                return PodmanLock { owner };
+            }
+            let stale = ssh_host_out(&format!("cat {PODMAN_LOCK_REMOTE}/owner 2>/dev/null"))
+                .and_then(|s| s.split('-').nth(1).and_then(|t| t.parse::<i64>().ok()))
+                .map(|t| chrono_util_epoch() - t > 900)
+                .unwrap_or(false);
+            if stale {
+                let _ = ssh_host(&format!("rm -rf {PODMAN_LOCK_REMOTE}"));
+                continue;
+            }
+            assert!(std::time::Instant::now() < deadline, "podman-op lock: 900s timeout (stale lock on host?)");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for PodmanLock {
+    fn drop(&mut self) {
+        if !self.owner.is_empty() {
+            // Remove only if we still own it (never break another holder).
+            let _ = ssh_host(&format!(
+                "grep -qx '{}' {PODMAN_LOCK_REMOTE}/owner 2>/dev/null && rm -rf {PODMAN_LOCK_REMOTE}",
+                self.owner
+            ));
+        }
+    }
 }
 
 macro_rules! e2e_skip_if_no_ssh {
@@ -257,17 +401,25 @@ struct Instance {
     /// the account is still flagged (must_change_password).
     admin_password: String,
     internal_secret: String,
+    /// #44: env_salt(webroot) — tags the oi-app-* podman artifacts of THIS
+    /// instance so the Drop guard removes exactly them (and nothing else).
+    salt: u32,
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // OI_E2E_KEEP=1 : conserve le tempdir (debug des tests qui échouent).
+        // #44 root cause: the server spawns oi-app-* containers on the host
+        // over SSH and they SURVIVE the process (--restart=always) — remove
+        // them here so every test (success, failure or panic) leaves no
+        // container behind. Salt-tagged: only this instance's names match.
+        prune_instance_podman(self.salt, &self.dir.join("apps"));
+        // OI_E2E_KEEP=1 : keep the tempdir (debug of failing tests).
         if std::env::var("OI_E2E_KEEP").is_err() {
             let _ = std::fs::remove_dir_all(&self.dir);
         } else {
-            eprintln!("[e2e] dir conservé : {}", self.dir.display());
+            eprintln!("[e2e] dir kept: {}", self.dir.display());
         }
     }
 }
@@ -309,12 +461,18 @@ impl Instance {
     }
 
     async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64, ops: Option<OpsCfg>, keep_flagged: bool) -> Instance {
+        // #44: env-gated preflight prune of orphaned oi-app-* artifacts left
+        // by killed runs (SIGKILL bypasses Drop) — solo/full-suite runs only.
+        prune_orphan_podman();
         // IMPORTANT : le webroot est écrit PAR SSH — le sshd de 127.0.0.1
         // vit sur la machine hôte alors que ce test peut tourner dans un
         // sandbox au /tmp privé. On travaille donc sous le projet (montage
         // partagé des deux côtés), pas dans /tmp.
         let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
         let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
+        // #44: salt of THIS instance's webroot (the exact string written as
+        // `webroot` in config.yaml below) — tags its oi-app-* containers.
+        let salt = env_salt(&dir.join("www").display().to_string());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let port = free_port();
@@ -475,6 +633,7 @@ git:
             admin_token,
             admin_password: bootstrap_password.clone(),
             internal_secret,
+            salt,
         };
         if !keep_flagged {
             let res = i.req("POST", "/auth/login").await
@@ -639,14 +798,15 @@ fn chrono_util_epoch() -> i64 {
         .as_secs() as i64
 }
 
-/// F9 quarantine (issue #44): these tests are REAL but flaky under
-/// parallel load — podman app builds contend on the e2e host. Protocol:
-/// blocking pass  -> E2E_SKIP_QUARANTINED=1 cargo test --test e2e -- --nocapture
-///                   (skips them, prints the names)
-/// solo pass      -> each runs green OUTSIDE the blocking gate
-/// root cause     -> serialize podman-heavy builds (SLA ~2 weeks), then the
-///                   quarantine mark is removed. validated-by cites the
-///                   blocking pass only (AGENTS.md section 3.2).
+/// F9 quarantine mechanism (issue #44), kept for future flakes: a test
+/// marked with flaky_quarantine! is skipped when E2E_SKIP_QUARANTINED is
+/// set (blocking pass, names printed + issue ref) and runs otherwise
+/// (non-blocking pass). validated-by cites the blocking pass only
+/// (AGENTS.md 3.2). The #44 root cause is FIXED (salt-tracked Drop
+/// teardown + host-side podman lock + env-gated preflight prune), so the
+/// quarantine marks on ac_app/ac22/ac37 were removed after repeated full
+/// green runs.
+#[allow(unused_macros)]
 macro_rules! flaky_quarantine {
     ($name:literal) => {
         if std::env::var("E2E_SKIP_QUARANTINED").is_ok() {
@@ -2080,9 +2240,9 @@ async fn ac_duplicate_session_cookies_authenticate() {
 #[tokio::test]
 async fn ac_app_kind_contract() {
     e2e_skip_if_no_ssh!();
-    flaky_quarantine!("ac_app_kind_contract");
     // git_mirror = true : le test vérifie AUSSI le snapshot Git des sources
     // d'app (backup de code, ADR-0005/0011).
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start_with("appkind", true).await;
 
     let files = serde_json::json!({
@@ -2306,6 +2466,7 @@ async fn ac14_token_ttl_enforced() {
 #[tokio::test]
 async fn ac15_site_kind_conversion() {
     e2e_skip_if_no_ssh!();
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("kindconv").await;
 
     // 1. Site statique vivant.
@@ -2516,6 +2677,7 @@ async fn ac16_profiles_quotas() {
 #[tokio::test]
 async fn ac17_app_quota_and_exposure() {
     e2e_skip_if_no_ssh!();
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("appquota").await;
 
     // Profil pro : 2 statiques / 1 app. Assigné à un user invité.
@@ -2667,6 +2829,7 @@ async fn ac19_scoped_share_tokens() {
         eprintln!("skip: podman requis pour créer une app");
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("scopedshare").await;
 
     // App privée exposée MCP+API.
@@ -2803,6 +2966,7 @@ async fn ac20_app_preview_workflow() {
         eprintln!("skip: podman requis");
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("preview").await;
 
     let files_v1 = serde_json::json!({
@@ -2952,7 +3116,7 @@ async fn ac21_share_login_with_existing_account() {
 #[tokio::test]
 async fn ac22_mcp_full_catalog() {
     e2e_skip_if_no_ssh!();
-    flaky_quarantine!("ac22_mcp_full_catalog");
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("mcpcat").await;
     let url = format!("{}/mcp", i.base);
     let tok = i.admin_token.clone();
@@ -3083,6 +3247,7 @@ async fn ac23_shared_channels_self_service() {
         eprintln!("skip: podman requis pour créer une app");
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("sharedself").await;
 
     // App privée exposée API+MCP.
@@ -3239,6 +3404,7 @@ async fn ac23_shared_channels_self_service() {
 #[tokio::test]
 async fn ac24_update_share_channels() {
     e2e_skip_if_no_ssh!();
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("updshare").await;
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
@@ -3436,6 +3602,7 @@ async fn ac25_home_dashboard() {
 #[tokio::test]
 async fn ac26_app_rename() {
     e2e_skip_if_no_ssh!();
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("apprename").await;
 
     // Rename statique (régression) via REST.
@@ -3863,6 +4030,7 @@ async fn ac33_proactive_exposure_and_app_tools() {
     if !podman_ready() {
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("expo").await;
     let url = format!("{}/mcp", i.base);
     async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
@@ -3981,6 +4149,7 @@ async fn ac35_redeploy_from_stored_sources() {
         eprintln!("skip: podman requis pour redeploy_site");
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("redeploy").await;
     // App qui répond sur 8080 (le healthcheck sonde le port).
     let files = serde_json::json!({
@@ -4028,6 +4197,7 @@ async fn ac36_get_files_and_partial_update() {
         eprintln!("skip: podman requis pour ac36");
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("srcedit").await;
     let server_py = "from http.server import BaseHTTPRequestHandler, HTTPServer\nSECRET_DEMO = \"sk-live-abcdef1234567890\"\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        b = b'v1' if self.path == '/' else b'{}'\n        self.send_response(200); self.send_header('Content-Type','text/plain'); self.end_headers(); self.wfile.write(b)\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n";
     let files = serde_json::json!({
@@ -4093,11 +4263,11 @@ async fn ac36_get_files_and_partial_update() {
 #[tokio::test]
 async fn ac37_partial_update_keeps_detected_exposure() {
     e2e_skip_if_no_ssh!();
-    flaky_quarantine!("ac37_partial_update_keeps_detected_exposure");
     if !podman_ready() {
         eprintln!("skip: podman requis pour ac37");
         return;
     }
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("partial").await;
     let url = format!("{}/mcp", i.base);
     async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
