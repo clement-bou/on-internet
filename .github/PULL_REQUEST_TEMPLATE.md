@@ -18,8 +18,10 @@ links: [Closes #n, specs/<slug>.md, ADR-00XX]
 - [ ] Update files: CHANGELOG (Unreleased) + ROADMAP status + HISTORY (at merge)
 
 ## Review
-- Reviewer: <different agent session, goldfish, read-only> — POSTS a FORMAL GitHub review (APPROVE / REQUEST CHANGES)
-- security/auth/mcp touch: [ ] second reviewer / adversarial child attached
+- Reviewer: <different agent session, goldfish, read-only> — POSTS a FORMAL GitHub review (APPROVE / REQUEST CHANGES), not just a comment: plain comments do NOT count for branch protection (#56)
+- The reviewer MUST be a DIFFERENT GitHub identity than the PR author — GitHub refuses self-APPROVE from the author account (verified empirically 2026-11-19, journal/2026-11-19-process-audit.md); use a subagent session identity, or a Copilot review as the second (#56)
+- security/auth/mcp touch: [ ] >=2 APPROVE reviews required (goldfish + redteam) (#56)
+- A verdict recorded only in on-internet-doc MUST also be posted here as a GitHub review — doc repo = trace narrative, GitHub = enforceable gate (#56)
 
 ## Deployment
 - [ ] CD watched to the end · smoke: healthz=200 + story-specific probes

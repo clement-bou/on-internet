@@ -97,6 +97,14 @@ issue ("Closes #n") -> PR with the template checklist -> review by a
 DIFFERENT agent session (goldfish: fresh context, read-only) -> owner merge
 gate -> watch the CD to the end -> prod smoke -> update ROADMAP status +
 validated-by + HISTORY + journal (metrics) -> close the claim.
+- Reviews (P0-1, #56): a merged PR carries >=1 formal GitHub APPROVE review
+  authored by a GitHub account DIFFERENT from the PR author — GitHub refuses
+  self-APPROVE from the author identity (verified empirically 2026-11-19,
+  see journal/2026-11-19-process-audit.md in on-internet-doc); the mechanism
+  is a subagent session identity or a Copilot review as the second.
+  security/auth/mcp surfaces need >=2 APPROVE reviews (goldfish + redteam).
+  A verdict recorded only in on-internet-doc MUST also be posted as a
+  GitHub review — doc repo = trace narrative, GitHub = enforceable gate.
 
 ## 4. Merge & deploy gates (owner)
 - No `git push` to main without the owner's explicit "deploy" (one CD run
