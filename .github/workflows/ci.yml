@@ -38,9 +38,13 @@ jobs:
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # F7 (issue #42): spec-review gate — a PR touching a security surface MUST
-  # carry a spec-review link in its body, dated before the first code commit
-  # (AGENTS.md 3.1; order verified by the reviewer, presence verified here).
+  # F7 (issue #42) hardened by #60: spec-review gate — a PR touching a
+  # security surface MUST carry a `spec-review: <url-or-path>` line in its
+  # body, dated before the first code commit (AGENTS.md 3.1; order verified
+  # by the reviewer). #60: the gate now validates that the link TARGET
+  # resolves (file in this repo or in the on-internet-doc sibling checkout,
+  # or a GitHub issue/PR/comment/blob URL via the API), not just the string,
+  # and the error message shows the exact expected line.
   spec-review-gate:
     if: github.event_name == 'pull_request'
     runs-on: [self-hosted, linux]
@@ -51,7 +55,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Enforce spec-review on security surfaces
+      # sibling checkout of the doc repo so spec-review links into
+      # on-internet-doc resolve as files (#60) and doc_lint can run (#58)
+      - uses: actions/checkout@v4
+        with:
+          repository: clement-bou/on-internet-doc
+          path: ../on-internet-doc
+      - name: Enforce spec-review on security surfaces (link must resolve — #60)
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.number }}
@@ -61,13 +71,52 @@ jobs:
             echo "no security/auth/mcp surface touched — gate not applicable"
             exit 0
           fi
-          echo "security surface touched — spec-review required (AGENTS.md 3.1)"
-          if gh pr view "$PR" --json body -q .body | grep -q 'spec-review:'; then
-            echo "spec-review link present"
-            exit 0
+          echo "security surface touched — spec-review required (AGENTS.md 3.1, #42; link must resolve per #60)"
+          BODY="$(gh pr view "$PR" --json body -q .body)"
+          EXPECTED='spec-review: <url-or-path>'
+          LINE="$(printf '%s\n' "$BODY" | grep -oE 'spec-review:[[:space:]]*[^[:space:]]+' | head -n 1 || true)"
+          if [ -z "$LINE" ]; then
+            echo "::error::security-surface PR is missing the required line. Expected exactly: ${EXPECTED} — e.g. spec-review: specs/P0p2-process-audit.md (file in the on-internet-doc sibling checkout) or spec-review: https://github.com/clement-bou/on-internet-doc/blob/main/specs/P0p2-process-audit.md (AGENTS.md 3.1, #42, #60)"
+            exit 1
           fi
-          echo "::error::security-surface PR without a spec-review link (AGENTS.md 3.1, issue #42): review the spec BEFORE code, link it in the PR body"
-          exit 1
+          TARGET="${LINE#spec-review:}"
+          TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"
+          echo "spec-review target: ${TARGET}"
+          case "$TARGET" in
+            https://github.com/*|http://github.com/*)
+              P="${TARGET#*://github.com/}"
+              case "$P" in
+                */pull/*#discussion_r*)
+                  API="repos/${P%%/pull/*}/pulls/comments/${P##*#discussion_r}" ;;
+                */blob/*)
+                  REST="${P#*/blob/}"; REF="${REST%%/*}"; FP="${REST#*/}"
+                  API="repos/${P%%/blob/*}/contents/${FP}?ref=${REF}" ;;
+                */pull/*)
+                  API="repos/${P%%/pull/*}/pulls/${P##*/pull/}" ;;
+                */issues/comments/*)
+                  API="repos/${P%%/issues/*}/issues/comments/${P##*/issues/comments/}" ;;
+                */issues/*)
+                  API="repos/${P%%/issues/*}/issues/${P##*/issues/}" ;;
+                *)
+                  API="repos/${P}" ;;
+              esac
+              if gh api "$API" > /dev/null 2>&1; then
+                echo "spec-review link resolves (GitHub API): ${TARGET}"
+                exit 0
+              fi
+              echo "::error::spec-review target does not resolve on GitHub: '${TARGET}' (tried API: ${API}). Expected exactly: ${EXPECTED} — the target MUST be a GitHub issue/PR/comment/blob URL or an existing file in this repo / on-internet-doc (#60)"
+              exit 1
+              ;;
+            *)
+              T2="${TARGET#../}"
+              if [ -e "$TARGET" ] || [ -e "$T2" ] || [ -e "../on-internet-doc/$TARGET" ] || [ -e "../on-internet-doc/$T2" ] || [ -e "on-internet-doc/$TARGET" ] || [ -e "on-internet-doc/$T2" ]; then
+                echo "spec-review link resolves (file): ${TARGET}"
+                exit 0
+              fi
+              echo "::error::spec-review target is not an existing file: '${TARGET}'. Expected exactly: ${EXPECTED} — the target MUST resolve to a file in this repo or in on-internet-doc/ (sibling checkout), or a GitHub URL (#60)"
+              exit 1
+              ;;
+          esac
 
   build:
     needs: [changes]
