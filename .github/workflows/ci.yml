@@ -70,6 +70,10 @@ jobs:
       # failing on PR #64. Clone with the runner host SSH key instead
       # (self-hosted runner on the owner machine; same key used for pushes).
       - name: Clone on-internet-doc as sibling ../on-internet-doc (best effort; gh api fallback below)
+        env:
+          # self-hosted runner = owner machine; the runner env has no
+          # SSH_AUTH_SOCK, so point git at the GitHub key explicitly
+          GIT_SSH_COMMAND: ssh -i /home/cbo/.ssh/id_rsa -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
         run: |
           rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
           git clone --depth 1 git@github.com:clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc" \
@@ -151,6 +155,8 @@ jobs:
         with:
           fetch-depth: 0
       - name: Clone on-internet-doc as sibling ../on-internet-doc (tests/doc_lint.rs expects it; see spec-review-gate for why not actions/checkout)
+        env:
+          GIT_SSH_COMMAND: ssh -i /home/cbo/.ssh/id_rsa -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
         run: |
           rm -rf -- "${GITHUB_WORKSPACE:?}/../on-internet-doc"
           git clone --depth 1 git@github.com:clement-bou/on-internet-doc.git "${GITHUB_WORKSPACE}/../on-internet-doc"
