@@ -875,3 +875,10 @@ const I18N_C17 = {
 for (const [code, dict] of Object.entries(I18N_C17)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+const I18N_C18 = {
+  en: { nav_audit: 'Audit', audit_title: 'Audit log', audit_hint: 'Parsed audit events, newest first. The server log stays the durable record.', audit_filter_all: 'All events', audit_prev: 'Prev', audit_next: 'Next', audit_empty: 'No audit events yet.', audit_count: '{0} events — page {1}' },
+  fr: { nav_audit: 'Audit', audit_title: 'Journal d\u2019audit', audit_hint: '\u00c9v\u00e9nements d\u2019audit pars\u00e9s, plus r\u00e9cents d\u2019abord. Le journal serveur reste la trace durable.', audit_filter_all: 'Tous les \u00e9v\u00e9nements', audit_prev: 'Pr\u00e9c.', audit_next: 'Suiv.', audit_empty: 'Aucun \u00e9v\u00e9nement d\u2019audit pour le moment.', audit_count: '{0} \u00e9v\u00e9nements — page {1}' }
+};
+for (const [code, dict] of Object.entries(I18N_C18)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

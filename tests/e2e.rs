@@ -5739,3 +5739,149 @@ async fn ac59_concurrent_bucket_create_cannot_resurrect_role() {
         .send().await.unwrap();
     assert_eq!(res.status(), 403, "the demoted principal cannot self-elevate");
 }
+
+/// E3-S4 (#68): the served panel carries the admin audit view wiring
+/// (nav button, data-audit card, filter, pagination, GET /admin/audit call)
+/// and the served i18n-c.js parses with exactly one I18N_C18 block carrying
+/// the new keys (the F1 duplicate-const class of bug is pinned).
+#[tokio::test]
+async fn ac60_audit_view_served_in_panel() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s4-panel").await;
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("id=\"nav-audit-btn\""), "audit nav button served");
+    assert!(html.contains("data-audit"), "audit card container served");
+    assert!(html.contains("id=\"audit-filter\""), "type filter select served");
+    assert!(html.contains("id=\"audit-prev\"") && html.contains("id=\"audit-next\""), "pagination buttons served");
+    assert!(html.contains("api('GET', '/admin/audit?"), "panel calls the SAME read-only endpoint GET /admin/audit");
+    assert!(html.contains("esc(e.action)") && html.contains("esc(e.actor)"), "audit rows escape every field (data, never HTML)");
+    // served i18n parses + the new block exists exactly once with its keys
+    let res = i.req("GET", "/i18n-c.js").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let js = res.text().await.unwrap();
+    assert_eq!(js.matches("const I18N_C18").count(), 1, "exactly one I18N_C18 block (a duplicate const is a SyntaxError)");
+    assert!(js.contains("nav_audit:"), "E3-S4 keys present in the served i18n file");
+    assert!(js.contains("Object.entries(I18N_C18)"), "I18N_C18 merge loop wired");
+}
+
+/// E3-S4 (#68) REST contract of GET /admin/audit: admin-only (403 for a
+/// non-admin), parsed JSON shape (never raw log text), a role_change emitted
+/// moments earlier is listed, exact type filter, pagination clamps.
+#[tokio::test]
+async fn ac61_audit_endpoint_contract() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s4-rest").await;
+    // handle prolog: a regular user with a bearer token
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-agent" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // 403 for a non-admin (AdminOnly, same guard convention as /admin/*)
+    let res = i.req("GET", "/admin/audit").await
+        .bearer_auth(&mia_tok)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin refused on GET /admin/audit");
+    // emit a role_change + a denial, then read them back parsed
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    // a clean denial on the REST route: demote mia, then she self-elevates -> 403
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i.req("PUT", &format!("/admin/users/{uname}/role")).await
+        .bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 403, "self-elevation refused");
+    // parsed shape + presence of both events, newest first
+    let res = i.admin("GET", "/admin/audit").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let page: Value = res.json().await.unwrap();
+    assert!(page["total"].as_u64().unwrap() >= 2, "total counts the events: {page}");
+    assert_eq!(page["page"], 1);
+    assert_eq!(page["page_size"], 50, "default page_size 50");
+    let evs = page["events"].as_array().unwrap();
+    assert!(evs.iter().any(|e| e["action"] == "role_change" && e["actor"] == "admin" && e["target"] == "mia" && e["old"] == "user" && e["new"] == "admin" && e["at"].is_i64()), "role_change parsed with actor/target/old/new/at");
+    assert!(evs.iter().any(|e| e["action"] == "role_change_denied" && e["reason"] == "non_admin" && e["actor"] == "mia"), "denial parsed with reason");
+    // never raw log text: no "[audit]" bracket line in the payload
+    let raw = serde_json::to_string(&page).unwrap();
+    assert!(!raw.contains("[audit]"), "parsed events only — no raw log lines");
+    // exact type filter
+    let res = i.admin("GET", "/admin/audit?type=role_change_denied").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().all(|e| e["action"] == "role_change_denied"), "type filter is exact");
+    assert!(page["total"].as_u64().unwrap() >= 1);
+    // pagination: page_size clamp + page 2
+    let res = i.admin("GET", "/admin/audit?page=1&page_size=1").await.send().await.unwrap();
+    let p1: Value = res.json().await.unwrap();
+    assert_eq!(p1["events"].as_array().unwrap().len(), 1);
+    assert_eq!(p1["page_size"], 1);
+    let res = i.admin("GET", "/admin/audit?page=2&page_size=1").await.send().await.unwrap();
+    let p2: Value = res.json().await.unwrap();
+    let e1 = &p1["events"][0];
+    let e2 = &p2["events"][0];
+    assert!(e1["at"].as_i64().unwrap() >= e2["at"].as_i64().unwrap(), "newest first across pages");
+    let res = i.admin("GET", "/admin/audit?page_size=99999").await.send().await.unwrap();
+    let pc: Value = res.json().await.unwrap();
+    assert_eq!(pc["page_size"], 100, "page_size clamped to 100");
+    let _ = (pw, ucookie);
+}
+
+/// E3-S4 (#68) MCP parity: the read-only `list_audit` tool returns the SAME
+/// parsed events (admin-only tool error for a non-admin).
+#[tokio::test]
+async fn ac62_mcp_list_audit_parity() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s4-mcp").await;
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-agent" }))
+        .send().await.unwrap();
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // emit one event
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    // MCP as admin: list_audit sees the role_change
+    let res = i.req("POST", "/mcp").await
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_audit", "arguments": { "type": "role_change" } } }))
+        .send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP list_audit ok: {v}");
+    let content = &v["result"]["content"][0]["text"];
+    let payload: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+    assert!(payload["events"].as_array().unwrap().iter().any(|e| e["action"] == "role_change" && e["target"] == "mia"), "MCP list_audit sees the same parsed event: {payload}");
+    // demote mia (harness admin), then a NON-ADMIN MCP set_user_role: tool
+    // error + the M3 denial audit with source=mcp lands in the ring
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/role")).await
+        .json(&serde_json::json!({ "role": "user" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i.req("POST", "/mcp").await
+        .bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "set_user_role", "arguments": { "name": "mia", "role": "admin" } } }))
+        .send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_user_role refuses a non-admin");
+    // MCP list_audit as the same non-admin: tool error (parity with REST 403)
+    let res = i.req("POST", "/mcp").await
+        .bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "list_audit", "arguments": {} } }))
+        .send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP list_audit refuses a non-admin (parity with REST 403)");
+    // the MCP-side refusal of set_user_role is also audited (M3) and visible
+    let res = i.admin("GET", "/admin/audit?type=role_change_denied").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["source"] == "mcp" && e["reason"] == "non_admin"), "M3: the MCP dispatch refusal is in the ring with source=mcp");
+    let _ = (pw, ucookie);
+}

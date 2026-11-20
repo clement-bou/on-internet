@@ -645,6 +645,9 @@ pub struct AppState {
     pub config_path: String,
     /// Sessions révocables (chantier B1a) — store persisté à côté de la config.
     pub sessions: Arc<RwLock<crate::sessions::SessionFile>>,
+    /// E3-S4 (#68): parsed audit events, queryable via GET /admin/audit and
+    /// MCP list_audit. The tracing log line stays the durable record.
+    pub audit: Arc<crate::audit::AuditLog>,
 }
 
 /// Sauvegarde la config sur disque puis remplace l'état en mémoire.

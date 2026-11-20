@@ -6,6 +6,27 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E3-S4 — audit log UI: admin-only queryable view of the `[audit]` events (#68, epic E3)
+- New read-only `GET /admin/audit` (AdminOnly) serving the PARSED audit
+  events from an in-process ring (capped 1000; the server log line stays the
+  durable record): `{ total, page, page_size, events: [{ at, actor, action,
+  target, reason?, old?, new?, source? }] }`, newest first, exact `?type=`
+  filter, 1-based `?page` / `?page_size` clamped to [1, 100]. Never exposes
+  the raw log file. Non-admins get 403.
+- The E3-S3 emission sites (role_change success + the four denial reasons,
+  REST and MCP dispatch with `source=mcp`) now also record the parsed event.
+- Panel: new admin-only "Audit" sidebar page (filter select, refresh,
+  prev/next pagination, count) calling the same endpoint; every field
+  escaped. i18n I18N_C18 (en+fr). MCP parity: read-only admin-only
+  `list_audit` tool reading the same ring.
+- P2 decision (redteam LOW, PR #69 R3, documented in the spec): spam of
+  role_change_denied is bounded by the ring cap + the admin-only endpoint; a
+  dedicated rate limit on the role endpoint is DEFERRED to the owner
+  (authz surface, separate hardening story).
+- e2e ac60 (served panel + i18n parse/uniqueness), ac61 (REST contract:
+  403/parsed shape/no raw log/filter/pagination), ac62 (MCP list_audit
+  parity + source=mcp denial in the ring).
+
 ### E3-S3 — role change (admin <-> user) from the panel + MCP parity (#68, epic E3)
 - Users tab: role select in each user card (admin only, never rendered on the
   caller's own card — UI self-lockout protection, same convention as the

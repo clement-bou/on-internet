@@ -1,6 +1,6 @@
 //! Panel admin : configuration du miroir Git (ADR-0005) et statut de sync.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -595,34 +595,35 @@ pub(crate) async fn set_user_role(
     let actor = audit_field(&identity.name);
     let target = audit_field(&name);
     if !identity.is_admin() {
+        let at = crate::authx::now_epoch();
         tracing::info!(
             "[audit] role_change_denied actor={} target={} reason=non_admin at={}",
-            actor,
-            target,
-            crate::authx::now_epoch()
+            actor, target, at
         );
+        // E3-S4 (#68): same event into the queryable ring (GET /admin/audit).
+        crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("non_admin"), None, None, None));
         return Err((StatusCode::FORBIDDEN, "admin privileges required".into()));
     }
     if !["user", "admin"].contains(&req.role.as_str()) {
+        let at = crate::authx::now_epoch();
         tracing::info!(
             "[audit] role_change_denied actor={} target={} reason=invalid_role at={}",
-            actor,
-            target,
-            crate::authx::now_epoch()
+            actor, target, at
         );
+        crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("invalid_role"), None, None, None));
         return Err((StatusCode::BAD_REQUEST, "rôle invalide (user|admin)".into()));
     }
     let mut cfg = state.cfg.write().expect("lock config");
     let admins = cfg.auth.users.iter().filter(|u| u.role == "admin").count();
     if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == name) {
         if u.role == "admin" && req.role == "user" && admins <= 1 {
+            let at = crate::authx::now_epoch();
             drop(cfg);
             tracing::info!(
                 "[audit] role_change_denied actor={} target={} reason=last_admin at={}",
-                actor,
-                target,
-                crate::authx::now_epoch()
+                actor, target, at
             );
+            crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("last_admin"), None, None, None));
             return Err((StatusCode::CONFLICT, "dernier admin — impossible de retirer le rôle admin".into()));
         }
         let old = u.role.clone();
@@ -640,23 +641,23 @@ pub(crate) async fn set_user_role(
         drop(cfg);
         // F2 (PR #69 review): audit only after a successful persist.
         // E3-S3 (#68) who/what/when; the queryable audit-log UI is E3-S4.
+        let at = crate::authx::now_epoch();
+        let old_d = audit_field(&old);
+        let new_d = audit_field(&req.role);
         tracing::info!(
             "[audit] role_change actor={} target={} old={} new={} at={}",
-            actor,
-            target,
-            audit_field(&old),
-            audit_field(&req.role),
-            crate::authx::now_epoch()
+            actor, target, old_d, new_d, at
         );
+        crate::audit::record(&state, crate::audit::event(at, "role_change", &actor, &target, None, Some(&old_d), Some(&new_d), None));
         Ok(StatusCode::NO_CONTENT)
     } else {
+        let at = crate::authx::now_epoch();
         drop(cfg);
         tracing::info!(
             "[audit] role_change_denied actor={} target={} reason=unknown_user at={}",
-            actor,
-            target,
-            crate::authx::now_epoch()
+            actor, target, at
         );
+        crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("unknown_user"), None, None, None));
         Err((StatusCode::NOT_FOUND, "user introuvable".into()))
     }
 }
@@ -669,6 +670,46 @@ pub(crate) fn audit_field(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
         .collect()
+}
+
+// ---------- E3-S4 (#68): queryable audit log ----------
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    /// Exact event-type filter, e.g. role_change / role_change_denied.
+    #[serde(default)]
+    pub r#type: Option<String>,
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct AuditPage {
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub events: Vec<crate::audit::AuditEvent>,
+}
+
+/// Read-only audit view (E3-S4): parsed events from the in-process ring,
+/// newest first, exact type filter, 1-based pagination clamped to [1, 100].
+/// NEVER exposes the raw log file — only the parsed, defanged fields.
+pub(crate) async fn list_audit(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> Json<AuditPage> {
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(50).clamp(1, 100);
+    let (events, total) = state.audit.list(q.r#type.as_deref(), page, page_size);
+    Json(AuditPage {
+        total,
+        page,
+        page_size,
+        events,
+    })
 }
 
 pub(crate) async fn set_user_profile(

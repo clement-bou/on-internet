@@ -324,6 +324,18 @@ fn tools_definition() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "list_audit",
+            "description": "Admin only, read-only (E3-S4): list parsed audit events (newest first) from the in-process ring. Optional exact type filter and 1-based pagination.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "description": "Exact event type filter, e.g. role_change / role_change_denied" },
+                    "page": { "type": "integer", "description": "1-based page (default 1)" },
+                    "page_size": { "type": "integer", "description": "Page size, clamped to [1, 100] (default 50)" }
+                }
+            }
+        },
+        {
             "name": "reset_user_password",
             "description": "Admin only: email a user a one-time password reset link (valid 1 h). The user must have an email.",
             "inputSchema": {
@@ -1502,12 +1514,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     // the handler runs, and the handler's own non-admin line
                     // only fires on the REST route (the MCP path reaches it
                     // as admin, where the check passes).
+                    let at = crate::authx::now_epoch();
+                    let actor = crate::api::admin::audit_field(&identity.name);
+                    let target = crate::api::admin::audit_field(&name);
                     tracing::info!(
                         "[audit] role_change_denied actor={} target={} reason=non_admin at={} source=mcp",
-                        crate::api::admin::audit_field(&identity.name),
-                        crate::api::admin::audit_field(&name),
-                        crate::authx::now_epoch()
+                        actor, target, at
                     );
+                    // E3-S4 (#68): same event into the queryable ring.
+                    crate::audit::record(state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("non_admin"), None, None, Some("mcp")));
                     return tool_error("admin role required".to_string());
                 }
                 // PR #69 review fix (F5): set_user_role takes Identity and
@@ -1582,6 +1597,23 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     "sites": sites.iter().filter(|s| s.owner.as_deref() == Some(u.name.as_str())).count(),
                 })
             }).collect::<Vec<_>>()))
+        }
+        "list_audit" => {
+            // E3-S4 (#68): read-only parity with GET /admin/audit — same
+            // ring, same parsing, admin-only.
+            if !identity.is_admin() {
+                return tool_error("admin role required to read the audit log".to_string());
+            }
+            let ty = args.get("type").and_then(|v| v.as_str()).map(str::to_string);
+            let page = args.get("page").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(1).max(1);
+            let page_size = args.get("page_size").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).clamp(1, 100);
+            let (events, total) = state.audit.list(ty.as_deref(), page, page_size);
+            Ok(serde_json::json!({
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "events": events,
+            }))
         }
         "reset_user_password" => match arg_str("name") {
             Ok(name) => {
