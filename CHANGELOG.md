@@ -26,6 +26,14 @@ versioning follows [SemVer](https://semver.org/).
 - e2e ac60 (served panel + i18n parse/uniqueness), ac61 (REST contract:
   403/parsed shape/no raw log/filter/pagination), ac62 (MCP list_audit
   parity + source=mcp denial in the ring).
+- Merged via PR #71 (squash cda0b67c5aa3accf5715644b51466b3a942dcb25, owner go
+  2026-11-20 ~21:1x UTC). CI 5/5 green on head 63c5291 (changes / spec-review-
+  gate / build / doc_lint / audit); goldfish + redteam APPROVE (COMMENT reviews,
+  3 LOW non-blocking noted: audit_field keeps space/=, role_change_denied spam
+  bounded by the ring cap with the rate-limit deferred to owner (P2),
+  non-admin probes of /admin/audit not audited — consistent with the other
+  admin routes). Blocking e2e 66/66 (ac60/61/62). CD green on the main push,
+  prod smoke healthz 200, service active.
 
 ### E3-S3 — role change (admin <-> user) from the panel + MCP parity (#68, epic E3)
 - Users tab: role select in each user card (admin only, never rendered on the
