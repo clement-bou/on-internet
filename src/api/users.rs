@@ -8,7 +8,6 @@ use serde::Deserialize;
 use crate::authx::{self, AdminOnly, AuthToken, AuthUser, Identity, ROLE_ADMIN, ROLE_USER};
 use crate::store::AppState;
 
-use super::persist;
 
 #[derive(Deserialize)]
 pub struct CreateTokenRequest {
@@ -208,12 +207,19 @@ pub(crate) async fn create_user(
 
     };
 
-    let mut cfg = state.cfg.write().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across insertion and the
+    // disk persist — no read-clone/persist lost-update window (a demoted
+    // admin can no longer resurrect `role: admin` via this path).
+    let mut cfg = state.cfg.write().expect("lock config");
     if cfg.auth.users.iter().any(|u| u.name == user.name) {
         return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
     }
     cfg.auth.users.push(user.clone());
-    persist(&state, cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        c.auth.users.retain(|u| u.name != user.name);
+    })?;
+    drop(cfg);
 
     Ok((
         StatusCode::CREATED,
@@ -236,13 +242,30 @@ pub(crate) async fn delete_user(
             "impossible de se supprimer soi-même".into(),
         ));
     }
-    let mut cfg = state.cfg.write().expect("lock config").clone();
-    let before = cfg.auth.users.len();
-    cfg.auth.users.retain(|u| u.name != name);
-    if cfg.auth.users.len() == before {
-        return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
+    // PR #69 review fix (R1): hold the WRITE lock across removal and the
+    // disk persist. The guard lives in a lexical BLOCK so it is provably
+    // released before the async S3 call (RwLockWriteGuard is !Send — the
+    // async Send analysis needs the scope to END, not just a drop()).
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let removed: Vec<_> = cfg
+            .auth
+            .users
+            .iter()
+            .filter(|u| u.name == name)
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
+        }
+        cfg.auth.users.retain(|u| u.name != name);
+        // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            for u in removed.clone() {
+                c.auth.users.push(u);
+            }
+        })?;
     }
-    persist(&state, cfg)?;
     // #14 : la clé S3 du compte supprimé est révoquée côté store (les
     // buckets restent, administrables par l'admin).
     let _ = crate::storage::delete_user_key(&state, &name).await;
@@ -298,7 +321,15 @@ pub(crate) async fn create_token(
     if token_name.is_empty() || token_name.len() > 40 {
         return Err((StatusCode::BAD_REQUEST, "nom de token invalide".into()));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window.
+    // The guards' scalars are hoisted: the mutable user borrow below would
+    // otherwise conflict with shared reads through the lock guard.
+    let mut cfg = state.cfg.write().expect("lock config");
+    let (max_tokens, token_ttl) = {
+        let c = &*cfg;
+        (c.auth.max_tokens_per_user, c.auth.token_ttl_secs)
+    };
     let user = cfg
         .auth
         .users
@@ -309,13 +340,13 @@ pub(crate) async fn create_token(
         return Err((StatusCode::CONFLICT, "ce nom de token existe déjà".into()));
     }
     // Quota de tokens (garde-fou : chaque token est un identifiant vivant).
-    if user.tokens.len() >= cfg.auth.max_tokens_per_user {
+    if user.tokens.len() >= max_tokens {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!(
                 "quota de tokens atteint ({} / {}) — révoquez un token avant d\'en créer un autre",
                 user.tokens.len(),
-                cfg.auth.max_tokens_per_user
+                max_tokens
             ),
         ));
     }
@@ -326,11 +357,18 @@ pub(crate) async fn create_token(
         created_at: Some(authx::now_epoch()),
         last_used_at: None,
         refresh_hash: None,
-        expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
+        expires_at: Some(authx::now_epoch() + token_ttl),
         scope: None,
                         client_id: None,
 });
-    persist(&state, cfg)?;
+    // PR #69 round-2 (N1): a failed disk write NEVER leaves an authenticating
+    // token alive in memory (goldfish example) — the push is reverted.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.tokens.retain(|t| t.name != token_name);
+        }
+    })?;
+    drop(cfg);
     Ok((StatusCode::CREATED, Json(TokenCreated {
         name: token_name,
         token,
@@ -349,19 +387,34 @@ pub(crate) async fn delete_token(
             "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
         ));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     let user = cfg
         .auth
         .users
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    let before = user.tokens.len();
-    user.tokens.retain(|t| t.name != token_name);
-    if user.tokens.len() == before {
+    let removed: Vec<authx::AuthToken> = user
+        .tokens
+        .iter()
+        .filter(|t| t.name == token_name)
+        .cloned()
+        .collect();
+    if removed.is_empty() {
         return Err((StatusCode::NOT_FOUND, "token introuvable".into()));
     }
-    persist(&state, cfg)?;
+    user.tokens.retain(|t| t.name != token_name);
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            for t in removed.clone() {
+                u.tokens.push(t);
+            }
+        }
+    })?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -377,7 +430,12 @@ pub(crate) async fn rotate_token(
             "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
         ));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window.
+    // token_ttl hoisted: reading it through the guard would conflict with the
+    // mutable borrows below (a lock guard, unlike a clone, cannot be aliased).
+    let mut cfg = state.cfg.write().expect("lock config");
+    let token_ttl = cfg.auth.token_ttl_secs;
     let user = cfg
         .auth
         .users
@@ -390,13 +448,22 @@ pub(crate) async fn rotate_token(
         .iter_mut()
         .find(|t| t.name == token_name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "token introuvable".into()))?;
+    // PR #69 round-2 (N1): snapshot BEFORE the mutation — a failed disk
+    // write reverts the live rotation (the OLD token value stays valid).
+    let old_tok = tok.clone();
     tok.token_hash = authx::hash_token(&token);
     tok.created_at = Some(authx::now_epoch());
     tok.last_used_at = None;
     // Le rollout RENOUVELLE la fin de vie (#11) : c'est le moyen prévu
     // de prolonger un agent — pas de token permanent, un nouveau bail.
-    tok.expires_at = Some(authx::now_epoch() + cfg.auth.token_ttl_secs);
-    persist(&state, cfg)?;
+    tok.expires_at = Some(authx::now_epoch() + token_ttl);
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            if let Some(t) = u.tokens.iter_mut().find(|t| t.name == token_name) {
+                *t = old_tok.clone();
+            }
+        }
+    })?;
     Ok(Json(TokenCreated {
         name: token_name,
         token,
@@ -410,15 +477,24 @@ pub(crate) async fn set_max_sites(
     Path(name): Path<String>,
     Json(req): Json<MaxSitesRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     let user = cfg
         .auth
         .users
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_max = user.max_sites;
     user.max_sites = req.max_sites;
-    persist(&state, cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.max_sites = old_max;
+        }
+    })?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -436,15 +512,24 @@ pub(crate) async fn set_required_totp(
     Path(name): Path<String>,
     Json(req): Json<RequireTotpRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window.
+    let mut cfg = state.cfg.write().expect("lock config");
     let user = cfg
         .auth
         .users
         .iter_mut()
         .find(|u| u.name == name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_required = user.required_totp;
     user.required_totp = req.required;
-    persist(&state, cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    super::persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
+            u.required_totp = old_required;
+        }
+    })?;
+    drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -467,26 +552,66 @@ pub(crate) async fn apply_username_rename(
         return Ok(());
     }
     crate::domain::validate_username(new).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    if cfg.auth.users.iter().any(|u| u.name == new) {
-        return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
+    // PR #69 review fix (R1): the rename has a SLOW SSH step, so the critical
+    // section cannot simply hold the WRITE lock end-to-end (that would block
+    // every config read online). Instead: pre-validate on a read snapshot,
+    // run the disk/namespace rename with NO lock held, then RE-validate and
+    // mutate + persist under the WRITE lock — the config mutation is atomic
+    // w.r.t. every other write path migrated to the same pattern.
+    {
+        let cfg = state.cfg.read().expect("lock config");
+        if cfg.auth.users.iter().any(|u| u.name == new) {
+            return Err((StatusCode::CONFLICT, "username already taken".into()));
+        }
+        if !cfg.auth.users.iter().any(|u| u.name == old) {
+            return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
+        }
     }
-    if !cfg.auth.users.iter().any(|u| u.name == old) {
-        return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()));
+    // Disk namespace (webroot/<old> -> webroot/<new>) + owner metadata.
+    // No lock held here: the SSH step can be slow.
+    {
+        let cfg = state.cfg.read().expect("lock config").clone();
+        crate::deploy::rename_namespace(&cfg, old, new)
+            .await
+            .map_err(|e| super::internal_err("rename_namespace", e))?;
     }
-    // Namespace disque (webroot/<old> -> webroot/<new>) + métas owner.
-    crate::deploy::rename_namespace(&cfg, old, new)
-        .await
-        .map_err(|e| super::internal_err("rename_namespace", e))?;
-    // Config : le compte lui-même (login + namespace).
-    let user = cfg
-        .auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == old)
-        .expect("vérifié ci-dessus");
-    user.name = new.to_string();
-    persist(state, cfg)?;
+    // The account itself (login + namespace), under the WRITE lock,
+    // RE-validated after the slow step (the state may have changed during
+    // the SSH rename). The guard lives in a lexical BLOCK: the
+    // RwLockWriteGuard is !Send, so its scope must END before any .await
+    // below.
+    let res: Result<(), (StatusCode, String)> = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if !cfg.auth.users.iter().any(|u| u.name == old) {
+            Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()))
+        } else if cfg.auth.users.iter().any(|u| u.name == new) {
+            Err((StatusCode::CONFLICT, "username already taken".into()))
+        } else {
+            let user = cfg
+                .auth
+                .users
+                .iter_mut()
+                .find(|u| u.name == old)
+                .expect("checked above");
+            user.name = new.to_string();
+            if let Err(e) = super::persist_locked(state, &cfg) {
+                // disk write failed: roll the live change back, memory == disk
+                if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == new) {
+                    u.name = old.to_string();
+                }
+                Err(e)
+            } else {
+                Ok(())
+            }
+        }
+    };
+    if res.is_err() {
+        // Roll the disk rename back (best effort) so the namespace and the
+        // config stay consistent; the outcome below is the user-facing error.
+        let snapshot = state.cfg.read().expect("lock config").clone();
+        let _ = crate::deploy::rename_namespace(&snapshot, new, old).await;
+    }
+    res?;
     // Sessions actives : le titulaire change, les sessions restent valides.
     crate::sessions::rename_user(state, old, new);
     Ok(())

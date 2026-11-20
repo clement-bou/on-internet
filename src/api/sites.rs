@@ -467,17 +467,26 @@ pub(crate) async fn rename_site(
     // App (kind=app) : on minte la clé S3 du NOUVEAU nom et on re-linke
     // les buckets avant le déplacement (F3/ADR-0015).
     let new_s3 = crate::storage::app_s3_env(&state, &user, &req.new_name).await;
+    // PR #69 round-2 fix (R1/N1): re-link under the WRITE lock; on a failed
+    // disk write the links are rolled back (memory == disk). Best-effort
+    // semantics preserved (revert on error, no user-facing failure).
     {
-        let mut cfg2 = state.cfg.read().expect("lock config").clone();
-        let mut relinked = false;
-        for b in cfg2.storage.buckets.iter_mut() {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let mut touched: Vec<(String, Option<String>)> = Vec::new();
+        for b in cfg.storage.buckets.iter_mut() {
             if b.owner == user && b.site.as_deref() == Some(name.as_str()) {
+                touched.push((b.full_name.clone(), b.site.clone()));
                 b.site = Some(req.new_name.clone());
-                relinked = true;
             }
         }
-        if relinked {
-            let _ = crate::store::persist(&state, cfg2);
+        if !touched.is_empty() {
+            let _ = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+                for (full, old) in touched.clone() {
+                    if let Some(b) = c.storage.buckets.iter_mut().find(|b| b.full_name == full) {
+                        b.site = old;
+                    }
+                }
+            });
         }
     }
     match deploy::rename_site(&cfg, Some(&st.environment), &user, &name, &req.new_name, new_s3.as_deref()).await {
@@ -897,27 +906,36 @@ pub(crate) fn mint_scoped_site_token(
         Some(c) => format!("site#{owner}#{site}#{email}#{c}"),
         None => format!("site#{owner}#{site}#{email}"),
     };
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 round-2 fix (R1/N1): mint under the WRITE lock (clone-based
+    // persist could clobber a concurrent change) — a failed disk write ALSO
+    // reverts the live token (memory == disk): a share token that is shown
+    // to the user once must never authenticate after a failed save.
+    let mut cfg = state.cfg.write().expect("lock config");
     let now = crate::authx::now_epoch();
     let ttl = cfg.auth.token_ttl_secs;
+    let max_tokens = cfg.auth.max_tokens_per_user;
     let token = crate::authx::generate_token();
+    let new_hash = crate::authx::hash_token(&token);
     let user = cfg
         .auth
         .users
         .iter_mut()
         .find(|u| u.name == owner)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "owner introuvable".into()))?;
+    let mut rotated: Option<(String, String, Option<i64>)> = None; // (name, old_hash, old_expires)
+    let mut pushed = false;
     if let Some(t) = user.tokens.iter_mut().find(|t| t.scope.as_deref() == Some(scope.as_str())) {
-        t.token_hash = crate::authx::hash_token(&token);
+        rotated = Some((t.name.clone(), t.token_hash.clone(), t.expires_at));
+        t.token_hash = new_hash.clone();
         t.expires_at = Some(now + ttl);
     } else {
-        if user.tokens.len() >= cfg.auth.max_tokens_per_user {
+        if user.tokens.len() >= max_tokens {
             return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint — révoquez-en un".into()));
         }
         let short = &email[..email.len().min(12)];
         user.tokens.push(AuthToken {
             name: format!("share-{site}-{short}{}", channel.map(|c| format!("-{c}")).unwrap_or_default()),
-            token_hash: crate::authx::hash_token(&token),
+            token_hash: new_hash.clone(),
             created_at: Some(now),
             last_used_at: None,
             refresh_hash: None,
@@ -925,8 +943,25 @@ pub(crate) fn mint_scoped_site_token(
             scope: Some(scope),
                             client_id: None,
 });
+        pushed = true;
     }
-    crate::store::persist(state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    if let Err(m) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == owner) {
+            if pushed {
+                // the freshly minted token dies with the failed save —
+                // the one-time-returned value never authenticates.
+                u.tokens.retain(|t| t.token_hash != new_hash);
+            } else if let Some((name, old_hash, old_expires)) = &rotated {
+                if let Some(t) = u.tokens.iter_mut().find(|t| t.name == *name) {
+                    t.token_hash = old_hash.clone();
+                    t.expires_at = *old_expires;
+                }
+            }
+        }
+    }) {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, m));
+    }
+    drop(cfg);
     Ok(token)
 }
 
@@ -1047,45 +1082,72 @@ pub(crate) async fn rollout_share_token(
         .map_err(access_err)?;
     let email = req.email.trim().to_lowercase();
     let prefix = format!("site#{user}#{name}#{email}#");
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let now = crate::authx::now_epoch();
-    let ttl = cfg.auth.token_ttl_secs;
-    let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
-    // Tous les tokens scopés de ce partage (un par canal) sont renouvelés.
+    // PR #69 round-2 fix (R1/N1): roll out under the WRITE lock (clone-based
+    // persist could clobber a concurrent change) — a failed disk write also
+    // reverts the live tokens (memory == disk): values shown to the user
+    // once must never authenticate after a failed save.
     let mut out = serde_json::Map::new();
-    let mut any = false;
-    for t in owner.tokens.iter_mut() {
-        if t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false) {
-            any = true;
-            let token = crate::authx::generate_token();
-            t.token_hash = crate::authx::hash_token(&token);
-            t.expires_at = Some(now + ttl);
-            let channel = t.scope.as_deref().unwrap().rsplit('#').next().unwrap_or("").to_string();
-            out.insert(channel, serde_json::Value::String(token));
-        }
-    }
-    if !any {
-        // Premier rollout : mint un token par canal demandé (défaut api+mcp si app exposée)
-        let short = &email[..email.len().min(12)];
-        for ch in ["api", "mcp"] {
-            if owner.tokens.len() >= cfg.auth.max_tokens_per_user {
-                return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint — révoquez-en un".into()));
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let now = crate::authx::now_epoch();
+        let ttl = cfg.auth.token_ttl_secs;
+        let max_tokens = cfg.auth.max_tokens_per_user;
+        let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
+        let mut any = false;
+        // N1: snapshot the rotated tokens; remember rotated vs pushed.
+        let mut rotated: Vec<(String, String, Option<i64>)> = Vec::new(); // (name, old_hash, old_expires)
+        let mut pushed_hashes: Vec<String> = Vec::new();
+        for t in owner.tokens.iter_mut() {
+            if t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false) {
+                any = true;
+                let token = crate::authx::generate_token();
+                let new_hash = crate::authx::hash_token(&token);
+                rotated.push((t.name.clone(), t.token_hash.clone(), t.expires_at));
+                t.token_hash = new_hash;
+                t.expires_at = Some(now + ttl);
+                let channel = t.scope.as_deref().unwrap().rsplit('#').next().unwrap_or("").to_string();
+                out.insert(channel, serde_json::Value::String(token));
             }
-            let token = crate::authx::generate_token();
-            owner.tokens.push(crate::authx::AuthToken {
-                name: format!("share-{name}-{short}-{ch}"),
-                token_hash: crate::authx::hash_token(&token),
-                created_at: Some(now),
-                last_used_at: None,
-                refresh_hash: None,
-                expires_at: Some(now + ttl),
-                scope: Some(format!("{prefix}{ch}")),
-                                client_id: None,
+        }
+        if !any {
+            // First rollout: mint one token per requested channel.
+            let short = &email[..email.len().min(12)];
+            for ch in ["api", "mcp"] {
+                if owner.tokens.len() >= max_tokens {
+                    return Err((StatusCode::TOO_MANY_REQUESTS, "token quota reached — revoke one first".into()));
+                }
+                let token = crate::authx::generate_token();
+                let new_hash = crate::authx::hash_token(&token);
+                owner.tokens.push(crate::authx::AuthToken {
+                    name: format!("share-{name}-{short}-{ch}"),
+                    token_hash: new_hash.clone(),
+                    created_at: Some(now),
+                    last_used_at: None,
+                    refresh_hash: None,
+                    expires_at: Some(now + ttl),
+                    scope: Some(format!("{prefix}{ch}")),
+                                    client_id: None,
 });
-            out.insert(ch.to_string(), serde_json::Value::String(token));
+                pushed_hashes.push(new_hash);
+                out.insert(ch.to_string(), serde_json::Value::String(token));
+            }
+        }
+        if let Err(m) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user) {
+                // mint-on-failure tokens die with the failed save...
+                u.tokens.retain(|t| !pushed_hashes.contains(&t.token_hash));
+                // ...and rotated ones go back to the PREVIOUS value.
+                for (name, old_hash, old_expires) in &rotated {
+                    if let Some(t) = u.tokens.iter_mut().find(|t| t.name == *name) {
+                        t.token_hash = old_hash.clone();
+                        t.expires_at = *old_expires;
+                    }
+                }
+            }
+        }) {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, m));
         }
     }
-    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
     Ok(Json(serde_json::json!({ "tokens": out, "note": "shown once; old values revoked" })))
 }
 
@@ -1106,13 +1168,31 @@ pub(crate) async fn delete_share(
         .await
         .map_err(|e| super::access_err(e))?;
     // Révoque le token scopé du partage (ADR-0013) : perte d'accès API/MCP immédiate.
+    // PR #69 round-2 fix (R1/N1): revoke under the WRITE lock; a failed disk
+    // write restores the in-memory tokens (memory == disk). Best-effort
+    // semantics preserved.
     {
-        let mut cfg2 = state.cfg.read().expect("lock config").clone();
+        let mut cfg = state.cfg.write().expect("lock config");
         let scope_prefix = format!("site#{user}#{name}#{}#", req.email.trim().to_lowercase());
-        if let Some(owner) = cfg2.auth.users.iter_mut().find(|u| u.name == user) {
+        let mut removed: Vec<crate::authx::AuthToken> = Vec::new();
+        if let Some(owner) = cfg.auth.users.iter_mut().find(|u| u.name == user) {
+            removed = owner
+                .tokens
+                .iter()
+                .filter(|t| t.scope.as_deref().map(|s| s.starts_with(&scope_prefix)).unwrap_or(false))
+                .cloned()
+                .collect();
             owner.tokens.retain(|t| !t.scope.as_deref().map(|s| s.starts_with(&scope_prefix)).unwrap_or(false));
         }
-        let _ = crate::store::persist(&state, cfg2);
+        if !removed.is_empty() {
+            let _ = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+                if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user) {
+                    for t in removed.clone() {
+                        u.tokens.push(t);
+                    }
+                }
+            });
+        }
     }
     crate::git::schedule_sync(&state);
     Ok(StatusCode::NO_CONTENT)
@@ -1186,11 +1266,29 @@ pub(crate) async fn shared_rollout(
 /// Révoque le token scopé d'un canal (site#owner#site#email#channel).
 fn revoke_scoped_channel_token(state: &AppState, owner: &str, site: &str, email: &str, channel: &str) {
     let scope = format!("site#{owner}#{site}#{email}#{channel}");
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 round-2 fix (R1/N1): revoke under the WRITE lock; a failed disk
+    // write restores the in-memory token (memory == disk). Best-effort
+    // semantics preserved.
+    let mut cfg = state.cfg.write().expect("lock config");
+    let mut removed: Vec<crate::authx::AuthToken> = Vec::new();
     if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == owner) {
+        removed = u
+            .tokens
+            .iter()
+            .filter(|t| t.scope.as_deref() == Some(scope.as_str()))
+            .cloned()
+            .collect();
         u.tokens.retain(|t| t.scope.as_deref() != Some(scope.as_str()));
     }
-    let _ = crate::store::persist(state, cfg);
+    if !removed.is_empty() {
+        let _ = crate::store::persist_or_revert(state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == owner) {
+                for t in removed.clone() {
+                    u.tokens.push(t);
+                }
+            }
+        });
+    }
 }
 
 /// Met à jour les CANAUX d'un grant existant sans re-partager (ADR-0013).

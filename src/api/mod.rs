@@ -34,6 +34,28 @@ pub(crate) fn persist(state: &AppState, cfg: Config) -> Result<(), (StatusCode, 
     persist_cfg(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
+/// PR #69 review fix (R1): disk persist for callers already holding the
+/// state.cfg WRITE guard — same error mapping as `persist`, touches NO lock
+/// so the whole critical section runs under one write lock.
+pub(crate) fn persist_locked(state: &AppState, cfg: &Config) -> Result<(), (StatusCode, String)> {
+    crate::store::persist_locked(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+/// PR #69 round-2 fix (N1): persist + revert — on a failed disk write the
+/// `revert` closure undoes the live mutation (memory == disk again), then
+/// the mapped error propagates. Same WRITE-guard contract as persist_locked.
+pub(crate) fn persist_or_revert<F>(
+    state: &AppState,
+    cfg: &mut Config,
+    revert: F,
+) -> Result<(), (StatusCode, String)>
+where
+    F: FnOnce(&mut Config),
+{
+    crate::store::persist_or_revert(state, cfg, revert)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
 pub(crate) fn secure_request(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
@@ -294,13 +316,18 @@ async fn set_preferences(
     identity: Identity,
     Json(req): Json<PreferencesRequest>,
 ) -> Result<Json<Whoami>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // PR #69 review fix (R1): hold the WRITE lock across the mutation and
+    // the disk persist — closes the read-clone/persist lost-update window
+    // (a stale clone could previously clobber a concurrent role change).
+    let mut cfg = state.cfg.write().expect("lock config");
+    let max_tokens = cfg.auth.max_tokens_per_user;
     let user = cfg
         .auth
         .users
         .iter_mut()
         .find(|u| u.name == identity.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+    let old_public = user.default_public;
     if let Some(p) = req.default_public {
         user.default_public = p;
     }
@@ -313,9 +340,15 @@ async fn set_preferences(
         sites_count: 0,
         max_sites: user.max_sites,
         default_public: user.default_public,
-        max_tokens: cfg.auth.max_tokens_per_user,
+        max_tokens,
     };
-    persist(&state, cfg)?;
+    // PR #69 round-2 (N1): a failed disk write reverts the live change too.
+    persist_or_revert(&state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+            u.default_public = old_public;
+        }
+    })?;
+    drop(cfg);
     Ok(Json(out))
 }
 

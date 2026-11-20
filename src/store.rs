@@ -655,6 +655,33 @@ pub fn persist(state: &AppState, cfg: Config) -> Result<(), String> {
     Ok(())
 }
 
+/// PR #69 review fix (R1, write-lock migration): write the config file to the
+/// disk WITHOUT touching the lock. MUST be called while the caller holds the
+/// state.cfg WRITE guard, so that the whole critical section (guard checks +
+/// mutation + persist) runs under one lock — no read-clone/persist window, no
+/// lost update. Live memory is the guarded Config mutated in place; the disk
+/// write happens before the guard is released.
+pub fn persist_locked(state: &AppState, cfg: &Config) -> Result<(), String> {
+    cfg.save(&state.config_path).map_err(|e| e.to_string())
+}
+
+/// PR #69 round-2 fix (N1): persist to the disk while the caller STILL holds
+/// the WRITE guard; on failure run `revert` to undo the live mutation, so
+/// memory == disk again. Without this, a failed disk write would leave the
+/// in-memory change alive (e.g. an authenticating token that no restart
+/// ever approved) silently flushed by the next persisting request.
+pub fn persist_or_revert<F>(state: &AppState, cfg: &mut Config, revert: F) -> Result<(), String>
+where
+    F: FnOnce(&mut Config),
+{
+    if let Err(e) = persist_locked(state, cfg) {
+        revert(cfg);
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+
 
 impl AuthConfig {
     pub fn profile_of(&self, name: &str) -> Option<&Profile> {

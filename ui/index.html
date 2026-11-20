@@ -2068,7 +2068,19 @@ function bindUsersToolbar() {
   });
   wrap.addEventListener('change', async e => {
     const sel = e.target.closest('[data-uprofile]');
-    if (!sel) return;
+    if (!sel) {
+      // E3-S3 (#68): role change from the panel — same endpoint as the MCP
+      // set_user_role tool; the select is not rendered on the caller's own
+      // card (UI self-lockout protection, same convention as the delete button).
+      const role = e.target.closest('[data-urole]');
+      if (!role) return;
+      if (!confirm(t('confirm_role_change', role.dataset.urole, role.value))) { loadUsers(); return; }
+      try {
+        await api('PUT', '/admin/users/' + encodeURIComponent(role.dataset.urole) + '/role', { role: role.value });
+        toast(t('role_saved'), 'ok'); loadUsers();
+      } catch (err) { toast(err.message, 'err'); loadUsers(); }
+      return;
+    }
     try {
       await api('PUT', '/admin/users/' + encodeURIComponent(sel.dataset.uprofile) + '/profile', { profile: sel.value || null });
       toast(t('profile_saved'), 'ok'); loadUsers();
@@ -2167,6 +2179,13 @@ function renderUsers() {
       + '<option value="">' + esc(t('default_badge')) + '</option>'
       + PROFILES.map(p => '<option value="' + esc(p.name) + '"' + (p.name === pname ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('')
       + '</select>';
+    // E3-S3 (#68): role select — admin only, never on the caller's own card.
+    const roleSel = (ME.role === 'admin' && u.name !== ME.name)
+      ? '<select class="mini" data-urole="' + esc(u.name) + '" title="' + esc(t('role')) + '">'
+        + '<option value="user"' + (u.role === 'user' ? ' selected' : '') + '>user</option>'
+        + '<option value="admin"' + (u.role === 'admin' ? ' selected' : '') + '>admin</option>'
+        + '</select>'
+      : '';
     html += '<div class="card ucard" data-user="' + esc(u.name) + '">'
       + '<div class="urow">'
       + '<div><strong class="uname">' + esc(u.name) + '</strong> '
@@ -2176,7 +2195,7 @@ function renderUsers() {
       + (u.totp_enabled ? ' <span class="badge ok">2FA</span>' : (u.required_totp ? ' <span class="badge wait">' + esc(t('totp_req_badge')) + '</span>' : ''))
       + '</div>'
       + '<div class="mut small">' + esc(u.email || '—') + (u.invited_by ? ' · ' + esc(t('invited_by')) + ' ' + esc(u.invited_by) : '') + '</div>'
-      + '<div class="row-actions">' + profileSel + '</div>'
+      + '<div class="row-actions">' + roleSel + profileSel + '</div>'
       + '</div>'
       + quotaLine(u)
       + '<button class="ghost mini sites-toggle" data-uexp="' + esc(u.name) + '">'
