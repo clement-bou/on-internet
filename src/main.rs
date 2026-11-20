@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 mod access;
 mod api;
+mod audit;
 mod authx;
 mod cli;
 mod deploy;
@@ -260,6 +261,7 @@ async fn main() -> Result<()> {
         cfg,
         sessions: Arc::new(RwLock::new(sessions::load(&sessions_path))),
         config_path,
+        audit: Arc::new(audit::AuditLog::default()),
     };
     let app = api::router(state)
         .layer(axum::middleware::from_fn(security_headers))
