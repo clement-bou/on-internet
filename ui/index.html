@@ -285,6 +285,7 @@
   .toast.ok { color:#1e9e43; }
   .toast.gone { opacity:0; transition:opacity .4s; }
   @keyframes toast-in { from { opacity:0; transform:translateY(10px) scale(.97); } to { opacity:1; transform:none; } }
+.audit-row{padding:4px 0;border-bottom:1px solid var(--line, #2a3140);font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
 </style>
 <script>
 (function () {
@@ -396,6 +397,7 @@ function setTheme(v) {
       <button data-page="users" id="nav-users-btn" data-i18n="tab_users"></button>
       <button data-page="resources" id="nav-resources-btn" class="hidden" data-i18n="nav_resources"></button>
       <button data-page="settings" id="nav-settings-btn" class="hidden" data-i18n="nav_settings"></button>
+      <button data-page="audit" id="nav-audit-btn" class="hidden" data-i18n="nav_audit"></button>
       <button data-page="account" data-i18n="tab_account"></button>
     </nav>
     <div class="pages">
@@ -552,6 +554,24 @@ function setTheme(v) {
         <li data-i18n="soon_k8s"></li>
         <li data-i18n="soon_sso"></li>
       </ul>
+    </div>
+    </main>
+    <main class="page hidden" id="page-audit">
+    <div class="card" id="audit-card" data-audit>
+      <h2 data-i18n="audit_title"></h2>
+      <p class="mut" data-i18n="audit_hint"></p>
+      <div class="row-actions" style="flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <select id="audit-filter" class="mini">
+          <option value="" data-i18n="audit_filter_all"></option>
+          <option value="role_change">role_change</option>
+          <option value="role_change_denied">role_change_denied</option>
+        </select>
+        <button id="audit-refresh" class="ghost mini" title="refresh">&#8635;</button>
+        <span class="mut" id="audit-count"></span>
+        <button id="audit-prev" class="ghost mini" data-i18n="audit_prev"></button>
+        <button id="audit-next" class="ghost mini" data-i18n="audit_next"></button>
+      </div>
+      <div id="audit-list"></div>
     </div>
     </main>
     <main class="page hidden" id="page-account">
@@ -816,6 +836,7 @@ function enterApp() {
   $('nav-users-btn').classList.toggle('hidden', adminOnly);
   $('nav-resources-btn').classList.toggle('hidden', adminOnly);
   $('nav-settings-btn').classList.toggle('hidden', adminOnly);
+  $('nav-audit-btn').classList.toggle('hidden', adminOnly);
   const uh = $('users-hint'); if (uh) uh.classList.toggle('hidden', adminOnly);
   refresh();
 }
@@ -1968,6 +1989,36 @@ function gitLinkFor(s) {
     + '/sites/' + encodeURIComponent(s.environment || '') + '/' + encodeURIComponent(s.user || s.owner || '') + '/' + encodeURIComponent(s.name);
 }
 
+// ---------- E3-S4 (#68): audit log view (admin only) ----------
+// Read-only: GET /admin/audit serves the PARSED events from the in-process
+// ring; every field is escaped (untrusted actor/target are data, never HTML).
+const AUDIT = { page: 1, pageSize: 20 };
+async function loadAudit(reset) {
+  if (reset) AUDIT.page = 1;
+  const f = $('audit-filter').value;
+  const q = new URLSearchParams({ page: String(AUDIT.page), page_size: String(AUDIT.pageSize) });
+  if (f) q.set('type', f);
+  const out = await api('GET', '/admin/audit?' + q.toString());
+  $('audit-count').textContent = t('audit_count').replace('{0}', String(out.total)).replace('{1}', String(AUDIT.page));
+  const list = $('audit-list');
+  if (!out.events.length) { list.innerHTML = '<p class="mut">' + esc(t('audit_empty')) + '</p>'; return; }
+  list.innerHTML = out.events.map(e => {
+    const when = new Date(e.at * 1000).toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+    const parts = [];
+    if (e.reason) parts.push('reason=' + e.reason);
+    if (e.old != null) parts.push('old=' + e.old);
+    if (e.new != null) parts.push('new=' + e.new);
+    if (e.source) parts.push('source=' + e.source);
+    const detail = parts.length ? ' <span class="mut">' + esc(parts.join(' ')) + '</span>' : '';
+    return '<div class="audit-row"><span class="mut">' + esc(when) + '</span> <b>' + esc(e.action) + '</b> ' +
+      'actor=' + esc(e.actor) + ' target=' + esc(e.target) + detail + '</div>';
+  }).join('');
+}
+$('audit-refresh').addEventListener('click', () => loadAudit(false));
+$('audit-filter').addEventListener('change', () => loadAudit(true));
+$('audit-prev').addEventListener('click', () => { if (AUDIT.page > 1) { AUDIT.page--; loadAudit(false); } });
+$('audit-next').addEventListener('click', () => { AUDIT.page++; loadAudit(false); });
+
 async function loadUsers() {
   const wrap = $('users-table-wrap');
   skelOnce(wrap, 4);
@@ -2661,10 +2712,11 @@ $('btn-tok').onclick = async () => {
 $('nav').querySelectorAll('button').forEach(b => b.onclick = () => {
   $('nav').querySelectorAll('button').forEach(x => x.classList.remove('active'));
   b.classList.add('active');
-  ['sites','users','resources','settings','account'].forEach(p =>
+  ['sites','users','resources','settings','audit','account'].forEach(p =>
     $('page-' + p).classList.toggle('hidden', b.dataset.page !== p));
   if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); }
   if (b.dataset.page === 'resources') { loadHostResources(); loadStorage(); }
+  if (b.dataset.page === 'audit') { loadAudit(true); }
 });
 
 // bouton œil : voir exactement ce qui sera envoyé (piège autofill/gestionnaire)
