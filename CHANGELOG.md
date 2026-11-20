@@ -22,6 +22,16 @@ versioning follows [SemVer](https://semver.org/).
   panel, the REST contract, the guards, the audit lines (harness stdout.log)
   and adds an MCP cross-check; ac30 already pinned the MCP admin/non-admin
   side.
+- Merged via PR #69 (squash 7fc6062fb2c3663d1875f114f454c6e5bf8cf31b, owner go
+  2026-11-20 19:21 UTC). CI 5/5 green on head 1db155d (changes / spec-review-
+  gate / build / doc_lint / audit); goldfish + redteam APPROVE (round 3).
+  Two review fix batches folded in before merge: write-locked
+  guard+update+persist on every reachable persister (storage/sites/mcp
+  included, frozen files left to owner issue #70) with persist_or_revert
+  rollback on failed saves, audited denials (REST + MCP dispatch),
+  ac58 (parallel demotions -> [204, 409]) and ac59 (concurrent bucket create
+  cannot resurrect a demoted role). Blocking e2e 63/63. CD green on the
+  main push, prod smoke healthz 200, service active.
 
 ### Process audit P0-P2 batch (#56-#60) — 2026-11-19, PR #64, merge 6b63d30
 - Merged via PR #64 (squash 6b63d30, owner go). CI 5/5 green on head 4f41f0c
