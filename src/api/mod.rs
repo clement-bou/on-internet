@@ -530,6 +530,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/users/{name}/role", axum::routing::put(admin::set_user_role))
         // E3-S4 (#68): read-only audit log view (admin only).
         .route("/admin/audit", get(admin::list_audit))
+        // E3-S5 (#68): storage & limits settings (admin Settings page).
+        .route("/admin/storage", get(admin::get_storage).put(admin::update_storage))
         .route("/admin/smtp/test", post(admin::test_smtp))
         .route("/admin/git/test", post(admin::test_git))
         .route("/metrics/host", get(metrics::metrics_host))

@@ -746,3 +746,189 @@ pub(crate) async fn set_user_profile(
     drop(cfg);
     Ok(StatusCode::NO_CONTENT)
 }
+
+// ---------- E3-S5 (#68): storage & limits settings (admin Settings page) ----------
+
+/// Non-secret view of the storage settings — NEVER includes `user_keys` /
+/// `app_keys` / `secret_key`: secret material stays server-side (same class
+/// as the session secret).
+#[derive(Serialize)]
+pub struct StorageAdminStatus {
+    pub backend: String,
+    pub enabled: bool,
+    pub garage_config: Option<String>,
+    pub garage_bin: String,
+    pub max_buckets_per_user: usize,
+    pub bucket_quota_mb: u64,
+    pub app_s3_endpoint: String,
+}
+
+fn storage_status(cfg: &Config) -> StorageAdminStatus {
+    StorageAdminStatus {
+        backend: cfg.storage.backend.clone(),
+        enabled: cfg.storage.garage_config.is_some(),
+        garage_config: cfg.storage.garage_config.clone(),
+        garage_bin: cfg.storage.garage_bin.clone(),
+        max_buckets_per_user: cfg.storage.max_buckets_per_user,
+        bucket_quota_mb: cfg.storage.bucket_quota_mb,
+        app_s3_endpoint: cfg.storage.app_s3_endpoint.clone(),
+    }
+}
+
+/// Read-only non-secret status — shared by the REST handler and the MCP
+/// `get_storage_settings` dispatch (UI == MCP parity, same code path).
+pub(crate) fn storage_status_of(state: &AppState) -> StorageAdminStatus {
+    let cfg = state.cfg.read().expect("lock config");
+    storage_status(&cfg)
+}
+
+pub(crate) async fn get_storage(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<StorageAdminStatus> {
+    Json(storage_status_of(&state))
+}
+
+#[derive(Deserialize)]
+pub struct StorageAdminUpdate {
+    /// Path of garage.toml on the default VPS; Some("") DISABLES storage.
+    pub garage_config: Option<String>,
+    pub garage_bin: Option<String>,
+    pub max_buckets_per_user: Option<usize>,
+    pub bucket_quota_mb: Option<u64>,
+}
+
+/// Compact snapshot of the editable storage fields, for the audit old/new.
+fn storage_snapshot(s: &crate::store::StorageConfig) -> String {
+    format!(
+        "garage_config={};garage_bin={};max_buckets_per_user={};bucket_quota_mb={}",
+        s.garage_config.as_deref().unwrap_or(""),
+        s.garage_bin,
+        s.max_buckets_per_user,
+        s.bucket_quota_mb
+    )
+}
+
+/// Absolute-path charset check (same rule as validate_path above, English
+/// error for this endpoint).
+fn validate_abs_path(field: &str, value: &str) -> Result<(), (StatusCode, String)> {
+    if !value.starts_with('/')
+        || value.split('/').any(|seg| seg == "..")
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-'))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field}: absolute path expected ([A-Za-z0-9/_.-], no ..)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Core of PUT /admin/storage — called by BOTH the REST handler and the MCP
+/// `set_storage_settings` dispatch (UI == MCP parity, same code path).
+/// R1/N1 (PR #69 pattern): the whole validation+update+persist critical
+/// section holds the cfg WRITE lock; a failed disk write reverts the
+/// in-memory change (memory == disk). F2: the audit line is emitted only
+/// AFTER a successful persist, and recorded in the E3-S4 audit ring.
+pub(crate) fn apply_storage_update(
+    state: &AppState,
+    actor: &str,
+    req: StorageAdminUpdate,
+) -> Result<StorageAdminStatus, (StatusCode, String)> {
+    let mut cfg = state.cfg.write().expect("lock config");
+    if let Some(gb) = req.garage_bin.as_deref().map(str::trim) {
+        validate_abs_path("garage_bin", gb)?;
+    }
+    if let Some(gc) = req.garage_config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_abs_path("garage_config", gc)?;
+    }
+    if let Some(m) = req.max_buckets_per_user {
+        if m < 1 {
+            return Err((StatusCode::BAD_REQUEST, "max_buckets_per_user must be >= 1".to_string()));
+        }
+    }
+    if let Some(q) = req.bucket_quota_mb {
+        if q < 1 {
+            return Err((StatusCode::BAD_REQUEST, "bucket_quota_mb must be >= 1".to_string()));
+        }
+    }
+    let old = storage_snapshot(&cfg.storage);
+    let old_storage = cfg.storage.clone();
+    if let Some(gc) = req.garage_config {
+        let t = gc.trim();
+        cfg.storage.garage_config = if t.is_empty() { None } else { Some(t.to_string()) };
+    }
+    if let Some(gb) = req.garage_bin {
+        cfg.storage.garage_bin = gb.trim().to_string();
+    }
+    if let Some(m) = req.max_buckets_per_user {
+        cfg.storage.max_buckets_per_user = m;
+    }
+    if let Some(q) = req.bucket_quota_mb {
+        cfg.storage.bucket_quota_mb = q;
+    }
+    if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
+        c.storage = old_storage.clone();
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+    let new = storage_snapshot(&cfg.storage);
+    let out = storage_status(&cfg);
+    drop(cfg);
+    // F2: audit only after a successful persist; E3-S4 ring record so the
+    // change is queryable via GET /admin/audit?type=storage_settings.
+    let at = crate::authx::now_epoch();
+    let actor_d = audit_field(actor);
+    let old_d = audit_field(&old);
+    let new_d = audit_field(&new);
+    tracing::info!(
+        "[audit] storage_settings actor={} target=storage old={} new={} at={}",
+        actor_d, old_d, new_d, at
+    );
+    crate::audit::record(
+        state,
+        crate::audit::event(at, "storage_settings", &actor_d, "storage", None, Some(&old_d), Some(&new_d), None),
+    );
+    Ok(out)
+}
+
+pub(crate) async fn update_storage(
+    admin: AdminOnly,
+    State(state): State<AppState>,
+    Json(req): Json<StorageAdminUpdate>,
+) -> Result<Json<StorageAdminStatus>, (StatusCode, String)> {
+    let out = apply_storage_update(&state, &admin.0.name, req)?;
+    Ok(Json(out))
+}
+
+#[cfg(test)]
+mod s5_tests {
+    use super::*;
+
+    #[test]
+    fn abs_path_validation() {
+        assert!(validate_abs_path("garage_bin", "/usr/local/bin/garage").is_ok());
+        assert!(validate_abs_path("garage_config", "/etc/garage/garage.toml").is_ok());
+        assert!(validate_abs_path("garage_config", "relative.toml").is_err());
+        assert!(validate_abs_path("garage_config", "/etc/../x.toml").is_err());
+        assert!(validate_abs_path("garage_bin", "/bin/garage x").is_err());
+        assert!(validate_abs_path("garage_bin", "/bin/garage;rm").is_err());
+    }
+
+    #[test]
+    fn storage_snapshot_marks_disabled_as_empty() {
+        let s = crate::store::StorageConfig {
+            garage_config: None,
+            garage_bin: "/usr/local/bin/garage".into(),
+            max_buckets_per_user: 5,
+            bucket_quota_mb: 100,
+            ..Default::default()
+        };
+        let snap = storage_snapshot(&s);
+        assert!(snap.starts_with("garage_config=;"), "disabled storage = empty field: {snap}");
+        assert!(snap.contains("max_buckets_per_user=5") && snap.contains("bucket_quota_mb=100"));
+    }
+}
