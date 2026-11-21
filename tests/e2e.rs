@@ -5885,3 +5885,177 @@ async fn ac62_mcp_list_audit_parity() {
     assert!(page["events"].as_array().unwrap().iter().any(|e| e["source"] == "mcp" && e["reason"] == "non_admin"), "M3: the MCP dispatch refusal is in the ring with source=mcp");
     let _ = (pw, ucookie);
 }
+
+/// E3-S5 (#68) panel pins: the admin Settings page serves the storage & limits
+/// card (data-storage, inputs, save button, GET/PUT /admin/storage calls), the
+/// audit filter offers storage_settings, and the served i18n-c.js parses with
+/// exactly one I18N_C19 block carrying the new keys (the F1 duplicate-const
+/// class of bug is pinned).
+#[tokio::test]
+async fn ac63_storage_settings_card_served_in_panel() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s5-panel").await;
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("id=\"storage-card\"") && html.contains("data-storage"), "storage card served on the settings page");
+    assert!(html.contains("id=\"st-garage-config\"") && html.contains("id=\"st-garage-bin\"")
+        && html.contains("id=\"st-max-buckets\"") && html.contains("id=\"st-bucket-quota\""), "storage inputs served");
+    assert!(html.contains("id=\"btn-storage-save\""), "save button served");
+    assert!(html.contains("api('GET', '/admin/storage')"), "panel calls the SAME endpoint GET /admin/storage");
+    assert!(html.contains("api('PUT', '/admin/storage'"), "panel saves via the SAME endpoint PUT /admin/storage");
+    assert!(html.contains("loadStorageSettings()"), "settings page loads the storage card");
+    assert!(html.contains("value=\"storage_settings\""), "audit filter offers storage_settings");
+    // served i18n parses + the new block exists exactly once with its keys
+    let res = i.req("GET", "/i18n-c.js").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let js = res.text().await.unwrap();
+    assert_eq!(js.matches("const I18N_C19").count(), 1, "exactly one I18N_C19 block (a duplicate const is a SyntaxError)");
+    assert!(js.contains("storage_title:") && js.contains("garage_config_label:"), "E3-S5 keys present in the served i18n file");
+    assert!(js.contains("Object.entries(I18N_C19)"), "I18N_C19 merge loop wired");
+}
+
+/// E3-S5 (#68) REST contract of GET/PUT /admin/storage: admin-only (403 for a
+/// non-admin), non-secret GET view (never secret_key/access_key), validation
+/// 400s change nothing, a valid PUT is reflected by GET + persisted to
+/// config.yaml + audited (stdout.log line + E3-S4 ring event).
+#[tokio::test]
+async fn ac64_storage_settings_endpoint_contract() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s5-rest").await;
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-agent" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // 403 for a non-admin on both verbs (AdminOnly, same guard as /admin/*)
+    let res = i.req("GET", "/admin/storage").await.bearer_auth(&mia_tok).send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin refused on GET /admin/storage");
+    let res = i.req("PUT", "/admin/storage").await.bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "max_buckets_per_user": 9 })).send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin refused on PUT /admin/storage");
+    // GET shape: non-secret fields, defaults (storage disabled in the harness)
+    let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let g: Value = res.json().await.unwrap();
+    assert!(g["backend"].is_string(), "backend field present (derived default in the harness)");
+    assert_eq!(g["enabled"], false, "harness config has no garage_config: storage disabled");
+    assert!(g["garage_config"].is_null());
+    assert!(g["max_buckets_per_user"].is_u64() && g["bucket_quota_mb"].is_u64(), "quota fields present");
+    assert!(g["app_s3_endpoint"].is_string());
+    let raw = serde_json::to_string(&g).unwrap();
+    assert!(!raw.contains("secret_key") && !raw.contains("access_key") && !raw.contains("user_keys") && !raw.contains("app_keys"),
+        "GET /admin/storage never leaks S3 key material: {raw}");
+    // validation 400s change nothing
+    for bad in [
+        serde_json::json!({ "garage_config": "relative/path.toml" }),
+        serde_json::json!({ "garage_config": "/etc/../etc/garage.toml" }),
+        serde_json::json!({ "garage_bin": "/usr/local/bin/garage x" }),
+        serde_json::json!({ "max_buckets_per_user": 0 }),
+        serde_json::json!({ "bucket_quota_mb": 0 }),
+    ] {
+        let res = i.admin("PUT", "/admin/storage").await.json(&bad).send().await.unwrap();
+        assert_eq!(res.status(), 400, "invalid update refused: {bad}");
+    }
+    let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
+    let g2: Value = res.json().await.unwrap();
+    assert_eq!(g2, g, "refused updates changed nothing");
+    // valid PUT: reflected by GET, persisted, audited
+    let res = i.admin("PUT", "/admin/storage").await.json(&serde_json::json!({
+        "garage_config": "/etc/garage/garage.toml",
+        "garage_bin": "/usr/local/bin/garage",
+        "max_buckets_per_user": 9,
+        "bucket_quota_mb": 42,
+    })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let put: Value = res.json().await.unwrap();
+    assert_eq!(put["enabled"], true);
+    let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
+    let g3: Value = res.json().await.unwrap();
+    assert_eq!(g3["garage_config"], "/etc/garage/garage.toml");
+    assert_eq!(g3["max_buckets_per_user"], 9);
+    assert_eq!(g3["bucket_quota_mb"], 42);
+    assert_eq!(g3["enabled"], true);
+    // persisted to config.yaml on disk
+    let on_disk = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    assert!(on_disk.contains("max_buckets_per_user: 9"), "config.yaml persisted: {on_disk}");
+    assert!(on_disk.contains("/etc/garage/garage.toml"), "garage_config persisted");
+    // audit: tracing line after the persist + parsed event in the E3-S4 ring
+    let res = i.admin("GET", "/admin/audit?type=storage_settings").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    let evs = page["events"].as_array().unwrap();
+    assert!(evs.iter().any(|e| e["action"] == "storage_settings" && e["actor"] == "admin" && e["target"] == "storage"
+        && e["old"].as_str().unwrap().contains("max_buckets_per_user=")
+        && e["old"] != e["new"]
+        && e["new"].as_str().unwrap().contains("max_buckets_per_user=9")
+        && e["at"].is_i64()), "storage_settings event in the ring: {page}");
+    // disable again with an empty garage_config
+    let res = i.admin("PUT", "/admin/storage").await.json(&serde_json::json!({ "garage_config": "" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
+    let g4: Value = res.json().await.unwrap();
+    assert_eq!(g4["enabled"], false, "empty garage_config disables storage");
+    assert!(g4["garage_config"].is_null());
+    // the audit line is in the server log (harness stdout.log), after persist
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] storage_settings actor=admin target=storage"), "audit line in the server log");
+    let _ = (pw, ucookie);
+}
+
+/// E3-S5 (#68) MCP parity: get_storage_settings / set_storage_settings call
+/// the SAME core as the REST routes (admin-only tool errors for non-admins;
+/// an MCP change is visible via GET /admin/storage and audited).
+#[tokio::test]
+async fn ac65_mcp_storage_settings_parity() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s5-mcp").await;
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-agent" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    async fn mcp_call(i: &Instance, tok: &str, id: i64, name: &str, arguments: Value) -> reqwest::Response {
+        i.req("POST", "/mcp").await.bearer_auth(tok).json(&serde_json::json!(
+            { "jsonrpc": "2.0", "id": id, "method": "tools/call",
+              "params": { "name": name, "arguments": arguments } })).send().await.unwrap()
+    }
+    // admin reads via MCP
+    let res = mcp_call(&i, &i.admin_token, 1, "get_storage_settings", serde_json::json!({})).await;
+    let v: Value = res.json().await.unwrap();
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_storage_settings ok: {v}");
+    let content = &v["result"]["content"][0]["text"];
+    let payload: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+    assert!(payload["max_buckets_per_user"].is_u64() && payload["enabled"] == false, "MCP get sees the same status as REST: {payload}");
+    // admin edits via MCP -> visible on the REST endpoint
+    let res = mcp_call(&i, &i.admin_token, 2, "set_storage_settings",
+        serde_json::json!({ "max_buckets_per_user": 7, "bucket_quota_mb": 33, "garage_config": "/etc/garage/garage.toml" })).await;
+    let v: Value = res.json().await.unwrap();
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_storage_settings ok: {v}");
+    let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
+    let g: Value = res.json().await.unwrap();
+    assert_eq!(g["max_buckets_per_user"], 7, "REST GET reflects the MCP change");
+    assert_eq!(g["bucket_quota_mb"], 33);
+    assert_eq!(g["garage_config"], "/etc/garage/garage.toml");
+    // the MCP-driven change is audited in the ring
+    let res = i.admin("GET", "/admin/audit?type=storage_settings").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "storage_settings" && e["new"].as_str().unwrap().contains("max_buckets_per_user=7")),
+        "MCP change audited: {page}");
+    // non-admin: tool errors on both tools (parity with REST 403)
+    let res = mcp_call(&i, &mia_tok, 3, "get_storage_settings", serde_json::json!({})).await;
+    let v: Value = res.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_storage_settings refuses a non-admin");
+    let res = mcp_call(&i, &mia_tok, 4, "set_storage_settings", serde_json::json!({ "max_buckets_per_user": 1 })).await;
+    let v: Value = res.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_storage_settings refuses a non-admin");
+    // invalid value via MCP -> tool error, nothing changed
+    let res = mcp_call(&i, &i.admin_token, 5, "set_storage_settings", serde_json::json!({ "max_buckets_per_user": 0 })).await;
+    let v: Value = res.json().await.unwrap();
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_storage_settings rejects 0 buckets");
+    let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
+    let g: Value = res.json().await.unwrap();
+    assert_eq!(g["max_buckets_per_user"], 7, "refused MCP update changed nothing");
+    let _ = (pw, ucookie);
+}

@@ -545,6 +545,25 @@ function setTheme(v) {
       <div class="error" id="smtp-err"></div>
     </div>
 
+    <div class="card" id="storage-card" data-storage>
+      <h2 data-i18n="storage_title"></h2>
+      <p class="mut" data-i18n="storage_hint"></p>
+      <p class="mut"><span class="badge role" id="storage-enabled-badge"></span> <span class="mut" id="storage-backend"></span></p>
+      <label for="st-garage-config" data-i18n="garage_config_label"></label>
+      <input id="st-garage-config" type="text" placeholder="/etc/garage/garage.toml">
+      <label for="st-garage-bin" data-i18n="garage_bin_label"></label>
+      <input id="st-garage-bin" type="text" placeholder="/usr/local/bin/garage">
+      <label for="st-max-buckets" data-i18n="max_buckets_label"></label>
+      <input id="st-max-buckets" inputmode="numeric" placeholder="5">
+      <label for="st-bucket-quota" data-i18n="bucket_quota_mb_label"></label>
+      <input id="st-bucket-quota" inputmode="numeric" placeholder="100">
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="btn-storage-save" data-i18n="save"></button>
+      </div>
+      <p class="mut" id="storage-status"></p>
+      <div class="error" id="storage-err"></div>
+    </div>
+
     <div class="card">
       <h2 data-i18n="setup_coming_soon"></h2>
       <p class="mut" data-i18n="setup_coming_soon_hint"></p>
@@ -565,6 +584,7 @@ function setTheme(v) {
           <option value="" data-i18n="audit_filter_all"></option>
           <option value="role_change">role_change</option>
           <option value="role_change_denied">role_change_denied</option>
+          <option value="storage_settings">storage_settings</option>
         </select>
         <button id="audit-refresh" class="ghost mini" title="refresh">&#8635;</button>
         <span class="mut" id="audit-count"></span>
@@ -2476,6 +2496,33 @@ async function startTotpSetup() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+// ---------- Storage & limits (admin, E3-S5 #68) ----------
+async function loadStorageSettings() {
+  try {
+    const c = await api('GET', '/admin/storage');
+    $('st-garage-config').value = c.garage_config || '';
+    $('st-garage-bin').value = c.garage_bin || '';
+    $('st-max-buckets').value = c.max_buckets_per_user;
+    $('st-bucket-quota').value = c.bucket_quota_mb;
+    $('storage-backend').textContent = c.backend + ' · ' + c.app_s3_endpoint;
+    $('storage-enabled-badge').textContent = c.enabled ? t('storage_enabled') : t('storage_disabled');
+  } catch (e) { $('storage-err').textContent = e.message; }
+}
+$('btn-storage-save').onclick = () => busy('btn-storage-save', async () => {
+  $('storage-err').textContent = '';
+  try {
+    const body = {
+      garage_config: $('st-garage-config').value.trim(),
+      garage_bin: $('st-garage-bin').value.trim(),
+      max_buckets_per_user: parseInt($('st-max-buckets').value.trim(), 10),
+      bucket_quota_mb: parseInt($('st-bucket-quota').value.trim(), 10)
+    };
+    await api('PUT', '/admin/storage', body);
+    toast(t('saved_toast'), 'ok');
+    loadStorageSettings();
+  } catch (e) { $('storage-err').textContent = e.message; }
+});
+
 // ---------- SMTP (admin) ----------
 async function loadSmtp() {
   try {
@@ -2714,7 +2761,7 @@ $('nav').querySelectorAll('button').forEach(b => b.onclick = () => {
   b.classList.add('active');
   ['sites','users','resources','settings','audit','account'].forEach(p =>
     $('page-' + p).classList.toggle('hidden', b.dataset.page !== p));
-  if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); }
+  if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); loadStorageSettings(); }
   if (b.dataset.page === 'resources') { loadHostResources(); loadStorage(); }
   if (b.dataset.page === 'audit') { loadAudit(true); }
 });

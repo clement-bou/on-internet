@@ -324,6 +324,24 @@ fn tools_definition() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "get_storage_settings",
+            "description": "Admin only, read-only (E3-S5): view the storage & limits settings (garage endpoint config path, garage binary, max buckets per user, bucket quota MB). Non-secret view only — same payload as GET /admin/storage.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "set_storage_settings",
+            "description": "Admin only (E3-S5): edit the storage & limits settings — same core as PUT /admin/storage. garage_config: path of garage.toml on the default VPS, empty string or null DISABLES storage; omitted = unchanged. garage_bin: absolute path of the garage binary. max_buckets_per_user / bucket_quota_mb: integers >= 1. Each change is persisted and audited (storage_settings).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "garage_config": { "type": ["string", "null"], "description": "garage.toml path on the default VPS; empty string or null disables storage; omit to keep" },
+                    "garage_bin": { "type": "string", "description": "Absolute path of the garage binary; omit to keep" },
+                    "max_buckets_per_user": { "type": "integer", "description": "Bucket quota per user (>= 1); omit to keep" },
+                    "bucket_quota_mb": { "type": "integer", "description": "Max bucket size in MB (>= 1); omit to keep" }
+                }
+            }
+        },
+        {
             "name": "list_audit",
             "description": "Admin only, read-only (E3-S4): list parsed audit events (newest first) from the in-process ring. Optional exact type filter and 1-based pagination.",
             "inputSchema": {
@@ -1597,6 +1615,61 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     "sites": sites.iter().filter(|s| s.owner.as_deref() == Some(u.name.as_str())).count(),
                 })
             }).collect::<Vec<_>>()))
+        }
+        "get_storage_settings" => {
+            // E3-S5 (#68): parity with GET /admin/storage — same non-secret
+            // status, admin-only.
+            if !identity.is_admin() {
+                return tool_error("admin role required to read the storage settings".to_string());
+            }
+            Ok(serde_json::to_value(crate::api::admin::storage_status_of(state)).unwrap())
+        }
+        "set_storage_settings" => {
+            // E3-S5 (#68): parity with PUT /admin/storage — the SAME core
+            // function (validation + write lock + persist_or_revert + audit)
+            // runs here, admin-only.
+            if !identity.is_admin() {
+                return tool_error("admin role required to change the storage settings".to_string());
+            }
+            let garage_config = match args.get("garage_config") {
+                None => None,
+                Some(serde_json::Value::Null) => Some(String::new()),
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s.to_string()),
+                    None => return tool_error("garage_config must be a string or null".to_string()),
+                },
+            };
+            let garage_bin = match args.get("garage_bin") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s.to_string()),
+                    None => return tool_error("garage_bin must be a string".to_string()),
+                },
+            };
+            let num = |k: &str| -> Result<Option<u64>, String> {
+                match args.get(k) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("{k} must be a positive integer")),
+                }
+            };
+            let max_buckets = match num("max_buckets_per_user") {
+                Ok(v) => v.map(|v| v as usize),
+                Err(e) => return tool_error(e),
+            };
+            let quota_mb = match num("bucket_quota_mb") {
+                Ok(v) => v,
+                Err(e) => return tool_error(e),
+            };
+            let req = crate::api::admin::StorageAdminUpdate {
+                garage_config,
+                garage_bin,
+                max_buckets_per_user: max_buckets,
+                bucket_quota_mb: quota_mb,
+            };
+            match crate::api::admin::apply_storage_update(state, &identity.name, req) {
+                Ok(s) => Ok(serde_json::to_value(s).unwrap()),
+                Err((_, msg)) => Err(msg),
+            }
         }
         "list_audit" => {
             // E3-S4 (#68): read-only parity with GET /admin/audit — same

@@ -882,3 +882,18 @@ const I18N_C18 = {
 for (const [code, dict] of Object.entries(I18N_C18)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- E3-S5 (#68): storage & limits settings card (admin Settings page) ---
+const I18N_C19 = {
+  en: { storage_title: 'Storage & limits', storage_hint: 'Object-storage (garage) endpoint and quotas, editable here instead of config.yaml. Empty garage config path disables storage on the instance.',
+    garage_config_label: 'garage.toml path on the default VPS (empty = storage disabled)', garage_bin_label: 'garage binary (absolute path)',
+    max_buckets_label: 'Max buckets per user', bucket_quota_mb_label: 'Max bucket size (MB)',
+    storage_enabled: 'storage enabled', storage_disabled: 'storage disabled' },
+  fr: { storage_title: 'Stockage & limites', storage_hint: 'Point de terminaison de stockage objet (garage) et quotas, modifiables ici au lieu de config.yaml. Un chemin de garage vide d\u00e9sactive le stockage sur l\u2019instance.',
+    garage_config_label: 'Chemin du garage.toml sur le VPS par d\u00e9faut (vide = stockage d\u00e9sactiv\u00e9)', garage_bin_label: 'Binaire garage (chemin absolu)',
+    max_buckets_label: 'Nombre max de buckets par utilisateur', bucket_quota_mb_label: 'Taille max d\u2019un bucket (Mo)',
+    storage_enabled: 'stockage activ\u00e9', storage_disabled: 'stockage d\u00e9sactiv\u00e9' }
+};
+for (const [code, dict] of Object.entries(I18N_C19)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
