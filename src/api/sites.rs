@@ -135,6 +135,20 @@ pub struct SiteHtml {
 
 // ---------- Sites ----------
 
+/// E3-S6 (#68): audit one site-lifecycle event — tracing line (durable
+/// record) + parsed event in the E3-S4 ring (queryable via GET /admin/audit).
+/// Called only AFTER a successful operation (F2 pattern from PR #69).
+fn audit_site(state: &AppState, action: &str, actor: &str, target: &str) {
+    let at = crate::authx::now_epoch();
+    let actor_d = crate::api::admin::audit_field(actor);
+    let target_d = crate::api::admin::audit_field(target);
+    tracing::info!("[audit] {} actor={} target={} at={}", action, actor_d, target_d, at);
+    crate::audit::record(
+        state,
+        crate::audit::event(at, action, &actor_d, &target_d, None, None, None, None),
+    );
+}
+
 pub(crate) async fn create_site(
     State(state): State<AppState>,
     identity: Identity,
@@ -165,6 +179,8 @@ pub(crate) async fn create_site(
     {
         Ok(info) => {
             crate::git::schedule_sync(&state);
+            // E3-S6 (#68): audit after success.
+            audit_site(&state, "site_create", &identity.name, &format!("{}/{}", identity.name, req.name));
             Ok(Json(info))
         }
         Err(e) => {
@@ -244,6 +260,8 @@ pub(crate) async fn update_site(
         .await
         .map(|_| {
             crate::git::schedule_sync(&state);
+            // E3-S6 (#68): audit after success.
+            audit_site(&state, "site_update", &identity.name, &format!("{}/{}", user, name));
             StatusCode::NO_CONTENT
         })
         .map_err(|e| super::internal_err("deploy", e))
@@ -272,6 +290,8 @@ pub(crate) async fn redeploy_site(
     .await
     .map(|_| {
         crate::git::schedule_sync(&state);
+        // E3-S6 (#68): audit after success.
+        audit_site(&state, "site_redeploy", &identity.name, &format!("{}/{}", user, name));
         StatusCode::NO_CONTENT
     })
     .map_err(|e| {
@@ -440,6 +460,8 @@ pub(crate) async fn delete_site(
             // F3 (ADR-0015) : la clé S3 par app meurt avec le site
             // (no-op pour un statique — pas de clé). Best effort.
             let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+            // E3-S6 (#68): audit after success.
+            audit_site(&state, "site_delete", &identity.name, &format!("{}/{}", user, name));
             Ok(StatusCode::NO_CONTENT)
         }
         Err(e) => Err(super::internal_err("deploy", e)),
