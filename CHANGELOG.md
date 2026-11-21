@@ -25,9 +25,17 @@ versioning follows [SemVer](https://semver.org/).
   self-hosted, non-blocking (continue-on-error), report artifact always +
   tracking issue on drift; no secret in CI.
 - tests/validation_harness.rs ratchet tests (wired into the ci build job).
-- Spec (EARS acV1-acV16), runbook and report template live in on-internet-doc
+- Spec (EARS acV1-acV18), runbook and report template live in on-internet-doc
   (specs/F10-validation-harness.md, ops/validation-harness.md,
   validations/TEMPLATE.md) and were pushed BEFORE this code.
+- Round-1 review fixes (PR #76): a required negative that cannot run makes
+  the MCP-val verdict INCOMPLETE, never PASS (acV17, spec pushed as doc
+  f9f974f before the code fix); the rotated token is assigned on both the
+  env and token-file paths; the endpoint is pinned to prod unless
+  --allow-arbitrary-endpoint is passed (acV18); the nightly workflow removes
+  the deploy ssh key from the persistent runner at job end (trap + cleanup
+  step); redact() has no length threshold and tool-result parsing is safe on
+  empty content lists.
 
 ### E3-S6 — sites-tab app flows: create a site (static or app) from the panel + app detail/files editor + audit (#68, epic E3)
 - New "New site" button + create card on the Sites tab: name, kind

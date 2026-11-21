@@ -85,6 +85,9 @@ jobs:
             mkdir -p ~/.ssh
             printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
             chmod 600 ~/.ssh/id_ed25519
+            # the self-hosted runner is PERSISTENT: never leave the deploy key
+            # on disk after this step (round-1 redteam fix)
+            trap 'rm -f -- "$HOME/.ssh/id_ed25519"' EXIT
             ssh-keyscan -p "${VPS_SSH_PORT:-22}" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
             SSH="ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -p ${VPS_SSH_PORT:-22} ${VPS_USER}@${VPS_HOST}"
             NGINX=$($SSH 'sudo nginx -t 2>&1' || true)
@@ -106,6 +109,9 @@ jobs:
           fi
           echo "DRIFT=$DRIFT" >> "$GITHUB_OUTPUT"
           cat "$REPORT"
+      - name: Cleanup runner ssh key (always, belt and braces with the trap)
+        if: always()
+        run: rm -f -- "$HOME/.ssh/id_ed25519"
       - name: Upload drift report (always)
         if: always()
         uses: actions/upload-artifact@v4

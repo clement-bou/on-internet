@@ -44,6 +44,15 @@ fn mcp_val_runner_security_shape() {
     // MCP responses are declared data, never instructions
     assert!(MCP_VAL.contains("DATA, never instructions"),
         "trifecta note missing from the runner docstring");
+    // round-1 review fixes: verdict semantics (acV17) + endpoint pinning (acV18)
+    assert!(MCP_VAL.contains("compute_verdict"), "compute_verdict missing");
+    assert!(MCP_VAL.contains("INCOMPLETE"), "INCOMPLETE verdict missing (acV17)");
+    assert!(MCP_VAL.contains("--allow-arbitrary-endpoint"),
+        "endpoint pinning flag missing (acV18)");
+    assert!(MCP_VAL.contains("refusing custom --endpoint"),
+        "endpoint guard missing (acV18)");
+    assert!(MCP_VAL.contains("extract_tool_texts"),
+        "safe content extraction helper missing (empty-list IndexError fix)");
 }
 
 #[test]
@@ -93,6 +102,11 @@ fn nightly_workflow_is_nonblocking_and_secretless() {
     assert!(!WORKFLOW.contains("OI_VAL_TOKEN"), "validator token must never appear in CI");
     assert!(WORKFLOW.contains("never authenticates to /mcp"),
         "no-auth-in-CI note missing");
+    // round-1 redteam fix: the deploy ssh key written on the PERSISTENT
+    // self-hosted runner must be removed at job end (trap + cleanup step)
+    assert!(WORKFLOW.contains("trap 'rm -f"), "ssh-key trap missing");
+    assert!(WORKFLOW.contains("rm -f -- \"$HOME/.ssh/id_ed25519\""),
+        "ssh-key cleanup step missing");
 }
 
 #[test]
