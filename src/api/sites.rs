@@ -194,12 +194,19 @@ pub(crate) async fn create_site(
     }
     let kind = req.kind.as_deref().unwrap_or("static");
     if let Err(e) = access::check_quota(&cfg, &identity, kind).await {
-        // PR #73 round-1 LOW-1/MED-1: the 403 is generic to the client (no
-        // internal/SSH stderr leak) — details stay in the server log — and
-        // the refusal is AUDITED.
-        tracing::warn!("create_site quota refused for {}: {e:#}", identity.name);
+        // PR #73 round-1 LOW-1/MED-1: the refusal is AUDITED and the 403 never
+        // leaks internals (SSH stderr) — only our own quota messages are
+        // forwarded (check_quota sanitizes provider errors), details stay in
+        // the server log.
+        let msg = e.to_string();
+        tracing::warn!("create_site quota refused for {}: {msg}", identity.name);
         audit_site(&state, "site_create_denied", &identity.name, &format!("{}/{}", identity.name, req.name), Some("quota"), None);
-        return Err((StatusCode::FORBIDDEN, "quota exceeded".to_string()));
+        let safe = if msg.starts_with("quota atteint") || msg.starts_with("quota reached") || msg.starts_with("quota check") {
+            msg
+        } else {
+            "quota exceeded".to_string()
+        };
+        return Err((StatusCode::FORBIDDEN, safe));
     }
     // v3 : le site naît dans le NAMESPACE de son créateur (ADR-0009).
     let html = req.html.clone().unwrap_or_default();

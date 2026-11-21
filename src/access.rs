@@ -184,8 +184,13 @@ pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Resul
         )
     };
     if let Some(max) = max {
-        let owned = crate::deploy::list_sites(cfg)
-            .await?
+        // PR #73 round-1 LOW-1: never propagate provider errors (SSH stderr)
+        // through the quota error — log server-side, return a generic one.
+        let sites = crate::deploy::list_sites(cfg).await.map_err(|e| {
+            tracing::warn!("check_quota: list_sites failed: {e:#}");
+            anyhow!("quota check unavailable")
+        })?;
+        let owned = sites
             .iter()
             .filter(|s| {
                 (s.user == identity.name || s.owner.as_deref() == Some(identity.name.as_str()))
