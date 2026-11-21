@@ -110,12 +110,21 @@ validated-by + HISTORY + journal (metrics) -> close the claim.
   A verdict recorded only in on-internet-doc MUST also be posted as a
   GitHub review — doc repo = trace narrative, GitHub = enforceable gate.
 
-## 4. Merge & deploy gates (owner)
-- No `git push` to main without the owner's explicit "deploy" (one CD run
-  ~4-5 min: watch it, then smoke `https://on-internet.cloud/healthz` = 200).
-- Self-merge is forbidden. `security`/`auth`/`mcp` touch -> adversarial review
+## 4. Merge & deploy gates (owner policy 2026-11-21, ADR-0023)
+- Never push to main directly — PR only. A merge pushes main and starts one
+  CD run (~4-5 min: watch it to the end, then smoke
+  `https://on-internet.cloud/healthz` = 200).
+- Self-merge is ALLOWED for agents (owner decision 2026-11-21, ADR-0023) —
+  but ONLY when the DoD is met: CI checks green + the required formal
+  APPROVE reviews posted (#56: >=1 from a different GitHub identity, >=2 on
+  security/auth/mcp surfaces) + spec-review order verified on security
+  surfaces (F7). `security`/`auth`/`mcp` touch -> adversarial review
   (2 reviewers or one dedicated red-team child).
-- Merge = owner manual every time (pre-verified by agents, validated by human).
+- Deploy to prod stays OWNER-GATED, always: the cd deploy job runs on the
+  GitHub protected `environment: production` (required reviewer =
+  clement-bou), so a merge does NOT deploy — the deploy waits for the
+  owner's approval on the environment
+  (../on-internet-doc/ops/deploy-gate-checklist.md).
 
 ## 5. Interruption & resumption
 Handoff notes (../on-internet-doc/handoffs/YYYY-MM-DD-<story>.md, 5 sections:
