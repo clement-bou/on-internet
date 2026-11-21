@@ -181,6 +181,29 @@ fn app_key_preexists(cfg: &crate::store::Config, user: &str, site: &str) -> bool
     cfg.storage.app_keys.iter().any(|k| k.owner == user && k.site == site)
 }
 
+/// The S3_ACCESS_KEY this call minted (None when no env was minted).
+fn minted_access_key(s3_env: &Option<Vec<(String, String)>>) -> Option<String> {
+    s3_env
+        .as_ref()?
+        .iter()
+        .find(|(k, _)| k == "S3_ACCESS_KEY")
+        .map(|(_, v)| v.clone())
+}
+
+/// PR #73 round-2 redteam LOW race: conditional rollback — delete the fresh
+/// key ONLY if it is still the one this call minted (access_key compare), so
+/// a losing concurrent op cannot delete the winner's key.
+async fn rollback_fresh_key(
+    state: &AppState,
+    s3_env: &Option<Vec<(String, String)>>,
+    user: &str,
+    site: &str,
+) {
+    if let Some(ak) = minted_access_key(s3_env) {
+        crate::storage::delete_app_key_if_minted(state, user, site, &ak).await;
+    }
+}
+
 pub(crate) async fn create_site(
     State(state): State<AppState>,
     identity: Identity,
@@ -243,10 +266,12 @@ pub(crate) async fn create_site(
             Ok(Json(info))
         }
         Err(e) => {
-            // PR #73 round-1 MED-1: roll back a FRESHLY minted app key when
-            // the deploy failed (409 name taken, 400 validation, 422 build).
+            // PR #73 round-1 MED-1 + round-2 redteam LOW race: roll back a
+            // FRESHLY minted app key when the deploy failed (409 name taken,
+            // 400 validation, 422 build) — conditionally, so a losing
+            // concurrent create cannot delete the winner's key.
             if kind == crate::domain::KIND_APP && !key_pre {
-                let _ = crate::storage::delete_app_key(&state, &identity.name, &req.name).await;
+                rollback_fresh_key(&state, &s3_env, &identity.name, &req.name).await;
             }
             let msg = e.to_string();
             if msg.contains("existe déjà") {
@@ -339,9 +364,10 @@ pub(crate) async fn update_site(
             Ok(StatusCode::NO_CONTENT)
         }
         Err(e) => {
-            // PR #73 round-1 MED-1: roll back a freshly minted key on failure.
+            // PR #73 round-1 MED-1 + round-2 redteam LOW race: conditional
+            // rollback of a freshly minted key on failure.
             if req.files.is_some() && !key_pre {
-                let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+                rollback_fresh_key(&state, &s3_env, &user, &name).await;
             }
             Err(super::internal_err("deploy", e))
         }
@@ -484,7 +510,7 @@ pub(crate) async fn convert_site(
         }
         Err(e) => {
             if req.kind == crate::domain::KIND_APP && !key_pre {
-                let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+                rollback_fresh_key(&state, &s3_env, &user, &name).await;
             }
             let msg = e.to_string();
             if msg.contains("déjà une app") || msg.contains("déjà statique") {
@@ -632,11 +658,11 @@ pub(crate) async fn rename_site(
             Ok(Json(info))
         }
         Err(e) => {
-            // PR #73 round-2 MED-B: a failed rename must not leave an orphan
-            // app key for the NEW name (persisted in cleartext + counted in
-            // the app_keys quota cap) — roll back the fresh key only.
+            // PR #73 round-2 MED-B + redteam LOW race: a failed rename must
+            // not leave an orphan app key for the NEW name — roll back the
+            // fresh key only, and only if it is still ours.
             if old_has_key && !new_key_pre {
-                let _ = crate::storage::delete_app_key(&state, &user, &req.new_name).await;
+                rollback_fresh_key(&state, &new_s3, &user, &req.new_name).await;
             }
             let msg = e.to_string();
             if msg.contains("existe déjà") {

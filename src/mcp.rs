@@ -651,6 +651,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             .map(|s| s.to_string())
     };
 
+    // PR #73 round-2 redteam LOW race: the S3_ACCESS_KEY this call minted, so
+    // a failed op rolls back only ITS OWN fresh key (never a winner's).
+    let minted_ak = |env: &Option<Vec<(String, String)>>| -> Option<String> {
+        env.as_ref()?
+            .iter()
+            .find(|(k, _)| k == "S3_ACCESS_KEY")
+            .map(|(_, v)| v.clone())
+    };
+
     let outcome: Result<Value, String> = match tool {
         "create_site" => {
             let Ok(name) = arg_str("name") else {
@@ -720,9 +729,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     Ok(v)
                 }
                 Err(e) => {
-                    // PR #73 round-1 MED-1: roll back a freshly minted key.
+                    // PR #73 round-1 MED-1 + round-2 redteam LOW race:
+                    // conditional rollback of THIS call's fresh key only.
                     if kind == crate::domain::KIND_APP && !key_pre {
-                        let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                        if let Some(ak) = minted_ak(&s3_env) {
+                            crate::storage::delete_app_key_if_minted(state, &identity.name, &name, &ak).await;
+                        }
                     }
                     Err(e.to_string())
                 }
@@ -812,7 +824,9 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             }
                             Err(e) => {
                                 if files.is_some() && !key_pre {
-                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                                    if let Some(ak) = minted_ak(&s3_env) {
+                                        crate::storage::delete_app_key_if_minted(state, &identity.name, &name, &ak).await;
+                                    }
                                 }
                                 Err(e.to_string())
                             }
@@ -922,7 +936,9 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             }
                             Err(e) => {
                                 if kind == crate::domain::KIND_APP && !key_pre {
-                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                                    if let Some(ak) = minted_ak(&s3_env) {
+                                        crate::storage::delete_app_key_if_minted(state, &identity.name, &name, &ak).await;
+                                    }
                                 }
                                 Err(e.to_string())
                             }
@@ -1199,10 +1215,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                     Ok(serde_json::to_value(s).unwrap())
                                 }
                                 Err(e) => {
-                                    // PR #73 round-2 MED-B: roll back a freshly
-                                    // minted key for the NEW name on failure.
+                                    // PR #73 round-2 MED-B + redteam LOW race:
+                                    // roll back THIS call's fresh key for the
+                                    // NEW name on failure, conditionally.
                                     if old_has_key && !new_key_pre {
-                                        let _ = crate::storage::delete_app_key(state, &identity.name, &new_name).await;
+                                        if let Some(ak) = minted_ak(&new_s3) {
+                                            crate::storage::delete_app_key_if_minted(state, &identity.name, &new_name, &ak).await;
+                                        }
                                     }
                                     Err(e.to_string())
                                 }

@@ -353,6 +353,30 @@ pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<
 mod tests {
     use super::*;
 
+    /// PR #73 round-2 redteam LOW race: the conditional-rollback predicate
+    /// keeps the WINNER's key when a loser rolls back.
+    #[test]
+    fn app_key_is_matches_only_the_minted_key() {
+        let mut cfg: Config = serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap();
+        let mk = |ak: &str| crate::store::AppS3KeyEntry {
+            owner: "mia".into(),
+            site: "todo".into(),
+            access_key: ak.into(),
+            secret_key: None,
+            created_at: 0,
+        };
+        // loser minted GK_loser first, then the winner minted GK_winner for
+        // the same (owner, site) after the loser's 409
+        cfg.storage.app_keys.push(mk("GK_loser"));
+        cfg.storage.app_keys.retain(|k| k.access_key != "GK_loser"); // loser rolled back conditionally
+        cfg.storage.app_keys.push(mk("GK_winner"));
+        assert!(!app_key_is(&cfg, "mia", "todo", "GK_loser"), "loser's key is gone");
+        assert!(app_key_is(&cfg, "mia", "todo", "GK_winner"), "winner's key survives the loser's rollback");
+        assert!(!app_key_is(&cfg, "mia", "todo", "GK_other"));
+        assert!(!app_key_is(&cfg, "admin", "todo", "GK_winner"), "owner-scoped");
+        assert!(!app_key_is(&cfg, "mia", "other", "GK_winner"), "site-scoped");
+    }
+
     #[test]
     fn app_key_names_are_deterministic_and_dnn_safe() {
         assert_eq!(app_key_name("clement", "todo"), "oi-app-clement-todo");
@@ -835,6 +859,48 @@ pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result
         }
     }
     Ok(())
+}
+
+/// PR #73 round-2 redteam LOW: is the app key for (owner, site) the one with
+/// this access_key? Pure predicate — unit-tested below.
+pub fn app_key_is(cfg: &Config, owner: &str, site: &str, access_key: &str) -> bool {
+    cfg.storage
+        .app_keys
+        .iter()
+        .any(|k| k.owner == owner && k.site == site && k.access_key == access_key)
+}
+
+/// PR #73 round-2 redteam LOW race: CONDITIONAL rollback of a freshly minted
+/// app key — remove the registry entry for (owner, site) ONLY if it is still
+/// the one THIS call minted (access_key match), so a losing concurrent op
+/// (e.g. create 409) cannot delete the WINNER's key. Write-locked with
+/// persist_or_revert (memory == disk). Garage-side key delete is skipped:
+/// the minted key is rolled back at the registry (source of truth for the
+/// app_keys quota cap); the garage key itself is inert without a site.
+pub async fn delete_app_key_if_minted(
+    state: &AppState,
+    owner: &str,
+    site: &str,
+    access_key: &str,
+) -> bool {
+    {
+        let cfg = state.cfg.read().expect("lock config");
+        if !app_key_is(&cfg, owner, site, access_key) {
+            return false;
+        }
+    }
+    let mut cfg = state.cfg.write().expect("lock config");
+    if !app_key_is(&cfg, owner, site, access_key) {
+        return false;
+    }
+    let old = cfg.storage.app_keys.clone();
+    cfg.storage
+        .app_keys
+        .retain(|k| !(k.owner == owner && k.site == site));
+    let _ = crate::store::persist_or_revert(state, &mut cfg, |c| {
+        c.storage.app_keys = old.clone();
+    });
+    true
 }
 
 /// Supprime la clé S3 d'un user (suppression du compte) : le store puis
