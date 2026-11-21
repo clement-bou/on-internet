@@ -660,9 +660,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or(crate::domain::KIND_STATIC);
-            if let Err(e) = crate::access::check_quota(&cfg, identity, kind).await {
-                return tool_error(e.to_string());
-            }
+            // PR #73 round-2 MED-A/LOW-B: validate the name BEFORE the quota
+            // check (no useless SSH call) and route BOTH refusals through
+            // `outcome` (no early return) so the post-dispatch audit block
+            // emits site_create_denied with source=mcp.
+            if let Err(e) = crate::domain::validate_name(&name) {
+                Err(e.to_string())
+            } else if let Err(e) = crate::access::check_quota(&cfg, identity, kind).await {
+                Err(e.to_string())
+            } else {
             let environment = env_arg();
             let public = args.get("public").and_then(|v| v.as_bool());
             let icon = args.get("icon").and_then(|v| v.as_str()).filter(|i| !i.trim().is_empty());
@@ -720,6 +726,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     }
                     Err(e.to_string())
                 }
+            }
             }
         }
         "list_sites" => crate::deploy::list_sites(&cfg)
@@ -1152,7 +1159,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             // App : minte la clé S3 du nouveau nom + re-linke les buckets (F3).
                             // PR #73 round-1 MED-1: mint only when the renamed
                             // site already has an app key.
-                            let new_s3 = if cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name) {
+                            // PR #73 round-2 MED-B: remember whether the NEW
+                            // name already had a key, to roll back only a
+                            // fresh one on failure.
+                            let old_has_key = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
+                            let new_key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == new_name);
+                            let new_s3 = if old_has_key {
                                 crate::storage::app_s3_env(state, &identity.name, &new_name).await
                             } else {
                                 None
@@ -1186,7 +1198,14 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                     let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
                                     Ok(serde_json::to_value(s).unwrap())
                                 }
-                                Err(e) => Err(e.to_string()),
+                                Err(e) => {
+                                    // PR #73 round-2 MED-B: roll back a freshly
+                                    // minted key for the NEW name on failure.
+                                    if old_has_key && !new_key_pre {
+                                        let _ = crate::storage::delete_app_key(state, &identity.name, &new_name).await;
+                                    }
+                                    Err(e.to_string())
+                                }
                             }
                         }
                     }

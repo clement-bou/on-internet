@@ -593,7 +593,11 @@ pub(crate) async fn rename_site(
     // les buckets avant le déplacement (F3/ADR-0015).
     // PR #73 round-1 MED-1: mint only when the renamed site already has an
     // app key (a static rename must not create one).
-    let new_s3 = if app_key_preexists(&cfg, &user, &name) {
+    // PR #73 round-2 MED-B: remember whether the NEW name already had a key,
+    // so a failed rename rolls back only the freshly minted one.
+    let old_has_key = app_key_preexists(&cfg, &user, &name);
+    let new_key_pre = app_key_preexists(&cfg, &user, &req.new_name);
+    let new_s3 = if old_has_key {
         crate::storage::app_s3_env(&state, &user, &req.new_name).await
     } else {
         None
@@ -628,6 +632,12 @@ pub(crate) async fn rename_site(
             Ok(Json(info))
         }
         Err(e) => {
+            // PR #73 round-2 MED-B: a failed rename must not leave an orphan
+            // app key for the NEW name (persisted in cleartext + counted in
+            // the app_keys quota cap) — roll back the fresh key only.
+            if old_has_key && !new_key_pre {
+                let _ = crate::storage::delete_app_key(&state, &user, &req.new_name).await;
+            }
             let msg = e.to_string();
             if msg.contains("existe déjà") {
                 Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))

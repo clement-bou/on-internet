@@ -6263,5 +6263,33 @@ async fn ac68_mcp_parity_on_panel_created_app() {
     // non-owner: tool error on get_site_files (access parity with REST)
     let v = mcp(&i, &mia_tok, 6, "get_site_files", serde_json::json!({ "name": "parity-app" })).await;
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_site_files refuses a non-owner: {v}");
+    // MED-B (round 2): a FAILED rename must not leave an orphan app key for
+    // the NEW name — rename parity-app to "plain" (already exists) -> 409,
+    // and the app_keys count in config.yaml stays unchanged.
+    let res = i.req("POST", "/sites/parity-app/rename").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "new_name": "plain" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "rename to an existing name refused: {res:?}");
+    assert_eq!(app_keys_in_cfg(&i), 1, "MED-B: failed rename rolls back the fresh app key (no orphan)");
+    // MED-A (round 2): an MCP quota refusal is audited — site_create_denied
+    // reason=quota source=mcp. Give mia a profile with max_apps=0, then she
+    // calls create_site kind=app via MCP.
+    let res = i.admin("POST", "/admin/profiles").await
+        .json(&serde_json::json!({ "name": "zero", "max_sites_static": 5, "max_apps": 0, "storage_mb": 0 }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "profile zero created: {res:?}");
+    let res = i.admin("PUT", &format!("/admin/users/{uname}/profile")).await
+        .json(&serde_json::json!({ "profile": "zero" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let v = mcp(&i, &mia_tok, 7, "create_site", serde_json::json!({ "name": "mia-app", "kind": "app", "files": { "Dockerfile": "FROM alpine\n" } })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP create_site at quota is a tool error: {v}");
+    let res = i.admin("GET", "/admin/audit?type=site_create_denied").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "site_create_denied" && e["actor"] == "mia" && e["target"] == "mia/mia-app" && e["reason"] == "quota" && e["source"] == "mcp" && e["at"].is_i64()),
+        "MED-A: MCP quota refusal audited with reason=quota source=mcp: {page}");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] site_create_denied actor=mia target=mia/mia-app reason=quota at=") && log.contains("source=mcp"),
+        "MED-A: quota denial audit line in the server log with source=mcp");
     let _ = (pw, ucookie);
 }
