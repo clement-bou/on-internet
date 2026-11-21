@@ -6,9 +6,12 @@
 #   VPS_SSH_KEY   - clé privée SSH autorisée (sudo NOPASSWD pour install)
 #   VPS_SSH_PORT  - (optionnel, défaut 22)
 name: cd
+# DEPLOY GATE (free plan, ADR-0023 amendment 2026-11-21): this workflow is
+# MANUAL-ONLY — it must NEVER run on push to main. The push-to-main trigger
+# lives in ci.yml (build/test jobs). The owner deploys via Actions > Run
+# workflow (or says go/deploy). environment protection rules are paywalled
+# on free+private, so the trigger itself is the gate.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
