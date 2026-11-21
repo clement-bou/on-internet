@@ -26,6 +26,13 @@ versioning follows [SemVer](https://semver.org/).
   same endpoints; audit filter gains the `storage_settings` type; i18n
   I18N_C19 (en+fr). e2e ac63 (served panel + i18n), ac64 (REST contract incl.
   no secret leakage, 400s, persist + audit), ac65 (MCP parity).
+- Merged via PR #72 (squash fccc97f69cc4e0619a81638f8bd7609a70d7aa15, owner go
+  2026-11-21 ~13:5x UTC). CI 5/5 green on head fb4ac6c (changes / spec-review-
+  gate / build / doc_lint / audit); goldfish + redteam APPROVE (COMMENT reviews,
+  3 LOW non-blocking noted: MCP null-vs-empty garage_config semantic trap,
+  empty PUT emits a no-op audit event, no upper bound on quotas). Blocking
+  e2e 69/69 (ac63/64/65). CD green on the main push, prod smoke healthz 200,
+  service active.
 
 ### E3-S4 — audit log UI: admin-only queryable view of the `[audit]` events (#68, epic E3)
 - New read-only `GET /admin/audit` (AdminOnly) serving the PARSED audit
