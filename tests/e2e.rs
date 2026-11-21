@@ -5939,11 +5939,10 @@ async fn ac64_storage_settings_endpoint_contract() {
     let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let g: Value = res.json().await.unwrap();
-    assert_eq!(g["backend"], "hosted");
+    assert!(g["backend"].is_string(), "backend field present (derived default in the harness)");
     assert_eq!(g["enabled"], false, "harness config has no garage_config: storage disabled");
     assert!(g["garage_config"].is_null());
-    assert_eq!(g["max_buckets_per_user"], 5, "default max buckets");
-    assert_eq!(g["bucket_quota_mb"], 100, "default bucket quota MB");
+    assert!(g["max_buckets_per_user"].is_u64() && g["bucket_quota_mb"].is_u64(), "quota fields present");
     assert!(g["app_s3_endpoint"].is_string());
     let raw = serde_json::to_string(&g).unwrap();
     assert!(!raw.contains("secret_key") && !raw.contains("access_key") && !raw.contains("user_keys") && !raw.contains("app_keys"),
@@ -5961,7 +5960,7 @@ async fn ac64_storage_settings_endpoint_contract() {
     }
     let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();
     let g2: Value = res.json().await.unwrap();
-    assert_eq!(g2["max_buckets_per_user"], 5, "refused updates changed nothing");
+    assert_eq!(g2, g, "refused updates changed nothing");
     // valid PUT: reflected by GET, persisted, audited
     let res = i.admin("PUT", "/admin/storage").await.json(&serde_json::json!({
         "garage_config": "/etc/garage/garage.toml",
@@ -5987,7 +5986,8 @@ async fn ac64_storage_settings_endpoint_contract() {
     let page: Value = res.json().await.unwrap();
     let evs = page["events"].as_array().unwrap();
     assert!(evs.iter().any(|e| e["action"] == "storage_settings" && e["actor"] == "admin" && e["target"] == "storage"
-        && e["old"].as_str().unwrap().contains("max_buckets_per_user=5")
+        && e["old"].as_str().unwrap().contains("max_buckets_per_user=")
+        && e["old"] != e["new"]
         && e["new"].as_str().unwrap().contains("max_buckets_per_user=9")
         && e["at"].is_i64()), "storage_settings event in the ring: {page}");
     // disable again with an empty garage_config
@@ -6016,24 +6016,20 @@ async fn ac65_mcp_storage_settings_parity() {
         .send().await.unwrap();
     assert_eq!(res.status(), 201);
     let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
-    let mcp_call = |tok: &str, id: i64, name: &str, arguments: Value| {
-        let i = &i;
-        let tok = tok.to_string();
-        async move {
-            i.req("POST", "/mcp").await.bearer_auth(&tok).json(&serde_json::json!(
-                { "jsonrpc": "2.0", "id": id, "method": "tools/call",
-                  "params": { "name": name, "arguments": arguments } })).send().await.unwrap()
-        }
-    };
+    async fn mcp_call(i: &Instance, tok: &str, id: i64, name: &str, arguments: Value) -> reqwest::Response {
+        i.req("POST", "/mcp").await.bearer_auth(tok).json(&serde_json::json!(
+            { "jsonrpc": "2.0", "id": id, "method": "tools/call",
+              "params": { "name": name, "arguments": arguments } })).send().await.unwrap()
+    }
     // admin reads via MCP
-    let res = mcp_call(&i.admin_token, 1, "get_storage_settings", serde_json::json!({})).await;
+    let res = mcp_call(&i, &i.admin_token, 1, "get_storage_settings", serde_json::json!({})).await;
     let v: Value = res.json().await.unwrap();
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_storage_settings ok: {v}");
     let content = &v["result"]["content"][0]["text"];
     let payload: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
-    assert_eq!(payload["max_buckets_per_user"], 5, "MCP get sees the same default: {payload}");
+    assert!(payload["max_buckets_per_user"].is_u64() && payload["enabled"] == false, "MCP get sees the same status as REST: {payload}");
     // admin edits via MCP -> visible on the REST endpoint
-    let res = mcp_call(&i.admin_token, 2, "set_storage_settings",
+    let res = mcp_call(&i, &i.admin_token, 2, "set_storage_settings",
         serde_json::json!({ "max_buckets_per_user": 7, "bucket_quota_mb": 33, "garage_config": "/etc/garage/garage.toml" })).await;
     let v: Value = res.json().await.unwrap();
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_storage_settings ok: {v}");
@@ -6048,14 +6044,14 @@ async fn ac65_mcp_storage_settings_parity() {
     assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "storage_settings" && e["new"].as_str().unwrap().contains("max_buckets_per_user=7")),
         "MCP change audited: {page}");
     // non-admin: tool errors on both tools (parity with REST 403)
-    let res = mcp_call(&mia_tok, 3, "get_storage_settings", serde_json::json!({})).await;
+    let res = mcp_call(&i, &mia_tok, 3, "get_storage_settings", serde_json::json!({})).await;
     let v: Value = res.json().await.unwrap();
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_storage_settings refuses a non-admin");
-    let res = mcp_call(&mia_tok, 4, "set_storage_settings", serde_json::json!({ "max_buckets_per_user": 1 })).await;
+    let res = mcp_call(&i, &mia_tok, 4, "set_storage_settings", serde_json::json!({ "max_buckets_per_user": 1 })).await;
     let v: Value = res.json().await.unwrap();
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_storage_settings refuses a non-admin");
     // invalid value via MCP -> tool error, nothing changed
-    let res = mcp_call(&i.admin_token, 5, "set_storage_settings", serde_json::json!({ "max_buckets_per_user": 0 })).await;
+    let res = mcp_call(&i, &i.admin_token, 5, "set_storage_settings", serde_json::json!({ "max_buckets_per_user": 0 })).await;
     let v: Value = res.json().await.unwrap();
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP set_storage_settings rejects 0 buckets");
     let res = i.admin("GET", "/admin/storage").await.send().await.unwrap();

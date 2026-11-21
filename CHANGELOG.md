@@ -6,6 +6,27 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E3-S5 — settings limits view/edit: storage & garage endpoint in the admin Settings page + MCP parity (#68, epic E3)
+- New admin-only `GET /admin/storage` + `PUT /admin/storage` (AdminOnly, same
+  guard convention as the other /admin routes): view/edit the storage limits
+  and the garage endpoint instead of config.yaml — `garage_config` (garage.toml
+  path on the default VPS, empty = storage disabled), `garage_bin`,
+  `max_buckets_per_user`, `bucket_quota_mb`. The GET view is non-secret only:
+  never `user_keys` / `app_keys` / `secret_key`. `backend` and
+  `app_s3_endpoint` are infra-level, shown read-only.
+- Validation 400 (absolute-path charset for the two paths, quotas >= 1); the
+  whole validation+update+persist critical section holds the cfg WRITE lock
+  with `persist_or_revert` rollback on a failed disk write (PR #69 R1/N1
+  pattern). A successful change emits `[audit] storage_settings
+  actor=… target=storage old=… new=… at=…` after the persist and is recorded
+  in the E3-S4 ring (queryable via `GET /admin/audit?type=storage_settings`).
+- MCP parity: `get_storage_settings` / `set_storage_settings` tools call the
+  SAME core functions as the REST routes (admin-only tool errors otherwise).
+- Panel: new "Storage & limits" card on the admin Settings page calling the
+  same endpoints; audit filter gains the `storage_settings` type; i18n
+  I18N_C19 (en+fr). e2e ac63 (served panel + i18n), ac64 (REST contract incl.
+  no secret leakage, 400s, persist + audit), ac65 (MCP parity).
+
 ### E3-S4 — audit log UI: admin-only queryable view of the `[audit]` events (#68, epic E3)
 - New read-only `GET /admin/audit` (AdminOnly) serving the PARSED audit
   events from an in-process ring (capped 1000; the server log line stays the
