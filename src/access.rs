@@ -184,8 +184,13 @@ pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Resul
         )
     };
     if let Some(max) = max {
-        let owned = crate::deploy::list_sites(cfg)
-            .await?
+        // PR #73 round-1 LOW-1: never propagate provider errors (SSH stderr)
+        // through the quota error — log server-side, return a generic one.
+        let sites = crate::deploy::list_sites(cfg).await.map_err(|e| {
+            tracing::warn!("check_quota: list_sites failed: {e:#}");
+            anyhow!("quota check unavailable")
+        })?;
+        let owned = sites
             .iter()
             .filter(|s| {
                 (s.user == identity.name || s.owner.as_deref() == Some(identity.name.as_str()))
@@ -195,7 +200,51 @@ pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Resul
         if owned >= max {
             return Err(anyhow!("quota atteint : {max} {label} maximum"));
         }
+        // PR #73 round-1 MED-1: cap the per-app S3 keys at the same max (one
+        // key per allowed app) — a key without its app must not accumulate.
+        if kind == crate::domain::KIND_APP && app_key_count(cfg, &identity.name) >= max {
+            return Err(anyhow!("quota reached: {max} app keys maximum"));
+        }
     }
     Ok(())
+}
+
+/// PR #73 round-1 MED-1: number of per-app S3 keys owned by a user.
+pub fn app_key_count(cfg: &Config, user: &str) -> usize {
+    cfg.storage.app_keys.iter().filter(|k| k.owner == user).count()
+}
+
+#[cfg(test)]
+mod s6_tests {
+    use super::*;
+
+    fn cfg_with_keys(user: &str, n: usize) -> Config {
+        let mut cfg: Config = serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap();
+        for i in 0..n {
+            cfg.storage.app_keys.push(crate::store::AppS3KeyEntry {
+                owner: user.to_string(),
+                site: format!("app-{i}"),
+                access_key: format!("GK{i}"),
+                secret_key: None,
+                created_at: 0,
+            });
+        }
+        cfg
+    }
+
+    #[test]
+    fn app_key_count_is_per_owner() {
+        let mut cfg = cfg_with_keys("mia", 2);
+        cfg.storage.app_keys.push(crate::store::AppS3KeyEntry {
+            owner: "admin".into(),
+            site: "other".into(),
+            access_key: "GKX".into(),
+            secret_key: None,
+            created_at: 0,
+        });
+        assert_eq!(app_key_count(&cfg, "mia"), 2);
+        assert_eq!(app_key_count(&cfg, "admin"), 1);
+        assert_eq!(app_key_count(&cfg, "nobody"), 0);
+    }
 }
 

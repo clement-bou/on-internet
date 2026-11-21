@@ -135,17 +135,113 @@ pub struct SiteHtml {
 
 // ---------- Sites ----------
 
+/// E3-S6 (#68): audit one site-lifecycle event — tracing line (durable
+/// record) + parsed event in the E3-S4 ring (queryable via GET /admin/audit).
+/// Called only AFTER a successful operation (F2 pattern from PR #69) —
+/// refusals pass a `reason` and action `<op>_denied`. `source` is Some("mcp")
+/// on the MCP dispatch channel (PR #73 round-1 HIGH-1: single emission per
+/// call — the MCP path calls deploy directly and never runs these handlers).
+pub(crate) fn audit_site(
+    state: &AppState,
+    action: &str,
+    actor: &str,
+    target: &str,
+    reason: Option<&str>,
+    source: Option<&str>,
+) {
+    let at = crate::authx::now_epoch();
+    let actor_d = crate::api::admin::audit_field(actor);
+    let target_d = crate::api::admin::audit_field(target);
+    let mut line = format!("[audit] {} actor={} target={}", action, actor_d, target_d);
+    if let Some(r) = reason {
+        line.push_str(&format!(" reason={}", crate::api::admin::audit_field(r)));
+    }
+    line.push_str(&format!(" at={}", at));
+    if let Some(s) = source {
+        line.push_str(&format!(" source={}", crate::api::admin::audit_field(s)));
+    }
+    tracing::info!("{}", line);
+    crate::audit::record(
+        state,
+        crate::audit::event(at, action, &actor_d, &target_d, reason, None, None, source),
+    );
+}
+
+/// MED-1 (PR #73 round 1): mint the per-app S3 env ONLY when actually needed
+/// (kind=app on create/convert, files present on update, key already present
+/// on redeploy/rename) — never for a static site.
+fn s3_env_needed(kind_app: bool, files_present: bool, key_preexists: bool) -> bool {
+    kind_app || files_present || key_preexists
+}
+
+/// True if the user already owns an app key for this site (computed from a
+/// read-cloned cfg BEFORE any mint, so a failed deploy can roll back only the
+/// FRESHLY minted key — never a pre-existing one).
+fn app_key_preexists(cfg: &crate::store::Config, user: &str, site: &str) -> bool {
+    cfg.storage.app_keys.iter().any(|k| k.owner == user && k.site == site)
+}
+
+/// The S3_ACCESS_KEY this call minted (None when no env was minted).
+fn minted_access_key(s3_env: &Option<Vec<(String, String)>>) -> Option<String> {
+    s3_env
+        .as_ref()?
+        .iter()
+        .find(|(k, _)| k == "S3_ACCESS_KEY")
+        .map(|(_, v)| v.clone())
+}
+
+/// PR #73 round-2 redteam LOW race: conditional rollback — delete the fresh
+/// key ONLY if it is still the one this call minted (access_key compare), so
+/// a losing concurrent op cannot delete the winner's key.
+async fn rollback_fresh_key(
+    state: &AppState,
+    s3_env: &Option<Vec<(String, String)>>,
+    user: &str,
+    site: &str,
+) {
+    if let Some(ak) = minted_access_key(s3_env) {
+        crate::storage::delete_app_key_if_minted(state, user, site, &ak).await;
+    }
+}
+
 pub(crate) async fn create_site(
     State(state): State<AppState>,
     identity: Identity,
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    if let Err(e) = access::check_quota(&cfg, &identity, req.kind.as_deref().unwrap_or("static")).await {
-        return Err((StatusCode::FORBIDDEN, e.to_string()));
+    // PR #73 round-1 LOW-1: validate the name BEFORE the quota check (no
+    // useless SSH call on an invalid name).
+    if let Err(e) = crate::domain::validate_name(&req.name) {
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
+    }
+    let kind = req.kind.as_deref().unwrap_or("static");
+    if let Err(e) = access::check_quota(&cfg, &identity, kind).await {
+        // PR #73 round-1 LOW-1/MED-1: the refusal is AUDITED and the 403 never
+        // leaks internals (SSH stderr) — only our own quota messages are
+        // forwarded (check_quota sanitizes provider errors), details stay in
+        // the server log.
+        let msg = e.to_string();
+        tracing::warn!("create_site quota refused for {}: {msg}", identity.name);
+        audit_site(&state, "site_create_denied", &identity.name, &format!("{}/{}", identity.name, req.name), Some("quota"), None);
+        let safe = if msg.starts_with("quota atteint") || msg.starts_with("quota reached") || msg.starts_with("quota check") {
+            msg
+        } else {
+            "quota exceeded".to_string()
+        };
+        return Err((StatusCode::FORBIDDEN, safe));
     }
     // v3 : le site naît dans le NAMESPACE de son créateur (ADR-0009).
     let html = req.html.clone().unwrap_or_default();
+    // PR #73 round-1 MED-1: mint the per-app S3 key ONLY for kind=app, and
+    // remember whether it pre-existed so a failed deploy rolls back only the
+    // fresh key.
+    let key_pre = app_key_preexists(&cfg, &identity.name, &req.name);
+    let s3_env = if s3_env_needed(kind == crate::domain::KIND_APP, false, key_pre) {
+        crate::storage::app_s3_env(&state, &identity.name, &req.name).await
+    } else {
+        None
+    };
     match deploy::create_site(
         &cfg,
         req.environment.as_deref(),
@@ -157,7 +253,7 @@ pub(crate) async fn create_site(
         req.files.as_ref(),
         req.public,
         req.icon.as_deref(),
-        crate::storage::app_s3_env(&state, &identity.name, &req.name).await.as_deref(),
+        s3_env.as_deref(),
         req.expose_mcp,
         req.expose_api,
     )
@@ -165,9 +261,18 @@ pub(crate) async fn create_site(
     {
         Ok(info) => {
             crate::git::schedule_sync(&state);
+            // E3-S6 (#68): audit after success.
+            audit_site(&state, "site_create", &identity.name, &format!("{}/{}", identity.name, req.name), None, None);
             Ok(Json(info))
         }
         Err(e) => {
+            // PR #73 round-1 MED-1 + round-2 redteam LOW race: roll back a
+            // FRESHLY minted app key when the deploy failed (409 name taken,
+            // 400 validation, 422 build) — conditionally, so a losing
+            // concurrent create cannot delete the winner's key.
+            if kind == crate::domain::KIND_APP && !key_pre {
+                rollback_fresh_key(&state, &s3_env, &identity.name, &req.name).await;
+            }
             let msg = e.to_string();
             if msg.contains("existe déjà") {
                 // 409 avec message générique : pas de stderr SSH (M6).
@@ -240,13 +345,33 @@ pub(crate) async fn update_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.preview.unwrap_or(false), req.files.as_ref(), req.partial.unwrap_or(false), req.icon.as_deref(), crate::storage::app_s3_env(&state, &user, &name).await.as_deref())
-        .await
-        .map(|_| {
+    // PR #73 round-1 MED-1: mint the app key only when the update carries
+    // project files (app) or the key already exists — never for a static
+    // HTML-only update.
+    let key_pre = app_key_preexists(&cfg, &user, &name);
+    let s3_env = if s3_env_needed(false, req.files.is_some(), key_pre) {
+        crate::storage::app_s3_env(&state, &user, &name).await
+    } else {
+        None
+    };
+    let files = req.files.clone();
+    let res = deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.preview.unwrap_or(false), files.as_ref(), req.partial.unwrap_or(false), req.icon.as_deref(), s3_env.as_deref()).await;
+    match res {
+        Ok(()) => {
             crate::git::schedule_sync(&state);
-            StatusCode::NO_CONTENT
-        })
-        .map_err(|e| super::internal_err("deploy", e))
+            // E3-S6 (#68): audit after success.
+            audit_site(&state, "site_update", &identity.name, &format!("{}/{}", user, name), None, None);
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(e) => {
+            // PR #73 round-1 MED-1 + round-2 redteam LOW race: conditional
+            // rollback of a freshly minted key on failure.
+            if req.files.is_some() && !key_pre {
+                rollback_fresh_key(&state, &s3_env, &user, &name).await;
+            }
+            Err(super::internal_err("deploy", e))
+        }
+    }
 }
 
 /// #34 — Redéploie une app depuis les sources stockées (sans renvoyer
@@ -263,15 +388,26 @@ pub(crate) async fn redeploy_site(
     access::require_site_access(&cfg, &identity, &user, &name)
         .await
         .map_err(access_err)?;
+    // PR #73 round-1 MED-1: redeploy only applies to apps — mint the env
+    // only when a key already exists (a static site would otherwise get an
+    // orphan key before the 409).
+    let key_pre = app_key_preexists(&cfg, &user, &name);
+    let s3_env = if s3_env_needed(false, false, key_pre) {
+        crate::storage::app_s3_env(&state, &user, &name).await
+    } else {
+        None
+    };
     deploy::redeploy_site(
         &cfg,
         &user,
         &name,
-        crate::storage::app_s3_env(&state, &user, &name).await.as_deref(),
+        s3_env.as_deref(),
     )
     .await
     .map(|_| {
         crate::git::schedule_sync(&state);
+        // E3-S6 (#68): audit after success.
+        audit_site(&state, "site_redeploy", &identity.name, &format!("{}/{}", user, name), None, None);
         StatusCode::NO_CONTENT
     })
     .map_err(|e| {
@@ -339,6 +475,14 @@ pub(crate) async fn convert_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
+    // PR #73 round-1 MED-1: mint only when converting TO an app (or the key
+    // already exists); roll back a fresh key if the conversion fails.
+    let key_pre = app_key_preexists(&cfg, &user, &name);
+    let s3_env = if s3_env_needed(req.kind == crate::domain::KIND_APP, req.files.is_some(), key_pre) {
+        crate::storage::app_s3_env(&state, &user, &name).await
+    } else {
+        None
+    };
     match deploy::convert_site(
         &cfg,
         Some(&st.environment),
@@ -347,7 +491,7 @@ pub(crate) async fn convert_site(
         &req.kind,
         req.html.as_deref().unwrap_or(""),
         req.files.as_ref(),
-        crate::storage::app_s3_env(&state, &user, &name).await.as_deref(),
+        s3_env.as_deref(),
         req.expose_mcp,
         req.expose_api,
     )
@@ -360,9 +504,14 @@ pub(crate) async fn convert_site(
             if req.kind == crate::domain::KIND_STATIC {
                 let _ = crate::storage::delete_app_key(&state, &user, &name).await;
             }
+            // E3-S6 (#68): audit after success (a conversion is a site update).
+            audit_site(&state, "site_update", &identity.name, &format!("{}/{}", user, name), None, None);
             Ok(Json(info))
         }
         Err(e) => {
+            if req.kind == crate::domain::KIND_APP && !key_pre {
+                rollback_fresh_key(&state, &s3_env, &user, &name).await;
+            }
             let msg = e.to_string();
             if msg.contains("déjà une app") || msg.contains("déjà statique") {
                 Err((StatusCode::CONFLICT, msg))
@@ -440,6 +589,8 @@ pub(crate) async fn delete_site(
             // F3 (ADR-0015) : la clé S3 par app meurt avec le site
             // (no-op pour un statique — pas de clé). Best effort.
             let _ = crate::storage::delete_app_key(&state, &user, &name).await;
+            // E3-S6 (#68): audit after success.
+            audit_site(&state, "site_delete", &identity.name, &format!("{}/{}", user, name), None, None);
             Ok(StatusCode::NO_CONTENT)
         }
         Err(e) => Err(super::internal_err("deploy", e)),
@@ -466,7 +617,17 @@ pub(crate) async fn rename_site(
     }
     // App (kind=app) : on minte la clé S3 du NOUVEAU nom et on re-linke
     // les buckets avant le déplacement (F3/ADR-0015).
-    let new_s3 = crate::storage::app_s3_env(&state, &user, &req.new_name).await;
+    // PR #73 round-1 MED-1: mint only when the renamed site already has an
+    // app key (a static rename must not create one).
+    // PR #73 round-2 MED-B: remember whether the NEW name already had a key,
+    // so a failed rename rolls back only the freshly minted one.
+    let old_has_key = app_key_preexists(&cfg, &user, &name);
+    let new_key_pre = app_key_preexists(&cfg, &user, &req.new_name);
+    let new_s3 = if old_has_key {
+        crate::storage::app_s3_env(&state, &user, &req.new_name).await
+    } else {
+        None
+    };
     // PR #69 round-2 fix (R1/N1): re-link under the WRITE lock; on a failed
     // disk write the links are rolled back (memory == disk). Best-effort
     // semantics preserved (revert on error, no user-facing failure).
@@ -497,6 +658,12 @@ pub(crate) async fn rename_site(
             Ok(Json(info))
         }
         Err(e) => {
+            // PR #73 round-2 MED-B + redteam LOW race: a failed rename must
+            // not leave an orphan app key for the NEW name — roll back the
+            // fresh key only, and only if it is still ours.
+            if old_has_key && !new_key_pre {
+                rollback_fresh_key(&state, &new_s3, &user, &req.new_name).await;
+            }
             let msg = e.to_string();
             if msg.contains("existe déjà") {
                 Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
