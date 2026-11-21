@@ -6,6 +6,37 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### F10 — validation harness: real post-deploy MCP + browser-UI validation lane (#74)
+- AGENTS.md section 3.4 "validation lane": every full-lane story PR gets an
+  MCP-val run (real prod /mcp calls with the dedicated non-admin `validator`
+  account's named agent token, EOL + per-run rotation + revocation proof,
+  negatives: 401 garbage/revoked Bearer, 403 cookie-without-X-OI-CSRF, 415
+  non-JSON, cross-owner denied, non-mcp scoped token 401) and a UI-val run
+  (Firefox MCP, ADR-0014 preview slot else prod synthetic-only,
+  deterministic asserts only), by a dedicated validation subagent; reports
+  in on-internet-doc/validations/<run-id>/ with front-matter; validated-by
+  cites both runs.
+- scripts/validation/mcp_val.py (token from env/0600 file only, never argv;
+  refuses group/world-readable token files; redacts secrets from reports;
+  offline --selftest), ui_val.md (Firefox MCP driver instructions),
+  README.md.
+- .github/workflows/validation.yml: nightly drift on main (healthz, TLS
+  cert expiry, unauthenticated /mcp shape, nginx -t + service via VPS ssh),
+  self-hosted, non-blocking (continue-on-error), report artifact always +
+  tracking issue on drift; no secret in CI.
+- tests/validation_harness.rs ratchet tests (wired into the ci build job).
+- Spec (EARS acV1-acV18), runbook and report template live in on-internet-doc
+  (specs/F10-validation-harness.md, ops/validation-harness.md,
+  validations/TEMPLATE.md) and were pushed BEFORE this code.
+- Round-1 review fixes (PR #76): a required negative that cannot run makes
+  the MCP-val verdict INCOMPLETE, never PASS (acV17, spec pushed as doc
+  f9f974f before the code fix); the rotated token is assigned on both the
+  env and token-file paths; the endpoint is pinned to prod unless
+  --allow-arbitrary-endpoint is passed (acV18); the nightly workflow removes
+  the deploy ssh key from the persistent runner at job end (trap + cleanup
+  step); redact() has no length threshold and tool-result parsing is safe on
+  empty content lists.
+
 ### E3-S6 — sites-tab app flows: create a site (static or app) from the panel + app detail/files editor + audit (#68, epic E3)
 - New "New site" button + create card on the Sites tab: name, kind
   (static/app), HTML editor for static, project-files editor for apps
