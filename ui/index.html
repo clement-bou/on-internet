@@ -405,7 +405,43 @@ function setTheme(v) {
     <div class="stats" id="stats-row"></div>
     <div class="chips" id="owner-filter"></div>
     <div class="chips" id="kind-filter"></div>
-    <div class="row-actions" style="margin:0 0 12px"><input id="q-sites" type="search" style="min-width:220px" data-i18n-placeholder="search_ph"></div>
+    <div class="row-actions" style="margin:0 0 12px">
+      <input id="q-sites" type="search" style="min-width:220px" data-i18n-placeholder="search_ph">
+      <button id="btn-site-new" class="mini" data-i18n="new_site_btn"></button>
+    </div>
+    <div class="card hidden" id="site-new-card" data-newcard>
+      <h2 data-i18n="site_create_title"></h2>
+      <p class="mut" data-i18n="site_create_hint"></p>
+      <label for="sn-name" data-i18n="site_name_label"></label>
+      <input id="sn-name" autocorrect="off" spellcheck="false" style="text-transform:lowercase" placeholder="my-page">
+      <label for="sn-kind" data-i18n="kind_label"></label>
+      <select id="sn-kind" class="mini">
+        <option value="static" data-i18n="kind_static"></option>
+        <option value="app" data-i18n="kind_app"></option>
+      </select>
+      <div id="sn-static-box">
+        <label for="sn-html" data-i18n="site_html_label"></label>
+        <textarea id="sn-html" style="min-height:200px" placeholder="<!doctype html>…"></textarea>
+      </div>
+      <div id="sn-app-box" class="hidden">
+        <label data-i18n="app_files_label"></label>
+        <p class="mut small" data-i18n="app_files_hint"></p>
+        <div id="sn-files-list"></div>
+        <button type="button" class="ghost mini" id="btn-sn-addfile" data-i18n="add_file_btn"></button>
+      </div>
+      <label for="sn-icon" data-i18n="icon_label"></label>
+      <input id="sn-icon" maxlength="8" placeholder="🌐">
+      <label class="chk"><input id="sn-public" type="checkbox"><span data-i18n="public_chk"></span></label>
+      <div id="sn-expose-box" class="hidden">
+        <label class="chk"><input id="sn-mcp" type="checkbox" checked><span data-i18n="expose_mcp_chk"></span></label>
+        <label class="chk"><input id="sn-api" type="checkbox"><span data-i18n="expose_api_chk"></span></label>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="btn-sn-create" data-i18n="create_btn"></button>
+        <button class="ghost" id="btn-sn-cancel" data-i18n="cancel"></button>
+      </div>
+      <div class="error" id="sn-err"></div>
+    </div>
     <div id="sites-list"></div>
     <div class="card hidden" id="shared-card">
       <h2 data-i18n="shared_title"></h2>
@@ -585,6 +621,10 @@ function setTheme(v) {
           <option value="role_change">role_change</option>
           <option value="role_change_denied">role_change_denied</option>
           <option value="storage_settings">storage_settings</option>
+          <option value="site_create">site_create</option>
+          <option value="site_update">site_update</option>
+          <option value="site_delete">site_delete</option>
+          <option value="site_redeploy">site_redeploy</option>
         </select>
         <button id="audit-refresh" class="ghost mini" title="refresh">&#8635;</button>
         <span class="mut" id="audit-count"></span>
@@ -1534,6 +1574,7 @@ function siteCardHtml(s) {
     + '<button class="ghost mini" data-qr="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('qr_code') + '</button>'
     + '<button class="ghost mini" data-prev="' + esc(s.name) + '" data-user="' + esc(s.user) + '" data-url="' + esc(s.url) + '">' + t('preview_btn') + ' ▾</button>'
     + (isApp && s.preview ? '<button class="ghost mini" data-pubpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('publish_preview') + '</button><button class="danger mini" data-discpv="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('discard_preview') + '</button>' : '')
+    + (isApp ? '<button class="ghost mini" data-detail="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('detail_btn') + '</button>' : '')
     + (isApp ? '<button class="ghost mini" data-logs="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('view_logs') + '</button>' : '')
     + (isApp && s.expose_mcp ? '<button class="ghost mini" data-tools="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('view_mcp_tools') + '</button>' : '')
     + (isApp ? '<button class="ghost mini" data-red="' + esc(s.name) + '" data-user="' + esc(s.user) + '">' + t('redeploy_btn') + '</button>' : '')
@@ -1628,6 +1669,23 @@ function renderSites() {
       $('info-body').innerHTML = html;
       m.classList.remove('hidden');
     };
+    box.querySelectorAll('[data-detail]').forEach(b => b.onclick = async () => {
+      // E3-S6 (#68): app detail — SAME endpoints as MCP get_site_status / get_site_files.
+      try {
+        const uq = uq(b.dataset.user);
+        const [st, files] = await Promise.all([
+          api('GET', '/sites/' + encodeURIComponent(b.dataset.detail) + uq),
+          api('GET', '/sites/' + encodeURIComponent(b.dataset.detail) + '/files' + uq).catch(() => null),
+        ]);
+        const fileNames = files && files.files ? Object.keys(files.files) : [];
+        infoModal(b.dataset.detail + ' — ' + t('site_detail_title'),
+          '<p>' + badge(st) + ' <span class="badge role">' + esc(st.environment) + '</span></p>'
+          + '<p class="mut small"><a href="' + esc(st.url) + '" target="_blank">' + esc(st.url) + '</a></p>'
+          + '<p class="mut small">' + esc(t('replicas_label')) + ' ' + st.ready_replicas + '/' + st.replicas
+          + (st.created_at ? ' · ' + esc(t('created')) + ' ' + fmtDate(st.created_at) : '') + '</p>'
+          + '<p class="mut small">' + esc(t('files_count_label')) + ' ' + fileNames.length + ': ' + fileNames.map(esc).join(', ') + '</p>');
+      } catch (e) { toast(e.message, 'err'); }
+    });
     box.querySelectorAll('[data-logs]').forEach(b => b.onclick = async () => {
       try {
         const r = await api('GET', '/sites/' + encodeURIComponent(b.dataset.logs) + '/logs' + uq(b.dataset.user));
@@ -1917,10 +1975,106 @@ async function loadShares(name, user) {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+// ---------- New site (E3-S6 #68): create card on the Sites tab ----------
+function snFileRow(path, content) {
+  const row = document.createElement('div');
+  row.className = 'sn-filerow';
+  row.style.cssText = 'display:flex;gap:6px;align-items:flex-start;margin-bottom:6px';
+  row.innerHTML = '<input class="sn-fpath" style="width:180px" placeholder="' + esc(t('file_path_ph')) + '" value="' + esc(path || '') + '">'
+    + '<textarea class="sn-fcontent" style="flex:1;min-height:56px;font-family:monospace;font-size:.78rem" placeholder="' + esc(t('file_content_ph')) + '">' + esc(content || '') + '</textarea>'
+    + '<button type="button" class="danger mini sn-fdel">×</button>';
+  row.querySelector('.sn-fdel').onclick = () => row.remove();
+  return row;
+}
+function snToggleKind() {
+  const isApp = $('sn-kind').value === 'app';
+  $('sn-static-box').classList.toggle('hidden', isApp);
+  $('sn-app-box').classList.toggle('hidden', !isApp);
+  $('sn-expose-box').classList.toggle('hidden', !isApp);
+}
+$('btn-site-new').onclick = () => {
+  const card = $('site-new-card');
+  card.classList.toggle('hidden');
+  if (!card.classList.contains('hidden')) {
+    $('sn-name').value = ''; $('sn-html').value = ''; $('sn-icon').value = '';
+    $('sn-public').checked = false; $('sn-mcp').checked = true; $('sn-api').checked = false;
+    $('sn-files-list').innerHTML = '';
+    $('sn-files-list').appendChild(snFileRow('Dockerfile', ''));
+    snToggleKind();
+  }
+};
+$('sn-kind').onchange = snToggleKind;
+$('btn-sn-addfile').onclick = () => $('sn-files-list').appendChild(snFileRow('', ''));
+$('btn-sn-cancel').onclick = () => $('site-new-card').classList.add('hidden');
+$('btn-sn-create').onclick = () => busy('btn-sn-create', async () => {
+  $('sn-err').textContent = '';
+  try {
+    const name = $('sn-name').value.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) { $('sn-err').textContent = t('site_name_invalid'); return; }
+    const isApp = $('sn-kind').value === 'app';
+    const body = { name, kind: isApp ? 'app' : 'static', public: $('sn-public').checked };
+    if ($('sn-icon').value.trim()) body.icon = $('sn-icon').value.trim();
+    if (isApp) {
+      const files = {};
+      $('sn-files-list').querySelectorAll('.sn-filerow').forEach(row => {
+        const p = row.querySelector('.sn-fpath').value.trim();
+        if (p) files[p] = row.querySelector('.sn-fcontent').value;
+      });
+      body.files = files;
+      body.expose_mcp = $('sn-mcp').checked;
+      body.expose_api = $('sn-api').checked;
+    } else {
+      body.html = $('sn-html').value;
+    }
+    await api('POST', '/sites', body);
+    $('site-new-card').classList.add('hidden');
+    toast(t('site_created_ok'), 'ok');
+    loadSites();
+  } catch (e) { $('sn-err').textContent = e.message; }
+});
+
 async function editSite(name, user) {
   const list = $('sites-list');
   const uq = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
+  const s0 = SITES.find(s => s.name === name && (s.user || '') === (user || ''));
+  const isApp = s0 && s0.kind === 'app';
   try {
+    // E3-S6 (#68): apps are edited through their project FILES (same endpoints
+    // as MCP update_site partial / get_site_files); static sites keep the
+    // HTML editor.
+    if (isApp) {
+      const data = await api('GET', '/sites/' + encodeURIComponent(name) + '/files' + uq);
+      list.innerHTML = '';
+      const div = document.createElement('div');
+      div.className = 'card';
+      div.innerHTML = '<p class="mut">' + esc(t('editing', name)) + ' — ' + esc(t('app_files_edit')) + '</p>'
+        + '<div id="edit-files-list"></div>'
+        + '<button type="button" class="ghost mini" id="btn-edit-addfile">' + esc(t('add_file_btn')) + '</button>'
+        + '<div style="display:flex;gap:8px;margin-top:10px"><button id="btn-save-edit">' + t('save') + '</button>'
+        + '<button class="ghost" id="btn-cancel-edit">' + t('cancel') + '</button></div>'
+        + '<div class="error" id="edit-err"></div>';
+      list.appendChild(div);
+      const fl = $('edit-files-list');
+      const rows = Object.entries(data.files || {});
+      if (!rows.length) fl.appendChild(snFileRow('', ''));
+      rows.forEach(([p, c]) => fl.appendChild(snFileRow(p, c)));
+      $('btn-edit-addfile').onclick = () => fl.appendChild(snFileRow('', ''));
+      $('btn-save-edit').onclick = async () => {
+        $('edit-err').textContent = '';
+        try {
+          const files = {};
+          fl.querySelectorAll('.sn-filerow').forEach(row => {
+            const p = row.querySelector('.sn-fpath').value.trim();
+            if (p) files[p] = row.querySelector('.sn-fcontent').value;
+          });
+          await api('PUT', '/sites/' + encodeURIComponent(name) + uq, { files, partial: true });
+          toast(t('files_saved_ok'), 'ok');
+          loadSites();
+        } catch (e) { $('edit-err').textContent = e.message; }
+      };
+      $('btn-cancel-edit').onclick = () => renderSites();
+      return;
+    }
     const data = await api('GET', '/sites/' + encodeURIComponent(name) + '/html' + uq);
     list.innerHTML = '';
     const div = document.createElement('div');

@@ -897,3 +897,26 @@ const I18N_C19 = {
 for (const [code, dict] of Object.entries(I18N_C19)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- E3-S6 (#68): sites-tab create flow + app detail/files editor ---
+const I18N_C20 = {
+  en: { new_site_btn: 'New site', site_create_title: 'Create a site', site_create_hint: 'Static page (HTML) or app (project files with a Dockerfile at the root).',
+    site_name_label: 'Site name (lowercase, digits, hyphens)', kind_label: 'Kind', site_html_label: 'HTML',
+    app_files_label: 'Project files', app_files_hint: 'Path -> content. A Dockerfile at the root is required for apps.',
+    add_file_btn: 'Add file', file_path_ph: 'path (e.g. Dockerfile)', file_content_ph: 'file content',
+    icon_label: 'Icon (emoji, optional)', public_chk: 'Public', expose_mcp_chk: 'Expose MCP endpoint (/<site>/mcp)', expose_api_chk: 'Declare API (routes under /<site>/)',
+    create_btn: 'Create', site_created_ok: 'Site created', site_name_invalid: 'Invalid name (lowercase, digits, hyphens)',
+    app_files_edit: 'project files', files_saved_ok: 'Files saved and redeployed', detail_btn: 'Details',
+    site_detail_title: 'App detail', replicas_label: 'Container', files_count_label: 'Files' },
+  fr: { new_site_btn: 'Nouveau site', site_create_title: 'Cr\u00e9er un site', site_create_hint: 'Page statique (HTML) ou app (fichiers projet avec un Dockerfile \u00e0 la racine).',
+    site_name_label: 'Nom du site (minuscules, chiffres, tirets)', kind_label: 'Type', site_html_label: 'HTML',
+    app_files_label: 'Fichiers du projet', app_files_hint: 'Chemin -> contenu. Un Dockerfile \u00e0 la racine est requis pour les apps.',
+    add_file_btn: 'Ajouter un fichier', file_path_ph: 'chemin (ex. Dockerfile)', file_content_ph: 'contenu du fichier',
+    icon_label: 'Ic\u00f4ne (emoji, optionnel)', public_chk: 'Public', expose_mcp_chk: 'Exposer le endpoint MCP (/<site>/mcp)', expose_api_chk: 'D\u00e9clarer une API (routes sous /<site>/)',
+    create_btn: 'Cr\u00e9er', site_created_ok: 'Site cr\u00e9\u00e9', site_name_invalid: 'Nom invalide (minuscules, chiffres, tirets)',
+    app_files_edit: 'fichiers du projet', files_saved_ok: 'Fichiers enregistr\u00e9s et red\u00e9ploy\u00e9s', detail_btn: 'D\u00e9tails',
+    site_detail_title: 'D\u00e9tail de l\u2019app', replicas_label: 'Conteneur', files_count_label: 'Fichiers' }
+};
+for (const [code, dict] of Object.entries(I18N_C20)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}
