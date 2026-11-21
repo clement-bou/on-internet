@@ -23,6 +23,15 @@ versioning follows [SemVer](https://semver.org/).
 - i18n I18N_C20 (en+fr). e2e ac66 (served panel + i18n), ac67 (REST roundtrip +
   audit), ac68 (MCP parity on a REST-created app + MCP-channel audit pins +
   app-key mint/rollback pins). No new REST endpoint.
+- Merged via PR #73 (squash d98688d219ab14c86752c72d4228846e321c19c8, owner go
+  2026-11-21 ~17:1x UTC). CI 5/5 green on head dae4f78 (changes / spec-review-
+  gate / build / doc_lint / audit); goldfish + redteam APPROVE (round 3, after
+  two review fix batches: MCP-channel site_* audit with source=mcp incl.
+  audited refusals, app-key mint only-when-needed with conditional
+  access_key-compared rollback, app_keys quota cap, quota 403 leak-safe,
+  name validated before quota, ac68 fail-closed). Blocking e2e 72/72 (763.7 s,
+  no skips, ac66/67/68). CD green on the main push, prod smoke healthz 200,
+  service active. Issue #68 closed — epic E3 complete (S1-S6).
 - PR #73 review round 1: the MCP dispatch now emits the SAME site_* audit
   events with `source=mcp` (success and audited refusals `site_<op>_denied`,
   single emission — the MCP path never runs the REST handlers); the per-app
