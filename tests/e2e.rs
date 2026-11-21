@@ -6172,39 +6172,57 @@ async fn ac67_sites_create_app_flows_and_audit() {
     assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "site_delete" && e["target"] == "admin/my-app"), "site_delete audited: {page}");
 }
 
-/// E3-S6 (#68) MCP parity: an app created through the REST endpoint (what the
-/// panel calls) is visible and editable through the MCP tools
-/// (get_site_status / get_site_files / update_site / list_sites), and a
-/// non-admin gets a tool error on get_site_files (access parity).
+/// E3-S6 (#68) MCP parity + round-1 review pins: an app created through the
+/// REST endpoint (what the panel calls) is visible/editable through the MCP
+/// tools; the MCP channel emits the SAME site_* audit events with source=mcp
+/// (success AND refusal); the per-app S3 key is minted only on a successful
+/// app deploy (a failed build rolls it back). FAIL-CLOSED on podman (MED-2).
 #[tokio::test]
 async fn ac68_mcp_parity_on_panel_created_app() {
     e2e_skip_if_no_ssh!();
     let _podman_lock = PodmanLock::acquire().await; // #44
-    let i = Instance::start("e3-s6-mcp").await;
-    if !podman_ready() {
-        // without podman the app cannot deploy; the parity pin needs a live app
-        eprintln!("skip: podman not ready for ac68");
-        return;
-    }
+    // storage-enabled instance (fake garage over SSH) so key minting is real
+    let i = start_storage_instance("e3-s6-mcp").await;
+    // MED-2: fail-closed — this pin needs a live app container.
+    assert!(podman_ready(), "ac68 requires podman (fail-closed like ac67)");
     let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
     let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
         .json(&serde_json::json!({ "name": "mia-agent" }))
         .send().await.unwrap();
     assert_eq!(res.status(), 201);
     let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
-    // create the app via REST (the panel path)
+    let app_keys_in_cfg = |i: &Instance| -> usize {
+        let on_disk = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+        on_disk.matches("access_key:").count()
+    };
+    // create the app via REST (the panel path) -> key minted on success
     let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "name": "parity-app", "kind": "app",
             "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n" } }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
+    assert_eq!(app_keys_in_cfg(&i), 1, "app key minted after a SUCCESSFUL app create (MED-1)");
+    // a FAILED app build rolls the fresh key back (MED-1)
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "broken-app", "kind": "app",
+            "files": { "Dockerfile": "FROM alpine\nRUN exit 1\n" } }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 422, "bad Dockerfile -> 422 actionable: {res:?}");
+    assert_eq!(app_keys_in_cfg(&i), 1, "failed deploy rolls back the fresh app key (MED-1)");
+    let res = i.get(&i.admin_token, "/sites").await;
+    let sites: Value = res.json().await.unwrap();
+    assert!(!sites.as_array().unwrap().iter().any(|s| s["name"] == "broken-app"), "no half-created site");
+    // a STATIC create never mints a key (MED-1)
+    let res = create_site(&i, &i.admin_token, "plain", "<h1>hi</h1>", None).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(app_keys_in_cfg(&i), 1, "static create does not mint an app key");
     async fn mcp(i: &Instance, tok: &str, id: i64, name: &str, arguments: Value) -> Value {
         let res = i.req("POST", "/mcp").await.bearer_auth(tok).json(&serde_json::json!(
             { "jsonrpc": "2.0", "id": id, "method": "tools/call",
               "params": { "name": name, "arguments": arguments } })).send().await.unwrap();
         res.json().await.unwrap()
     }
-    // MCP list_sites sees it
+    // MCP list_sites sees the REST-created app
     let v = mcp(&i, &i.admin_token, 1, "list_sites", serde_json::json!({})).await;
     let text = v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false) && text.contains("parity-app"), "MCP list_sites sees the REST-created app: {text}");
@@ -6224,8 +6242,26 @@ async fn ac68_mcp_parity_on_panel_created_app() {
     let res = i.get(&i.admin_token, "/sites/parity-app/files").await;
     let f: Value = res.json().await.unwrap();
     assert!(f["files"]["NOTES.md"].is_string(), "REST sees the MCP partial update: {f}");
-    // non-admin: tool error on get_site_files (access parity with REST 403/404)
-    let v = mcp(&i, &mia_tok, 5, "get_site_files", serde_json::json!({ "name": "parity-app" })).await;
+    // HIGH-1: the MCP success is audited with source=mcp (single emission —
+    // the REST create emitted the source-less event only)
+    let res = i.admin("GET", "/admin/audit?type=site_update").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    let evs = page["events"].as_array().unwrap();
+    assert!(evs.iter().any(|e| e["action"] == "site_update" && e["target"] == "admin/parity-app" && e["source"] == "mcp" && e["at"].is_i64()),
+        "HIGH-1: MCP site_update audited with source=mcp: {page}");
+    assert!(evs.iter().all(|e| e["source"] == "mcp"), "only the MCP call carries source=mcp (single emission): {page}");
+    // HIGH-1: a REFUSED MCP call is audited too (site_delete_denied, source=mcp)
+    let v = mcp(&i, &i.admin_token, 5, "delete_site", serde_json::json!({ "name": "ghost" })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP delete of a missing site is a tool error: {v}");
+    let res = i.admin("GET", "/admin/audit?type=site_delete_denied").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "site_delete_denied" && e["target"] == "admin/ghost" && e["source"] == "mcp" && e["reason"].is_string()),
+        "HIGH-1: MCP refusal audited with source=mcp + reason: {page}");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] site_update actor=admin target=admin/parity-app at=") && log.contains("source=mcp"),
+        "HIGH-1: MCP audit line in the server log with source=mcp");
+    // non-owner: tool error on get_site_files (access parity with REST)
+    let v = mcp(&i, &mia_tok, 6, "get_site_files", serde_json::json!({ "name": "parity-app" })).await;
     assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_site_files refuses a non-owner: {v}");
     let _ = (pw, ucookie);
 }

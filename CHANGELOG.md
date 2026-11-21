@@ -21,7 +21,15 @@ versioning follows [SemVer](https://semver.org/).
   successful operation, recorded in the E3-S4 ring (queryable via
   `GET /admin/audit?type=site_*`; the panel filter select offers them).
 - i18n I18N_C20 (en+fr). e2e ac66 (served panel + i18n), ac67 (REST roundtrip +
-  audit), ac68 (MCP parity on a REST-created app). No new REST endpoint.
+  audit), ac68 (MCP parity on a REST-created app + MCP-channel audit pins +
+  app-key mint/rollback pins). No new REST endpoint.
+- PR #73 review round 1: the MCP dispatch now emits the SAME site_* audit
+  events with `source=mcp` (success and audited refusals `site_<op>_denied`,
+  single emission — the MCP path never runs the REST handlers); the per-app
+  S3 key is minted only when needed (kind=app / files present / key exists)
+  and rolled back when the deploy fails; the quota check also caps app_keys
+  (audited generic 403, name validated before the quota check — no SSH stderr
+  leak).
 
 ### E3-S5 — settings limits view/edit: storage & garage endpoint in the admin Settings page + MCP parity (#68, epic E3)
 - New admin-only `GET /admin/storage` + `PUT /admin/storage` (AdminOnly, same

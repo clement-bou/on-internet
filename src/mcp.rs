@@ -689,9 +689,19 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let api_flag = args.get("expose_api").and_then(|v| v.as_bool()).or({
                 if kind == crate::domain::KIND_APP { Some(det_api) } else { None }
             });
-            crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(), mcp_flag, api_flag)
-                .await
-                .map(|s| {
+            // PR #73 round-1 MED-1: mint the per-app S3 key ONLY for
+            // kind=app; remember pre-existence so a failed deploy rolls back
+            // only the fresh key.
+            let key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
+            let s3_env = if kind == crate::domain::KIND_APP {
+                crate::storage::app_s3_env(state, &identity.name, &name).await
+            } else {
+                None
+            };
+            let create_res = crate::deploy::create_site(&cfg, environment.as_deref(), &identity.name, &name, Some(&identity.name), html, Some(kind), files.as_ref(), public, icon, s3_env.as_deref(), mcp_flag, api_flag)
+                .await;
+            match create_res {
+                Ok(s) => {
                     crate::git::schedule_sync(state);
                     let mut v = serde_json::to_value(s).unwrap();
                     if kind == crate::domain::KIND_APP {
@@ -701,9 +711,16 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             "hint": "omit expose_mcp/expose_api and the platform infers them from the project files; override by passing explicit booleans",
                         });
                     }
-                    v
-                })
-                .map_err(|e| e.to_string())
+                    Ok(v)
+                }
+                Err(e) => {
+                    // PR #73 round-1 MED-1: roll back a freshly minted key.
+                    if kind == crate::domain::KIND_APP && !key_pre {
+                        let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                    }
+                    Err(e.to_string())
+                }
+            }
         }
         "list_sites" => crate::deploy::list_sites(&cfg)
             .await
@@ -764,9 +781,18 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             .or(det.map(|d| d.2));
                         let api_flag = args.get("expose_api").and_then(|v| v.as_bool())
                             .or(det.map(|d| d.1));
-                        crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), partial, icon, crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref())
-                            .await
-                            .map(|_| {
+                        // PR #73 round-1 MED-1: mint only when the update
+                        // carries project files or the key already exists.
+                        let key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
+                        let s3_env = if files.is_some() || key_pre {
+                            crate::storage::app_s3_env(state, &identity.name, &name).await
+                        } else {
+                            None
+                        };
+                        let upd_res = crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), partial, icon, s3_env.as_deref())
+                            .await;
+                        match upd_res {
+                            Ok(()) => {
                                 crate::git::schedule_sync(state);
                                 let mut v = serde_json::to_value(st).unwrap();
                                 if let Some((ui, api, mcp)) = det {
@@ -775,9 +801,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                         "hint": "exposure re-synced from the new project files; override with explicit expose_mcp/expose_api booleans",
                                     });
                                 }
-                                v
-                            })
-                            .map_err(|e| e.to_string())
+                                Ok(v)
+                            }
+                            Err(e) => {
+                                if files.is_some() && !key_pre {
+                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                                }
+                                Err(e.to_string())
+                            }
+                        }
                     }
                 }
                 Err(e) => Err(e.to_string()),
@@ -793,11 +825,19 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
+                        // PR #73 round-1 MED-1: mint only when a key already
+                        // exists (redeploy applies to apps only).
+                        let key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
+                        let s3_env = if key_pre {
+                            crate::storage::app_s3_env(state, &identity.name, &name).await
+                        } else {
+                            None
+                        };
                         crate::deploy::redeploy_site(
                             &cfg,
                             &identity.name,
                             &name,
-                            crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(),
+                            s3_env.as_deref(),
                         )
                         .await
                         .map(|_| {
@@ -854,16 +894,32 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
-                        crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), crate::storage::app_s3_env(state, &identity.name, &name).await.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
-                            .await
-                            .map(|info| {
+                        // PR #73 round-1 MED-1: mint only when converting TO
+                        // an app or the key exists; roll back a fresh key on
+                        // failure.
+                        let key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
+                        let s3_env = if kind == crate::domain::KIND_APP || key_pre {
+                            crate::storage::app_s3_env(state, &identity.name, &name).await
+                        } else {
+                            None
+                        };
+                        let conv_res = crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), s3_env.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
+                            .await;
+                        match conv_res {
+                            Ok(info) => {
                                 crate::git::schedule_sync(state);
                                 if kind == crate::domain::KIND_STATIC {
                                     let _ = crate::storage::delete_app_key(state, &identity.name, &name);
                                 }
-                                serde_json::to_value(info).unwrap()
-                            })
-                            .map_err(|e| e.to_string())
+                                Ok(serde_json::to_value(info).unwrap())
+                            }
+                            Err(e) => {
+                                if kind == crate::domain::KIND_APP && !key_pre {
+                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
+                                }
+                                Err(e.to_string())
+                            }
+                        }
                     }
                 }
                 Err(e) => Err(e.to_string()),
@@ -1094,7 +1150,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
                             // App : minte la clé S3 du nouveau nom + re-linke les buckets (F3).
-                            let new_s3 = crate::storage::app_s3_env(state, &identity.name, &new_name).await;
+                            // PR #73 round-1 MED-1: mint only when the renamed
+                            // site already has an app key.
+                            let new_s3 = if cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name) {
+                                crate::storage::app_s3_env(state, &identity.name, &new_name).await
+                            } else {
+                                None
+                            };
                             // PR #69 round-2 fix (R1/N1): WRITE-locked
                             // re-link; on a failed disk write the links are
                             // rolled back (memory == disk). Best effort.
@@ -1995,6 +2057,58 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         unknown => Err(format!("unknown tool: {unknown}")),
     };
+
+    // E3-S6 PR #73 round-1 HIGH-1: audit the site lifecycle on the MCP
+    // channel too — SAME events as the REST handlers but with source=mcp.
+    // Single emission guaranteed: the MCP arms call crate::deploy::* directly
+    // and never run the REST handlers (which emit the source-less event).
+    {
+        let op = match tool {
+            "create_site" => Some("create"),
+            "update_site" | "convert_site" => Some("update"),
+            "redeploy_site" => Some("redeploy"),
+            "delete_site" => Some("delete"),
+            _ => None,
+        };
+        if let Some(op) = op {
+            if let Ok(name) = arg_str("name") {
+                let target = format!("{}/{}", identity.name, name);
+                match &outcome {
+                    Ok(_) => crate::api::sites::audit_site(
+                        state,
+                        &format!("site_{op}"),
+                        &identity.name,
+                        &target,
+                        None,
+                        Some("mcp"),
+                    ),
+                    Err(e) => {
+                        let reason = if e.contains("quota") {
+                            "quota"
+                        } else if e.contains("existe") {
+                            "already_exists"
+                        } else if e.contains("invalide") || e.contains("invalid") || e.contains("kind") || e.contains("dossier") {
+                            "invalid"
+                        } else if e.contains("introuvable") || e.contains("not found") {
+                            "not_found"
+                        } else if e.contains("refus") || e.contains("forbidden") || e.contains("access") {
+                            "forbidden"
+                        } else {
+                            "error"
+                        };
+                        crate::api::sites::audit_site(
+                            state,
+                            &format!("site_{op}_denied"),
+                            &identity.name,
+                            &target,
+                            Some(reason),
+                            Some("mcp"),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     match outcome {
         Ok(v) => tool_result(serde_json::to_string_pretty(&v).unwrap()),
