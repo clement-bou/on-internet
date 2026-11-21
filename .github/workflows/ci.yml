@@ -320,7 +320,7 @@ jobs:
       # via the no-ssh guard, so this was invisible there), so the suite
       # would spawn throwaway containers and probe the VPS on every push.
       # The blocking e2e pass stays a mandatory LOCAL DoD step.
-      - run: cargo test --bin on-internet --test conf_lint --test no_french --test doc_lint
+      - run: cargo test --bin on-internet --test conf_lint --test no_french --test doc_lint --test validation_harness
 
   audit:
     needs: [changes]

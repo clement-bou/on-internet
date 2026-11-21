@@ -6,6 +6,29 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### F10 — validation harness: real post-deploy MCP + browser-UI validation lane (#74)
+- AGENTS.md section 3.4 "validation lane": every full-lane story PR gets an
+  MCP-val run (real prod /mcp calls with the dedicated non-admin `validator`
+  account's named agent token, EOL + per-run rotation + revocation proof,
+  negatives: 401 garbage/revoked Bearer, 403 cookie-without-X-OI-CSRF, 415
+  non-JSON, cross-owner denied, non-mcp scoped token 401) and a UI-val run
+  (Firefox MCP, ADR-0014 preview slot else prod synthetic-only,
+  deterministic asserts only), by a dedicated validation subagent; reports
+  in on-internet-doc/validations/<run-id>/ with front-matter; validated-by
+  cites both runs.
+- scripts/validation/mcp_val.py (token from env/0600 file only, never argv;
+  refuses group/world-readable token files; redacts secrets from reports;
+  offline --selftest), ui_val.md (Firefox MCP driver instructions),
+  README.md.
+- .github/workflows/validation.yml: nightly drift on main (healthz, TLS
+  cert expiry, unauthenticated /mcp shape, nginx -t + service via VPS ssh),
+  self-hosted, non-blocking (continue-on-error), report artifact always +
+  tracking issue on drift; no secret in CI.
+- tests/validation_harness.rs ratchet tests (wired into the ci build job).
+- Spec (EARS acV1-acV16), runbook and report template live in on-internet-doc
+  (specs/F10-validation-harness.md, ops/validation-harness.md,
+  validations/TEMPLATE.md) and were pushed BEFORE this code.
+
 ### E3-S6 — sites-tab app flows: create a site (static or app) from the panel + app detail/files editor + audit (#68, epic E3)
 - New "New site" button + create card on the Sites tab: name, kind
   (static/app), HTML editor for static, project-files editor for apps

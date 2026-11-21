@@ -1,0 +1,128 @@
+# Nightly validation drift check (F10, issue #74) - NON-BLOCKING by design:
+# job-level continue-on-error: true; the report is always uploaded as an
+# artifact and drift is reported on a tracking issue. Scheduled runs never
+# gate a branch.
+#
+# NO SECRET IN CI: the nightly never authenticates to /mcp (it only checks
+# the unauthenticated shape, expected 401). The validator token stays in its
+# 0600 file on the runner host, handled per on-internet-doc/ops/validation-harness.md.
+# The doc repo is NOT checked out here (DOC_REPO_READ_PAT not needed):
+# reports under on-internet-doc/validations/ are filed by the validation
+# subagent; this workflow reports via artifact + issue only.
+name: validation
+
+on:
+  schedule:
+    - cron: '17 3 * * *'   # nightly 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write           # drift tracking issue / comment via gh
+
+jobs:
+  drift:
+    runs-on: [self-hosted, linux]
+    continue-on-error: true
+    env:
+      APEX: https://on-internet.cloud
+      APEX_HOST: on-internet.cloud
+      REPORT: drift-report.md
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Drift checks (healthz / TLS cert / /mcp unauth shape / nginx+service via VPS)
+        id: checks
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -u
+          esc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g' -e 's/^:/%3A/'; }
+          DRIFT=0
+          NOW=$(date -u +'%Y-%m-%d %H:%M')
+          {
+            echo "# Validation drift report - $NOW UTC"
+            echo ""
+            echo "- run: ${{ github.run_id }} - sha: ${{ github.sha }} - runner: self-hosted"
+            echo "- target: $APEX (unauthenticated probes only - no token in CI)"
+            echo ""
+            echo "| check | expected | observed | verdict |"
+            echo "|---|---|---|---|"
+          } > "$REPORT"
+          row() { # check expected observed verdict
+            echo "| $1 | $2 | $3 | $4 |" >> "$REPORT"
+            echo "$(esc "$1"): expected=$2 observed=$3 -> $4"
+            if [ "$4" = "DRIFT" ]; then DRIFT=1; fi
+          }
+
+          # 1. healthz must be 200
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$APEX/healthz" || echo 000)
+          if [ "$CODE" = "200" ]; then row healthz 200 "$CODE" OK; else row healthz 200 "$CODE" DRIFT; fi
+
+          # 2. TLS cert must not expire within 14 days
+          ENDDATE=$(openssl s_client -connect "$APEX_HOST:443" -servername "$APEX_HOST" </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2- || true)
+          if [ -n "$ENDDATE" ]; then
+            DAYS=$(( ( $(date -u -d "$ENDDATE" +%s) - $(date -u +%s) ) / 86400 ))
+            if [ "$DAYS" -ge 14 ]; then row tls-cert-expiry ">=14d" "${DAYS}d (until $ENDDATE)" OK; else row tls-cert-expiry ">=14d" "${DAYS}d (until $ENDDATE)" DRIFT; fi
+          else
+            row tls-cert-expiry ">=14d" "unreadable" DRIFT
+          fi
+
+          # 3. /mcp unauthenticated must be 401 (auth enforced; 5xx or 200 = drift)
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"drift-probe","version":"0"}}}' \
+            "$APEX/mcp" || echo 000)
+          if [ "$CODE" = "401" ]; then row mcp-unauth-shape 401 "$CODE" OK; else row mcp-unauth-shape 401 "$CODE" DRIFT; fi
+
+          # 4. nginx config + service active on the VPS (only when the deploy
+          #    ssh secrets are present; otherwise SKIP, never drift)
+          if [ -n "${VPS_HOST:-}" ] && [ -n "${VPS_SSH_KEY:-}" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+            chmod 600 ~/.ssh/id_ed25519
+            ssh-keyscan -p "${VPS_SSH_PORT:-22}" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+            SSH="ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -p ${VPS_SSH_PORT:-22} ${VPS_USER}@${VPS_HOST}"
+            NGINX=$($SSH 'sudo nginx -t 2>&1' || true)
+            if printf '%s' "$NGINX" | grep -q 'syntax is ok'; then row nginx-config "nginx -t ok" "ok" OK; else row nginx-config "nginx -t ok" "$(esc "$NGINX")" DRIFT; fi
+            STATE=$($SSH 'systemctl is-active on-internet' || true)
+            if [ "$STATE" = "active" ]; then row service-state active "$STATE" OK; else row service-state active "$STATE" DRIFT; fi
+            RSHA=$($SSH 'sha256sum /opt/on-internet/on-internet 2>/dev/null | cut -d" " -f1' || true)
+            echo "" >> "$REPORT"
+            echo "deployed binary sha256 (informational): $(esc "$RSHA")" >> "$REPORT"
+          else
+            row vps-ssh "secrets present" "absent" SKIP
+          fi
+
+          echo "" >> "$REPORT"
+          if [ "$DRIFT" = "1" ]; then
+            echo "## Verdict: DRIFT detected - see tracking issue" >> "$REPORT"
+          else
+            echo "## Verdict: no drift" >> "$REPORT"
+          fi
+          echo "DRIFT=$DRIFT" >> "$GITHUB_OUTPUT"
+          cat "$REPORT"
+      - name: Upload drift report (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-drift-${{ github.run_number }}
+          path: drift-report.md
+          if-no-files-found: warn
+      - name: Report drift on a tracking issue
+        if: always() && steps.checks.outputs.DRIFT == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          esc() { printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/\n/%0A/g' -e 's/^:/%3A/'; }
+          BODY="Nightly validation drift detected (run ${{ github.run_id }}, sha ${{ github.sha }}, $(date -u +'%Y-%m-%d %H:%M') UTC). Non-blocking workflow 'validation'. See the run's validation-drift-${{ github.run_number }} artifact for the full report. Checks: healthz, TLS cert expiry, unauthenticated /mcp shape, nginx -t + service state on the VPS."
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "[validation-drift] in:title" --json number -q '.[0].number // empty' || true)
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "[validation-drift] nightly validation $(date -u +%F)" --body "$BODY"
+          fi
