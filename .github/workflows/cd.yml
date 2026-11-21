@@ -17,6 +17,7 @@ permissions:
 jobs:
   deploy:
     runs-on: [self-hosted, linux]
+    environment: production
     concurrency: deploy-vps
     steps:
       - uses: actions/checkout@v4
