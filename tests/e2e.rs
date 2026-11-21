@@ -6059,3 +6059,173 @@ async fn ac65_mcp_storage_settings_parity() {
     assert_eq!(g["max_buckets_per_user"], 7, "refused MCP update changed nothing");
     let _ = (pw, ucookie);
 }
+
+/// E3-S6 (#68) panel pins: the Sites tab serves the "New site" button + create
+/// card (data-newcard, name/kind/files inputs, api('POST', '/sites')), app
+/// cards get a detail button (GET /sites/{name} + /files), the audit filter
+/// offers the site_* types, and the served i18n-c.js parses with exactly one
+/// I18N_C20 block carrying the new keys.
+#[tokio::test]
+async fn ac66_sites_tab_create_and_app_flows_served() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("e3-s6-panel").await;
+    let res = i.req("GET", "/panel").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("id=\"btn-site-new\""), "new-site button served");
+    assert!(html.contains("data-newcard"), "create card served");
+    assert!(html.contains("id=\"sn-name\"") && html.contains("id=\"sn-kind\""), "name + kind inputs served");
+    assert!(html.contains("id=\"sn-files-list\"") && html.contains("id=\"btn-sn-addfile\""), "app files editor served");
+    assert!(html.contains("api('POST', '/sites'"), "create form calls the SAME endpoint POST /sites as MCP create_site");
+    assert!(html.contains("data-detail"), "app detail button served");
+    assert!(html.contains("'/files'"), "app files endpoint wired (GET /sites/{{name}}/files)");
+    assert!(html.contains("partial: true"), "app edit saves via PUT partial (same as MCP update_site)");
+    for ty in ["site_create", "site_update", "site_delete", "site_redeploy"] {
+        assert!(html.contains(&format!("value=\"{ty}\"")), "audit filter offers {ty}");
+    }
+    // served i18n parses + the new block exists exactly once with its keys
+    let res = i.req("GET", "/i18n-c.js").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let js = res.text().await.unwrap();
+    assert_eq!(js.matches("const I18N_C20").count(), 1, "exactly one I18N_C20 block (a duplicate const is a SyntaxError)");
+    assert!(js.contains("new_site_btn:") && js.contains("app_files_label:"), "E3-S6 keys present in the served i18n file");
+    assert!(js.contains("Object.entries(I18N_C20)"), "I18N_C20 merge loop wired");
+}
+
+/// E3-S6 (#68) REST roundtrip of the panel flows (same endpoints as the MCP
+/// tools): static create, invalid name 400, app without Dockerfile 400, app
+/// create with files -> deploys (ready_replicas=1), files list/edit via
+/// GET /sites/{name}/files + PUT partial, audit events site_create /
+/// site_update / site_delete in the ring and in stdout.log, delete 204.
+#[tokio::test]
+async fn ac67_sites_create_app_flows_and_audit() {
+    e2e_skip_if_no_ssh!();
+    let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests
+    let i = Instance::start("e3-s6-rest").await;
+    // static create (what the panel sends for kind=static)
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "classic", "kind": "static", "html": "<h1>classic</h1>", "public": false }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "static create ok: {res:?}");
+    let res = i.get(&i.admin_token, "/sites").await;
+    let sites: Value = res.json().await.unwrap();
+    assert!(sites.as_array().unwrap().iter().any(|s| s["name"] == "classic"), "static site listed");
+    // invalid name -> 400, nothing created
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "Bad_Name", "html": "<h1>x</h1>" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 400, "invalid name refused");
+    // app without Dockerfile -> 400
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "my-app", "kind": "app", "files": { "src/main.rs": "fn main() {}" } }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 400, "app without Dockerfile refused");
+    // app with files (what the panel sends for kind=app)
+    let files = serde_json::json!({
+        "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
+        "src/main.rs": "fn main() {}",
+    });
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "my-app", "kind": "app", "files": files, "expose_mcp": true }))
+        .send().await.unwrap();
+    if !podman_ready() {
+        assert!(res.status() != 200, "without podman the app create fails cleanly (rollback)");
+        let res = i.get(&i.admin_token, "/sites").await;
+        let sites: Value = res.json().await.unwrap();
+        assert!(!sites.as_array().unwrap().iter().any(|s| s["name"] == "my-app"), "no half-created site");
+        return;
+    }
+    assert_eq!(res.status(), 200, "app create ok: {res:?}");
+    // app detail: status + files (same endpoints as MCP get_site_status / get_site_files)
+    let res = i.get(&i.admin_token, "/sites/my-app").await;
+    assert_eq!(res.status(), 200);
+    let st: Value = res.json().await.unwrap();
+    assert_eq!(st["ready_replicas"], 1, "container up: {st}");
+    assert!(st["url"].is_string() && st["environment"].is_string() && st["created_at"].is_i64());
+    let res = i.get(&i.admin_token, "/sites/my-app/files").await;
+    assert_eq!(res.status(), 200);
+    let f: Value = res.json().await.unwrap();
+    assert!(f["files"]["Dockerfile"].is_string() && f["files"]["src/main.rs"].is_string(), "files listed: {f}");
+    // app edit: PUT partial (same contract as MCP update_site partial)
+    let res = i.req("PUT", "/sites/my-app").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "files": { "README.md": "# my-app\n" }, "partial": true }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "partial update ok");
+    let res = i.get(&i.admin_token, "/sites/my-app/files").await;
+    let f2: Value = res.json().await.unwrap();
+    assert!(f2["files"]["README.md"].is_string() && f2["files"]["Dockerfile"].is_string(), "partial merge keeps old files: {f2}");
+    // audit events: ring + server log, after the operations
+    let res = i.admin("GET", "/admin/audit?type=site_create").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "site_create" && e["actor"] == "admin" && e["target"] == "admin/classic" && e["at"].is_i64()), "site_create audited (static): {page}");
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["target"] == "admin/my-app"), "site_create audited (app): {page}");
+    let res = i.admin("GET", "/admin/audit?type=site_update").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["target"] == "admin/my-app"), "site_update audited: {page}");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] site_create actor=admin target=admin/my-app"), "audit line in the server log");
+    // delete -> 204 + site_delete audited
+    let res = i.req("DELETE", "/sites/my-app").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i.admin("GET", "/admin/audit?type=site_delete").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "site_delete" && e["target"] == "admin/my-app"), "site_delete audited: {page}");
+}
+
+/// E3-S6 (#68) MCP parity: an app created through the REST endpoint (what the
+/// panel calls) is visible and editable through the MCP tools
+/// (get_site_status / get_site_files / update_site / list_sites), and a
+/// non-admin gets a tool error on get_site_files (access parity).
+#[tokio::test]
+async fn ac68_mcp_parity_on_panel_created_app() {
+    e2e_skip_if_no_ssh!();
+    let _podman_lock = PodmanLock::acquire().await; // #44
+    let i = Instance::start("e3-s6-mcp").await;
+    if !podman_ready() {
+        // without podman the app cannot deploy; the parity pin needs a live app
+        eprintln!("skip: podman not ready for ac68");
+        return;
+    }
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-agent" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // create the app via REST (the panel path)
+    let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "name": "parity-app", "kind": "app",
+            "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n" } }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    async fn mcp(i: &Instance, tok: &str, id: i64, name: &str, arguments: Value) -> Value {
+        let res = i.req("POST", "/mcp").await.bearer_auth(tok).json(&serde_json::json!(
+            { "jsonrpc": "2.0", "id": id, "method": "tools/call",
+              "params": { "name": name, "arguments": arguments } })).send().await.unwrap();
+        res.json().await.unwrap()
+    }
+    // MCP list_sites sees it
+    let v = mcp(&i, &i.admin_token, 1, "list_sites", serde_json::json!({})).await;
+    let text = v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false) && text.contains("parity-app"), "MCP list_sites sees the REST-created app: {text}");
+    // MCP get_site_status: same status payload
+    let v = mcp(&i, &i.admin_token, 2, "get_site_status", serde_json::json!({ "name": "parity-app" })).await;
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_site_status ok: {v}");
+    let payload: Value = serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["ready_replicas"], 1, "MCP sees the container up: {payload}");
+    // MCP get_site_files: same files
+    let v = mcp(&i, &i.admin_token, 3, "get_site_files", serde_json::json!({ "name": "parity-app" })).await;
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_site_files ok: {v}");
+    let payload: Value = serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(payload.to_string().contains("Dockerfile"), "MCP get_site_files lists the Dockerfile: {payload}");
+    // MCP update_site partial -> visible via REST GET /files (same core)
+    let v = mcp(&i, &i.admin_token, 4, "update_site", serde_json::json!({ "name": "parity-app", "files": { "NOTES.md": "hi" }, "partial": true })).await;
+    assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "MCP update_site partial ok: {v}");
+    let res = i.get(&i.admin_token, "/sites/parity-app/files").await;
+    let f: Value = res.json().await.unwrap();
+    assert!(f["files"]["NOTES.md"].is_string(), "REST sees the MCP partial update: {f}");
+    // non-admin: tool error on get_site_files (access parity with REST 403/404)
+    let v = mcp(&i, &mia_tok, 5, "get_site_files", serde_json::json!({ "name": "parity-app" })).await;
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "MCP get_site_files refuses a non-owner: {v}");
+    let _ = (pw, ucookie);
+}
