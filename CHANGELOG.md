@@ -6,6 +6,23 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E3-S6 — sites-tab app flows: create a site (static or app) from the panel + app detail/files editor + audit (#68, epic E3)
+- New "New site" button + create card on the Sites tab: name, kind
+  (static/app), HTML editor for static, project-files editor for apps
+  (Dockerfile at the root), icon, public, expose_mcp/api — calling
+  `POST /sites`, the SAME endpoint as the MCP `create_site` tool.
+- App cards gain a "Details" modal (`GET /sites/{name}` status —
+  ready_replicas, environment, url, created_at — plus `GET /sites/{name}/files`
+  list, same endpoints as MCP get_site_status / get_site_files) and the edit
+  flow becomes a files editor for apps: `PUT /sites/{name}` with
+  `{files, partial:true}`, same contract as MCP `update_site`.
+- Site lifecycle is now audited: `[audit] site_create|site_update|site_delete|
+  site_redeploy actor=… target=<user>/<name> at=…` emitted AFTER the
+  successful operation, recorded in the E3-S4 ring (queryable via
+  `GET /admin/audit?type=site_*`; the panel filter select offers them).
+- i18n I18N_C20 (en+fr). e2e ac66 (served panel + i18n), ac67 (REST roundtrip +
+  audit), ac68 (MCP parity on a REST-created app). No new REST endpoint.
+
 ### E3-S5 — settings limits view/edit: storage & garage endpoint in the admin Settings page + MCP parity (#68, epic E3)
 - New admin-only `GET /admin/storage` + `PUT /admin/storage` (AdminOnly, same
   guard convention as the other /admin routes): view/edit the storage limits
