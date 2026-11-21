@@ -3,7 +3,7 @@ date: 2026-11-21
 author: clement-bou (owner decision)
 status: accepted
 supersedes: [AGENTS.md section 4 line "Merge = owner manual every time"]
-links: [issue #57, issue #56, ../on-internet-doc/ops/branch-protection-checklist.md, ../on-internet-doc/ops/deploy-gate-checklist.md, ../on-internet-doc/journal/2026-11-21-policy-change.md, ../on-internet/AGENTS.md, ../on-internet/.github/workflows/cd.yml]
+links: [issue #57, issue #56, ../on-internet-doc/ops/branch-protection-checklist.md, ../on-internet-doc/ops/deploy-gate-checklist.md, ../on-internet-doc/journal/2026-11-21-policy-change.md, ../on-internet-doc/journal/2026-11-21-deploy-gate-free-plan.md, ../on-internet/AGENTS.md, ../on-internet/.github/workflows/cd.yml]
 ---
 
 # ADR-0023 — Agent-autonomous merge; deploy owner-gated via GitHub protected environment
@@ -63,3 +63,27 @@ keeps the one action that must stay human: deploying to production.
   protection rule on main activates as-is (#57) and composes with this
   policy: required checks + required reviews become GitHub-enforced, and
   the agent merge remains allowed within them.
+
+## Amendment 2026-11-21 (owner decision, follow-up to merged PR #75 ae6c7e7) — free-plan mechanical deploy gate
+
+Verified in the GitHub UI on 2026-11-21: on a free plan + private repo,
+environment protection rules are PAYWALLED — the `production` environment
+page shows no protection-rules section, so `environment: production` on the
+deploy job provides NO gate. The deploy gate is therefore made FREE and
+mechanical instead:
+
+- `.github/workflows/cd.yml` triggers become `on: workflow_dispatch` ONLY —
+  the deploy job NEVER runs on push to main (the push-to-main trigger stays
+  on `ci.yml` for the build/test jobs, untouched). The
+  `environment: production` line is kept on the job: harmless on the free
+  plan, and if a paid plan is ever enabled it composes as an extra review
+  layer on top of the manual trigger.
+- AGENTS.md §4 carries the explicit guardrail: DEPLOY GATE (free plan) — the
+  deploy job runs only on manual workflow_dispatch; agents NEVER trigger
+  it; the owner triggers it (Actions → Run workflow) or says go/deploy =
+  owner approves. A merge on main NEVER deploys by itself.
+
+The merge rule of the Decision section is unchanged: agents MAY merge
+autonomously once CI green + required APPROVE reviews posted + spec-review
+order verified; agents MUST NOT deploy — on the free plan that is enforced
+mechanically by the workflow trigger, not by an environment reviewer.
