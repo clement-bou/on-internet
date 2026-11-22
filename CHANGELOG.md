@@ -6,6 +6,25 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E4 — backups: nightly Garage data snapshots beside the git mirror (#17)
+- Nightly snapshot job (`backup.hour_utc` UTC, manual `POST
+  /admin/backups/snapshot`): rsync of `storage.garage_data_dir` into
+  `backup.snapshot_dir/snapshots/<YYYYMMDD-HHMMSS>/` over the VPS SSH
+  channel, hardlink-deduped via `--link-dest`. Bucket data NEVER in git
+  (ADR-0011): the git-mirror manifest gains a `storage:` section (bucket
+  names + sizes at snapshot time), committed and pushed by the job and
+  preserved across site syncs. Restore = git mirror + snapshot dir
+  (specs/E4-backup-snapshots.md).
+- Retention configurable in config.yaml (`backup.retention_days`,
+  `backup.min_free_disk_mb`): age-based pruning after each run; when free
+  disk on the snapshot volume is below the floor, the oldest snapshots are
+  pruned (even inside the window) until space is restored — the newest
+  snapshot is never pruned.
+- Status + failures surfaced in the admin panel (Backups card, GET/PUT
+  /admin/backups) and via the #24 ops notification channel on failure
+  (one email per cooldown window, ADR-0021: error carried as data).
+- e2e ac69-ac72 + unit tests in src/backup.rs.
+
 ### F10 — validation harness: real post-deploy MCP + browser-UI validation lane (#74)
 - AGENTS.md section 3.4 "validation lane": every full-lane story PR gets an
   MCP-val run (real prod /mcp calls with the dedicated non-admin `validator`

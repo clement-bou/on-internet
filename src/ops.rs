@@ -171,7 +171,8 @@ pub async fn deploy_failed(cfg: &Config, env: &str, user: &str, site: &str, err:
 
 /// Seconds elapsed between 1970-01-01 and the gregorian civil date
 /// (Howard Hinnant's days_from_civil — no chrono dependency needed).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+/// pub(crate): src/backup.rs reuses it for snapshot-id parsing.
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -248,6 +249,33 @@ pub(crate) async fn storage_mb_used(env: &Environment) -> Result<u64> {
     let cmd = format!("{} -sm '{}' '{}'", ["d", "u"].concat(), env.webroot, env.apps_root);
     let out = crate::providers::vps::run_ssh(env, &cmd, None).await?;
     Ok(parse_du_mb(&out))
+}
+
+/// E4 (#17) backup-snapshot failure alert — same channel, same dedup rules
+/// as deploy failures (ADR-0021: the error text is DATA, clipped and
+/// header-safe). Key `backup:<env>`; at most one email per cooldown window
+/// while the failure persists; a later success does not email (the admin
+/// panel shows the recovery).
+pub async fn snapshot_failed(cfg: &Config, env: &str, err: &str) {
+    if !cfg.ops.enabled {
+        return;
+    }
+    let key = format!("backup:{env}");
+    if !gate_notification(&key, true, cfg.ops.cooldown_secs as i64) {
+        tracing::debug!("ops: backup failure of {env} is inside the cooldown window — no repeat alert");
+        return;
+    }
+    tracing::warn!("ops: backup snapshot failed ({env}): {err}");
+    let env_s = mail_safe(env);
+    let subject = format!("on-internet ops: backup snapshot failed ({env_s})");
+    let body = format!(
+        "The Garage data snapshot job failed on the default environment ({env_s}).\n\nReported error (data, quoted as received, at most 16 KiB):\n{err}\n\n(one alert per {cooldown}s window while the failure persists)\nRestore path: git mirror (sites/apps + manifest) + the snapshot dir under backup.snapshot_dir — see specs/E4-backup-snapshots.md.\n",
+        cooldown = cfg.ops.cooldown_secs,
+        err = clip_err(err),
+    );
+    if let Err(e) = send_alert(cfg, &subject, &body).await {
+        tracing::warn!("ops backup alert: {e}");
+    }
 }
 
 /// Sync entry used by the deploy.rs wrappers: fire-and-forget. The email

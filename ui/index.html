@@ -600,12 +600,36 @@ function setTheme(v) {
       <div class="error" id="storage-err"></div>
     </div>
 
+    <div class="card" id="backup-card">
+      <h2 data-i18n="backup_title"></h2>
+      <p class="mut" data-i18n="backup_hint"></p>
+      <p class="mut"><span class="badge role" id="backup-enabled-badge"></span> <span class="mut" id="backup-summary"></span></p>
+      <div id="backup-status"></div>
+      <div id="backup-list"></div>
+      <label for="bk-snapshot-dir" data-i18n="backup_snapshot_dir_label"></label>
+      <input id="bk-snapshot-dir" type="text" placeholder="/var/lib/on-internet/backups">
+      <label for="bk-data-dir" data-i18n="backup_data_dir_label"></label>
+      <input id="bk-data-dir" type="text" placeholder="/var/lib/on-internet/garage/data">
+      <label for="bk-retention" data-i18n="backup_retention_label"></label>
+      <input id="bk-retention" inputmode="numeric" placeholder="14">
+      <label for="bk-min-free" data-i18n="backup_min_free_label"></label>
+      <input id="bk-min-free" inputmode="numeric" placeholder="1024">
+      <label for="bk-hour" data-i18n="backup_hour_label"></label>
+      <input id="bk-hour" inputmode="numeric" placeholder="3">
+      <label class="chk"><input id="bk-enabled" type="checkbox"><span data-i18n="backup_enabled_chk"></span></label>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="btn-backup-save" data-i18n="save"></button>
+        <button id="btn-backup-run" data-i18n="backup_run_now"></button>
+      </div>
+      <p class="mut" id="backup-msg"></p>
+      <div class="error" id="backup-err"></div>
+    </div>
+
     <div class="card">
       <h2 data-i18n="setup_coming_soon"></h2>
       <p class="mut" data-i18n="setup_coming_soon_hint"></p>
       <ul class="mut small" style="margin:8px 0 0; padding-left:18px">
         <li data-i18n="soon_secrets"></li>
-        <li data-i18n="soon_snapshots"></li>
         <li data-i18n="soon_k8s"></li>
         <li data-i18n="soon_sso"></li>
       </ul>
@@ -2677,6 +2701,69 @@ $('btn-storage-save').onclick = () => busy('btn-storage-save', async () => {
   } catch (e) { $('storage-err').textContent = e.message; }
 });
 
+// ---------- Backups (admin, E4 #17) ----------
+async function loadBackups() {
+  try {
+    const b = await api('GET', '/admin/backups');
+    $('bk-enabled').checked = !!b.enabled;
+    $('bk-snapshot-dir').value = b.snapshot_dir || '';
+    $('bk-data-dir').value = b.data_dir || '';
+    $('bk-retention').value = b.retention_days;
+    $('bk-min-free').value = b.min_free_disk_mb;
+    $('bk-hour').value = b.hour_utc;
+    $('backup-enabled-badge').textContent = b.enabled ? t('backup_enabled') : t('backup_disabled');
+    $('backup-summary').textContent = t('backup_summary')
+      .replace('{0}', String(b.snapshot_dir || '—'))
+      .replace('{1}', String(b.retention_days))
+      .replace('{2}', String(b.min_free_disk_mb))
+      .replace('{3}', b.hour_utc + ':00 UTC');
+    const st = $('backup-status');
+    if (b.last_run_at) {
+      const label = b.last_result === 'ok' ? t('backup_ok') : (b.last_result === 'error' ? t('backup_error') : t('backup_running'));
+      st.innerHTML = '<p class="mut small">' + esc(t('backup_last_run')
+        .replace('{0}', fmtDateTime(b.last_run_at))
+        .replace('{1}', label))
+        + (b.last_snapshot ? ' · ' + esc(b.last_snapshot) : '')
+        + (b.last_commit ? ' · ' + esc(b.last_commit) : '')
+        + (b.last_error ? ' — <span class="error" style="display:inline">' + esc(b.last_error) + '</span>' : '')
+        + '</p>';
+    } else {
+      st.innerHTML = '<p class="mut small">' + esc(t('backup_never_ran')) + '</p>';
+    }
+    const box = $('backup-list');
+    if (b.snapshots && b.snapshots.length) {
+      box.innerHTML = '<table class="mini"><tr><th>' + esc(t('backup_col_id')) + '</th><th>' + esc(t('backup_col_date')) + '</th><th>' + esc(t('backup_col_size')) + '</th></tr>'
+        + b.snapshots.map(s => '<tr><td><code>' + esc(s.id) + '</code></td><td>' + esc(fmtDateTime(s.created_at)) + '</td><td>' + esc(fmtBytes(s.size_bytes)) + '</td></tr>').join('')
+        + '</table>';
+    } else {
+      box.innerHTML = '<p class="mut small">' + esc(t('backup_no_snapshots')) + '</p>';
+    }
+  } catch (e) { $('backup-err').textContent = e.message; }
+}
+$('btn-backup-save').onclick = () => busy('btn-backup-save', async () => {
+  $('backup-err').textContent = ''; $('backup-msg').textContent = '';
+  try {
+    await api('PUT', '/admin/backups', {
+      enabled: $('bk-enabled').checked,
+      snapshot_dir: $('bk-snapshot-dir').value.trim(),
+      garage_data_dir: $('bk-data-dir').value.trim(),
+      retention_days: parseInt($('bk-retention').value.trim(), 10),
+      min_free_disk_mb: parseInt($('bk-min-free').value.trim(), 10),
+      hour_utc: parseInt($('bk-hour').value.trim(), 10)
+    });
+    $('backup-msg').textContent = t('saved_toast');
+    loadBackups();
+  } catch (e) { $('backup-err').textContent = e.message; }
+});
+$('btn-backup-run').onclick = () => busy('btn-backup-run', async () => {
+  $('backup-err').textContent = ''; $('backup-msg').textContent = '';
+  try {
+    await api('POST', '/admin/backups/snapshot', {});
+    $('backup-msg').textContent = t('backup_run_ok');
+  } catch (e) { $('backup-err').textContent = e.message; }
+  loadBackups();
+});
+
 // ---------- SMTP (admin) ----------
 async function loadSmtp() {
   try {
@@ -2915,7 +3002,7 @@ $('nav').querySelectorAll('button').forEach(b => b.onclick = () => {
   b.classList.add('active');
   ['sites','users','resources','settings','audit','account'].forEach(p =>
     $('page-' + p).classList.toggle('hidden', b.dataset.page !== p));
-  if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); loadStorageSettings(); }
+  if (b.dataset.page === 'settings') { loadHosts(); loadEnvironments(); loadGit(); loadSmtp(); loadStorageSettings(); loadBackups(); }
   if (b.dataset.page === 'resources') { loadHostResources(); loadStorage(); }
   if (b.dataset.page === 'audit') { loadAudit(true); }
 });

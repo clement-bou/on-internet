@@ -18,6 +18,12 @@ use std::path::Path;
 pub struct Manifest {
     #[serde(default)]
     pub sites: Vec<ManifestSite>,
+    /// E4 (#17): backup record written by the snapshot job (snapshot id,
+    /// taken_at, bucket names + sizes at snapshot time). Parsed but NEVER
+    /// applied — bucket DATA is not in git (ADR-0011); it is the restore
+    /// reference (restore = mirror + snapshot dir).
+    #[serde(default)]
+    pub storage: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]

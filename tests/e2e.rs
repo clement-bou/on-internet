@@ -6293,3 +6293,400 @@ async fn ac68_mcp_parity_on_panel_created_app() {
         "MED-A: quota denial audit line in the server log with source=mcp");
     let _ = (pw, ucookie);
 }
+
+// ---------- E4 (#17): Garage data backups (ac69–ac72) ----------
+// specs/E4-backup-snapshots.md — the snapshot job rsyncs the Garage data dir
+// over the real SSH channel (127.0.0.1) into <snapshot_dir>/snapshots/<id>/,
+// refreshes the manifest storage: section on the git mirror, prunes per the
+// retention window, and alerts via the #24 ops channel on failure.
+
+/// Write a fake `garage` CLI into the instance dir (shared fs — the SSH
+/// target is 127.0.0.1) and return its path. The platform calls
+/// `<bin> -c <toml> <subcommand> ...`; the fake answers key create (parses
+/// Key ID/Secret), bucket info (canned 12.3 MB size) and stays silent+ok on
+/// create/allow/set-quotas/delete.
+fn write_fake_garage(i: &Instance) -> String {
+    let path = i.dir.join("garage-fake");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\n# Fake garage CLI for e2e (E4 #17 backup story).\nwhile [ \"$1\" = \"-c\" ]; do shift 2; done\ncmd=\"$1\"; sub=\"$2\"\ncase \"$cmd\" in\n  key)\n    if [ \"$sub\" = \"create\" ]; then printf 'Key ID:       GKfake000\\nSecret key:   deadbeef\\n'; fi ;;\n  bucket)\n    case \"$sub\" in\n      info) printf 'Size:            12.3 MB (12.9 MB)\\n' ;;\n    esac ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&path).status().unwrap().success());
+    path.display().to_string()
+}
+
+/// Point the instance storage at the fake garage CLI (PUT /admin/storage).
+/// Also sets the bucket-count quota: the harness config has NO storage
+/// section, so the derive-Default leaves max_buckets_per_user = 0 and every
+/// create would 429 (quota) before touching garage.
+async fn setup_fake_storage(i: &Instance) -> String {
+    let fake = write_fake_garage(i);
+    let res = i
+        .admin("PUT", "/admin/storage")
+        .await
+        .json(&serde_json::json!({
+            "garage_config": "/tmp/fake-garage.toml",
+            "garage_bin": fake,
+            "max_buckets_per_user": 5,
+            "bucket_quota_mb": 100
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "storage settings with fake garage: {res:?}");
+    fake
+}
+
+/// Point the backup section at instance-local dirs (PUT /admin/backups).
+async fn setup_backup_dirs(i: &Instance, data_dir: &std::path::Path, snap_dir: &std::path::Path, min_free_mb: u64) {
+    let res = i
+        .admin("PUT", "/admin/backups")
+        .await
+        .json(&serde_json::json!({
+            "enabled": true,
+            "snapshot_dir": snap_dir.display().to_string(),
+            "garage_data_dir": data_dir.display().to_string(),
+            "retention_days": 14,
+            "min_free_disk_mb": min_free_mb,
+            "hour_utc": 3
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "backup settings: {res:?}");
+}
+
+/// ac69 — WHEN the snapshot job runs (manual admin trigger) THE SYSTEM SHALL
+/// rsync the Garage data dir into snapshots/<id>/, write the storage: section
+/// (bucket names + sizes at snapshot time) into the mirror manifest, commit +
+/// push it, and report ok via GET /admin/backups. A later site sync SHALL
+/// preserve the storage: section.
+#[tokio::test]
+async fn ac69_backup_snapshot_manifest_storage_and_admin_status() {
+    if !e2e_ssh_gate_strict("ac69_backup_snapshot_manifest_storage_and_admin_status") { return; }
+    assert!(ssh_host("command -v rsync >/dev/null"), "ac69 requires rsync on the e2e host (snapshot transport)");
+    // git mirror ON: the manifest storage section is committed + pushed there
+    let i = Instance::start_with("e4-snap", true).await;
+    setup_fake_storage(&i).await;
+    // one bucket in the registry (fake garage answers create/allow/quotas)
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "data" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "bucket create via fake garage: {res:?}");
+    // the Garage data dir with a payload file (shared fs, visible over SSH)
+    let data_dir = i.dir.join("garage-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("payload.bin"), b"bucket-bytes").unwrap();
+    let snap_dir = i.dir.join("backups");
+    setup_backup_dirs(&i, &data_dir, &snap_dir, 0).await;
+    // settings persisted to config.yaml (canonical home of the retention window)
+    let on_disk = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    assert!(on_disk.contains("backup:") && on_disk.contains("enabled: true"), "backup section persisted: {on_disk}");
+    assert!(on_disk.contains(&snap_dir.display().to_string()), "snapshot_dir persisted");
+    // run the snapshot now
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 200, "snapshot run ok: {res:?}");
+    let st: Value = res.json().await.unwrap();
+    assert_eq!(st["last_result"], "ok", "status ok: {st}");
+    let snap_id = st["last_snapshot"].as_str().expect("last_snapshot").to_string();
+    assert_eq!(st["snapshots"].as_array().unwrap().len(), 1, "one snapshot listed: {st}");
+    assert!(st["last_commit"].as_str().map(|c| !c.is_empty()).unwrap_or(false), "manifest commit hash: {st}");
+    // the snapshot dir exists on disk with the payload (rsync over SSH really ran)
+    let snap_path = snap_dir.join("snapshots").join(&snap_id);
+    assert_eq!(std::fs::read(snap_path.join("payload.bin")).unwrap(), b"bucket-bytes", "payload in the snapshot");
+    // manifest storage section in the git workdir: bucket name + size + snapshot id
+    let manifest = std::fs::read_to_string(i.dir.join("repo-work/sites.yaml")).unwrap();
+    assert!(manifest.contains("storage:"), "storage section in the manifest: {manifest}");
+    assert!(manifest.contains("admin-data"), "bucket full_name in the manifest: {manifest}");
+    assert!(manifest.contains("size_bytes: 12300000"), "size at snapshot time (fake garage 12.3 MB = 12.3e6 B): {manifest}");
+    assert!(manifest.contains(&snap_id), "snapshot id in the manifest: {manifest}");
+    // ... and pushed to the bare mirror repo
+    let log = Command::new("git").arg("-C").arg(i.dir.join("repo.git"))
+        .args(["log", "--oneline", "main"]).output().unwrap();
+    let log_s = String::from_utf8_lossy(&log.stdout);
+    assert!(log_s.contains("backup: storage section"), "backup commit pushed to the mirror: {log_s}");
+    // GET /admin/backups reports the same + the audit ring carries the event
+    let res = i.admin("GET", "/admin/backups").await.send().await.unwrap();
+    let g: Value = res.json().await.unwrap();
+    assert_eq!(g["enabled"], true);
+    assert_eq!(g["last_result"], "ok");
+    assert_eq!(g["last_snapshot"], snap_id);
+    let res = i.admin("GET", "/admin/audit?type=backup_snapshot").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "backup_snapshot" && e["reason"] == "ok"),
+        "backup_snapshot ok event in the audit ring: {page}");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(log.contains("[audit] backup_snapshot actor=system"), "audit line in the server log");
+    // a site mutation re-syncs the mirror: the storage: section is PRESERVED
+    let res = create_site(&i, &i.admin_token, "e4site", "<h1>e4</h1>", Some(true)).await;
+    assert!(res.status().is_success(), "site create: {res:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let m = std::fs::read_to_string(i.dir.join("repo-work/sites.yaml")).unwrap_or_default();
+        if m.contains("e4site") && m.contains("storage:") { break; }
+        assert!(std::time::Instant::now() < deadline, "site sync did not preserve the storage section: {m}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let m = std::fs::read_to_string(i.dir.join("repo-work/sites.yaml")).unwrap();
+    assert!(m.contains("name: e4site") && m.contains("admin-data"), "sites + storage coexist in the manifest: {m}");
+}
+
+/// ac70 — WHEN the snapshot job fails THE SYSTEM SHALL surface the failure in
+/// the admin panel (GET /admin/backups last_result=error) AND send one ops
+/// alert through the #24 channel (SMTP), carrying the error as data.
+#[tokio::test]
+async fn ac70_backup_failure_panel_and_ops_email() {
+    if !e2e_ssh_gate_strict("ac70_backup_failure_panel_and_ops_email") { return; }
+    assert!(ssh_host("command -v rsync >/dev/null"), "ac70 requires rsync on the e2e host");
+    // ops armed (notify_email -> the SMTP sink), periodic checks off
+    let i = Instance::start_with_ops("e4-fail", 0, None, 0).await;
+    setup_fake_storage(&i).await;
+    // data dir that does NOT exist: rsync fails deterministically
+    let data_dir = i.dir.join("no-such-garage-data");
+    let snap_dir = i.dir.join("backups");
+    setup_backup_dirs(&i, &data_dir, &snap_dir, 0).await;
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 502, "a failing snapshot run returns 502: {res:?}");
+    // surfaced in the admin panel
+    let res = i.admin("GET", "/admin/backups").await.send().await.unwrap();
+    let g: Value = res.json().await.unwrap();
+    assert_eq!(g["last_result"], "error", "error surfaced: {g}");
+    let err = g["last_error"].as_str().expect("last_error present").to_string();
+    assert!(!err.is_empty() && err.contains("rsync"), "the rsync error is recorded: {err}");
+    // ... audited ...
+    let res = i.admin("GET", "/admin/audit?type=backup_snapshot").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "backup_snapshot" && e["reason"] == "error"),
+        "backup_snapshot error event in the audit ring: {page}");
+    // ... and alerted via the #24 notification channel (one email, deduped)
+    let mail = i.smtp.wait_mail("on-internet ops: backup snapshot failed").await;
+    assert!(mail.contains("ops-admin@example.test"), "ops recipient: {mail:?}");
+    assert!(mail.contains("no-such-garage-data"), "the failing path is carried as data: {mail:?}");
+    let base = mails_with(&i, "on-internet ops: backup snapshot failed");
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 502);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(mails_with(&i, "on-internet ops: backup snapshot failed"), base, "cooldown dedups repeated backup failures");
+    // non-admins get 403 on every backup endpoint
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-t" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("GET", "/admin/backups").await.bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin GET /admin/backups refused");
+    let res = i.req("POST", "/admin/backups/snapshot").await.bearer_auth(&tok)
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 403, "non-admin POST refused");
+    let _ = (pw, ucookie);
+}
+
+/// ac71 — WHEN a snapshot run completes THE SYSTEM SHALL prune snapshots
+/// older than backup.retention_days; WHEN free disk on the snapshot volume is
+/// below backup.min_free_disk_mb THE SYSTEM SHALL prune the oldest snapshots
+/// (even inside the window) until only the newest remains.
+#[tokio::test]
+async fn ac71_backup_retention_pruning() {
+    if !e2e_ssh_gate_strict("ac71_backup_retention_pruning") { return; }
+    assert!(ssh_host("command -v rsync >/dev/null"), "ac71 requires rsync on the e2e host");
+    let i = Instance::start("e4-ret").await;
+    setup_fake_storage(&i).await;
+    let data_dir = i.dir.join("garage-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("payload.bin"), b"x").unwrap();
+    let snap_dir = i.dir.join("backups");
+    // pre-existing snapshots as if previous nights had run: two ANCIENT (2020,
+    // outside any 14-day window) and one recent (yesterday)
+    for old in ["20200101-000000", "20200102-000000"] {
+        let d = snap_dir.join("snapshots").join(old);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("old.bin"), b"old").unwrap();
+    }
+    let ydate = String::from_utf8(
+        Command::new("date").args(["-u", "-d", "yesterday", "+%Y%m%d"]).output().unwrap().stdout,
+    ).unwrap().trim().to_string();
+    let recent_id = format!("{ydate}-030000");
+    let d = snap_dir.join("snapshots").join(&recent_id);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("recent.bin"), b"r").unwrap();
+    setup_backup_dirs(&i, &data_dir, &snap_dir, 0).await;
+    // run 1: age-based pruning only (min_free_disk_mb = 0 -> space rule off)
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 200, "run 1: {res:?}");
+    let res = i.admin("GET", "/admin/backups").await.send().await.unwrap();
+    let g: Value = res.json().await.unwrap();
+    let ids: Vec<&str> = g["snapshots"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert!(!ids.contains(&"20200101-000000") && !ids.contains(&"20200102-000000"), "ancient snapshots pruned: {ids:?}");
+    assert!(ids.contains(&recent_id.as_str()), "recent snapshot kept inside the window: {ids:?}");
+    assert_eq!(ids.len(), 2, "recent + the new one: {ids:?}");
+    assert!(!snap_dir.join("snapshots/20200101-000000").exists(), "ancient dir removed on disk");
+    // run 2 with an impossible free-disk floor: space-based pruning must
+    // remove the oldest (even inside the window) until a single one remains
+    tokio::time::sleep(Duration::from_millis(1200)).await; // distinct snapshot id
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "min_free_disk_mb": 999_999_999u64 })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 200, "run 2: {res:?}");
+    let res = i.admin("GET", "/admin/backups").await.send().await.unwrap();
+    let g: Value = res.json().await.unwrap();
+    let snaps = g["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 1, "space pressure pruned down to the newest: {g}");
+    assert_eq!(snaps[0]["id"].as_str().unwrap(), g["last_snapshot"].as_str().unwrap(), "the survivor is the newest: {g}");
+    assert!(!snap_dir.join("snapshots").join(&recent_id).exists(), "even the in-window recent one was pruned under space pressure");
+}
+
+/// ac72 — WHEN backup.enabled is false THE SYSTEM SHALL arm no job and
+/// refuse a manual run (400); backup endpoints are admin-only (403); the
+/// settings PUT validates its inputs (400 on a bad hour / hostile path).
+#[tokio::test]
+async fn ac72_backup_disabled_and_admin_only() {
+    // redteam round-1 MED-1: ac72 is PURE HTTP (admin REST + SMTP sink +
+    // local fs) — deliberately NO ssh gate, so it executes on every host,
+    // including sshd-less CI-adjacent runs. Instance::start needs no sshd
+    // when the git mirror is off (prune_orphan_podman is ssh_ready-guarded).
+    let i = Instance::start("e4-off").await;
+    // disabled by default, with the documented defaults
+    let res = i.admin("GET", "/admin/backups").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let g: Value = res.json().await.unwrap();
+    assert_eq!(g["enabled"], false);
+    assert_eq!(g["snapshot_dir"], "/var/lib/on-internet/backups");
+    assert_eq!(g["data_dir"], "/var/lib/on-internet/garage/data");
+    assert_eq!(g["retention_days"], 14);
+    assert_eq!(g["min_free_disk_mb"], 1024);
+    assert_eq!(g["hour_utc"], 3);
+    // manual run refused while disabled
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 400, "run refused while disabled: {res:?}");
+    // non-admin: 403 on GET / PUT / POST
+    let (uname, pw, ucookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let res = i.admin("POST", &format!("/users/{uname}/tokens")).await
+        .json(&serde_json::json!({ "name": "mia-t" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    for (m, p) in [("GET", "/admin/backups"), ("PUT", "/admin/backups"), ("POST", "/admin/backups/snapshot")] {
+        let rb = i.req(m, p).await.bearer_auth(&tok);
+        let res = if m == "GET" { rb.send().await.unwrap() } else { rb.json(&serde_json::json!({})).send().await.unwrap() };
+        assert_eq!(res.status(), 403, "non-admin {m} {p} refused");
+    }
+    // validation: hour out of range, hostile path
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "hour_utc": 24 })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "hour_utc > 23 refused");
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "snapshot_dir": "/a; rm -rf /" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "shell-metacharacter path refused");
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "snapshot_dir": "relative/path" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "relative path refused");
+    // MED-2 (round-1 review, ADR-0011): backup/storage paths inside the git
+    // mirror workdir are rejected — git add -A must never push bucket data.
+    // The harness config sets git.workdir to <dir>/repo-work.
+    let wd = i.dir.join("repo-work").display().to_string();
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "snapshot_dir": format!("{wd}/backups") })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "snapshot_dir inside the mirror workdir refused: {res:?}");
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "snapshot_dir": wd.clone() })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "the workdir root itself refused");
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "garage_data_dir": format!("{wd}/garage-data") })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "garage_data_dir inside the mirror workdir refused");
+    // a valid enable persists + is reported
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "enabled": true, "retention_days": 7 })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let g: Value = res.json().await.unwrap();
+    assert_eq!(g["enabled"], true);
+    assert_eq!(g["retention_days"], 7);
+    let on_disk = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    assert!(on_disk.contains("retention_days: 7"), "retention persisted to config.yaml: {on_disk}");
+    let _ = (pw, ucookie);
+}
+
+// ---------- E2E fail-loud mode + skip census (redteam round-1 MED-1) ----------
+// Blocking runs execute with E2E_REQUIRE_SSH=1: a missing sshd is then a
+// HARD FAILURE (panic), never a silent pass. Without it, skips are recorded
+// in the registry and reported by the end-of-run census (count + names).
+
+static E2E_SKIP_REGISTRY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn e2e_note_skip(name: &str) {
+    E2E_SKIP_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(name.to_string());
+}
+
+/// Strict ssh gate for blocking runs (a plain fn, not a macro: item order in
+/// this file does not matter, textual macro scope would). With
+/// E2E_REQUIRE_SSH=1 an unreachable sshd panics (fail-loud); otherwise the
+/// skip is recorded for the census and the caller returns early.
+fn e2e_ssh_gate_strict(name: &str) -> bool {
+    if ssh_ready() {
+        return true;
+    }
+    if std::env::var("E2E_REQUIRE_SSH").is_ok() {
+        panic!("E2E_REQUIRE_SSH=1: sshd local not reachable - refusing to skip {name}");
+    }
+    e2e_note_skip(name);
+    eprintln!("skip (census-recorded): sshd local non joignable - {name}");
+    false
+}
+
+/// End-of-run skip census (zz- prefix: last in source order). Counts the
+/// ssh-gated tests from THIS source file (needles are concat-built so this
+/// test's own source lines are not counted), reports which ones skipped
+/// this run (sshd unreachable, or recorded via the strict macro), and fails
+/// loud under E2E_REQUIRE_SSH=1. On the blocking host (sshd up) the census
+/// must read 0.
+#[test]
+fn zz_e2e_skip_census() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e.rs")).unwrap();
+    let needle_plain = ["e2e_skip_if_no_ssh", "!()"].concat();
+    let needle_gate = ["e2e_ssh_gate_strict", "("].concat();
+    let mut gated: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue; // comments never gate a test
+        }
+        if let Some(rest) = t.strip_prefix("async fn ").or_else(|| t.strip_prefix("fn ")) {
+            // a fn-definition line also names the gate fn: update cur, never count
+            cur = rest.split(['(', ' ']).next().unwrap_or("").to_string();
+            continue;
+        }
+        if (line.contains(&needle_plain) || line.contains(&needle_gate)) && !cur.is_empty() {
+            gated.push(cur.clone());
+        }
+    }
+    let ssh_ok = ssh_ready();
+    let mut skipped: Vec<String> = if ssh_ok { Vec::new() } else { gated.clone() };
+    for s in E2E_SKIP_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if !skipped.contains(s) {
+            skipped.push(s.clone());
+        }
+    }
+    eprintln!(
+        "E2E-SKIP-CENSUS: {} ssh-gated tests in file, {} skipped this run: {:?}",
+        gated.len(),
+        skipped.len(),
+        skipped
+    );
+    if std::env::var("E2E_REQUIRE_SSH").is_ok() && !skipped.is_empty() {
+        panic!(
+            "E2E_REQUIRE_SSH=1: {} e2e tests were skipped (sshd unreachable): {:?}",
+            skipped.len(),
+            skipped
+        );
+    }
+}
