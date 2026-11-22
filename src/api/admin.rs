@@ -904,6 +904,142 @@ pub(crate) async fn update_storage(
     Ok(Json(out))
 }
 
+// ---------- E4 (#17): backups — status, manual run, settings ----------
+
+/// Non-secret backup status for GET /admin/backups (config fields overlaid
+/// from the live config by backup::status).
+pub(crate) async fn get_backups(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<crate::backup::BackupStatus> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    Json(crate::backup::status(&cfg))
+}
+
+/// POST /admin/backups/snapshot — run the snapshot job NOW (same serialized
+/// path as the nightly task). 200 with the status on success, 502 when the
+/// job failed (the failure is also in the status ring + audited + alerted),
+/// 400 when backups are disabled.
+pub(crate) async fn run_backup(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Result<Json<crate::backup::BackupStatus>, (StatusCode, String)> {
+    {
+        let cfg = state.cfg.read().expect("lock config");
+        if !cfg.backup.enabled {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "backups disabled (backup.enabled=false)".to_string(),
+            ));
+        }
+    }
+    let st = crate::backup::run_snapshot(&state).await;
+    if st.last_result == "ok" {
+        Ok(Json(st))
+    } else {
+        Err((
+            StatusCode::BAD_GATEWAY,
+            st.last_error.unwrap_or_else(|| "backup snapshot failed".to_string()),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BackupAdminUpdate {
+    pub enabled: Option<bool>,
+    /// Directory on the default VPS holding snapshots/<id>/.
+    pub snapshot_dir: Option<String>,
+    /// Garage data dir on the default VPS (writes storage.garage_data_dir).
+    pub garage_data_dir: Option<String>,
+    pub retention_days: Option<u64>,
+    pub min_free_disk_mb: Option<u64>,
+    /// UTC hour of the nightly run, 0-23.
+    pub hour_utc: Option<u64>,
+}
+
+/// Compact snapshot of the editable backup fields, for the audit old/new.
+fn backup_snapshot_of(cfg: &Config) -> String {
+    format!(
+        "enabled={};snapshot_dir={};data_dir={};retention_days={};min_free_disk_mb={};hour_utc={}",
+        cfg.backup.enabled,
+        cfg.backup.snapshot_dir,
+        cfg.storage.resolved_garage_data_dir(),
+        cfg.backup.retention_days,
+        cfg.backup.min_free_disk_mb,
+        cfg.backup.hour_utc
+    )
+}
+
+/// PUT /admin/backups — edit the backup section (persisted to config.yaml,
+/// the canonical home of the retention window per the E4 spec). R1/N1: the
+/// whole validation+update+persist runs under the cfg WRITE lock; a failed
+/// disk write reverts the live change. F2: audit only after a successful
+/// persist, recorded in the E3-S4 ring.
+pub(crate) async fn update_backups(
+    admin: AdminOnly,
+    State(state): State<AppState>,
+    Json(req): Json<BackupAdminUpdate>,
+) -> Result<Json<crate::backup::BackupStatus>, (StatusCode, String)> {
+    let mut cfg = state.cfg.write().expect("lock config");
+    if let Some(d) = req.snapshot_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::backup::validate_abs_path("snapshot_dir", d).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    if let Some(d) = req.garage_data_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::backup::validate_abs_path("garage_data_dir", d).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    if let Some(h) = req.hour_utc {
+        if h > 23 {
+            return Err((StatusCode::BAD_REQUEST, "hour_utc must be 0-23".to_string()));
+        }
+    }
+    let old = backup_snapshot_of(&cfg);
+    let old_backup = cfg.backup.clone();
+    let old_data_dir = cfg.storage.garage_data_dir.clone();
+    if let Some(e) = req.enabled {
+        cfg.backup.enabled = e;
+    }
+    if let Some(d) = req.snapshot_dir {
+        let t = d.trim().to_string();
+        cfg.backup.snapshot_dir = if t.is_empty() { crate::store::BackupConfig::default().snapshot_dir } else { t };
+    }
+    if let Some(d) = req.garage_data_dir {
+        let t = d.trim().to_string();
+        cfg.storage.garage_data_dir = if t.is_empty() { String::new() } else { t };
+    }
+    if let Some(r) = req.retention_days {
+        cfg.backup.retention_days = r;
+    }
+    if let Some(m) = req.min_free_disk_mb {
+        cfg.backup.min_free_disk_mb = m;
+    }
+    if let Some(h) = req.hour_utc {
+        cfg.backup.hour_utc = h;
+    }
+    if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
+        c.backup = old_backup.clone();
+        c.storage.garage_data_dir = old_data_dir.clone();
+    }) {
+        drop(cfg);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+    let new = backup_snapshot_of(&cfg);
+    let out = crate::backup::status(&cfg);
+    drop(cfg);
+    let at = crate::authx::now_epoch();
+    let actor_d = audit_field(&admin.0.name);
+    let old_d = audit_field(&old);
+    let new_d = audit_field(&new);
+    tracing::info!(
+        "[audit] backup_settings actor={} target=backup old={} new={} at={}",
+        actor_d, old_d, new_d, at
+    );
+    crate::audit::record(
+        &state,
+        crate::audit::event(at, "backup_settings", &actor_d, "backup", None, Some(&old_d), Some(&new_d), None),
+    );
+    Ok(Json(out))
+}
+
 #[cfg(test)]
 mod s5_tests {
     use super::*;

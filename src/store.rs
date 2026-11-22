@@ -28,6 +28,12 @@ pub struct Config {
     /// ../on-internet-doc/specs/E2-ops-hardening.md).
     #[serde(default)]
     pub ops: OpsConfig,
+    /// E4 backups (#17): nightly snapshot of the Garage bucket DATA beside
+    /// the git mirror (ADR-0011 — bucket data never goes into git). Disabled
+    /// by default; every key is defaulted so existing configs parse
+    /// byte-identical (see ../on-internet-doc/specs/E4-backup-snapshots.md).
+    #[serde(default)]
+    pub backup: BackupConfig,
     /// Environnement utilisé quand la requête n'en précise pas.
     #[serde(default = "default_environment")]
     pub default_environment: String,
@@ -138,6 +144,64 @@ fn default_ops_cooldown() -> u64 {
     900
 }
 
+/// E4 backups (#17, specs/E4-backup-snapshots.md). Nightly rsync snapshot of
+/// the Garage data dir on the default VPS into `snapshot_dir/snapshots/<id>/`,
+/// hardlink-deduped against the previous snapshot; the git-mirror manifest
+/// gains a `storage:` section (bucket names + sizes at snapshot time).
+/// Retention: snapshots older than `retention_days` are pruned after each
+/// run; when free disk on the snapshot volume drops below
+/// `min_free_disk_mb`, the oldest snapshots are pruned (even inside the
+/// window) until space is restored or a single snapshot remains.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupConfig {
+    /// Master switch: arm the nightly snapshot job + the admin endpoints.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directory on the default VPS holding `snapshots/<id>/`.
+    #[serde(default = "default_backup_snapshot_dir")]
+    pub snapshot_dir: String,
+    /// Retention window in days: snapshots older than this are pruned after
+    /// each run (0 = keep only the current window boundary).
+    #[serde(default = "default_backup_retention_days")]
+    pub retention_days: u64,
+    /// Free-disk floor (MB) on the snapshot volume. 0 = space-based pruning off.
+    #[serde(default = "default_backup_min_free_disk_mb")]
+    pub min_free_disk_mb: u64,
+    /// UTC hour of the nightly run, 0-23.
+    #[serde(default = "default_backup_hour_utc")]
+    pub hour_utc: u64,
+}
+
+/// Explicit Default so a programmatically built Config carries the same
+/// defaults as a parsed one (same pattern as GitConfig).
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            snapshot_dir: default_backup_snapshot_dir(),
+            retention_days: default_backup_retention_days(),
+            min_free_disk_mb: default_backup_min_free_disk_mb(),
+            hour_utc: default_backup_hour_utc(),
+        }
+    }
+}
+
+fn default_backup_snapshot_dir() -> String {
+    "/var/lib/on-internet/backups".to_string()
+}
+
+fn default_backup_retention_days() -> u64 {
+    14
+}
+
+fn default_backup_min_free_disk_mb() -> u64 {
+    1024
+}
+
+fn default_backup_hour_utc() -> u64 {
+    3
+}
+
 /// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitConfig {
@@ -214,6 +278,10 @@ pub struct StorageConfig {
     /// (backend hosted). Absent = stockage désactivé sur cette instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub garage_config: Option<String>,
+    /// E4 (#17): Garage DATA dir on the default VPS (ADR-0011) — the dir
+    /// the backup job snapshots. Empty = default (resolved_garage_data_dir).
+    #[serde(default = "default_garage_data_dir")]
+    pub garage_data_dir: String,
     /// Binaire garage distant (chemin standard).
     #[serde(default = "default_garage_bin")]
     pub garage_bin: String,
@@ -289,6 +357,23 @@ pub struct BucketEntry {
 
 fn default_garage_bin() -> String {
     "/usr/local/bin/garage".to_string()
+}
+
+fn default_garage_data_dir() -> String {
+    "/var/lib/on-internet/garage/data".to_string()
+}
+
+impl StorageConfig {
+    /// Effective Garage data dir: the configured value, or the ADR-0011
+    /// default when empty (a config persisted before this field, or built
+    /// via derive(Default), carries an empty string).
+    pub fn resolved_garage_data_dir(&self) -> &str {
+        if self.garage_data_dir.is_empty() {
+            "/var/lib/on-internet/garage/data"
+        } else {
+            &self.garage_data_dir
+        }
+    }
 }
 
 fn default_storage_backend() -> String {

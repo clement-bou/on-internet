@@ -89,3 +89,21 @@ auth:
 #   cert_path: /etc/letsencrypt/live/on-internet-wildcard/fullchain.pem
 #   storage_threshold_mb: 5120  # alert when webroot+apps usage exceeds N MB (0 = off)
 #   cooldown_secs: 900        # at most one email per condition per window
+
+# Object storage (ADR-0011): Garage on the default VPS, driven over SSH.
+# Absent garage_config = storage disabled on this instance.
+# storage:
+#   garage_config: /etc/garage/garage.toml
+#   garage_data_dir: /var/lib/on-internet/garage/data   # data dir the backup job snapshots
+
+# Backups (E4, #17): nightly rsync snapshot of the Garage DATA dir beside the
+# git mirror (bucket data never in git - ADR-0011). The mirror manifest
+# (sites.yaml) gains a storage: section with bucket names + sizes at snapshot
+# time. Restore = git mirror + <snapshot_dir>/snapshots/<id>/.
+# backup:
+#   enabled: true
+#   snapshot_dir: /var/lib/on-internet/backups   # snapshots/<YYYYMMDD-HHMMSS>/ inside
+#   retention_days: 14        # snapshots older than this are pruned after each run
+#   min_free_disk_mb: 1024    # below this free MB on the volume, the oldest snapshots
+#                             # are pruned (even inside the window) until space is restored
+#   hour_utc: 3               # nightly run at 03:00 UTC

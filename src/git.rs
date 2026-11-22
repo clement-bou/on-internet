@@ -313,8 +313,87 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
             }
         }
     }
+    // E4 (#17): preserve the `storage:` section (backup record: bucket names
+    // + sizes at snapshot time) across regenerations — a site sync must
+    // never erase it; the backup job re-writes it after each snapshot.
+    let preserved_storage = std::fs::read_to_string(format!("{dir}/sites.yaml"))
+        .ok()
+        .and_then(|raw| serde_yaml::from_str::<serde_yaml::Value>(&raw).ok())
+        .and_then(|v| v.get("storage").cloned());
+    if let Some(storage) = preserved_storage {
+        let mut doc = serde_yaml::Mapping::new();
+        doc.insert(serde_yaml::Value::String("storage".to_string()), storage);
+        if let Ok(tail) = serde_yaml::to_string(&serde_yaml::Value::Mapping(doc)) {
+            // single YAML document — no `---` separator (apply parses one doc)
+            manifest.push_str("\n# E4 backups (#17): written by the snapshot job, preserved across syncs.\n");
+            manifest.push_str(&tail);
+        }
+    }
     std::fs::write(format!("{dir}/sites.yaml"), manifest)?;
     Ok(sites.len())
+}
+
+/// E4 (#17): refresh the `storage:` section of the manifest (sites.yaml) in
+/// the git mirror — bucket names + sizes at snapshot time — then commit and
+/// push. Returns the short commit hash (None when the mirror is disabled or
+/// nothing changed). With the mirror disabled, the section is still written
+/// into the local workdir manifest when it exists (best effort, no commit).
+pub(crate) async fn commit_storage_section(
+    cfg: &Config,
+    section: &serde_yaml::Value,
+) -> Result<Option<String>> {
+    let dir = cfg.git.resolved_workdir();
+    let path = format!("{dir}/sites.yaml");
+    let mirror_on = cfg.git.enabled && !cfg.git.remote.is_empty();
+    if mirror_on {
+        ensure_clone(cfg).await?;
+    } else if !Path::new(&path).exists() {
+        return Ok(None);
+    }
+    let mut doc: serde_yaml::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_yaml::from_str(&raw).ok())
+        .unwrap_or_else(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    if !doc.is_mapping() {
+        doc = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    if let Some(map) = doc.as_mapping_mut() {
+        map.insert(
+            serde_yaml::Value::String("storage".to_string()),
+            section.clone(),
+        );
+    }
+    let raw = serde_yaml::to_string(&doc).context("manifest serialization")?;
+    std::fs::write(&path, raw)?;
+    if !mirror_on {
+        return Ok(None);
+    }
+    git(Some(dir), &["add", "-A"], cfg).await?;
+    let dirty = git(Some(dir), &["status", "--porcelain"], cfg).await?;
+    if dirty.is_empty() {
+        return Ok(None);
+    }
+    let snap = section
+        .get("snapshot")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    git(
+        Some(dir),
+        &[
+            "-c",
+            &format!("user.name={}", cfg.git.author_name),
+            "-c",
+            &format!("user.email={}", cfg.git.author_email),
+            "commit",
+            "-m",
+            &format!("backup: storage section for snapshot {snap}"),
+        ],
+        cfg,
+    )
+    .await?;
+    let hash = git(Some(dir), &["rev-parse", "--short", "HEAD"], cfg).await?;
+    git(Some(dir), &["push", "origin", &cfg.git.branch], cfg).await?;
+    Ok(Some(hash))
 }
 
 /// Snapshot + commit + push. Retourne le hash court du commit (None si

@@ -532,6 +532,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/audit", get(admin::list_audit))
         // E3-S5 (#68): storage & limits settings (admin Settings page).
         .route("/admin/storage", get(admin::get_storage).put(admin::update_storage))
+        // E4 (#17): backups — status/settings + manual snapshot run (admin only).
+        .route("/admin/backups", get(admin::get_backups).put(admin::update_backups))
+        .route("/admin/backups/snapshot", post(admin::run_backup))
         .route("/admin/smtp/test", post(admin::test_smtp))
         .route("/admin/git/test", post(admin::test_git))
         .route("/metrics/host", get(metrics::metrics_host))

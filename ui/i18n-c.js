@@ -920,3 +920,30 @@ const I18N_C20 = {
 for (const [code, dict] of Object.entries(I18N_C20)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- E4 (#17): backups card (admin Settings page) ---
+const I18N_C21 = {
+  en: { backup_title: 'Backups', backup_hint: 'Nightly snapshot of the Garage bucket data beside the git mirror (bucket data never goes into git). Restore = git mirror + snapshot dir; the manifest storage section lists bucket names and sizes at snapshot time.',
+    backup_enabled: 'backups enabled', backup_disabled: 'backups disabled',
+    backup_summary: 'dir {0} \u00b7 retention {1} d \u00b7 prune oldest below {2} MB free \u00b7 nightly at {3}',
+    backup_last_run: 'last run {0}: {1}', backup_ok: 'ok', backup_error: 'failed', backup_running: 'running\u2026',
+    backup_never_ran: 'No snapshot run yet.', backup_no_snapshots: 'No snapshots yet.',
+    backup_col_id: 'Snapshot', backup_col_date: 'Date', backup_col_size: 'Size',
+    backup_snapshot_dir_label: 'Snapshot dir on the default VPS', backup_data_dir_label: 'Garage data dir on the default VPS',
+    backup_retention_label: 'Retention window (days)', backup_min_free_label: 'Free-disk floor (MB) - oldest snapshots pruned below it',
+    backup_hour_label: 'Nightly run hour (UTC, 0-23)', backup_enabled_chk: 'Enable nightly backups',
+    backup_run_now: 'Run snapshot now', backup_run_ok: 'Snapshot completed' },
+  fr: { backup_title: 'Sauvegardes', backup_hint: 'Snapshot nocturne des donn\u00e9es Garage \u00e0 c\u00f4t\u00e9 du miroir git (les donn\u00e9es ne vont jamais dans git). Restauration = miroir git + r\u00e9pertoire de snapshot ; la section storage du manifeste liste les buckets et tailles \u00e0 l\u2019instant du snapshot.',
+    backup_enabled: 'sauvegardes actives', backup_disabled: 'sauvegardes d\u00e9sactiv\u00e9es',
+    backup_summary: 'r\u00e9p. {0} \u00b7 r\u00e9tention {1} j \u00b7 purge du plus ancien sous {2} Mo libres \u00b7 nocturne \u00e0 {3}',
+    backup_last_run: 'derni\u00e8re ex\u00e9cution {0} : {1}', backup_ok: 'ok', backup_error: '\u00e9chec', backup_running: 'en cours\u2026',
+    backup_never_ran: 'Aucune ex\u00e9cution pour le moment.', backup_no_snapshots: 'Aucun snapshot pour le moment.',
+    backup_col_id: 'Snapshot', backup_col_date: 'Date', backup_col_size: 'Taille',
+    backup_snapshot_dir_label: 'R\u00e9pertoire des snapshots sur le VPS par d\u00e9faut', backup_data_dir_label: 'R\u00e9pertoire des donn\u00e9es Garage sur le VPS par d\u00e9faut',
+    backup_retention_label: 'Fen\u00eatre de r\u00e9tention (jours)', backup_min_free_label: 'Plancher d\u2019espace libre (Mo) — plus ancien purg\u00e9 en dessous',
+    backup_hour_label: 'Heure du run nocturne (UTC, 0-23)', backup_enabled_chk: 'Activer les sauvegardes nocturnes',
+    backup_run_now: 'Lancer un snapshot', backup_run_ok: 'Snapshot termin\u00e9' }
+};
+for (const [code, dict] of Object.entries(I18N_C21)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

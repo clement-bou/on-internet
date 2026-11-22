@@ -3,6 +3,7 @@ mod access;
 mod api;
 mod audit;
 mod authx;
+mod backup;
 mod cli;
 mod deploy;
 mod feedback;
@@ -263,6 +264,10 @@ async fn main() -> Result<()> {
         config_path,
         audit: Arc::new(audit::AuditLog::default()),
     };
+    // E4 (#17): nightly Garage-data snapshot beside the git mirror (armed
+    // only when backup.enabled). Needs the full state (audit ring), so it
+    // is armed after the state exists, before the serve loop.
+    backup::spawn_nightly_task(state.clone());
     let app = api::router(state)
         .layer(axum::middleware::from_fn(security_headers))
         .layer(axum::middleware::from_fn(csrf_guard));
