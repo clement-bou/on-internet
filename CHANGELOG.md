@@ -24,6 +24,11 @@ versioning follows [SemVer](https://semver.org/).
   /admin/backups) and via the #24 ops notification channel on failure
   (one email per cooldown window, ADR-0021: error carried as data).
 - e2e ac69-ac72 + unit tests in src/backup.rs.
+- Merged via PR #80 (squash e1a06ed on main, autonomous merge per ADR-0023;
+  CI 5/5 green on head dd1cf1a). validated-by: goldfish APPROVE R2 +
+  redteam APPROVE R2 + CI 5/5 + blocking e2e with E2E_REQUIRE_SSH=1 (skip
+  census 0; ac69-ac72) + unit 66/66 + conf_lint/no_french/doc_lint. Merge
+  did NOT deploy (cd manual-only per the new deploy gate).
 
 ### F10 — validation harness: real post-deploy MCP + browser-UI validation lane (#74)
 - AGENTS.md section 3.4 "validation lane": every full-lane story PR gets an
