@@ -36,6 +36,13 @@ versioning follows [SemVer](https://semver.org/).
   the deploy ssh key from the persistent runner at job end (trap + cleanup
   step); redact() has no length threshold and tool-result parsing is safe on
   empty content lists.
+- Merged via PR #76 (squash 1672035 on main, autonomous merge per ADR-0023;
+  CI 5/5 green on head 164985b). validated-by: goldfish APPROVE R3 +
+  redteam APPROVE R2 + CI 5/5 + mcp_val.py --selftest 51 checks +
+  validation_harness ratchet 7/7. Merge did NOT deploy (cd manual-only per
+  the new deploy gate). Live lane pending owner actions on #74: prod
+  `validator` account + initial `val-run-*` token (0600+scp) +
+  OI_VAL_FOREIGN_SITE / OI_VAL_UI_SCOPED_TOKEN.
 
 ### E3-S6 — sites-tab app flows: create a site (static or app) from the panel + app detail/files editor + audit (#68, epic E3)
 - New "New site" button + create card on the Sites tab: name, kind
