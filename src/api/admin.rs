@@ -983,9 +983,13 @@ pub(crate) async fn update_backups(
     let mut cfg = state.cfg.write().expect("lock config");
     if let Some(d) = req.snapshot_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::backup::validate_abs_path("snapshot_dir", d).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        // MED-2 (round-1 review, ADR-0011): never inside the git mirror
+        // workdir — `git add -A` would push bucket data to the remote.
+        crate::backup::ensure_outside_workdir(&cfg, "snapshot_dir", d).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     if let Some(d) = req.garage_data_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::backup::validate_abs_path("garage_data_dir", d).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        crate::backup::ensure_outside_workdir(&cfg, "garage_data_dir", d).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     if let Some(h) = req.hour_utc {
         if h > 23 {

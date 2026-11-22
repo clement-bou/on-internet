@@ -6364,7 +6364,7 @@ async fn setup_backup_dirs(i: &Instance, data_dir: &std::path::Path, snap_dir: &
 /// preserve the storage: section.
 #[tokio::test]
 async fn ac69_backup_snapshot_manifest_storage_and_admin_status() {
-    e2e_skip_if_no_ssh!();
+    if !e2e_ssh_gate_strict("ac69_backup_snapshot_manifest_storage_and_admin_status") { return; }
     assert!(ssh_host("command -v rsync >/dev/null"), "ac69 requires rsync on the e2e host (snapshot transport)");
     // git mirror ON: the manifest storage section is committed + pushed there
     let i = Instance::start_with("e4-snap", true).await;
@@ -6438,7 +6438,7 @@ async fn ac69_backup_snapshot_manifest_storage_and_admin_status() {
 /// alert through the #24 channel (SMTP), carrying the error as data.
 #[tokio::test]
 async fn ac70_backup_failure_panel_and_ops_email() {
-    e2e_skip_if_no_ssh!();
+    if !e2e_ssh_gate_strict("ac70_backup_failure_panel_and_ops_email") { return; }
     assert!(ssh_host("command -v rsync >/dev/null"), "ac70 requires rsync on the e2e host");
     // ops armed (notify_email -> the SMTP sink), periodic checks off
     let i = Instance::start_with_ops("e4-fail", 0, None, 0).await;
@@ -6491,7 +6491,7 @@ async fn ac70_backup_failure_panel_and_ops_email() {
 /// (even inside the window) until only the newest remains.
 #[tokio::test]
 async fn ac71_backup_retention_pruning() {
-    e2e_skip_if_no_ssh!();
+    if !e2e_ssh_gate_strict("ac71_backup_retention_pruning") { return; }
     assert!(ssh_host("command -v rsync >/dev/null"), "ac71 requires rsync on the e2e host");
     let i = Instance::start("e4-ret").await;
     setup_fake_storage(&i).await;
@@ -6547,7 +6547,10 @@ async fn ac71_backup_retention_pruning() {
 /// settings PUT validates its inputs (400 on a bad hour / hostile path).
 #[tokio::test]
 async fn ac72_backup_disabled_and_admin_only() {
-    e2e_skip_if_no_ssh!();
+    // redteam round-1 MED-1: ac72 is PURE HTTP (admin REST + SMTP sink +
+    // local fs) — deliberately NO ssh gate, so it executes on every host,
+    // including sshd-less CI-adjacent runs. Instance::start needs no sshd
+    // when the git mirror is off (prune_orphan_podman is ssh_ready-guarded).
     let i = Instance::start("e4-off").await;
     // disabled by default, with the documented defaults
     let res = i.admin("GET", "/admin/backups").await.send().await.unwrap();
@@ -6584,6 +6587,19 @@ async fn ac72_backup_disabled_and_admin_only() {
     let res = i.admin("PUT", "/admin/backups").await
         .json(&serde_json::json!({ "snapshot_dir": "relative/path" })).send().await.unwrap();
     assert_eq!(res.status(), 400, "relative path refused");
+    // MED-2 (round-1 review, ADR-0011): backup/storage paths inside the git
+    // mirror workdir are rejected — git add -A must never push bucket data.
+    // The harness config sets git.workdir to <dir>/repo-work.
+    let wd = i.dir.join("repo-work").display().to_string();
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "snapshot_dir": format!("{wd}/backups") })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "snapshot_dir inside the mirror workdir refused: {res:?}");
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "snapshot_dir": wd.clone() })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "the workdir root itself refused");
+    let res = i.admin("PUT", "/admin/backups").await
+        .json(&serde_json::json!({ "garage_data_dir": format!("{wd}/garage-data") })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "garage_data_dir inside the mirror workdir refused");
     // a valid enable persists + is reported
     let res = i.admin("PUT", "/admin/backups").await
         .json(&serde_json::json!({ "enabled": true, "retention_days": 7 })).send().await.unwrap();
@@ -6594,4 +6610,83 @@ async fn ac72_backup_disabled_and_admin_only() {
     let on_disk = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
     assert!(on_disk.contains("retention_days: 7"), "retention persisted to config.yaml: {on_disk}");
     let _ = (pw, ucookie);
+}
+
+// ---------- E2E fail-loud mode + skip census (redteam round-1 MED-1) ----------
+// Blocking runs execute with E2E_REQUIRE_SSH=1: a missing sshd is then a
+// HARD FAILURE (panic), never a silent pass. Without it, skips are recorded
+// in the registry and reported by the end-of-run census (count + names).
+
+static E2E_SKIP_REGISTRY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn e2e_note_skip(name: &str) {
+    E2E_SKIP_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(name.to_string());
+}
+
+/// Strict ssh gate for blocking runs (a plain fn, not a macro: item order in
+/// this file does not matter, textual macro scope would). With
+/// E2E_REQUIRE_SSH=1 an unreachable sshd panics (fail-loud); otherwise the
+/// skip is recorded for the census and the caller returns early.
+fn e2e_ssh_gate_strict(name: &str) -> bool {
+    if ssh_ready() {
+        return true;
+    }
+    if std::env::var("E2E_REQUIRE_SSH").is_ok() {
+        panic!("E2E_REQUIRE_SSH=1: sshd local not reachable - refusing to skip {name}");
+    }
+    e2e_note_skip(name);
+    eprintln!("skip (census-recorded): sshd local non joignable - {name}");
+    false
+}
+
+/// End-of-run skip census (zz- prefix: last in source order). Counts the
+/// ssh-gated tests from THIS source file (needles are concat-built so this
+/// test's own source lines are not counted), reports which ones skipped
+/// this run (sshd unreachable, or recorded via the strict macro), and fails
+/// loud under E2E_REQUIRE_SSH=1. On the blocking host (sshd up) the census
+/// must read 0.
+#[test]
+fn zz_e2e_skip_census() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e.rs")).unwrap();
+    let needle_plain = ["e2e_skip_if_no_ssh", "!()"].concat();
+    let needle_gate = ["e2e_ssh_gate_strict", "("].concat();
+    let mut gated: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue; // comments never gate a test
+        }
+        if let Some(rest) = t.strip_prefix("async fn ").or_else(|| t.strip_prefix("fn ")) {
+            // a fn-definition line also names the gate fn: update cur, never count
+            cur = rest.split(['(', ' ']).next().unwrap_or("").to_string();
+            continue;
+        }
+        if (line.contains(&needle_plain) || line.contains(&needle_gate)) && !cur.is_empty() {
+            gated.push(cur.clone());
+        }
+    }
+    let ssh_ok = ssh_ready();
+    let mut skipped: Vec<String> = if ssh_ok { Vec::new() } else { gated.clone() };
+    for s in E2E_SKIP_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if !skipped.contains(s) {
+            skipped.push(s.clone());
+        }
+    }
+    eprintln!(
+        "E2E-SKIP-CENSUS: {} ssh-gated tests in file, {} skipped this run: {:?}",
+        gated.len(),
+        skipped.len(),
+        skipped
+    );
+    if std::env::var("E2E_REQUIRE_SSH").is_ok() && !skipped.is_empty() {
+        panic!(
+            "E2E_REQUIRE_SSH=1: {} e2e tests were skipped (sshd unreachable): {:?}",
+            skipped.len(),
+            skipped
+        );
+    }
 }

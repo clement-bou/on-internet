@@ -98,6 +98,20 @@ pub(crate) fn validate_abs_path(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// ADR-0011 confinement (round-1 review MED-2): a backup/storage path must
+/// NEVER live inside the git mirror workdir — `git add -A` in the mirror
+/// (src/git.rs) would stage and push bucket data to the remote. Rejects the
+/// workdir root itself and anything under it.
+pub(crate) fn ensure_outside_workdir(cfg: &Config, field: &str, value: &str) -> Result<()> {
+    let wd = cfg.git.resolved_workdir().trim_end_matches('/');
+    if value == wd || value.starts_with(&format!("{wd}/")) {
+        return Err(anyhow!(
+            "{field} must not live inside the git mirror workdir {wd} (ADR-0011: bucket data is never pushed to the remote)"
+        ));
+    }
+    Ok(())
+}
+
 // ---------- UTC date math (snapshot ids) ----------
 
 /// Inverse of ops::days_from_civil: (y, m, d) from days since 1970-01-01.
@@ -170,40 +184,49 @@ pub fn next_run_epoch(now: i64, hour_utc: u64) -> i64 {
 }
 
 /// Pure retention decision: which snapshot ids get pruned after a run.
+/// Entries: (id, created_at, size_bytes from the listing probe).
 /// - age: `created_at < now - retention_days*86400` -> prune;
-/// - space: while `free_mb < min_free_mb` and more than one snapshot
-///   remains, prune the oldest remaining (even inside the retention
-///   window). The newest snapshot is NEVER pruned.
+/// - space (FAIL-SAFE, round-1 MED-1): only when the free-disk probe
+///   PARSED (`Some(free)`) and `free < min_free_mb` — a measurement error
+///   (`None`) NEVER prunes. Prune the oldest remaining (even inside the
+///   retention window) and STOP as soon as the estimated free space
+///   (free + pruned sizes) is back above `min_free_mb`, or when a single
+///   snapshot remains. The newest snapshot is NEVER pruned.
 pub fn select_pruned(
-    snaps: &[(String, i64)],
+    snaps: &[(String, i64, Option<u64>)],
     now: i64,
     retention_days: u64,
     min_free_mb: u64,
-    free_mb: u64,
+    free_mb: Option<u64>,
 ) -> Vec<String> {
-    let mut sorted: Vec<&(String, i64)> = snaps.iter().collect();
-    sorted.sort_by_key(|(_, t)| *t); // oldest first
-    let newest = sorted.last().map(|(id, _)| (*id).clone());
+    let mut sorted: Vec<&(String, i64, Option<u64>)> = snaps.iter().collect();
+    sorted.sort_by_key(|(_, t, _)| *t); // oldest first
+    let newest = sorted.last().map(|(id, _, _)| (*id).clone());
     let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400) as i64);
     let mut prune: Vec<String> = sorted
         .iter()
-        .filter(|(_, t)| *t < cutoff)
-        .map(|(id, _)| id.clone())
+        .filter(|(_, t, _)| *t < cutoff)
+        .map(|(id, _, _)| id.clone())
         .filter(|id| Some(id) != newest.as_ref())
         .collect();
-    if free_mb < min_free_mb {
-        let remaining: Vec<&(String, i64)> = sorted
-            .iter()
-            .filter(|(id, _)| !prune.contains(id))
-            .copied()
-            .collect();
-        let mut left = remaining.len();
-        for (id, _) in remaining {
-            if left <= 1 {
-                break; // never prune the newest
+    if let Some(free) = free_mb {
+        if free < min_free_mb {
+            // df -Pm reports MiB; the usage probe reports bytes -> normalize to MiB
+            let mut restored = free;
+            let remaining: Vec<&(String, i64, Option<u64>)> = sorted
+                .iter()
+                .filter(|(id, _, _)| !prune.contains(id))
+                .copied()
+                .collect();
+            let mut left = remaining.len();
+            for (id, _, size) in remaining {
+                if left <= 1 || restored >= min_free_mb {
+                    break; // never the newest; stop once space is restored
+                }
+                prune.push((*id).clone());
+                restored += size.unwrap_or(0) / 1_048_576;
+                left -= 1;
             }
-            prune.push((*id).clone());
-            left -= 1;
         }
     }
     prune
@@ -295,7 +318,7 @@ pub async fn run_snapshot(state: &AppState) -> BackupStatus {
         });
         return status(&cfg);
     }
-    let env_key = cfg.default_environment.trim().split_whitespace().next().unwrap_or("").to_string();
+    let env_key = cfg.default_environment.split_whitespace().next().unwrap_or("").to_string();
     let env = match crate::storage::storage_env(&cfg) {
         Ok(e) => e.clone(),
         Err(e) => {
@@ -366,8 +389,10 @@ fn record_failure(state: &AppState, cfg: &Config, env_key: &str, err: &str, snap
 async fn run_inner(cfg: &Config, env: &Environment, env_key: &str) -> Result<(String, Option<String>, Vec<SnapshotInfo>)> {
     let snap_root = cfg.backup.snapshot_dir.trim().trim_end_matches('/');
     validate_abs_path("backup.snapshot_dir", snap_root)?;
+    ensure_outside_workdir(cfg, "backup.snapshot_dir", snap_root)?;
     let data_dir = cfg.storage.resolved_garage_data_dir();
     validate_abs_path("storage.garage_data_dir", data_dir)?;
+    ensure_outside_workdir(cfg, "storage.garage_data_dir", data_dir)?;
     let snaps_dir = format!("{snap_root}/snapshots");
     let now = now_epoch();
     let id = snapshot_id_at(now);
@@ -406,8 +431,12 @@ async fn run_inner(cfg: &Config, env: &Environment, env_key: &str) -> Result<(St
         .await
         .context("listing of the snapshots dir")?;
     let (snaps, free_mb) = parse_snapshot_listing(&out);
-    let free_mb = free_mb.unwrap_or(0);
-    let entries: Vec<(String, i64)> = snaps.iter().map(|s| (s.id.clone(), s.created_at)).collect();
+    // MED-1 (round-1 review): free_mb stays Option — a failed df probe
+    // (None) disables the space rule for this run, it never prunes on error.
+    let entries: Vec<(String, i64, Option<u64>)> = snaps
+        .iter()
+        .map(|s| (s.id.clone(), s.created_at, s.size_bytes))
+        .collect();
     let prune = select_pruned(&entries, now, cfg.backup.retention_days, cfg.backup.min_free_disk_mb, free_mb);
     for p in &prune {
         // ids come from parse_snapshot_id-validated listing entries only
@@ -532,15 +561,15 @@ mod tests {
         // now = 2026-11-21 04:00 UTC (after the newest snapshot)
         let now = crate::ops::days_from_civil(2026, 11, 21) * 86_400 + 4 * 3_600;
         let snaps = vec![
-            ("20200101-000000".to_string(), parse_snapshot_id("20200101-000000").unwrap()),
-            ("20261120-030000".to_string(), parse_snapshot_id("20261120-030000").unwrap()),
-            ("20261121-030000".to_string(), parse_snapshot_id("20261121-030000").unwrap()),
+            ("20200101-000000".to_string(), parse_snapshot_id("20200101-000000").unwrap(), Some(1000)),
+            ("20261120-030000".to_string(), parse_snapshot_id("20261120-030000").unwrap(), Some(1000)),
+            ("20261121-030000".to_string(), parse_snapshot_id("20261121-030000").unwrap(), Some(1000)),
         ];
         // retention 14 days, plenty of free space: only the 2020 one goes
-        let pruned = select_pruned(&snaps, now, 14, 1024, 500_000);
+        let pruned = select_pruned(&snaps, now, 14, 1024, Some(500_000));
         assert_eq!(pruned, vec!["20200101-000000".to_string()]);
         // retention 0: everything strictly older than now goes, the newest stays
-        let pruned = select_pruned(&snaps, now, 0, 0, 500_000);
+        let pruned = select_pruned(&snaps, now, 0, 0, Some(500_000));
         assert!(pruned.contains(&"20200101-000000".to_string()));
         assert!(pruned.contains(&"20261120-030000".to_string()));
         assert!(!pruned.contains(&"20261121-030000".to_string()));
@@ -549,14 +578,15 @@ mod tests {
     #[test]
     fn retention_space_prunes_oldest_but_never_the_newest() {
         let now = parse_snapshot_id("20261121-030000").unwrap();
+        let mb = |m: u64| Some(m * 1_048_576); // sizes are bytes
         let snaps = vec![
-            ("20261118-030000".to_string(), parse_snapshot_id("20261118-030000").unwrap()),
-            ("20261119-030000".to_string(), parse_snapshot_id("20261119-030000").unwrap()),
-            ("20261120-030000".to_string(), parse_snapshot_id("20261120-030000").unwrap()),
-            ("20261121-030000".to_string(), now),
+            ("20261118-030000".to_string(), parse_snapshot_id("20261118-030000").unwrap(), mb(10)),
+            ("20261119-030000".to_string(), parse_snapshot_id("20261119-030000").unwrap(), mb(10)),
+            ("20261120-030000".to_string(), parse_snapshot_id("20261120-030000").unwrap(), mb(10)),
+            ("20261121-030000".to_string(), now, mb(10)),
         ];
-        // free below threshold: prune oldest until a single one remains
-        let pruned = select_pruned(&snaps, now, 14, 1024, 10);
+        // free far below threshold, tiny snapshots: prune until one remains
+        let pruned = select_pruned(&snaps, now, 14, 1024, Some(10));
         assert_eq!(
             pruned,
             vec![
@@ -567,8 +597,59 @@ mod tests {
             "space pressure prunes oldest first, newest survives: {pruned:?}"
         );
         // enough free space: nothing pruned (all inside the window)
-        let pruned = select_pruned(&snaps, now, 14, 1024, 999_999);
+        let pruned = select_pruned(&snaps, now, 14, 1024, Some(999_999));
         assert!(pruned.is_empty());
+    }
+
+    #[test]
+    fn retention_space_rule_is_fail_safe_on_measurement_error() {
+        // MED-1 (round-1 review): free_mb = None (df probe failed to parse)
+        // must NEVER trigger the space rule, even with an absurd threshold.
+        let now = parse_snapshot_id("20261121-030000").unwrap();
+        let snaps = vec![
+            ("20261118-030000".to_string(), parse_snapshot_id("20261118-030000").unwrap(), Some(10 * 1_048_576)),
+            ("20261121-030000".to_string(), now, Some(10 * 1_048_576)),
+        ];
+        let pruned = select_pruned(&snaps, now, 14, 999_999_999, None);
+        assert!(pruned.is_empty(), "None free => space rule disabled, nothing pruned: {pruned:?}");
+    }
+
+    #[test]
+    fn retention_space_stops_once_space_is_restored() {
+        // LOW (round-1 review): prune oldest and STOP as soon as
+        // free + pruned sizes >= threshold (estimated, no re-measure).
+        let now = parse_snapshot_id("20261121-030000").unwrap();
+        let mb = |m: u64| Some(m * 1_048_576);
+        let snaps = vec![
+            ("20261118-030000".to_string(), parse_snapshot_id("20261118-030000").unwrap(), mb(200)),
+            ("20261119-030000".to_string(), parse_snapshot_id("20261119-030000").unwrap(), mb(200)),
+            ("20261120-030000".to_string(), parse_snapshot_id("20261120-030000").unwrap(), mb(200)),
+            ("20261121-030000".to_string(), now, mb(200)),
+        ];
+        // free 900 MiB, threshold 1024 MiB, snapshots of 200 MiB each:
+        // pruning the oldest restores 900+200=1100 >= 1024 -> STOP (1 pruned)
+        let pruned = select_pruned(&snaps, now, 14, 1024, Some(900));
+        assert_eq!(pruned, vec!["20261118-030000".to_string()], "stops once estimated space is restored: {pruned:?}");
+    }
+
+    #[test]
+    fn workdir_confinement_rejects_mirror_paths() {
+        // MED-2 (round-1 review, ADR-0011): backup/storage paths inside the
+        // git mirror workdir are rejected — git add -A must never push data.
+        let mut cfg: Config = serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\ngit:\n  workdir: /var/lib/on-internet/repo\n").unwrap();
+        assert_eq!(cfg.git.resolved_workdir(), "/var/lib/on-internet/repo");
+        assert!(ensure_outside_workdir(&cfg, "backup.snapshot_dir", "/var/lib/on-internet/repo").is_err(), "workdir root itself rejected");
+        assert!(ensure_outside_workdir(&cfg, "backup.snapshot_dir", "/var/lib/on-internet/repo/snapshots").is_err());
+        // a `..` escape attempt is still inside by prefix -> rejected here
+        // (validate_abs_path rejects the `..` itself in the real flow)
+        assert!(ensure_outside_workdir(&cfg, "storage.garage_data_dir", "/var/lib/on-internet/repo/../../etc").is_err());
+        assert!(ensure_outside_workdir(&cfg, "backup.snapshot_dir", "/var/lib/on-internet/backups").is_ok());
+        assert!(ensure_outside_workdir(&cfg, "storage.garage_data_dir", "/var/lib/on-internet/garage/data").is_ok());
+        // prefix trap: /var/lib/on-internet/repo2 is NOT inside the workdir
+        assert!(ensure_outside_workdir(&cfg, "backup.snapshot_dir", "/var/lib/on-internet/repo2").is_ok());
+        // empty workdir falls back to the default
+        cfg.git.workdir = String::new();
+        assert!(ensure_outside_workdir(&cfg, "backup.snapshot_dir", "/var/lib/on-internet/repo/x").is_err());
     }
 
     #[test]
