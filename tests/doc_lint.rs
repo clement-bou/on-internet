@@ -11,10 +11,19 @@
 //! 5. ROADMAP.md must NOT regrow history/ADR-list content (F6 guard).
 //! 6. ROADMAP claims-table ratchet (F11, whole-table, current state): FAIL on
 //!    (a) a story key with both an open row (Released empty) and a DONE row;
-//!    (b) an open row citing `PR #N` while origin/main carries a subject
-//!    ending in `(#N)` (merged, never released); (c) malformed Since /
-//!    Released, or Released earlier than Since; (d) DONE state with an empty
-//!    Released. WARN only (eprintln, never fail) on open claims > 24 h old.
+//!    (b) an open row whose State cites a merged PR as `PR #N` (merged, never
+//!    released); (c) out-of-range Since / Released stamps (e.g. month 13),
+//!    rows with too few cells, or Released earlier than Since — pure format
+//!    errors are left to the strict parse above (no double report);
+//!    (d) DONE state with an empty Released. A State starting with
+//!    `IN PROGRESS` is never DONE ("round 1 DONE, round 2 pending" is prose).
+//!    Convention: the State cell cites the row's OWN PR as `PR #N`; a cite
+//!    right after "follow-up to", "merged" or "supersedes" is context and is
+//!    ignored by (b). Merged set = `gh pr list --state merged` when gh is
+//!    available and succeeds, joined with origin/main subjects ending in
+//!    `(#N)` (silent fallback to subjects only). The local origin/main may be
+//!    stale (not fetched): (b) can then miss a merge, never invent one.
+//!    WARN only (eprintln, never fail) on open claims > 24 h old.
 //!    The parse + rules are pure functions with synthetic self-tests that run
 //!    even in CI.
 //!
@@ -248,7 +257,10 @@ struct ClaimRow {
 
 impl ClaimRow {
     fn is_open(&self) -> bool { self.released.is_empty() }
-    fn is_done(&self) -> bool { contains_word(&self.state, "DONE") }
+    fn is_done(&self) -> bool {
+        let stripped = self.state.trim_start_matches(|c: char| c == '*' || c == '~' || c.is_whitespace());
+        contains_word(&self.state, "DONE") && !stripped.starts_with("IN PROGRESS")
+    }
     fn label(&self) -> String { format!("line {}: '{}'", self.line, self.story_key) }
 }
 
@@ -268,10 +280,13 @@ fn story_key(cell: &str) -> String {
 
 /// Rows of the claims table: from the exact header in the claims section,
 /// after the separator, up to the first non-table line. Line numbers are
-/// 1-based within `doc`. Structural errors are reported by the existing
-/// strict-parse block above; here a missing table yields no rows.
-fn parse_claims(doc: &str) -> Vec<ClaimRow> {
+/// 1-based within `doc`. A missing trailing pipe is normalised. Returns the
+/// rows plus row-shape errors the strict parse above does NOT report (it
+/// only rejects < 6 raw split cells); a missing table yields no rows (the
+/// strict parse reports that).
+fn parse_claims(doc: &str) -> (Vec<ClaimRow>, Vec<String>) {
     let mut rows = Vec::new();
+    let mut errors = Vec::new();
     let mut in_section = false;
     let mut state = 0u8; // 0 = before header, 1 = separator, 2 = rows
     for (i, l) in doc.lines().enumerate() {
@@ -288,27 +303,43 @@ fn parse_claims(doc: &str) -> Vec<ClaimRow> {
             1 => { state = 2; }
             _ => {
                 if !lt.starts_with('|') { break; }
-                let cells: Vec<&str> = lt.split('|').map(|c| c.trim()).collect();
-                // ['', story, claimed, since, released, state..., '']
-                if cells.len() < 7 { continue; } // cell-count error reported by the strict parse
-                let state_cell = cells[5..cells.len() - 1].join("|");
+                let raw: Vec<&str> = lt.split('|').map(|c| c.trim()).collect();
+                // raw = ['', story, claimed, since, released, state..., ''?]
+                let mut cells: Vec<&str> = raw[1..].to_vec();
+                if lt.len() > 1 && lt.ends_with('|') { cells.pop(); }
+                // cells = [story, claimed, since, released, state...]
+                if cells.len() < 5 {
+                    if raw.len() >= 6 { // < 6 raw cells: already reported by the strict parse
+                        errors.push(format!("(c) line {}: claims row has {} cells, expected 5 (Story/Claimed/Since/Released/State)", i + 1, cells.len()));
+                    }
+                    continue;
+                }
+                let state_cell = cells[4..].join("|");
                 rows.push(ClaimRow {
                     line: i + 1,
-                    story_key: story_key(cells[1]),
-                    since: cells[3].to_string(),
-                    released: cells[4].to_string(),
+                    story_key: story_key(cells[0]),
+                    since: cells[2].to_string(),
+                    released: cells[3].to_string(),
                     state: state_cell,
                 });
             }
         }
     }
-    rows
+    (rows, errors)
 }
 
-/// PR numbers cited as `PR #N` in a cell.
+/// Context words: a `PR #N` right after one of these is not the row's own PR.
+const CONTEXT_CITE_PREFIXES: [&str; 3] = ["follow-up to", "merged", "supersedes"];
+
+/// The row's OWN PR numbers, cited as `PR #N` in a cell; cites right after
+/// a context word ("follow-up to", "merged", "supersedes") are skipped.
 fn cited_prs(cell: &str) -> Vec<u32> {
     cell.match_indices("PR #")
         .filter_map(|(i, m)| {
+            let before = cell[..i]
+                .trim_end_matches(|c: char| c == '*' || c == '~' || c.is_whitespace())
+                .to_lowercase();
+            if CONTEXT_CITE_PREFIXES.iter().any(|p| before.ends_with(p)) { return None; }
             let digits: String = cell[i + m.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
             digits.parse().ok()
         })
@@ -327,6 +358,19 @@ fn merged_prs_from_subjects(log: &str) -> BTreeSet<u32> {
         .collect()
 }
 
+/// Merged PR numbers from GitHub via gh; empty (silent fallback to the
+/// subject heuristic) when gh is missing, unauthenticated or fails.
+fn merged_prs_from_gh() -> BTreeSet<u32> {
+    Command::new("gh")
+        .args(["pr", "list", "-R", "clement-bou/on-internet", "--state", "merged",
+               "--limit", "500", "--json", "number", "-q", ".[].number"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
 fn is_utc_stamp(s: &str) -> bool { is_utc_date(s) || is_utc_datetime(s) }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant).
@@ -340,20 +384,28 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Minutes since epoch for a UTC date (00:00) or datetime stamp.
+/// Minutes since epoch for a UTC date (00:00) or datetime stamp; None when
+/// the shape is wrong or a field is out of range (month 1-12, day 1-31,
+/// hour < 24, minute < 60).
 fn stamp_minutes(s: &str) -> Option<i64> {
     if !is_utc_stamp(s) { return None; }
     let n = |r: std::ops::Range<usize>| s[r].parse::<i64>().ok();
-    let days = days_from_civil(n(0..4)?, n(5..7)?, n(8..10)?);
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (h, mi) = if s.len() == 16 { (n(11..13)?, n(14..16)?) } else { (0, 0) };
-    Some(days * 1440 + h * 60 + mi)
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h >= 24 || mi >= 60 { return None; }
+    Some(days_from_civil(y, m, d) * 1440 + h * 60 + mi)
+}
+
+/// Current UTC time in minutes since epoch (std only, no subprocess).
+fn now_minutes() -> Option<i64> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    i64::try_from(secs / 60).ok()
 }
 
 /// Evaluate rules (a)-(d) -> violations, plus the stale-claim warnings
-/// (open claim older than 24 h vs `now`, skipped when `now` is None).
-fn evaluate_claims(doc: &str, merged: &BTreeSet<u32>, now: Option<&str>) -> (Vec<String>, Vec<String>) {
-    let rows = parse_claims(doc);
-    let mut v = Vec::new();
+/// (open claim older than 24 h vs `now` in epoch minutes, skipped when None).
+fn evaluate_claims(doc: &str, merged: &BTreeSet<u32>, now: Option<i64>) -> (Vec<String>, Vec<String>) {
+    let (rows, mut v) = parse_claims(doc);
     let mut w = Vec::new();
 
     // (a) same story open AND done
@@ -369,14 +421,13 @@ fn evaluate_claims(doc: &str, merged: &BTreeSet<u32>, now: Option<&str>) -> (Vec
                 v.push(format!("(b) {} cites PR #{n}, merged on origin/main, but Released is empty — release the claim", r.label()));
             }
         }
-        // (c) formats + ordering
-        if !is_utc_stamp(&r.since) {
-            v.push(format!("(c) {}: Since '{}' is not 'YYYY-MM-DD[ HH:MM]'", r.label(), r.since));
+        // (c) range + ordering (pure shape errors: strict parse above)
+        for (col, val) in [("Since", &r.since), ("Released", &r.released)] {
+            if is_utc_stamp(val) && stamp_minutes(val).is_none() {
+                v.push(format!("(c) {}: {col} '{val}' is malformed (field out of range)", r.label()));
+            }
         }
-        if !r.released.is_empty() && !is_utc_stamp(&r.released) {
-            v.push(format!("(c) {}: Released '{}' is not empty nor 'YYYY-MM-DD[ HH:MM]'", r.label(), r.released));
-        }
-        if is_utc_stamp(&r.since) && is_utc_stamp(&r.released) {
+        if stamp_minutes(&r.since).is_some() && stamp_minutes(&r.released).is_some() {
             let n = r.since.len().min(r.released.len());
             if r.released[..n] < r.since[..n] {
                 v.push(format!("(c) {}: Released '{}' is earlier than Since '{}'", r.label(), r.released, r.since));
@@ -387,7 +438,7 @@ fn evaluate_claims(doc: &str, merged: &BTreeSet<u32>, now: Option<&str>) -> (Vec
             v.push(format!("(d) {}: State says DONE but Released (UTC) is empty", r.label()));
         }
         // stale warning (never a failure: time-dependent)
-        if let (true, Some(now_m), Some(since_m)) = (r.is_open(), now.and_then(stamp_minutes), stamp_minutes(&r.since)) {
+        if let (true, Some(now_m), Some(since_m)) = (r.is_open(), now, stamp_minutes(&r.since)) {
             if now_m - since_m > 24 * 60 {
                 w.push(format!("stale claim (> 24 h, reclaimable): {} since {}", r.label(), r.since));
             }
@@ -403,18 +454,15 @@ fn roadmap_claims_table_ratchet() {
         eprintln!("doc_lint check 6: {rel} absent (CI?), skipping");
         return;
     };
-    let merged = match git(&["rev-parse", "--verify", "--quiet", "origin/main"]) {
+    let mut merged = match git(&["rev-parse", "--verify", "--quiet", "origin/main"]) {
         Some(_) => merged_prs_from_subjects(&git(&["log", "origin/main", "--format=%s"]).unwrap_or_default()),
         None => {
-            eprintln!("doc_lint check 6: origin/main missing, skipping rule (b)");
+            eprintln!("doc_lint check 6: origin/main missing, subject heuristic skipped");
             BTreeSet::new()
         }
     };
-    let now = Command::new("date").args(["-u", "+%Y-%m-%d %H:%M"]).output().ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    if now.is_none() { eprintln!("doc_lint check 6: `date` unavailable, stale-claim warning skipped"); }
-    let (violations, warnings) = evaluate_claims(&doc, &merged, now.as_deref());
+    merged.extend(merged_prs_from_gh());
+    let (violations, warnings) = evaluate_claims(&doc, &merged, now_minutes());
     for w in &warnings { eprintln!("doc_lint check 6 WARN: {rel}: {w}"); }
     assert!(violations.is_empty(), "doc_lint check 6 (claims table) findings in {rel}:\n{}", violations.join("\n"));
 }
@@ -428,6 +476,7 @@ mod claims_selftests {
     }
 
     fn eval(rows: &[&str], merged: &[u32], now: Option<&str>) -> (Vec<String>, Vec<String>) {
+        let now = now.map(|n| stamp_minutes(n).expect("valid test clock"));
         evaluate_claims(&table(rows), &merged.iter().copied().collect(), now)
     }
 
@@ -443,7 +492,8 @@ mod claims_selftests {
 
     #[test]
     fn parse_stops_at_table_end_and_strips_markup() {
-        let rows = parse_claims(&table(&[OPEN, DONE]));
+        let (rows, errs) = parse_claims(&table(&[OPEN, DONE]));
+        assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].story_key, "S1 story");
         assert_eq!(rows[1].story_key, "S2 story");
@@ -469,16 +519,37 @@ mod claims_selftests {
     }
 
     #[test]
-    fn rule_c_formats_and_order() {
+    fn rule_c_ranges_and_order() {
+        // pure shape errors are the strict parse's job: no double report here
         let bad_since = "| S3 | a | yesterday | | IN PROGRESS |";
         let bad_released = "| S4 | a | 2026-11-20 10:00 | soon | IN PROGRESS |";
+        let out_of_range = "| S9 | a | 2026-13-45 99:99 | | IN PROGRESS |";
+        let bad_hour = "| S10 | a | 2026-11-20 10:00 | 2026-11-20 24:00 | DONE |";
         let reversed = "| S5 | a | 2026-11-20 10:00 | 2026-11-19 | DONE |";
         let reversed_time = "| S6 | a | 2026-11-20 10:00 | 2026-11-20 09:59 | DONE |";
         let same_day = "| S7 | a | 2026-11-20 10:00 | 2026-11-20 | DONE |";
-        let (v, _) = eval(&[bad_since, bad_released, reversed, reversed_time, same_day], &[], None);
+        let (v, _) = eval(&[bad_since, bad_released, out_of_range, bad_hour, reversed, reversed_time, same_day], &[], None);
         assert_eq!(v.len(), 4, "{v:?}");
         assert!(v.iter().all(|m| m.starts_with("(c)")), "{v:?}");
-        assert!(!v.iter().any(|m| m.contains("'S7'")), "{v:?}");
+        assert!(v.iter().any(|m| m.contains("'S9'") && m.contains("malformed")), "{v:?}");
+        assert!(v.iter().any(|m| m.contains("'S10'") && m.contains("malformed")), "{v:?}");
+        assert!(!v.iter().any(|m| m.contains("'S3'") || m.contains("'S4'") || m.contains("'S7'")), "{v:?}");
+    }
+
+    #[test]
+    fn short_rows_reported_and_missing_trailing_pipe_normalised() {
+        // no trailing pipe: still parsed, so rule (d) applies
+        let no_trailing = "| S11 | a | 2026-11-26 10:00 | | DONE";
+        let (v, _) = eval(&[no_trailing], &[], None);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("(d)"), "{v:?}");
+        // 4 data cells with trailing pipe: passes the strict >= 6 raw-cell
+        // test, so check 6 reports it; < 6 raw cells is left to the strict parse
+        let four = "| S12 | a | 2026-11-26 10:00 | |";
+        let three = "| S13 | a | 2026-11-26 10:00";
+        let (v, _) = eval(&[four, three], &[], None);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("(c)") && v[0].contains("4 cells"), "{v:?}");
     }
 
     #[test]
@@ -490,6 +561,40 @@ mod claims_selftests {
         // DONE is a case-sensitive whole word
         assert!(!contains_word("Done-ish UNDONE DONEX", "DONE"));
         assert!(contains_word("**DONE — x", "DONE"));
+    }
+
+    #[test]
+    fn in_progress_state_is_never_done() {
+        let prose = "| S14 | a | 2026-11-26 10:00 | | IN PROGRESS — round 1 DONE, round 2 pending |";
+        let bold = "| S14 | a | 2026-11-20 10:00 | 2026-11-21 | **IN PROGRESS** — DONE soon |";
+        let (v, _) = eval(&[prose, bold], &[], None);
+        assert!(v.is_empty(), "{v:?}");
+        // the real F0-F6 shape stays caught
+        let core = "| S15 | a | 2026-11-18 16:50 | | F0-F6 core DONE — PR #48 end-to-end |";
+        let (v, _) = eval(&[core], &[48], None);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().any(|m| m.starts_with("(d)")) && v.iter().any(|m| m.starts_with("(b)")), "{v:?}");
+    }
+
+    #[test]
+    fn context_citations_do_not_trigger_rule_b() {
+        let row = "| S16 | a | 2026-11-26 10:00 | | IN PROGRESS — follow-up to merged PR #75; supersedes PR #70; follow-up to PR #71 |";
+        assert!(eval(&[row], &[70, 71, 75], None).0.is_empty());
+        // own PR cited next to context still fires
+        let own = "| S17 | a | 2026-11-26 10:00 | | IN PROGRESS — PR #82 (follow-up to merged PR #75) |";
+        let (v, _) = eval(&[own], &[75, 82], None);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].contains("PR #82"), "{v:?}");
+    }
+
+    #[test]
+    fn struck_through_row_with_empty_released_is_open() {
+        let row = "| ~~S18~~ | a | 2026-11-26 10:00 | | ~~PR #75~~ |";
+        let (rows, _) = parse_claims(&table(&[row]));
+        assert!(rows[0].is_open());
+        let (v, _) = eval(&[row], &[75], None);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("(b)"), "{v:?}");
     }
 
     #[test]
@@ -506,7 +611,9 @@ mod claims_selftests {
     fn merged_subjects_parse() {
         let m = merged_prs_from_subjects("feat: x (#77)\nfix: y (#17) — ac69\ndocs: z\nci: w (#5)  \n");
         assert_eq!(m.into_iter().collect::<Vec<_>>(), vec![5, 77]);
-        assert_eq!(cited_prs("merged PR #46 and PR #7, not #8"), vec![46, 7]);
+        assert_eq!(cited_prs("merged PR #46 and PR #7, not #8"), vec![7]);
         assert_eq!(stamp_minutes("1970-01-02 00:01"), Some(1441));
+        assert_eq!(stamp_minutes("2026-13-45 99:99"), None);
+        assert!(now_minutes().is_some());
     }
 }
