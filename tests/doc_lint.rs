@@ -13,16 +13,23 @@
 //!    (a) a story key with both an open row (Released empty) and a DONE row;
 //!    (b) an open row whose State cites a merged PR as `PR #N` (merged, never
 //!    released); (c) out-of-range Since / Released stamps (e.g. month 13),
-//!    rows with too few cells, or Released earlier than Since — pure format
-//!    errors are left to the strict parse above (no double report);
-//!    (d) DONE state with an empty Released. A State starting with
-//!    `IN PROGRESS` is never DONE ("round 1 DONE, round 2 pending" is prose).
-//!    Convention: the State cell cites the row's OWN PR as `PR #N`; a cite
-//!    right after "follow-up to", "merged" or "supersedes" is context and is
-//!    ignored by (b). Merged set = `gh pr list --state merged` when gh is
-//!    available and succeeds, joined with origin/main subjects ending in
-//!    `(#N)` (silent fallback to subjects only). The local origin/main may be
-//!    stale (not fetched): (b) can then miss a merge, never invent one.
+//!    day not valid for the month (2026-02-31), rows with too few cells, or
+//!    Released earlier than Since — pure format errors are left to the
+//!    strict parse above (no double report); (d) DONE state with an empty
+//!    Released. A State starting (case-insensitive, after `*`/`~`/spaces)
+//!    with an open-state prefix — IN PROGRESS, AT REVIEW, INTERRUPTED,
+//!    BLOCKED, CLAIMED — is never DONE ("round 1 DONE, round 2 pending" is
+//!    prose).
+//!    Convention: the State cell cites the row's OWN PR as `PR #N` (also
+//!    "merged PR #N" — that is exactly the drift (b) catches). Only a cite
+//!    right after the whole words "follow-up to" or "supersedes", with one
+//!    optional "merged" in between ("follow-up to merged PR #75"), is
+//!    context and is ignored by (b). Merged set = `gh pr list --state
+//!    merged` (15 s deadline) when gh is available and succeeds, joined with
+//!    origin/main subjects ending in `(#N)` (silent fallback to subjects
+//!    only; a warning if the gh list hits its --limit). The local
+//!    origin/main may be stale (not fetched): (b) can then miss a merge,
+//!    never invent one.
 //!    WARN only (eprintln, never fail) on open claims > 24 h old.
 //!    The parse + rules are pure functions with synthetic self-tests that run
 //!    even in CI.
@@ -244,6 +251,9 @@ fn doc_artifacts_carry_front_matter() {
 // ---------------------------------------------------------------------------
 
 const CLAIMS_SECTION: &str = "## Claims in progress";
+/// State prefixes of a still-open claim: such a row is never DONE even when
+/// its prose mentions DONE (matched case-insensitively).
+const OPEN_STATE_PREFIXES: [&str; 5] = ["IN PROGRESS", "AT REVIEW", "INTERRUPTED", "BLOCKED", "CLAIMED"];
 const CLAIMS_HEADER: &str = "| Story | Claimed by | Since (UTC) | Released (UTC) | State / handoff |";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -258,8 +268,10 @@ struct ClaimRow {
 impl ClaimRow {
     fn is_open(&self) -> bool { self.released.is_empty() }
     fn is_done(&self) -> bool {
-        let stripped = self.state.trim_start_matches(|c: char| c == '*' || c == '~' || c.is_whitespace());
-        contains_word(&self.state, "DONE") && !stripped.starts_with("IN PROGRESS")
+        let stripped = self.state
+            .trim_start_matches(|c: char| c == '*' || c == '~' || c.is_whitespace())
+            .to_uppercase();
+        contains_word(&self.state, "DONE") && !OPEN_STATE_PREFIXES.iter().any(|p| stripped.starts_with(p))
     }
     fn label(&self) -> String { format!("line {}: '{}'", self.line, self.story_key) }
 }
@@ -328,18 +340,25 @@ fn parse_claims(doc: &str) -> (Vec<ClaimRow>, Vec<String>) {
     (rows, errors)
 }
 
-/// Context words: a `PR #N` right after one of these is not the row's own PR.
-const CONTEXT_CITE_PREFIXES: [&str; 3] = ["follow-up to", "merged", "supersedes"];
+/// True when the text before a `PR #N` cite ends with the whole words
+/// "follow-up to" or "supersedes", optionally followed by one "merged".
+fn is_context_cite(before: &str) -> bool {
+    let lower = before.to_lowercase();
+    let mut words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || c == '*' || c == '~')
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.last() == Some(&"merged") { words.pop(); }
+    words.ends_with(&["follow-up", "to"]) || words.ends_with(&["supersedes"])
+}
 
-/// The row's OWN PR numbers, cited as `PR #N` in a cell; cites right after
-/// a context word ("follow-up to", "merged", "supersedes") are skipped.
+/// The row's OWN PR numbers, cited as `PR #N` in a cell; context cites
+/// (see `is_context_cite`) are skipped.
 fn cited_prs(cell: &str) -> Vec<u32> {
     cell.match_indices("PR #")
         .filter_map(|(i, m)| {
-            let before = cell[..i]
-                .trim_end_matches(|c: char| c == '*' || c == '~' || c.is_whitespace())
-                .to_lowercase();
-            if CONTEXT_CITE_PREFIXES.iter().any(|p| before.ends_with(p)) { return None; }
+            if is_context_cite(&cell[..i]) { return None; }
             let digits: String = cell[i + m.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
             digits.parse().ok()
         })
@@ -360,15 +379,47 @@ fn merged_prs_from_subjects(log: &str) -> BTreeSet<u32> {
 
 /// Merged PR numbers from GitHub via gh; empty (silent fallback to the
 /// subject heuristic) when gh is missing, unauthenticated or fails.
+/// gh is bounded by a deadline (spawn + try_wait poll, kill on timeout).
 fn merged_prs_from_gh() -> BTreeSet<u32> {
-    Command::new("gh")
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    const GH_LIMIT: usize = 500;
+    const GH_DEADLINE: Duration = Duration::from_secs(15);
+    let limit = GH_LIMIT.to_string();
+    let Ok(mut child) = Command::new("gh")
         .args(["pr", "list", "-R", "clement-bou/on-internet", "--state", "merged",
-               "--limit", "500", "--json", "number", "-q", ".[].number"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
-        .unwrap_or_default()
+               "--limit", limit.as_str(), "--json", "number", "-q", ".[].number"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else { return BTreeSet::new() };
+    // drain stdout on a thread so a full pipe cannot stall the child
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if start.elapsed() < GH_DEADLINE => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !ok { return BTreeSet::new(); }
+    let set: BTreeSet<u32> = out.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    if set.len() >= GH_LIMIT {
+        eprintln!("doc_lint check 6 WARN: gh merged-PR list hit --limit {GH_LIMIT}, older merges may be missing (raise the limit)");
+    }
+    set
 }
 
 fn is_utc_stamp(s: &str) -> bool { is_utc_date(s) || is_utc_datetime(s) }
@@ -384,15 +435,24 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 /// Minutes since epoch for a UTC date (00:00) or datetime stamp; None when
-/// the shape is wrong or a field is out of range (month 1-12, day 1-31,
-/// hour < 24, minute < 60).
+/// the shape is wrong or a field is out of range (month 1-12, day valid for
+/// the month incl. leap Februaries, hour < 24, minute < 60).
 fn stamp_minutes(s: &str) -> Option<i64> {
     if !is_utc_stamp(s) { return None; }
     let n = |r: std::ops::Range<usize>| s[r].parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (h, mi) = if s.len() == 16 { (n(11..13)?, n(14..16)?) } else { (0, 0) };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h >= 24 || mi >= 60 { return None; }
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) || h >= 24 || mi >= 60 { return None; }
     Some(days_from_civil(y, m, d) * 1440 + h * 60 + mi)
 }
 
@@ -418,7 +478,7 @@ fn evaluate_claims(doc: &str, merged: &BTreeSet<u32>, now: Option<i64>) -> (Vec<
         // (b) open row citing a PR already merged on main
         if r.is_open() {
             for n in cited_prs(&r.state).into_iter().filter(|n| merged.contains(n)) {
-                v.push(format!("(b) {} cites PR #{n}, merged on origin/main, but Released is empty — release the claim", r.label()));
+                v.push(format!("(b) {} cites PR #{n}, merged (origin/main subject or gh), but Released is empty — release the claim", r.label()));
             }
         }
         // (c) range + ordering (pure shape errors: strict parse above)
@@ -564,6 +624,31 @@ mod claims_selftests {
     }
 
     #[test]
+    fn open_state_prefixes_case_insensitive() {
+        let a = "| S19 | a | 2026-11-26 10:00 | | In progress — round 1 DONE |";
+        let b = "| S20 | a | 2026-11-26 10:00 | | AT REVIEW — round 1 DONE, round 2 pending |";
+        let c = "| S21 | a | 2026-11-26 10:00 | | ~~interrupted~~ — part DONE |";
+        let d = "| S22 | a | 2026-11-26 10:00 | | **Blocked** — DONE except deploy |";
+        let e = "| S23 | a | 2026-11-26 10:00 | | claimed; DONE nothing yet |";
+        assert!(eval(&[a, b, c, d, e], &[], None).0.is_empty());
+    }
+
+    #[test]
+    fn merged_own_pr_fires_rule_b() {
+        for state in ["IN PROGRESS — merged PR #80, CD pending", "IN PROGRESS — **merged** PR #80",
+                      "IN PROGRESS — unmerged PR #80", "IN PROGRESS — superseded PR #80"] {
+            let row = format!("| S24 | a | 2026-11-26 10:00 | | {state} |");
+            let (v, _) = eval(&[row.as_str()], &[80], None);
+            assert_eq!(v.len(), 1, "{state}: {v:?}");
+            assert!(v[0].starts_with("(b)") && v[0].contains("PR #80"), "{v:?}");
+        }
+        assert!(is_context_cite("x (follow-up to merged "));
+        assert!(is_context_cite("**Supersedes** "));
+        assert!(!is_context_cite("follow-up to merged merged "));
+        assert!(!is_context_cite("xsupersedes "));
+    }
+
+    #[test]
     fn in_progress_state_is_never_done() {
         let prose = "| S14 | a | 2026-11-26 10:00 | | IN PROGRESS — round 1 DONE, round 2 pending |";
         let bold = "| S14 | a | 2026-11-20 10:00 | 2026-11-21 | **IN PROGRESS** — DONE soon |";
@@ -611,9 +696,16 @@ mod claims_selftests {
     fn merged_subjects_parse() {
         let m = merged_prs_from_subjects("feat: x (#77)\nfix: y (#17) — ac69\ndocs: z\nci: w (#5)  \n");
         assert_eq!(m.into_iter().collect::<Vec<_>>(), vec![5, 77]);
-        assert_eq!(cited_prs("merged PR #46 and PR #7, not #8"), vec![7]);
+        assert_eq!(cited_prs("merged PR #46 and PR #7, not #8; supersedes PR #9"), vec![46, 7]);
         assert_eq!(stamp_minutes("1970-01-02 00:01"), Some(1441));
         assert_eq!(stamp_minutes("2026-13-45 99:99"), None);
+        assert_eq!(stamp_minutes("2026-02-31"), None);
+        assert_eq!(stamp_minutes("2026-02-29"), None);
+        assert_eq!(stamp_minutes("2026-04-31"), None);
+        assert!(stamp_minutes("2028-02-29").is_some());
+        assert_eq!(stamp_minutes("1900-02-29"), None);
+        assert!(stamp_minutes("2000-02-29").is_some());
+        assert!(stamp_minutes("2026-12-31 23:59").is_some());
         assert!(now_minutes().is_some());
     }
 }
