@@ -27,6 +27,14 @@ versioning follows [SemVer](https://semver.org/).
   cap, name `^[A-Z][A-Z0-9_]{0,63}$`; audit events `secret_*` (names only);
   git-mirror manifest gains a metadata-only `secrets:` section.
 - e2e ac73-ac88 + unit tests in src/secrets.rs.
+### F11 — factory: ROADMAP claims-table ratchet (doc_lint check 6)
+- `tests/doc_lint.rs` check 6 parses the "Claims in progress" table of
+  `../on-internet-doc/ROADMAP.md` and fails on: a story with both an open
+  and a DONE row, an open claim citing a PR already merged on origin/main,
+  malformed or out-of-order Since/Released, DONE with an empty Released.
+  Claims open for more than 24 h only warn. Skips cleanly in CI (no doc
+  sibling); 8 synthetic self-tests always run. Caught 3 real drifts on its
+  first run (duplicate F10 row, unreleased #77 and F0-F6 claims).
 
 ### E4 — backups: nightly Garage data snapshots beside the git mirror (#17)
 - Nightly snapshot job (`backup.hour_utc` UTC, manual `POST
