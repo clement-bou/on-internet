@@ -7928,3 +7928,393 @@ fn zz_e2e_skip_census() {
         );
     }
 }
+
+// ---------- E5-S1b S3 credentials confinement (#83, ADR-0024 OQ12): ac89-ac92 ----------
+// Appended only. Own instance starter: a `storage:` section with a PRE-SEEDED
+// per-app S3 key (canary access/secret, so ensure_app_key short-circuits and
+// never calls Garage) + an ssh PATH wrapper logging every local ssh argv
+// element to <dir>/ssh.argv.log — the platform-side argv sweep (the command
+// line visible in `ps` on the control host).
+
+/// The S3_* variable names an app container can receive (mirrors
+/// vps::S3_ENV_KEYS).
+const S3_KEYS: [&str; 5] = ["S3_ENDPOINT", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_REGION", "S3_BUCKET"];
+/// The four S3_* vars present even without a linked bucket.
+const S3_KEYS_BASE: [&str; 4] = ["S3_ENDPOINT", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_REGION"];
+
+/// Handle of a start_s3_instance: the instance plus the canary values and
+/// the site names (unique per tag — the podman NETWORK name is not salted,
+/// so parallel tests must not share a user/site pair).
+struct S3Inst {
+    i: Instance,
+    access: String,
+    secret: String,
+    endpoint: String,
+    site: String,
+    site2: String,
+}
+
+/// ssh wrapper: logs every argv element of every local `ssh` call (one per
+/// line) to <dir>/ssh.argv.log, then execs the real ssh. Lets the tests
+/// sweep the platform-side argv for canary values.
+fn write_ssh_argv_wrapper(dir: &std::path::Path) -> std::path::PathBuf {
+    let bindir = dir.join("bin");
+    std::fs::create_dir_all(&bindir).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> {}\nexec /usr/bin/ssh \"$@\"\n",
+        dir.join("ssh.argv.log").display()
+    );
+    let p = bindir.join("ssh");
+    std::fs::write(&p, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bindir
+}
+
+/// E5-S1b instance: start_secrets_instance + `storage:` (pre-seeded per-app
+/// S3 key = canary values, garage_bin=/bin/true so any garage call is a
+/// no-op) + ssh argv wrapper on the child PATH. Returns (instance, canary
+/// access, canary secret, S3 endpoint value used in the config).
+async fn start_s3_instance(tag: &str, fake_podman: bool) -> S3Inst {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
+    let salt = env_salt(&dir.join("www").display().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = free_port();
+    let smtp = SmtpSink::start().await;
+    let internal_secret = rand_hex(32);
+    let session_secret = rand_hex(32);
+    let user = whoami();
+    let podman_bin = if fake_podman { write_fake_podman(&dir).display().to_string() } else { String::new() };
+    let ssh_wrap = write_ssh_argv_wrapper(&dir);
+    let path = format!("{}:{}", ssh_wrap.display(), std::env::var("PATH").unwrap_or_default());
+    let canary_access = format!("AKIAE5S3{}", rand_hex(10).to_uppercase());
+    let canary_secret = format!("s3secret-{}", rand_hex(24));
+    let endpoint = format!("http://e5s3-endpoint-{tag}.invalid:3900");
+    // unique site names per tag: the podman network name oi-net-<user>-<site>
+    // is NOT salted, parallel tests must not share a user/site pair
+    let site = format!("s3{}", tag.trim_start_matches("e5-").replace('-', ""));
+    let site2 = format!("{site}x");
+    let cfg = format!(
+        r#"server:
+  listen: 127.0.0.1:{port}
+  public_url: http://127.0.0.1:{port}
+kubernetes:
+  namespace: mssf
+  site_image: nginx:alpine
+  node_ip: 127.0.0.1
+  max_html_bytes: 900000
+auth:
+  session_secret: {session_secret}
+  default_max_sites: 50
+  token_ttl_secs: 3600
+  session_idle_ttl_secs: 3600
+  users: []
+default_environment: vps-test
+environments:
+  vps-test:
+    type: vps
+    host: 127.0.0.1
+    user: {user}
+    webroot: {webroot}
+    apps_root: {apps_root}
+    path_base: http://127.0.0.1:{port}
+    subdomain_base: e2e.local
+    podman_bin: {podman_bin}
+auth_request_secret: {internal_secret}
+secrets:
+  backend: builtin
+  store_file: {store_file}
+  key_file: {key_file}
+storage:
+  backend: hosted
+  garage_config: {garage_toml}
+  garage_bin: /bin/true
+  app_s3_endpoint: {endpoint}
+  buckets:
+    - full_name: admin-{site}-data
+      name: {site}-data
+      owner: admin
+      created_at: 0
+      site: {site}
+  app_keys:
+    - owner: admin
+      site: {site}
+      access_key: {canary_access}
+      secret_key: {canary_secret}
+      created_at: 0
+    - owner: admin
+      site: {site2}
+      access_key: {canary_access}
+      secret_key: {canary_secret}
+      created_at: 0
+smtp:
+  enabled: true
+  host: 127.0.0.1
+  port: {smtp_port}
+  encryption: none
+  username: ""
+  password: ""
+  from: "on-internet test <no-reply@on-internet.cloud>"
+ops:
+  enabled: false
+  notify_email: ops-admin@example.test
+  interval_secs: 0
+  cert_path: ""
+  storage_threshold_mb: 0
+  cooldown_secs: 900
+git:
+  enabled: false
+  remote: ""
+  branch: main
+  workdir: {workdir}
+  identity_file: ""
+"#,
+        webroot = dir.join("www").display(),
+        apps_root = dir.join("apps").display(),
+        workdir = dir.join("repo-work").display(),
+        store_file = dir.join("secrets.json").display(),
+        key_file = dir.join("secrets.key").display(),
+        garage_toml = dir.join("garage.toml").display(),
+        smtp_port = smtp.port,
+        podman_bin = if podman_bin.is_empty() { "podman".to_string() } else { podman_bin },
+        endpoint = endpoint,
+        canary_access = canary_access,
+        canary_secret = canary_secret,
+        site = site,
+        site2 = site2,
+    );
+    std::fs::write(dir.join("garage.toml"), "# fake garage config (garage_bin=/bin/true never reads it)\n").unwrap();
+    let cfg_path = dir.join("config.yaml");
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let stdout_file = std::fs::File::create(dir.join("stdout.log")).unwrap();
+    let stderr_file = std::fs::File::create(dir.join("stderr.log")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
+        .env("ON_INTERNET_CONFIG", &cfg_path)
+        .env("RUST_LOG", "on_internet=debug,info")
+        .env("PATH", &path)
+        .stdout(stdout_file)
+        .stderr(stderr_file)
+        .spawn()
+        .expect("spawn on-internet (s3 instance)");
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let mut up = false;
+    for _ in 0..150 {
+        if let Ok(r) = client.get(format!("{base}/healthz")).send().await {
+            if r.status().is_success() { up = true; break; }
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            panic!("binary died before listening (see {:?})", dir.join("stderr.log"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "healthz never reached (s3 instance)");
+    let admin_token = std::fs::read_to_string(dir.join("config.yaml.bootstrap-token")).unwrap().trim().to_string();
+    let bootstrap_password = std::fs::read_to_string(dir.join("config.yaml.bootstrap-password")).unwrap().trim().to_string();
+    let mut i = Instance {
+        base,
+        dir: dir.clone(),
+        child,
+        client,
+        smtp,
+        admin_token,
+        admin_password: bootstrap_password.clone(),
+        internal_secret,
+        salt,
+    };
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": bootstrap_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "bootstrap admin login (s3 harness)");
+    let cookie = session_cookie(&res).expect("bootstrap session cookie");
+    let csrf = csrf_for(&i, &cookie);
+    let new_password = format!("E2e-{}", rand_hex(24));
+    let res = i.req("POST", "/auth/set-password").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("x-oi-csrf", &csrf)
+        .json(&serde_json::json!({ "current_password": bootstrap_password, "new_password": new_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "forced password change (s3 harness)");
+    i.admin_password = new_password.clone();
+    let mut res = i.req("POST", "/users/admin/tokens/principal/rotate").await
+        .bearer_auth(&i.admin_token)
+        .send().await.unwrap();
+    if res.status() != 200 {
+        let res2 = i.req("POST", "/auth/login").await
+            .json(&serde_json::json!({ "login": "admin", "password": new_password }))
+            .send().await.unwrap();
+        assert_eq!(res2.status(), 200, "re-login for token rollout (s3 harness)");
+        let cookie2 = session_cookie(&res2).expect("session for rollout");
+        let csrf2 = csrf_for(&i, &cookie2);
+        res = i.req("POST", "/users/admin/tokens/principal/rotate").await
+            .header(reqwest::header::COOKIE, &cookie2)
+            .header("x-oi-csrf", &csrf2)
+            .send().await.unwrap();
+    }
+    assert_eq!(res.status(), 200, "token rollout (s3 harness)");
+    let rotated: Value = res.json().await.unwrap();
+    i.admin_token = rotated["token"].as_str().unwrap().to_string();
+    assert!(!i.admin_token.is_empty());
+    S3Inst { i, access: canary_access, secret: canary_secret, endpoint, site, site2 }
+}
+
+/// ac89 — WHEN an app with S3 storage is built THEN no S3 value appears in
+/// any argv (local ssh command line, podman argv log); the values travel on
+/// stdin of `podman secret create` and the run line mounts each one ro at
+/// /run/secrets/S3_*.
+#[tokio::test]
+async fn ac89_s3_values_never_in_argv_stdin_only_mounts() {
+    if !e2e_ssh_gate_strict("ac89_s3_values_never_in_argv_stdin_only_mounts") { return; }
+    let s = start_s3_instance("e5-ac89", true).await;
+    let i = &s.i;
+    let (access, secret, endpoint) = (&s.access, &s.secret, &s.endpoint);
+    mcp_create_app(i, &i.admin_token, &s.site).await;
+    let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
+    let stdinlog = std::fs::read_to_string(i.dir.join("podman.stdin.log")).unwrap_or_default();
+    let sshlog = std::fs::read_to_string(i.dir.join("ssh.argv.log")).unwrap_or_default();
+    let bucket = format!("admin-{}-data", s.site);
+    for v in [access, secret, endpoint, &bucket] {
+        assert!(!argv.contains(v), "ac89: S3 value in podman argv:\n{argv}");
+        assert!(!sshlog.contains(v), "ac89: S3 value in local ssh argv:\n{sshlog}");
+    }
+    assert!(!argv.contains("--env S3"), "ac89: --env S3_* still emitted:\n{argv}");
+    assert!(!sshlog.contains("--env S3"), "ac89: --env S3_* in an ssh command line:\n{sshlog}");
+    assert!(stdinlog.contains(secret) && stdinlog.contains(access), "ac89: canaries on stdin of secret create");
+    for k in S3_KEYS {
+        assert!(argv.contains(&format!("secret create oi-s3-admin-{}-{k} -", s.site)), "ac89: secret create for {k}:\n{argv}");
+    }
+    let run_lines: Vec<&str> = argv.lines().filter(|l| l.contains("run -d")).collect();
+    assert!(!run_lines.is_empty(), "ac89: a run line exists:\n{argv}");
+    for l in &run_lines {
+        assert!(!l.contains("--env S3"), "ac89: --env S3 on run: {l}");
+        for k in S3_KEYS {
+            assert!(
+                l.contains(&format!("--secret oi-s3-admin-{}-{k},type=mount,target=/run/secrets/{k},mode=0400", s.site)),
+                "ac89: ro mount for {k}: {l}"
+            );
+        }
+        assert!(l.contains("--env OI_SECRETS_DIR=/run/secrets"), "ac89: pointer env: {l}");
+    }
+    let build_lines: Vec<&str> = argv.lines().filter(|l| l.contains("build -t")).collect();
+    assert!(build_lines.iter().all(|l| !l.contains("--secret")), "ac89: build never receives a secret");
+    let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
+    assert!(!log.contains(secret) && !log.contains(access), "ac89: canary in the service log");
+}
+
+/// ac90 — file contract only: no `--env S3_*` at all (no env shim that
+/// would leak), the sole env flag is the non-secret pointer, and the MCP
+/// tool descriptions describe /run/secrets/S3_*.
+#[tokio::test]
+async fn ac90_s3_file_contract_no_env_shim_and_doc_text() {
+    if !e2e_ssh_gate_strict("ac90_s3_file_contract_no_env_shim_and_doc_text") { return; }
+    let s = start_s3_instance("e5-ac90", true).await;
+    let i = &s.i;
+    mcp_create_app(i, &i.admin_token, &s.site).await;
+    let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
+    let run_lines: Vec<&str> = argv.lines().filter(|l| l.contains("run -d")).collect();
+    assert!(!run_lines.is_empty(), "ac90: a run line exists:\n{argv}");
+    for l in &run_lines {
+        assert_eq!(l.matches("--env ").count(), 1, "ac90: exactly the pointer env flag, no S3 env: {l}");
+        assert!(l.contains("--env OI_SECRETS_DIR=/run/secrets"), "ac90: pointer: {l}");
+        for k in S3_KEYS {
+            assert!(l.contains(&format!("target=/run/secrets/{k}")), "ac90: file mount {k}: {l}");
+        }
+    }
+    let res = i.client
+        .post(format!("{}/mcp", i.base))
+        .bearer_auth(&i.admin_token)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    let tools = v["result"]["tools"].as_array().cloned().unwrap_or_default();
+    let all: String = tools.iter().filter_map(|t| t["description"].as_str()).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("/run/secrets/S3_SECRET_KEY"), "ac90: file contract in the tool descriptions");
+    assert!(!all.contains("in its environment: use any S3 client"), "ac90: env-var wording gone from the tool descriptions");
+}
+
+/// ac91 — real-podman pin: `podman inspect`, the container env and
+/// /proc/<pid>/environ carry no S3 value; /run/secrets/S3_SECRET_KEY inside
+/// the container holds the canary; the local ssh argv sweep is clean too.
+#[tokio::test]
+async fn ac91_real_podman_inspect_environ_and_mounted_file() {
+    if !e2e_ssh_gate_strict("ac91_real_podman_inspect_environ_and_mounted_file") { return; }
+    // real podman build/run/prune on the shared host: serialize like the
+    // other podman-heavy tests (#44 lock)
+    let _podman_lock = PodmanLock::acquire().await;
+    let s = start_s3_instance("e5-ac91", false).await;
+    let i = &s.i;
+    let (access, secret) = (&s.access, &s.secret);
+    // real build + run: tiny listener from the locally available python image
+    let files = serde_json::json!({
+        "Dockerfile": "FROM docker.io/library/python:3-alpine\nCOPY main.py .\nCMD [\"python3\", \"main.py\"]\n",
+        "main.py": "import socket, time\ns = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('0.0.0.0', 8080)); s.listen(16)\nwhile True:\n    try:\n        c, _ = s.accept(); c.close()\n    except OSError:\n        time.sleep(0.2)\n"
+    });
+    let v = mcp_tool(i, &i.admin_token, "create_site", serde_json::json!({
+        "name": s.site, "kind": "app", "files": files, "public": false
+    })).await;
+    assert!(!mcp_is_error(&v), "ac91 create_site: {}", mcp_text(&v));
+    let names = ssh_host_out("podman ps --format '{{.Names}}'").unwrap_or_default();
+    let ctr = names.lines().find(|l| l.contains(&s.site)).expect("ac91: app container running").to_string();
+    let inspect = ssh_host_out(&format!("podman inspect {ctr}")).unwrap_or_default();
+    assert!(!inspect.contains(secret) && !inspect.contains(access), "ac91: canary in podman inspect");
+    let cenv = ssh_host_out(&format!("podman inspect -f '{{{{.Config.Env}}}}' {ctr}")).unwrap_or_default();
+    assert!(!cenv.contains("S3_"), "ac91: S3_* in the container env: {cenv}");
+    let pid = ssh_host_out(&format!("podman inspect -f '{{{{.State.Pid}}}}' {ctr}")).unwrap_or_default();
+    let pid = pid.trim();
+    assert!(!pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()), "ac91: pid: {pid}");
+    let environ = ssh_host_out(&format!("tr '\\0' '\\n' < /proc/{pid}/environ")).unwrap_or_default();
+    assert!(!environ.contains(secret) && !environ.contains(access), "ac91: canary in /proc/{pid}/environ");
+    assert!(!environ.contains("S3_SECRET_KEY"), "ac91: S3 env in /proc environ");
+    let f = ssh_host_out(&format!("podman exec {ctr} cat /run/secrets/S3_SECRET_KEY")).unwrap_or_default();
+    assert_eq!(f.trim(), secret, "ac91: the mounted file holds the value");
+    let ls = ssh_host_out(&format!("podman exec {ctr} ls /run/secrets")).unwrap_or_default();
+    for k in S3_KEYS {
+        assert!(ls.contains(k), "ac91: /run/secrets/{k} mounted: {ls}");
+    }
+    let sshlog = std::fs::read_to_string(i.dir.join("ssh.argv.log")).unwrap_or_default();
+    assert!(!sshlog.contains(secret) && !sshlog.contains(access), "ac91: canary in a local ssh argv");
+    assert!(!sshlog.contains("--env S3"), "ac91: --env S3 in an ssh command line");
+}
+
+/// ac92 — lifecycle: rename materializes the oi-s3-* secrets under the NEW
+/// name and sweeps the old-name ones; delete removes them all; no canary in
+/// any argv.
+#[tokio::test]
+async fn ac92_s3_secret_lifecycle_rename_and_delete() {
+    if !e2e_ssh_gate_strict("ac92_s3_secret_lifecycle_rename_and_delete") { return; }
+    let s = start_s3_instance("e5-ac92", true).await;
+    let i = &s.i;
+    let (access, secret) = (&s.access, &s.secret);
+    mcp_create_app(i, &i.admin_token, &s.site).await;
+    let state = |i: &Instance| std::fs::read_to_string(i.dir.join("podman.state.secrets")).unwrap_or_default();
+    for k in S3_KEYS {
+        assert!(state(i).contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: created {k}: {}", state(i));
+    }
+    // rename site -> site2 (a key for site2 is pre-seeded, so the mint is
+    // a no-op; the bucket re-link happens AFTER the S3 env is computed, so
+    // the renamed app gets the 4 base keys, no S3_BUCKET)
+    let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": s.site, "new_name": s.site2 })).await;
+    assert!(!mcp_is_error(&v), "ac92 rename: {}", mcp_text(&v));
+    let st = state(i);
+    for k in S3_KEYS {
+        assert!(!st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: old-name secret {k} swept: {st}");
+    }
+    for k in S3_KEYS_BASE {
+        assert!(st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site2)), "ac92: new-name secret {k}: {st}");
+    }
+    let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
+    assert!(argv.contains(&format!("oi-s3-admin-{}-S3_SECRET_KEY", s.site2)), "ac92: new-name mount on the re-run: {argv}");
+    let v = mcp_tool(i, &i.admin_token, "delete_site", serde_json::json!({ "name": s.site2 })).await;
+    assert!(!mcp_is_error(&v), "ac92 delete: {}", mcp_text(&v));
+    let st = state(i);
+    for k in S3_KEYS {
+        assert!(!st.contains(&format!("oi-s3-admin-{}-{k}", s.site2)), "ac92: deleted app's secret {k} removed: {st}");
+    }
+    assert!(!argv.contains(secret) && !argv.contains(access), "ac92: canary in argv:\n{argv}");
+    // the garage key-delete on site delete also goes through stdin
+    // (garage_cred): no key id in any local ssh command line
+    let sshlog = std::fs::read_to_string(i.dir.join("ssh.argv.log")).unwrap_or_default();
+    assert!(!sshlog.contains(secret) && !sshlog.contains(access), "ac92: canary in a local ssh argv (garage_cred leak):\n{sshlog}");
+}

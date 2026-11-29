@@ -400,17 +400,21 @@ pub async fn rename_app(
     let new_ctr = app_container_name(env, user, to);
     let old_net = app_network_name(user, from);
     let new_net = app_network_name(user, to);
-    let mut env_flags = s3_env
-        .map(|vars| vars.iter().map(|(k, v)| format!("--env {}={}", shq(k), shq(v))).collect::<Vec<_>>().join(" "))
-        .unwrap_or_default();
+    // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
+    // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
+    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, to, s3_env).await?;
     // E5 (ac82): the rename carries the grants (the store was updated by the
     // caller) - materialize them for the NEW site name before the re-run.
     let mounts = materialize_app_secrets(env, user, to).await.unwrap_or_default();
-    let secret_flags = secret_mount_flags(&mounts);
-    if !mounts.is_empty() {
-        if !env_flags.is_empty() {
-            env_flags.push(' ');
+    let mut secret_flags = secret_mount_flags(&mounts);
+    if !s3_flags.is_empty() {
+        if !secret_flags.is_empty() {
+            secret_flags.push(' ');
         }
+        secret_flags.push_str(&s3_flags);
+    }
+    let mut env_flags = String::new();
+    if !mounts.is_empty() || !s3_names.is_empty() {
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
     }
     let pb = pb(env);
@@ -420,7 +424,15 @@ pub async fn rename_app(
         fpv = shq(&from_pv), tpv = shq(&to_pv),
         oc = old_ctr, nc = new_ctr, on = old_net, nn = new_net, env_flags = env_flags, secret_flags = secret_flags,
     );
-    run_ssh(env, &remote, None).await?;
+    if let Err(e) = run_ssh(env, &remote, None).await {
+        // E5-S1b: fail-closed — the new-name S3 secrets must not linger.
+        for sn in &s3_names {
+            let _ = remove_podman_secret(env, sn).await;
+        }
+        return Err(e);
+    }
+    // ac92: the S3 secrets moved to the new name — sweep the old-name ones.
+    let _ = remove_s3_podman_secrets(env, user, from).await;
     regen_app_map(env).await?;
     Ok(())
 }
@@ -637,6 +649,67 @@ pub async fn remove_app_podman_secrets(env: &Environment, user: &str, name: &str
     Ok(())
 }
 
+/// E5-S1b (#83, ac89/ac90): the S3_* values of an app NEVER cross an argv
+/// (ssh command line, podman argv, `podman inspect`, /proc/*/environ). Each
+/// one becomes a podman secret `oi-s3-<user>-<site>-<S3_KEY>` created from
+/// SSH stdin (ac78 pattern) and mounted read-only at /run/secrets/<S3_KEY>.
+/// user/site are check_ns-validated upstream, so the name charset is safe.
+pub fn s3_secret_name(user: &str, site: &str, key: &str) -> String {
+    format!("oi-s3-{user}-{site}-{key}")
+}
+
+/// E5-S1b (ac92): the fixed list of S3_* variable names an app can receive
+/// — the sweep list for lifecycle cleanup (delete / convert / rename-away).
+pub const S3_ENV_KEYS: [&str; 5] = [
+    "S3_ENDPOINT",
+    "S3_ACCESS_KEY",
+    "S3_SECRET_KEY",
+    "S3_REGION",
+    "S3_BUCKET",
+];
+
+/// E5-S1b (ac89/ac90): materialize the S3 env of an app as podman secrets
+/// (value on SSH stdin only, never argv) and return (created secret names,
+/// `--secret ...` mount flags). No `--env S3_*` is emitted anywhere.
+/// Fail-closed: on error the secrets created so far are removed.
+pub async fn materialize_s3_secrets(
+    env: &Environment,
+    user: &str,
+    site: &str,
+    s3_env: Option<&[(String, String)]>,
+) -> Result<(Vec<String>, String)> {
+    let mut created: Vec<String> = Vec::new();
+    let mut flags = String::new();
+    for (k, v) in s3_env.unwrap_or(&[]) {
+        let name = s3_secret_name(user, site, k);
+        if let Err(e) = create_podman_secret(env, &name, v.as_bytes()).await {
+            for sn in &created {
+                let _ = remove_podman_secret(env, sn).await;
+            }
+            return Err(e.context(format!("podman secret {name} for {user}/{site}")));
+        }
+        created.push(name.clone());
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push_str(&format!(
+            "--secret {},type=mount,target=/run/secrets/{},mode=0400",
+            shq(&name),
+            shq(k)
+        ));
+    }
+    Ok((created, flags))
+}
+
+/// E5-S1b (ac92): remove every `oi-s3-*` podman secret of a site (app
+/// deleted, converted to static, or renamed away). Best effort, idempotent.
+pub async fn remove_s3_podman_secrets(env: &Environment, user: &str, site: &str) -> Result<()> {
+    for k in S3_ENV_KEYS {
+        remove_podman_secret(env, &s3_secret_name(user, site, k)).await?;
+    }
+    Ok(())
+}
+
 /// E5 (ac81/ac82): re-run the app container from its EXISTING image (no
 /// rebuild) with the current grants materialized as podman secrets.
 /// `preview` selects the -pv slot. On failure the podman secrets created
@@ -653,20 +726,19 @@ pub async fn rerun_app_container(
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
     let net = app_network_name(user, name);
     let mounts = materialize_app_secrets(env, user, name).await?;
-    let secret_flags = secret_mount_flags(&mounts);
-    let mut env_flags = s3_env
-        .map(|vars| {
-            vars.iter()
-                .map(|(k, v)| format!("--env {}={}", shq(k), shq(v)))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    if !mounts.is_empty() {
-        // non-secret pointer (the *_FILE convention covers most frameworks)
-        if !env_flags.is_empty() {
-            env_flags.push(' ');
+    // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
+    // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
+    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env).await?;
+    let mut secret_flags = secret_mount_flags(&mounts);
+    if !s3_flags.is_empty() {
+        if !secret_flags.is_empty() {
+            secret_flags.push(' ');
         }
+        secret_flags.push_str(&s3_flags);
+    }
+    let mut env_flags = String::new();
+    if !mounts.is_empty() || !s3_names.is_empty() {
+        // non-secret pointer (the *_FILE convention covers most frameworks)
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
     }
     let pb = pb(env);
@@ -676,6 +748,9 @@ pub async fn rerun_app_container(
     if let Err(e) = run_ssh(env, &remote, None).await {
         for m in &mounts {
             let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
+        }
+        for sn in &s3_names {
+            let _ = remove_podman_secret(env, sn).await;
         }
         return Err(e);
     }
@@ -857,26 +932,24 @@ async fn build_run_app(
 ) -> Result<()> {
     let d = shq(&if preview { pv_app_dir(env, user, name) } else { app_dir(env, user, name) });
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
-    // #14 : credentials S3 du owner injectés comme env du conteneur
-    // (option du mode VPS standalone — absent si stockage non configuré).
-    // Clé/valeurs échappées pour le shell : jamais de -e HOSTILE=1.
-    let mut env_flags = s3_env
-        .map(|vars| {
-            vars.iter()
-                .map(|(k, v)| format!("--env {}={}", shq(k), shq(v)))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
+    // E5-S1b (#83, ac89/ac90): the per-app S3 credentials are NO longer
+    // injected as `--env` (they leaked through ssh/podman argv, podman
+    // inspect and /proc/*/environ). Each S3_* value becomes a podman
+    // secret created from SSH stdin and mounted ro at /run/secrets/S3_*.
+    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env).await?;
     // E5 (#28, ac78/ac79): materialize the app's granted secrets as podman
     // secrets BEFORE the run — the value travels on SSH stdin only, never
     // in any argv, and `podman build` never receives a secret.
     let mounts = materialize_app_secrets(env, user, name).await?;
-    let secret_flags = secret_mount_flags(&mounts);
-    if !mounts.is_empty() {
-        if !env_flags.is_empty() {
-            env_flags.push(' ');
+    let mut secret_flags = secret_mount_flags(&mounts);
+    if !s3_flags.is_empty() {
+        if !secret_flags.is_empty() {
+            secret_flags.push(' ');
         }
+        secret_flags.push_str(&s3_flags);
+    }
+    let mut env_flags = String::new();
+    if !mounts.is_empty() || !s3_names.is_empty() {
         // non-secret pointer env (the *_FILE convention covers most frameworks)
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
     }
@@ -904,6 +977,10 @@ async fn build_run_app(
         // removed, the app must never keep a stale grant value (T8/ac81).
         for m in &mounts {
             let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
+        }
+        // E5-S1b (#83): same fail-closed sweep for the S3 secrets.
+        for sn in &s3_names {
+            let _ = remove_podman_secret(env, sn).await;
         }
         return Err(e);
     }
@@ -1220,6 +1297,8 @@ pub async fn convert_app_to_static(
     // podman secrets (the secrets survive in the vault; store update by the
     // caller in deploy.rs).
     let _ = remove_app_podman_secrets(env, user, name).await;
+    // E5-S1b (ac92): the S3 podman secrets go with the container too.
+    let _ = remove_s3_podman_secrets(env, user, name).await;
     let pb = pb(env);
     run_ssh(
         env,
@@ -1313,15 +1392,17 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
     // themselves survive in the vault — only the grants are dropped, the
     // store update is done by the caller in deploy.rs).
     let sec_cleanup = {
-        let ids = crate::secrets::with(|s| s.grant_ids_for_site(user, name)).unwrap_or_default();
-        if ids.is_empty() {
+        let mut names: Vec<String> = crate::secrets::with(|s| s.grant_ids_for_site(user, name))
+            .unwrap_or_default()
+            .iter()
+            .map(|id| podman_secret_name(id))
+            .collect();
+        // E5-S1b (ac92): the app's S3 podman secrets are removed with it too.
+        names.extend(S3_ENV_KEYS.iter().map(|k| s3_secret_name(user, name, k)));
+        if names.is_empty() {
             String::new()
         } else {
-            let list = ids
-                .iter()
-                .map(|id| shq(&podman_secret_name(id)))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let list = names.iter().map(|n| shq(n)).collect::<Vec<_>>().join(" ");
             format!("for s in {list}; do {pb} secret rm \"$s\" >/dev/null 2>&1 || true; done; ")
         }
     };

@@ -78,6 +78,22 @@ async fn garage(
         .with_context(|| format!("garage {args}"))
 }
 
+/// E5-S1b (#83, ac89): garage command carrying a credential (a key id) —
+/// the credential travels on SSH STDIN only (`k=$(cat); ... --key "$k"`),
+/// never in the ssh argv (visible in `ps` on the platform host and to the
+/// auditd root-command rules). `args` must reference it as `"$k"`.
+async fn garage_cred(env: &Environment, cfg: &Config, args: &str, cred: &str) -> Result<String> {
+    let bin = crate::providers::vps::shq(&cfg.storage.garage_bin);
+    let toml = cfg.storage.garage_config.as_deref().unwrap_or_default();
+    let remote = format!(
+        "k=$(cat); {bin} -c {} {args}",
+        crate::providers::vps::shq(toml)
+    );
+    crate::providers::vps::run_ssh_bytes(env, &remote, Some(cred.as_bytes()))
+        .await
+        .with_context(|| format!("garage {args}"))
+}
+
 /// Crée un bucket pour un user : quota de NOMBRE d'abord, puis le bucket
 /// S3 avec sa QUOTA DE TAILLE (hard limit côté store, défaut 100 Mo).
 /// `site` lie le bucket à une app : la clé par app (F3, ADR-0015) n'ouvre
@@ -259,14 +275,12 @@ pub async fn link_bucket_site(
                 .iter()
                 .find(|k| k.owner == owner && k.site == old)
             {
-                let _ = garage(
+                // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
+                let _ = garage_cred(
                     env,
                     &cfg0,
-                    &format!(
-                        "bucket deny --read --write {} --key {}",
-                        crate::providers::vps::shq(&full_name),
-                        crate::providers::vps::shq(&k.access_key)
-                    ),
+                    &format!("bucket deny --read --write {} --key \"$k\"", crate::providers::vps::shq(&full_name)),
+                    &k.access_key,
                 )
                 .await;
             }
@@ -566,14 +580,12 @@ pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry
         .map(|b| b.full_name.clone())
         .collect();
     for full_name in owned {
-        garage(
+        // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
+        garage_cred(
             env,
             &cfg0,
-            &format!(
-                "bucket allow --read --write {} --key {}",
-                crate::providers::vps::shq(&full_name),
-                crate::providers::vps::shq(&access)
-            ),
+            &format!("bucket allow --read --write {} --key \"$k\"", crate::providers::vps::shq(&full_name)),
+            &access,
         )
         .await?;
     }
@@ -608,14 +620,12 @@ pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str)
         .find(|k| k.owner == owner)
         .ok_or_else(|| anyhow!("clé S3 absente pour {owner}"))?;
     let env = storage_env(&cfg)?;
-    garage(
+    // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
+    garage_cred(
         env,
         &cfg,
-        &format!(
-            "bucket allow --read --write {} --key {}",
-            crate::providers::vps::shq(full_name),
-            crate::providers::vps::shq(&entry.access_key)
-        ),
+        &format!("bucket allow --read --write {} --key \"$k\"", crate::providers::vps::shq(full_name)),
+        &entry.access_key,
     )
     .await?;
     Ok(())
@@ -687,14 +697,12 @@ pub async fn ensure_app_key(
         .map(|b| b.full_name.clone())
         .collect();
     for full_name in linked {
-        garage(
+        // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
+        garage_cred(
             env,
             &cfg0,
-            &format!(
-                "bucket allow --read --write {} --key {}",
-                crate::providers::vps::shq(&full_name),
-                crate::providers::vps::shq(&access)
-            ),
+            &format!("bucket allow --read --write {} --key \"$k\"", crate::providers::vps::shq(&full_name)),
+            &access,
         )
         .await?;
     }
@@ -750,24 +758,24 @@ pub async fn allow_app_key_on_bucket(
         return Ok(()); // pas encore de clé : rien à faire
     };
     let env = storage_env(&cfg)?;
-    garage(
+    // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
+    garage_cred(
         env,
         &cfg,
-        &format!(
-            "bucket allow --read --write {} --key {}",
-            crate::providers::vps::shq(full_name),
-            crate::providers::vps::shq(&entry.access_key)
-        ),
+        &format!("bucket allow --read --write {} --key \"$k\"", crate::providers::vps::shq(full_name)),
+        &entry.access_key,
     )
     .await?;
     Ok(())
 }
 
-/// Variables d'environnement S3 à injecter dans le conteneur d'une APP
-/// (mode VPS standalone + stockage configuré). None = option OFF.
-/// F3 : la clé est celle de l'APP (scope : buckets liés à `site`),
-/// jamais la clé maître du user. La clé n'est JAMAIS exposée ailleurs
-/// que dans le conteneur.
+/// S3 variables for an app's container (VPS standalone mode + storage
+/// configured). None = option OFF. F3: the key is the APP's key (scope:
+/// buckets linked to `site`), never the user's master key. Since E5-S1b
+/// (#83, ac89/ac90) the provider materializes these pairs as podman secrets
+/// (value on SSH stdin) mounted read-only at /run/secrets/S3_* — they are
+/// NEVER `--env` flags anymore, so they never reach an argv, podman inspect
+/// or /proc/*/environ.
 pub async fn app_s3_env(
     state: &AppState,
     owner: &str,
@@ -819,13 +827,12 @@ pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result
         // on réessaie avec backoff au lieu de laisser une clé orpheline.
         let mut last_err = None;
         for attempt in 0..4u32 {
-            match garage(
+            // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
+            match garage_cred(
                 env,
                 &cfg0,
-                &format!(
-                    "key delete --yes {}",
-                    crate::providers::vps::shq(&entry.access_key)
-                ),
+                "key delete --yes \"$k\"",
+                &entry.access_key,
             )
             .await
             {
@@ -911,9 +918,10 @@ pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
         return Ok(());
     };
     if let Ok(env) = storage_env(&cfg0) {
-        let _ = garage(env, &cfg0, &format!("key delete --yes {}", crate::providers::vps::shq(&entry.access_key))).await;
+        // E5-S1b (#83): the key ids go via stdin, never the ssh argv.
+        let _ = garage_cred(env, &cfg0, "key delete --yes \"$k\"", &entry.access_key).await;
         for app_key in cfg0.storage.app_keys.iter().filter(|k| k.owner == owner) {
-            let _ = garage(env, &cfg0, &format!("key delete --yes {}", crate::providers::vps::shq(&app_key.access_key))).await;
+            let _ = garage_cred(env, &cfg0, "key delete --yes \"$k\"", &app_key.access_key).await;
         }
     }
     // PR #69 round-2 fix (R1/N1): purge the registry under the WRITE lock
