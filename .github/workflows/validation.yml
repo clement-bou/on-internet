@@ -27,6 +27,7 @@ jobs:
     env:
       APEX: https://on-internet.cloud
       APEX_HOST: on-internet.cloud
+      ADMIN: https://admin.on-internet.cloud
       REPORT: drift-report.md
     steps:
       - uses: actions/checkout@v4
@@ -59,9 +60,23 @@ jobs:
             if [ "$4" = "DRIFT" ]; then DRIFT=1; fi
           }
 
-          # 1. healthz must be 200
-          CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$APEX/healthz" || echo 000)
-          if [ "$CODE" = "200" ]; then row healthz 200 "$CODE" OK; else row healthz 200 "$CODE" DRIFT; fi
+          # 1. healthz must be 200. Since E1 phase 3 (apex vitrine, deployed
+          #    2026-11-19, #53) the apex 301-redirects to admin — intentional,
+          #    not drift (issue #79). Accept a direct 200 OR a 301 whose
+          #    Location targets admin; admin /healthz must be 200 and the
+          #    followed redirect (curl -L) must end at 200.
+          APEX_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$APEX/healthz" || echo 000)
+          APEX_REDIR=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 20 "$APEX/healthz" || echo '')
+          ADMIN_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$ADMIN/healthz" || echo 000)
+          FINAL_CODE=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 20 "$APEX/healthz" || echo 000)
+          if [ "$APEX_CODE" = "200" ] && [ "$FINAL_CODE" = "200" ]; then
+            row healthz "200 (direct, or 301->admin since E1 vitrine)" "$APEX_CODE->$FINAL_CODE (admin=$ADMIN_CODE)" OK
+          elif [ "$APEX_CODE" = "301" ] && [ "$ADMIN_CODE" = "200" ] && [ "$FINAL_CODE" = "200" ] \
+            && printf '%s' "$APEX_REDIR" | grep -qF "$ADMIN/"; then
+            row healthz "200 after 301->admin (E1 vitrine, #79)" "$APEX_CODE->$FINAL_CODE" OK
+          else
+            row healthz "200 (direct, or 301->admin with admin=200)" "$APEX_CODE->$FINAL_CODE (admin=$ADMIN_CODE, loc=$APEX_REDIR)" DRIFT
+          fi
 
           # 2. TLS cert must not expire within 14 days
           ENDDATE=$(openssl s_client -connect "$APEX_HOST:443" -servername "$APEX_HOST" </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2- || true)
