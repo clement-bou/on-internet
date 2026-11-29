@@ -14,6 +14,12 @@ use crate::store::Environment;
 
 /// Exécute une commande SSH distante. `stdin` alimente le shell distant.
 pub(crate) async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Result<String> {
+    run_ssh_bytes(env, remote_cmd, stdin.map(str::as_bytes)).await
+}
+
+/// Byte-exact variant of `run_ssh` — E5 (#28) secret values may be non
+/// UTF-8 and travel on stdin ONLY, never in any argv (ac78).
+pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<String> {
     let target = format!("{}@{}", env.user, env.host);
     let mut cmd = Command::new("ssh");
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new")
@@ -35,10 +41,10 @@ pub(crate) async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&
         .spawn()
         .with_context(|| format!("lancement ssh vers {}", env.host))?;
 
-    if let Some(html) = stdin {
+    if let Some(data) = stdin {
         use tokio::io::AsyncWriteExt;
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(html.as_bytes()).await?;
+            pipe.write_all(data).await?;
             pipe.shutdown().await?;
         }
     }
@@ -394,14 +400,25 @@ pub async fn rename_app(
     let new_ctr = app_container_name(env, user, to);
     let old_net = app_network_name(user, from);
     let new_net = app_network_name(user, to);
-    let env_flags = s3_env
+    let mut env_flags = s3_env
         .map(|vars| vars.iter().map(|(k, v)| format!("--env {}={}", shq(k), shq(v))).collect::<Vec<_>>().join(" "))
         .unwrap_or_default();
+    // E5 (ac82): the rename carries the grants (the store was updated by the
+    // caller) - materialize them for the NEW site name before the re-run.
+    let mounts = materialize_app_secrets(env, user, to).await.unwrap_or_default();
+    let secret_flags = secret_mount_flags(&mounts);
+    if !mounts.is_empty() {
+        if !env_flags.is_empty() {
+            env_flags.push(' ');
+        }
+        env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
+    }
+    let pb = pb(env);
     let remote = format!(
-        "set -e;          [ -d {fa} ] || {{ echo 'app {from} introuvable' >&2; exit 1; }};          [ ! -e {td} ] || {{ echo 'le nom {to} existe déjà' >&2; exit 1; }};          port=$(grep -o '\\\"app_port\\\":[0-9]*' {fd}/.on-internet.json | cut -d: -f2);          [ -n \"$port\" ] || {{ echo 'pas de port alloué' >&2; exit 1; }};          mv {fd} {td} && mv {fa} {ta};          [ -d {fpv} ] && mv {fpv} {tpv} || true;          (podman network inspect {nn} >/dev/null 2>&1 || podman network create --internal {nn});          (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage && podman network connect {nn} oi-garage) 2>/dev/null || true;          img=$(podman inspect -f '{{{{.ImageName}}}}' {oc} 2>/dev/null || echo {oc});          (podman rm -f {oc} 2>/dev/null || true); podman run -d --name {nc} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {nn} {env_flags} -p {APP_LOOPBACK}:$port:{APP_CONTAINER_PORT} \"$img\";          podman tag \"$img\" {nc} 2>/dev/null || true;                    (podman network disconnect {on} oi-garage 2>/dev/null || true); (podman network rm -f {on} 2>/dev/null || true)",
-        fd = shq(&from_dir), td = shq(&to_dir), fa = shq(&from_app), ta = shq(&to_app),
+        "set -e;          [ -d {fa} ] || {{ echo 'app {from} not found' >&2; exit 1; }};          [ ! -e {td} ] || {{ echo 'name {to} already exists' >&2; exit 1; }};          port=$(grep -o '\\\"app_port\\\":[0-9]*' {fd}/.on-internet.json | cut -d: -f2);          [ -n \"$port\" ] || {{ echo 'no allocated port' >&2; exit 1; }};          mv {fd} {td} && mv {fa} {tap};          [ -d {fpv} ] && mv {fpv} {tpv} || true;          ({pb} network inspect {nn} >/dev/null 2>&1 || {pb} network create --internal {nn});          ({pb} ps --format '{{{{.Names}}}}' | grep -qx oi-garage && {pb} network connect {nn} oi-garage) 2>/dev/null || true;          img=$({pb} inspect -f '{{{{.ImageName}}}}' {oc} 2>/dev/null || echo {oc});          ({pb} rm -f {oc} 2>/dev/null || true); {pb} run -d --name {nc} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {nn} {env_flags} {secret_flags} -p {APP_LOOPBACK}:$port:{APP_CONTAINER_PORT} \"$img\";          {pb} tag \"$img\" {nc} 2>/dev/null || true;                    ({pb} network disconnect {on} oi-garage 2>/dev/null || true); ({pb} network rm -f {on} 2>/dev/null || true)",
+        fd = shq(&from_dir), td = shq(&to_dir), fa = shq(&from_app), tap = shq(&to_app),
         fpv = shq(&from_pv), tpv = shq(&to_pv),
-        oc = old_ctr, nc = new_ctr, on = old_net, nn = new_net, env_flags = env_flags,
+        oc = old_ctr, nc = new_ctr, on = old_net, nn = new_net, env_flags = env_flags, secret_flags = secret_flags,
     );
     run_ssh(env, &remote, None).await?;
     regen_app_map(env).await?;
@@ -526,6 +543,144 @@ fn pv_container(env: &Environment, user: &str, name: &str) -> String {
 /// Préfixe podman : SSH non interactif n'a pas XDG_RUNTIME_DIR, requis
 /// pour le socket rootless de l'utilisateur.
 const PODMAN_PREFIX: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
+
+/// E5 (#28) config seam (ADR-0001): podman binary used by the remote
+/// commands. Default `podman`; the e2e harness substitutes a fake that
+/// records argv and stdin separately (ac78). Quoted for the remote shell.
+fn pb(env: &Environment) -> String {
+    let b = env.podman_bin.trim();
+    shq(if b.is_empty() { "podman" } else { b })
+}
+
+/// E5 (#28): podman secret name per grant — `oi-sec-<16 hex grant id>`,
+/// no `<owner>-<site>` parsing (robustness rule in the spec).
+pub fn podman_secret_name(grant_id: &str) -> String {
+    format!("oi-sec-{grant_id}")
+}
+
+/// E5 (#28): one mount per grant: read-only file at /run/secrets/<NAME>.
+#[derive(Clone)]
+pub struct SecretMount {
+    pub grant_id: String,
+    pub name: String,
+}
+
+pub fn secret_mount_flags(mounts: &[SecretMount]) -> String {
+    mounts
+        .iter()
+        .map(|m| {
+            format!(
+                "--secret {},type=mount,target=/run/secrets/{},mode=0400",
+                shq(&podman_secret_name(&m.grant_id)),
+                shq(&m.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// E5 (ac78): create one podman secret with the value on STDIN only —
+/// `podman secret create <id> -`. The value is never in any argv; an
+/// existing secret with the same id is removed first (rotation replaces
+/// the previous value, ac81).
+pub async fn create_podman_secret(env: &Environment, secret_name: &str, value: &[u8]) -> Result<()> {
+    let pb = pb(env);
+    let sn = shq(secret_name);
+    let remote = format!(
+        "{PODMAN_PREFIX}{pb} secret rm {sn} >/dev/null 2>&1 || true; {pb} secret create {sn} -"
+    );
+    run_ssh_bytes(env, &remote, Some(value)).await?;
+    Ok(())
+}
+
+/// E5: remove one podman secret (best effort — idempotent).
+pub async fn remove_podman_secret(env: &Environment, secret_name: &str) -> Result<()> {
+    let pb = pb(env);
+    let sn = shq(secret_name);
+    run_ssh(
+        env,
+        &format!("{PODMAN_PREFIX}{pb} secret rm {sn} >/dev/null 2>&1 || true"),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// E5 (ac78/ac79): materialize every granted secret of an app as a podman
+/// secret (value on SSH stdin, never argv) and return the mount list.
+/// On failure, the secrets created so far are removed (fail-closed: the
+/// app must never run on a half-materialized grant set).
+pub async fn materialize_app_secrets(env: &Environment, user: &str, name: &str) -> Result<Vec<SecretMount>> {
+    let grants = crate::secrets::with(|s| s.grants_with_values(user, name)).unwrap_or_default();
+    let mut mounts: Vec<SecretMount> = Vec::new();
+    for (grant_id, sname, value) in &grants {
+        if let Err(e) = create_podman_secret(env, &podman_secret_name(grant_id), value.as_bytes()).await {
+            for m in &mounts {
+                let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
+            }
+            return Err(e.context(format!("creating podman secret for grant of {user}/{name}")));
+        }
+        mounts.push(SecretMount {
+            grant_id: grant_id.clone(),
+            name: sname.clone(),
+        });
+    }
+    Ok(mounts)
+}
+
+/// E5 (ac82): remove all podman secrets of a site (app deleted/converted).
+pub async fn remove_app_podman_secrets(env: &Environment, user: &str, name: &str) -> Result<()> {
+    let ids = crate::secrets::with(|s| s.grant_ids_for_site(user, name)).unwrap_or_default();
+    for id in ids {
+        remove_podman_secret(env, &podman_secret_name(&id)).await?;
+    }
+    Ok(())
+}
+
+/// E5 (ac81/ac82): re-run the app container from its EXISTING image (no
+/// rebuild) with the current grants materialized as podman secrets.
+/// `preview` selects the -pv slot. On failure the podman secrets created
+/// for this run are removed: the app stays DOWN, never on the old value.
+pub async fn rerun_app_container(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    port: u16,
+    s3_env: Option<&[(String, String)]>,
+    preview: bool,
+) -> Result<()> {
+    check_ns(user, name)?;
+    let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
+    let net = app_network_name(user, name);
+    let mounts = materialize_app_secrets(env, user, name).await?;
+    let secret_flags = secret_mount_flags(&mounts);
+    let mut env_flags = s3_env
+        .map(|vars| {
+            vars.iter()
+                .map(|(k, v)| format!("--env {}={}", shq(k), shq(v)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if !mounts.is_empty() {
+        // non-secret pointer (the *_FILE convention covers most frameworks)
+        if !env_flags.is_empty() {
+            env_flags.push(' ');
+        }
+        env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
+    }
+    let pb = pb(env);
+    let remote = format!(
+        "{PODMAN_PREFIX}img=$({pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || echo {ctr}); ({pb} rm -f {ctr} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\""
+    );
+    if let Err(e) = run_ssh(env, &remote, None).await {
+        for m in &mounts {
+            let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
 
 /// Port localhost libre pour une nouvelle app : max(app_port)+1 (la
 /// plateforme est mono-processus, pas de course). Échoue si un port est
@@ -705,7 +860,7 @@ async fn build_run_app(
     // #14 : credentials S3 du owner injectés comme env du conteneur
     // (option du mode VPS standalone — absent si stockage non configuré).
     // Clé/valeurs échappées pour le shell : jamais de -e HOSTILE=1.
-    let env_flags = s3_env
+    let mut env_flags = s3_env
         .map(|vars| {
             vars.iter()
                 .map(|(k, v)| format!("--env {}={}", shq(k), shq(v)))
@@ -713,6 +868,18 @@ async fn build_run_app(
                 .join(" ")
         })
         .unwrap_or_default();
+    // E5 (#28, ac78/ac79): materialize the app's granted secrets as podman
+    // secrets BEFORE the run — the value travels on SSH stdin only, never
+    // in any argv, and `podman build` never receives a secret.
+    let mounts = materialize_app_secrets(env, user, name).await?;
+    let secret_flags = secret_mount_flags(&mounts);
+    if !mounts.is_empty() {
+        if !env_flags.is_empty() {
+            env_flags.push(' ');
+        }
+        // non-secret pointer env (the *_FILE convention covers most frameworks)
+        env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
+    }
     // F1+F2 (audit 2026-10-30) : réseau interne per-app. Créé si absent ;
     // le conteneur de stockage oi-garage y est connecté s'il tourne
     // (best effort : sans stockage configuré, l'app vit seule sur son
@@ -728,10 +895,18 @@ async fn build_run_app(
               && for n in $(podman network ls --format '{{{{.Name}}}}' | grep '^oi-net-'); do \
                    podman network connect \"$n\" oi-garage 2>/dev/null || true; done) 2>/dev/null; true )"
     );
+    let pb = pb(env);
     let remote = format!(
-        "{PODMAN_PREFIX}cd {d} && podman build -t {ctr} . && {ensure_net} && (podman rm -f {ctr} 2>/dev/null || true) && podman run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && podman image prune -f"
+        "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f"
     );
-    run_ssh(env, &remote, None).await?;
+    if let Err(e) = run_ssh(env, &remote, None).await {
+        // E5: fail-closed — the podman secrets created for this run are
+        // removed, the app must never keep a stale grant value (T8/ac81).
+        for m in &mounts {
+            let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -1041,9 +1216,14 @@ pub async fn convert_app_to_static(
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
         return Err(anyhow!("ce site est déjà statique"));
     }
+    // E5 (ac82): app -> static conversion removes all its grants and their
+    // podman secrets (the secrets survive in the vault; store update by the
+    // caller in deploy.rs).
+    let _ = remove_app_podman_secrets(env, user, name).await;
+    let pb = pb(env);
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {ad}"),
+        &format!("{PODMAN_PREFIX}({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rmi -f {ctr} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); rm -rf {ad}"),
         None,
     )
     .await?;
@@ -1128,8 +1308,25 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
     let net = app_network_name(user, name);
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
+    let pb = pb(env);
+    // E5 (ac82): the app's podman secrets are removed with it (the secrets
+    // themselves survive in the vault — only the grants are dropped, the
+    // store update is done by the caller in deploy.rs).
+    let sec_cleanup = {
+        let ids = crate::secrets::with(|s| s.grant_ids_for_site(user, name)).unwrap_or_default();
+        if ids.is_empty() {
+            String::new()
+        } else {
+            let list = ids
+                .iter()
+                .map(|id| shq(&podman_secret_name(id)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("for s in {list}; do {pb} secret rm \"$s\" >/dev/null 2>&1 || true; done; ")
+        }
+    };
     let remote = format!(
-        "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman rmi -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}"
+        "{PODMAN_PREFIX}{sec_cleanup}({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rmi -f {ctr} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}"
     );
     run_ssh(env, &remote, None).await?;
     regen_app_map(env).await?;

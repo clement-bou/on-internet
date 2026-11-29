@@ -421,6 +421,7 @@ pub(crate) async fn list_profiles(
                 "max_sites_static": p.max_sites_static,
                 "max_apps": p.max_apps,
                 "storage_mb": p.storage_mb,
+                "max_secrets": p.max_secrets,
                 "is_default": p.name == cfg.auth.default_profile,
                 "users": cfg.auth.users.iter().filter(|u| u.profile.as_deref() == Some(p.name.as_str())).count(),
             })
@@ -438,6 +439,8 @@ pub struct ProfileRequest {
     pub max_sites_static: Option<usize>,
     pub max_apps: Option<usize>,
     pub storage_mb: Option<u64>,
+    /// E5 (#28): secrets quota per user (ADR-0024 §7).
+    pub max_secrets: Option<usize>,
 }
 
 fn validate_profile_name(name: &str) -> Result<(), (StatusCode, String)> {
@@ -462,6 +465,7 @@ pub(crate) async fn create_profile(
         max_sites_static: req.max_sites_static,
         max_apps: req.max_apps,
         storage_mb: req.storage_mb,
+        max_secrets: req.max_secrets,
     });
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.
     if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
@@ -494,6 +498,7 @@ pub(crate) async fn update_profile(
         p.max_sites_static,
         p.max_apps,
         p.storage_mb,
+        p.max_secrets,
     );
     if let Some(m) = req.max_sites_static {
         p.max_sites_static = Some(m);
@@ -504,11 +509,15 @@ pub(crate) async fn update_profile(
     if let Some(m) = req.storage_mb {
         p.storage_mb = Some(m);
     }
+    if let Some(m) = req.max_secrets {
+        p.max_secrets = Some(m);
+    }
     if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
         if let Some(p) = c.auth.profiles.iter_mut().find(|p| p.name == name) {
             p.max_sites_static = old.0;
             p.max_apps = old.1;
             p.storage_mb = old.2;
+            p.max_secrets = old.3;
         }
     }) {
         drop(cfg);

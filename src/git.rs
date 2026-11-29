@@ -329,6 +329,27 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
             manifest.push_str(&tail);
         }
     }
+    // E5 (#28, ac87): manifest `secrets:` section — METADATA ONLY (owner,
+    // name, kind, state, version, agent_linkable, grant sites) so a restore
+    // recreates the grants. Values never enter the mirror: the store and
+    // key paths are confined outside the workdir at boot (ac77).
+    if let Some(entries) = crate::secrets::with(|s| s.manifest_entries()) {
+        if !entries.is_empty() {
+            manifest.push_str("\n# E5 secrets vault (#28): metadata only — values live in the AEAD store, never in git.\nsecrets:\n");
+            for e in &entries {
+                manifest.push_str(&format!(
+                    "  - owner: {}\n    name: {}\n    kind: {}\n    state: {}\n    version: {}\n    agent_linkable: {}\n",
+                    e.owner, e.name, e.kind, e.state, e.version, e.agent_linkable
+                ));
+                if !e.grants.is_empty() {
+                    manifest.push_str("    grants:\n");
+                    for g in &e.grants {
+                        manifest.push_str(&format!("      - {g}\n"));
+                    }
+                }
+            }
+        }
+    }
     std::fs::write(format!("{dir}/sites.yaml"), manifest)?;
     Ok(sites.len())
 }

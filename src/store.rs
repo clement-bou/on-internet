@@ -34,6 +34,11 @@ pub struct Config {
     /// byte-identical (see ../on-internet-doc/specs/E4-backup-snapshots.md).
     #[serde(default)]
     pub backup: BackupConfig,
+    /// E5 secrets vault (#28, ADR-0024): paths + backend only — the values
+    /// live in the AEAD store file, NEVER in config.yaml. All keys defaulted
+    /// so existing configs parse byte-identical.
+    #[serde(default)]
+    pub secrets: SecretsConfig,
     /// Environnement utilisé quand la requête n'en précise pas.
     #[serde(default = "default_environment")]
     pub default_environment: String,
@@ -200,6 +205,42 @@ fn default_backup_min_free_disk_mb() -> u64 {
 
 fn default_backup_hour_utc() -> u64 {
     3
+}
+
+/// E5 secrets vault (#28, ADR-0024, specs/E5-secrets-db.md). The store
+/// file holds metadata + AEAD ciphertexts (0600); the key file holds the
+/// 32-byte instance key (0400). `backend` must be `builtin` — anything
+/// else refuses the boot (fail-closed, ADR-0003 pattern).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretsConfig {
+    #[serde(default = "default_secrets_backend")]
+    pub backend: String,
+    #[serde(default = "default_secrets_store_file")]
+    pub store_file: String,
+    #[serde(default = "default_secrets_key_file")]
+    pub key_file: String,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_secrets_backend(),
+            store_file: default_secrets_store_file(),
+            key_file: default_secrets_key_file(),
+        }
+    }
+}
+
+fn default_secrets_backend() -> String {
+    "builtin".to_string()
+}
+
+fn default_secrets_store_file() -> String {
+    "/var/lib/on-internet/secrets.json".to_string()
+}
+
+fn default_secrets_key_file() -> String {
+    "/var/lib/on-internet/secrets.key".to_string()
 }
 
 /// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
@@ -423,6 +464,9 @@ pub struct Profile {
     /// Quota object storage agrégé du user, en Mo. None = illimité.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_mb: Option<u64>,
+    /// E5 (#28, ADR-0024 §7): secrets quota per user. None = unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_secrets: Option<usize>,
 }
 
 /// Profil par défaut « basic » : 5 sites, 50 Mo de stockage.
@@ -430,6 +474,8 @@ pub const DEFAULT_PROFILE_NAME: &str = "basic";
 pub const DEFAULT_PROFILE_MAX_SITES_STATIC: usize = 5;
 pub const DEFAULT_PROFILE_MAX_APPS: usize = 2;
 pub const DEFAULT_PROFILE_STORAGE_MB: u64 = 50;
+/// E5 (#28): default secrets quota of the `basic` profile (ADR-0024 §7).
+pub const DEFAULT_PROFILE_MAX_SECRETS: usize = 10;
 
 pub fn default_profiles_pub() -> Vec<Profile> { default_profiles() }
 
@@ -439,6 +485,7 @@ fn default_profiles() -> Vec<Profile> {
         max_sites_static: Some(DEFAULT_PROFILE_MAX_SITES_STATIC),
         max_apps: Some(DEFAULT_PROFILE_MAX_APPS),
         storage_mb: Some(DEFAULT_PROFILE_STORAGE_MB),
+        max_secrets: Some(DEFAULT_PROFILE_MAX_SECRETS),
     }]
 }
 
@@ -602,6 +649,15 @@ pub struct Environment {
     /// libre (Mo). Défaut si absent : 1024.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_disk_mb: Option<u64>,
+    /// E5 (#28) config seam (ADR-0001): podman binary used by the remote
+    /// commands. Default "podman"; the e2e harness substitutes a fake that
+    /// records argv and stdin separately (ac78).
+    #[serde(default = "default_podman_bin")]
+    pub podman_bin: String,
+}
+
+fn default_podman_bin() -> String {
+    "podman".to_string()
 }
 
 fn default_vps_user() -> String {
@@ -812,6 +868,11 @@ pub fn effective_storage_quota_bytes(cfg: &Config, user: &crate::authx::AuthUser
         .map(|mb| mb * 1024 * 1024)
 }
 
+/// E5 (#28): effective secrets quota (profile). None = unlimited.
+pub fn effective_max_secrets(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
+    cfg.auth.profile_for_user(user).and_then(|p| p.max_secrets)
+}
+
 #[cfg(test)]
 mod profile_tests {
     use super::*;
@@ -857,7 +918,7 @@ mod profile_tests {
         assert_eq!(effective_max_sites_static(&c, &u2), Some(42));
         // profil assigné
         let mut c2 = c.clone();
-        c2.auth.profiles.push(Profile { name: "pro".into(), max_sites_static: Some(2), max_apps: Some(1), storage_mb: Some(10) });
+        c2.auth.profiles.push(Profile { name: "pro".into(), max_sites_static: Some(2), max_apps: Some(1), storage_mb: Some(10), max_secrets: None });
         let u3 = user(Some("pro"), None);
         assert_eq!(effective_max_sites_static(&c2, &u3), Some(2));
         assert_eq!(effective_max_apps(&c2, &u3), Some(1));
