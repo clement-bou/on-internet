@@ -503,6 +503,7 @@ function setTheme(v) {
               <input id="pf-sites" inputmode="numeric" placeholder="10" title="max static" style="width:80px">
               <input id="pf-apps" inputmode="numeric" placeholder="2" title="max apps" style="width:70px">
               <input id="pf-storage" inputmode="numeric" placeholder="200" title="Mo stockage" style="width:90px">
+              <input id="pf-secrets" inputmode="numeric" data-i18n-placeholder="pf_secrets_ph" placeholder="10" title="max secrets" style="width:70px">
               <button id="btn-pf-add" class="ghost mini" data-i18n="add_profile"></button>
             </div>
             <div class="error" id="pf-err"></div>
@@ -629,7 +630,7 @@ function setTheme(v) {
       <h2 data-i18n="setup_coming_soon"></h2>
       <p class="mut" data-i18n="setup_coming_soon_hint"></p>
       <ul class="mut small" style="margin:8px 0 0; padding-left:18px">
-        <li data-i18n="soon_secrets"></li>
+        <li><a href="/panel/secrets" data-i18n="secrets_panel_link"></a></li>
         <li data-i18n="soon_k8s"></li>
         <li data-i18n="soon_sso"></li>
       </ul>
@@ -2859,8 +2860,8 @@ async function loadProfiles() {
     box.dataset.loaded = '1';
     PROFILES = r.profiles || [];
     const shown = PROFILES.filter(x => matchQ(Q.profiles, x));
-    box.innerHTML = '<table class="ptable"><tr><th>' + esc(t('profile_name')) + '</th><th>' + esc(t('col_static')) + '</th><th>' + esc(t('col_apps')) + '</th><th>' + esc(t('col_storage')) + '</th><th>' + esc(t('col_users')) + '</th><th></th></tr>'
-      + shown.map(p => '<tr><td><strong>' + esc(p.name) + '</strong>' + (p.is_default ? ' <span class="badge ok">' + esc(t('default_badge')) + '</span>' : '') + '</td><td>' + (p.max_sites_static == null ? '&infin;' : p.max_sites_static) + '</td><td>' + (p.max_apps == null ? '&infin;' : p.max_apps) + '</td><td>' + (p.storage_mb == null ? '&infin;' : p.storage_mb + ' Mo') + '</td><td>' + p.users + '</td>'
+    box.innerHTML = '<table class="ptable"><tr><th>' + esc(t('profile_name')) + '</th><th>' + esc(t('col_static')) + '</th><th>' + esc(t('col_apps')) + '</th><th>' + esc(t('col_storage')) + '</th><th>' + esc(t('col_secrets')) + '</th><th>' + esc(t('col_users')) + '</th><th></th></tr>'
+      + shown.map(p => '<tr><td><strong>' + esc(p.name) + '</strong>' + (p.is_default ? ' <span class="badge ok">' + esc(t('default_badge')) + '</span>' : '') + '</td><td>' + (p.max_sites_static == null ? '&infin;' : p.max_sites_static) + '</td><td>' + (p.max_apps == null ? '&infin;' : p.max_apps) + '</td><td>' + (p.storage_mb == null ? '&infin;' : p.storage_mb + ' Mo') + '</td><td>' + (p.max_secrets == null ? '&infin;' : p.max_secrets) + '</td><td>' + p.users + '</td>'
         + '<td><button class="ghost mini" data-pfedit="' + esc(p.name) + '">' + esc(t('edit')) + '</button> '
         + (p.is_default ? '' : '<button class="danger mini" data-pfdel="' + esc(p.name) + '">' + esc(t('delete')) + '</button>') + '</td></tr>').join('') + '</table>';
     box.querySelectorAll('[data-pfedit]').forEach(b => b.onclick = async () => {
@@ -2871,11 +2872,14 @@ async function loadProfiles() {
       if (ma === null) return;
       const st = prompt(t('prompt_profile_storage', p.name), String(p.storage_mb == null ? '' : p.storage_mb));
       if (st === null) return;
+      const sec = prompt(t('prompt_profile_secrets', p.name), String(p.max_secrets == null ? '' : p.max_secrets));
+      if (sec === null) return;
       try {
         await api('PUT', '/admin/profiles/' + encodeURIComponent(p.name), {
           max_sites_static: ms === '' ? null : parseInt(ms, 10),
           max_apps: ma === '' ? null : parseInt(ma, 10),
           storage_mb: st === '' ? null : parseInt(st, 10),
+          max_secrets: sec === '' ? null : parseInt(sec, 10),
         });
         loadProfiles(); loadUsers();
       } catch (e) { $('pf-err').textContent = e.message; }
@@ -2906,8 +2910,9 @@ $('btn-pf-add').onclick = async () => {
       max_sites_static: $('pf-sites').value === '' ? null : parseInt($('pf-sites').value, 10),
       max_apps: $('pf-apps').value === '' ? null : parseInt($('pf-apps').value, 10),
       storage_mb: $('pf-storage').value === '' ? null : parseInt($('pf-storage').value, 10),
+      max_secrets: $('pf-secrets').value === '' ? null : parseInt($('pf-secrets').value, 10),
     });
-    $('pf-name').value = ''; $('pf-sites').value = ''; $('pf-apps').value = ''; $('pf-storage').value = '';
+    $('pf-name').value = ''; $('pf-sites').value = ''; $('pf-apps').value = ''; $('pf-storage').value = ''; $('pf-secrets').value = '';
     loadProfiles(); loadUsers();
   } catch (e) { $('pf-err').textContent = e.message; }
 };

@@ -269,6 +269,16 @@ pub(crate) async fn delete_user(
     // #14 : la clé S3 du compte supprimé est révoquée côté store (les
     // buckets restent, administrables par l'admin).
     let _ = crate::storage::delete_user_key(&state, &name).await;
+    // E5 (#28, ac83): the deleted user's secrets are purged — grants and
+    // podman secrets removed, ciphertexts destroyed, each audited.
+    {
+        let cfg = state.cfg.read().expect("lock config").clone();
+        let (metas, _grant_ids) = crate::deploy::purge_user_secrets(&cfg, &name).await;
+        for m in &metas {
+            crate::secrets::audit(&state, "secret_delete", &admin.0.name, &m.owner, &m.name, None, "admin");
+        }
+        crate::git::schedule_sync(&state);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

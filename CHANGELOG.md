@@ -6,6 +6,28 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### E5 — secrets vault: per-user/per-app secrets, write-only to agents (#28)
+- Dedicated AEAD store (`secrets.store_file` 0600, XChaCha20-Poly1305 with
+  AAD-bound ciphertexts) + per-instance key file (`secrets.key_file` 0400);
+  values never in `config.yaml`, the git mirror or the E4 snapshots
+  (boot-time path confinement, fail-closed boot with a sealed canary —
+  ADR-0024, specs/E5-secrets-db.md ac73-ac88).
+- Six write-only MCP tools (`create_secret`, `list_secrets`, `link_secret`,
+  `unlink_secret`, `rotate_secret`, `delete_secret`) — no tool accepts or
+  returns a value; REST equivalents under `/secrets` + panel page
+  `GET /panel/secrets` (session + CSRF value fill, bearer writes refused
+  403). Agent-linkable rule: generated secrets linkable over MCP, filled
+  ones panel-only (denials audited).
+- Injection at deploy: one podman secret per grant (`oi-sec-<grant id>`,
+  value on SSH stdin only, never argv), mounted read-only at
+  `/run/secrets/<NAME>` (mode 0400) in live + preview containers; rotation =
+  rollout without rebuild; revocation on unlink/delete/convert/rename/user
+  delete; relayed app logs redact granted values (`[redacted:NAME]`).
+- Quotas: profile `max_secrets` (basic = 10, admins exempt), 16 KiB value
+  cap, name `^[A-Z][A-Z0-9_]{0,63}$`; audit events `secret_*` (names only);
+  git-mirror manifest gains a metadata-only `secrets:` section.
+- e2e ac73-ac88 + unit tests in src/secrets.rs.
+
 ### E4 — backups: nightly Garage data snapshots beside the git mirror (#17)
 - Nightly snapshot job (`backup.hour_utc` UTC, manual `POST
   /admin/backups/snapshot`): rsync of `storage.garage_data_dir` into

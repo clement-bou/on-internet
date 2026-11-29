@@ -408,6 +408,16 @@ pub async fn convert_site(
             if env.host.is_empty() {
                 return Err(anyhow!("environnement {} : host non configuré", info.environment));
             }
+            // E5 (ac82 + review PR #84 MED-1): podman secrets removed by
+            // explicit id BEFORE the store purge (same orphan fix as
+            // delete_site); the secrets themselves survive in the vault.
+            let grant_ids = crate::secrets::with(|s| s.grant_ids_for_site(ns_user, name)).unwrap_or_default();
+            for gid in &grant_ids {
+                let _ = crate::providers::vps::remove_podman_secret(env, &crate::providers::vps::podman_secret_name(gid)).await;
+            }
+            crate::secrets::with_mut(|s| {
+                s.remove_site_grants(ns_user, name);
+            });
             crate::providers::vps::convert_app_to_static(env, ns_user, name, html).await?;
         }
         other => return Err(anyhow!("kind inconnu: {other}")),
@@ -806,6 +816,18 @@ pub async fn delete_site(
             // kind=app (ADR-0011) : conteneur + image + sources + méta.
             if let Ok(Some(meta)) = crate::providers::vps::site_meta(env, user, name).await {
                 if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
+                    // E5 (ac82 + review PR #84 MED-1): capture the grant ids
+                    // and remove their podman secrets BEFORE purging the
+                    // store — the provider reads the store and would find
+                    // nothing left to clean (orphaned cleartext secrets on
+                    // the VPS otherwise).
+                    let grant_ids = crate::secrets::with(|s| s.grant_ids_for_site(user, name)).unwrap_or_default();
+                    for gid in &grant_ids {
+                        let _ = crate::providers::vps::remove_podman_secret(env, &crate::providers::vps::podman_secret_name(gid)).await;
+                    }
+                    crate::secrets::with_mut(|s| {
+                        s.remove_site_grants(user, name);
+                    });
                     return crate::providers::vps::delete_app(env, user, name).await;
                 }
             }
@@ -866,6 +888,10 @@ pub async fn rename_site(
                 .await?
                 .unwrap_or_default();
             if is_app {
+                // E5 (ac82): the site rename carries its secret grants over.
+                crate::secrets::with_mut(|s| {
+                    s.rename_site_grants(user, from, to);
+                });
                 crate::providers::vps::rename_app(env, user, from, to, s3_env).await?;
             } else {
                 crate::providers::vps::rename_site(env, user, from, to).await?;
@@ -1047,6 +1073,10 @@ pub async fn app_logs(
     }
     let tail = tail.clamp(1, 200);
     let mut logs = crate::providers::vps::app_container_logs(env, user, name, tail).await?;
+    // E5 (ac85): relayed app output is UNTRUSTED and may echo a granted
+    // secret — redact every current granted value (raw + base64) before
+    // returning it to the agent.
+    logs = crate::secrets::with(|s| s.redact_for_site(user, name, &logs)).unwrap_or(logs);
     // SEC-11/F7: container output is UNTRUSTED app/user content. Cap the
     // total payload at 16 KiB (keep the tail) with an explicit marker so
     // a hostile app cannot flood the agent context through log output.
@@ -1092,6 +1122,8 @@ pub async fn app_healthcheck_or_logs(
     let logs = crate::providers::vps::app_container_logs(env, user, name, 20)
         .await
         .unwrap_or_default();
+    // E5 (ac85): the deploy-failure log tail is redacted like app_logs.
+    let logs = crate::secrets::with(|s| s.redact_for_site(user, name, &logs)).unwrap_or(logs);
     Err(anyhow!(
         "l'app ne repond pas sur son port apres le deploiement (crash au demarrage ?) - logs du conteneur :\n{logs}"
     ))
@@ -1435,6 +1467,10 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
 pub async fn rename_namespace(cfg: &Config, old: &str, new: &str) -> Result<()> {
     crate::providers::vps::validate_ns_legacy(old)?;
     crate::domain::validate_name(new)?;
+    // E5 (ac83): a namespace rename carries the user's secrets and grants over.
+    crate::secrets::with_mut(|s| {
+        s.rename_owner(old, new);
+    });
     for (_env_name, env) in &cfg.environments {
         if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
             crate::providers::vps::rename_namespace(env, old, new).await?;
@@ -1517,4 +1553,95 @@ pub async fn sites_activity(cfg: &Config) -> Result<Vec<SiteActivity>> {
         }
     }
     Ok(out)
+}
+
+// ---------- E5 secrets vault orchestration (#28, ADR-0024) ----------
+//
+// The vault itself (store, crypto, grants) lives in src/secrets.rs; this
+// section is the async SSH side: rollouts re-run granted containers from
+// their EXISTING image (no rebuild, ac81) with the current grants
+// materialized as podman secrets by providers::vps.
+
+/// Re-run every granted container (live + preview) of a site from its
+/// existing image with the CURRENT grants materialized. Returns one
+/// per-container outcome; a failed re-run is reported, never hidden
+/// (ac81: the previous value is still revoked — the podman secret was
+/// replaced by materialize_app_secrets).
+pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<serde_json::Value> {
+    let mut outcomes = Vec::new();
+    let env = match resolve_site_env(cfg, None, owner, site).await {
+        Ok(e) => e,
+        Err(e) => {
+            return vec![serde_json::json!({ "site": site, "container": "live", "ok": false, "error": e.to_string() })];
+        }
+    };
+    if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
+        return outcomes;
+    }
+    let meta = match crate::providers::vps::site_meta(env, owner, site).await {
+        Ok(Some(m)) if m.kind.as_deref() == Some(crate::domain::KIND_APP) => m,
+        _ => return outcomes,
+    };
+    if let Some(port) = meta.app_port {
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, port, None, false).await;
+        outcomes.push(serde_json::json!({
+            "site": site, "container": "live", "ok": r.is_ok(),
+            "error": r.err().map(|e| e.to_string()),
+        }));
+    }
+    if let Some(pv) = meta.preview_port.filter(|p| *p > 0) {
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, None, true).await;
+        outcomes.push(serde_json::json!({
+            "site": site, "container": "preview", "ok": r.is_ok(),
+            "error": r.err().map(|e| e.to_string()),
+        }));
+    }
+    outcomes
+}
+
+/// ac81: rotation rollout over every site holding a grant on the secret.
+pub async fn rotate_secret_rollout(cfg: &Config, owner: &str, name: &str) -> Vec<serde_json::Value> {
+    let sites = crate::secrets::with(|s| s.granted_sites(owner, name)).unwrap_or_default();
+    let mut out = Vec::new();
+    for site in sites {
+        out.extend(rollout_site_secrets(cfg, owner, &site).await);
+    }
+    out
+}
+
+/// ac82: unlink rollout — drop the podman secret, re-run the app without
+/// the mount (the grant was already removed from the store by the caller).
+pub async fn unlink_secret_rollout(cfg: &Config, owner: &str, site: &str, grant_id: &str) -> Vec<serde_json::Value> {
+    if let Ok(env) = resolve_site_env(cfg, None, owner, site).await {
+        let _ = crate::providers::vps::remove_podman_secret(env, &crate::providers::vps::podman_secret_name(grant_id)).await;
+    }
+    rollout_site_secrets(cfg, owner, site).await
+}
+
+/// ac83: delete_secret rollout — remove every grant's podman secret and
+/// re-run the granted containers without them (the record is destroyed by
+/// the caller right after; the rollout reads the store BEFORE that, so the
+/// caller passes the grant ids explicitly).
+pub async fn delete_secret_rollout(cfg: &Config, owner: &str, grant_ids_by_site: &[(String, String)]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for (site, grant_id) in grant_ids_by_site {
+        if let Ok(env) = resolve_site_env(cfg, None, owner, site).await {
+            let _ = crate::providers::vps::remove_podman_secret(env, &crate::providers::vps::podman_secret_name(grant_id)).await;
+        }
+        out.extend(rollout_site_secrets(cfg, owner, site).await);
+    }
+    out
+}
+
+/// ac83: user deletion — remove all podman secrets of every site that held
+/// a grant for this user, then purge the vault records. Returns the purged
+/// metadata (for audit) and all removed grant ids.
+pub async fn purge_user_secrets(cfg: &Config, owner: &str) -> (Vec<crate::secrets::SecretMeta>, Vec<String>) {
+    let sites = crate::secrets::with(|s| s.sites_with_grants(owner)).unwrap_or_default();
+    for site in &sites {
+        if let Ok(env) = resolve_site_env(cfg, None, owner, site).await {
+            let _ = crate::providers::vps::remove_app_podman_secrets(env, owner, site).await;
+        }
+    }
+    crate::secrets::with_mut(|s| s.purge_user(owner)).unwrap_or((Vec::new(), Vec::new()))
 }

@@ -7,6 +7,7 @@ pub mod buckets;
 pub mod home;
 pub mod auth_routes;
 pub mod metrics;
+pub mod secrets;
 pub mod sites;
 pub mod users;
 
@@ -543,6 +544,16 @@ pub fn router(state: AppState) -> Router {
         // Buckets S3 (ADR-0011 phase 3) : stockage par user, hors sites.
         .route("/buckets", post(buckets::create_bucket).get(buckets::list_buckets))
         .route("/buckets/{name}", axum::routing::delete(buckets::delete_bucket).patch(buckets::link_bucket))
+        // E5 secrets vault (#28, ADR-0024): metadata-only REST + panel page.
+        .route("/secrets", post(secrets::create_secret).get(secrets::list_secrets))
+        .route("/panel/secrets", get(secrets::panel_page))
+        .route("/secrets/{name}/fill", post(secrets::fill_secret))
+        .route("/secrets/{name}/rotate", post(secrets::rotate_secret))
+        .route("/secrets/{name}/link", post(secrets::link_secret))
+        .route("/secrets/{name}/unlink", post(secrets::unlink_secret))
+        .route("/secrets/{name}/agent-linkable", post(secrets::set_agent_linkable))
+        .route("/secrets/{name}", axum::routing::delete(secrets::delete_secret))
+        .route("/admin/secrets/{owner}/{name}", axum::routing::delete(secrets::admin_delete_secret))
         .route(
             "/sites/{name}",
             get(sites::site_status).put(sites::update_site).delete(sites::delete_site),

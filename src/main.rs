@@ -15,6 +15,7 @@ mod ops;
 mod mcp;
 mod oauth;
 mod providers;
+mod secrets;
 mod sessions;
 mod storage;
 mod store;
@@ -108,9 +109,14 @@ async fn main() -> Result<()> {
         }
         // Migration ADR-0013 : un profil v1 (max_sites seul, lu via alias)
         // reçoit le quota d'apps par défaut de « basic » s'il n'en a pas.
+        // E5 (#28): same migration for the secrets quota (ADR-0024 §7).
         for p in &mut c.auth.profiles {
             if p.max_apps.is_none() && p.max_sites_static.is_some() {
                 p.max_apps = Some(store::DEFAULT_PROFILE_MAX_APPS);
+                changed = true;
+            }
+            if p.max_secrets.is_none() && p.max_sites_static.is_some() {
+                p.max_secrets = Some(store::DEFAULT_PROFILE_MAX_SECRETS);
                 changed = true;
             }
         }
@@ -235,6 +241,21 @@ async fn main() -> Result<()> {
         }
         if changed {
             c.save(&config_path)?;
+        }
+    }
+
+    // E5 (#28, ADR-0024): boot the secrets vault FAIL-CLOSED — a non-builtin
+    // backend, a missing/wrong key (canary check) or a store/key path
+    // confined inside the git mirror / snapshot dir / Garage data dir all
+    // refuse the boot with an explicit error (ac77).
+    {
+        let cfg_read = cfg.read().expect("lock config");
+        match secrets::boot(&cfg_read) {
+            Ok(store) => secrets::init_global(store),
+            Err(e) => {
+                eprintln!("secrets vault boot refused: {e:#}");
+                std::process::exit(1);
+            }
         }
     }
 
