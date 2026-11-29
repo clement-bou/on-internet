@@ -24,7 +24,9 @@
 //!    "merged PR #N" — that is exactly the drift (b) catches). Only a cite
 //!    right after the whole words "follow-up to" or "supersedes", with one
 //!    optional "merged" in between ("follow-up to merged PR #75"), is
-//!    context and is ignored by (b). Merged set = `gh pr list --state
+//!    context and is ignored by (b). If the owner ever wants a post-merge
+//!    open window, it gets an explicit token (e.g. `DEPLOY PENDING`) that
+//!    downgrades (b) to WARN — never ordinary prose. Merged set = `gh pr list --state
 //!    merged` (15 s deadline) when gh is available and succeeds, joined with
 //!    origin/main subjects ending in `(#N)` (silent fallback to subjects
 //!    only; a warning if the gh list hits its --limit). The local
