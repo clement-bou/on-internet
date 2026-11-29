@@ -408,9 +408,13 @@ pub async fn convert_site(
             if env.host.is_empty() {
                 return Err(anyhow!("environnement {} : host non configuré", info.environment));
             }
-            // E5 (ac82): app -> static conversion removes all the app's
-            // secret grants (podman secrets are dropped inside the provider;
-            // the secrets themselves survive in the vault).
+            // E5 (ac82 + review PR #84 MED-1): podman secrets removed by
+            // explicit id BEFORE the store purge (same orphan fix as
+            // delete_site); the secrets themselves survive in the vault.
+            let grant_ids = crate::secrets::with(|s| s.grant_ids_for_site(ns_user, name)).unwrap_or_default();
+            for gid in &grant_ids {
+                let _ = crate::providers::vps::remove_podman_secret(env, &crate::providers::vps::podman_secret_name(gid)).await;
+            }
             crate::secrets::with_mut(|s| {
                 s.remove_site_grants(ns_user, name);
             });
@@ -812,8 +816,15 @@ pub async fn delete_site(
             // kind=app (ADR-0011) : conteneur + image + sources + méta.
             if let Ok(Some(meta)) = crate::providers::vps::site_meta(env, user, name).await {
                 if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
-                    // E5 (ac82): deleting the app removes all its secret
-                    // grants (the secrets themselves survive in the vault).
+                    // E5 (ac82 + review PR #84 MED-1): capture the grant ids
+                    // and remove their podman secrets BEFORE purging the
+                    // store — the provider reads the store and would find
+                    // nothing left to clean (orphaned cleartext secrets on
+                    // the VPS otherwise).
+                    let grant_ids = crate::secrets::with(|s| s.grant_ids_for_site(user, name)).unwrap_or_default();
+                    for gid in &grant_ids {
+                        let _ = crate::providers::vps::remove_podman_secret(env, &crate::providers::vps::podman_secret_name(gid)).await;
+                    }
                     crate::secrets::with_mut(|s| {
                         s.remove_site_grants(user, name);
                     });

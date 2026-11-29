@@ -6,7 +6,8 @@ edition = "2021"
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "process", "io-util"] }
-kube = { version = "4", features = ["client", "rustls-tls"] }
+# RUSTSEC-2026-0600 (review PR #84 LOW-5): kube-client 4.2.0 is yanked-advisory; >= 4.2.1 required.
+kube = { version = "4.2.1", features = ["client", "rustls-tls"] }  # ^4.2.1: RUSTSEC-2026-0600 fixed, stays on the 4.x line paired with k8s-openapi 0.28
 k8s-openapi = { version = "0.28", features = ["v1_36"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -947,3 +947,28 @@ const I18N_C21 = {
 for (const [code, dict] of Object.entries(I18N_C21)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- E5 (#28): secrets vault — profiles column + secrets panel page ---
+const I18N_C22 = {
+  en: { col_secrets: 'Secrets', prompt_profile_secrets: 'Max secrets for {0} (empty = unlimited):',
+    pf_secrets_ph: '10', secrets_panel_link: 'Open the secrets vault',
+    sec_title: 'Secrets vault', back_panel: 'Back to panel', vault_hint: 'Write-only: values are never displayed and never leave the platform except into your own app containers at /run/secrets/<NAME>. Generated secrets are created by the platform; filled secrets are typed by you below.',
+    col_name: 'Name', col_kind: 'Kind', col_state: 'State', col_version: 'Version', col_grants: 'Grants', col_linkable: 'Agent-linkable', col_actions: 'Actions',
+    badge_set: 'set', badge_unset: 'unset', create_title: 'Create a secret', ph_name: 'NAME (A-Z, 0-9, _)', opt_generated: 'generated (platform draws the value)', opt_filled: 'filled (you type the value)',
+    ph_bytes: 'bytes', opt_hex: 'hex', opt_b64url: 'base64url', ph_prelink: 'pre-link app (filled only, optional)', btn_create: 'Create',
+    fill_title: 'Fill secret', fill_hint: 'The value is sealed immediately (XChaCha20-Poly1305) and is never shown again. It is injected into the granted apps on their next (re)deploy.',
+    ph_value: 'value (max 16 KiB)', btn_fill: 'Seal value', link_title: 'Link a secret to an app', ph_secret: 'SECRET NAME', ph_site: 'app site name', btn_link: 'Link', btn_unlink: 'Unlink',
+    act_fill: 'fill', act_rotate: 'rotate', act_toggle: 'toggle', act_delete: 'delete', del_confirm: 'Delete {0}? Grants are revoked and the ciphertext destroyed.' },
+  fr: { col_secrets: 'Secrets', prompt_profile_secrets: 'Nb max de secrets pour {0} (vide = illimit\u00e9) :',
+    pf_secrets_ph: '10', secrets_panel_link: 'Ouvrir le coffre de secrets',
+    sec_title: 'Coffre de secrets', back_panel: 'Retour au panel', vault_hint: 'Lecture interdite : les valeurs ne sont jamais affich\u00e9es et ne quittent la plateforme que vers vos conteneurs d\u2019apps \u00e0 /run/secrets/<NAME>. Les secrets g\u00e9n\u00e9r\u00e9s sont cr\u00e9\u00e9s par la plateforme ; les secrets remplis sont saisis par vous ci-dessous.',
+    col_name: 'Nom', col_kind: 'Type', col_state: '\u00c9tat', col_version: 'Version', col_grants: 'Grants', col_linkable: 'Liable par agent', col_actions: 'Actions',
+    badge_set: 'd\u00e9fini', badge_unset: 'vide', create_title: 'Cr\u00e9er un secret', ph_name: 'NOM (A-Z, 0-9, _)', opt_generated: 'g\u00e9n\u00e9r\u00e9 (la plateforme tire la valeur)', opt_filled: 'rempli (vous saisissez la valeur)',
+    ph_bytes: 'octets', opt_hex: 'hex', opt_b64url: 'base64url', ph_prelink: 'pr\u00e9lier l\u2019app (rempli uniquement, optionnel)', btn_create: 'Cr\u00e9er',
+    fill_title: 'Remplir le secret', fill_hint: 'La valeur est scell\u00e9e imm\u00e9diatement (XChaCha20-Poly1305) et ne sera plus jamais affich\u00e9e. Elle est inject\u00e9e dans les apps concern\u00e9es \u00e0 leur prochain (re)d\u00e9ploiement.',
+    ph_value: 'valeur (max 16 Kio)', btn_fill: 'Sceller la valeur', link_title: 'Lier un secret \u00e0 une app', ph_secret: 'NOM DU SECRET', ph_site: 'nom du site app', btn_link: 'Lier', btn_unlink: 'D\u00e9lier',
+    act_fill: 'remplir', act_rotate: 'rotater', act_toggle: 'basculer', act_delete: 'supprimer', del_confirm: 'Supprimer {0} ? Les grants sont r\u00e9voqu\u00e9s et le ciphertext d\u00e9truit.' }
+};
+for (const [code, dict] of Object.entries(I18N_C22)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

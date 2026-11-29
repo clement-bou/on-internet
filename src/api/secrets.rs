@@ -99,13 +99,19 @@ fn resolve_owner(state: &AppState, identity: &Identity, name: &str) -> Result<St
     if own.unwrap_or(false) {
         return Ok(identity.name.clone());
     }
-    if identity.is_admin() {
-        let other = crate::secrets::with(|s| {
-            s.list(None)
-                .iter()
-                .any(|m| m.name == name && m.owner != identity.name)
-        });
-        if other.unwrap_or(false) {
+    // LOW-2 (review PR #84): a name that exists under ANOTHER owner is a
+    // cross-owner probe — audited as secret_access_denied (never reveals
+    // existence to a non-admin: still 404 there, 403 for an admin).
+    let other_owner = crate::secrets::with(|s| {
+        s.list(None)
+            .iter()
+            .find(|m| m.name == name && m.owner != identity.name)
+            .map(|m| m.owner.clone())
+    })
+    .flatten();
+    if let Some(owner) = other_owner {
+        crate::secrets::audit(state, "secret_access_denied", &identity.name, &owner, name, None, "rest");
+        if identity.is_admin() {
             return Err(err(
                 StatusCode::FORBIDDEN,
                 "admin may list and delete another user's secrets (metadata only), never fill/link/rotate/toggle them".into(),
@@ -379,7 +385,22 @@ pub(crate) async fn panel_page(
 ) -> Response {
     let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
     let csrf = crate::csrf_embed(cookie);
+    // HIGH-1 (review PR #84): the fill param lands in an inline JS string
+    // literal of the served page — validate it against the secret-name
+    // contract (the deep link only ever produces valid names) and refuse
+    // anything else with 400, so no reflected XSS is possible.
     let fill = q.get("fill").cloned().unwrap_or_default();
+    if !fill.is_empty() {
+        if crate::secrets::validate_secret_name(&fill).is_err() {
+            // never echo the rejected value back (no reflection, even in
+            // an error body)
+            return (
+                StatusCode::BAD_REQUEST,
+                "invalid fill parameter".to_string(),
+            )
+                .into_response();
+        }
+    }
     let body = SECRETS_HTML
         .replace("/*__CSRF__*/", &csrf)
         .replace("/*__FILL__*/", &fill);

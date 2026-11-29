@@ -124,6 +124,10 @@ pub struct SecretRecord {
     pub state: String, // "unset" | "set"
     pub version: u64,
     pub agent_linkable: bool,
+    /// encoding of the generated value ("hex" | "base64url") — preserved
+    /// across rotations (LOW-3, review PR #84). "hex" for filled.
+    #[serde(default = "default_rec_encoding")]
+    pub encoding: String,
     #[serde(default)]
     pub nonce: String,
     #[serde(default)]
@@ -194,10 +198,11 @@ fn aad(owner: &str, id: &str, version: u64) -> Vec<u8> {
 
 fn load_or_create_key(key_file: &Path) -> Result<[u8; 32]> {
     if key_file.exists() {
-        let raw = std::fs::read(key_file)
+        let mut raw = std::fs::read(key_file)
             .with_context(|| format!("reading secrets key file {}", key_file.display()))?;
         let mut key = [0u8; 32];
         if raw.len() != 32 {
+            raw.zeroize();
             return Err(anyhow!(
                 "secrets key file {} is {} bytes, expected 32",
                 key_file.display(),
@@ -205,6 +210,7 @@ fn load_or_create_key(key_file: &Path) -> Result<[u8; 32]> {
             ));
         }
         key.copy_from_slice(&raw);
+        raw.zeroize();
         // Tighten permissions if the file was created with looser ones.
         #[cfg(unix)]
         {
@@ -217,16 +223,50 @@ fn load_or_create_key(key_file: &Path) -> Result<[u8; 32]> {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut key))
         .context("reading /dev/urandom for the secrets key")?;
-    // the key file is BINARY 32 bytes, mode 0400 (not the text write_private)
-    std::fs::write(key_file, &key)
-        .with_context(|| format!("writing secrets key file {}", key_file.display()))?;
+    // MED-2 (review PR #84): the key file is created with mode 0400 AT
+    // CREATION (OpenOptions mode) — never a 0666&~umask window. Binary 32
+    // bytes, not the text write_private.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(key_file, std::fs::Permissions::from_mode(0o400))
-            .with_context(|| format!("chmod 0400 {}", key_file.display()))?;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o400);
+        match opts.open(key_file) {
+            Ok(mut f) => {
+                f.write_all(&key)?;
+                f.sync_all()?;
+                drop(f);
+                let _ = std::fs::set_permissions(key_file, std::fs::Permissions::from_mode(0o400));
+                return Ok(key);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // created concurrently: fall through to the read path
+            }
+            Err(e) => {
+                key.zeroize();
+                return Err(e).with_context(|| format!("creating secrets key file {}", key_file.display()));
+            }
+        }
     }
-    Ok(key)
+    #[cfg(not(unix))]
+    {
+        std::fs::write(key_file, &key)
+            .with_context(|| format!("writing secrets key file {}", key_file.display()))?;
+    }
+    // read back through the canonical path (handles the create_new race)
+    let mut raw = std::fs::read(key_file)
+        .with_context(|| format!("reading back secrets key file {}", key_file.display()))?;
+    let mut out = [0u8; 32];
+    if raw.len() != 32 {
+        raw.zeroize();
+        key.zeroize();
+        return Err(anyhow!("secrets key file {} is not 32 bytes", key_file.display()));
+    }
+    out.copy_from_slice(&raw);
+    raw.zeroize();
+    key.zeroize();
+    Ok(out)
 }
 
 fn seal(key: &[u8; 32], owner: &str, id: &str, version: u64, value: &[u8]) -> Result<(String, String)> {
@@ -336,6 +376,13 @@ pub struct SecretsStore {
     file: StoreFile,
 }
 
+/// The master key is zeroized when the store is dropped (LOW-1).
+impl Drop for SecretsStore {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 /// Debug never leaks the key or any ciphertext material.
 impl std::fmt::Debug for SecretsStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -358,21 +405,36 @@ pub fn boot(cfg: &crate::store::Config) -> Result<SecretsStore> {
     }
     let store_path = PathBuf::from(&sc.store_file);
     let key_path = PathBuf::from(&sc.key_file);
-    // Path confinement (ac77): the store and key must never live inside
-    // the git mirror workdir, the backup snapshot dir or the Garage data
-    // dir — a `git add -A` or an rsync must never carry them off-host.
+    // Path confinement (ac77 + review PR #84 MED-3): store/key paths must
+    // be ABSOLUTE (a relative path would escape the prefix check), and the
+    // prefix test canonicalizes the PARENT (the file itself may not exist
+    // yet) so a symlinked parent cannot bypass the confinement.
+    fn canon_approx(p: &Path) -> PathBuf {
+        if let Ok(c) = p.canonicalize() {
+            return c;
+        }
+        match (p.parent(), p.file_name()) {
+            (Some(par), Some(name)) => par
+                .canonicalize()
+                .unwrap_or_else(|_| par.to_path_buf())
+                .join(name),
+            _ => p.to_path_buf(),
+        }
+    }
     for (label, p) in [("secrets.store_file", &store_path), ("secrets.key_file", &key_path)] {
-        let canon = p
-            .canonicalize()
-            .unwrap_or_else(|_| p.clone());
+        if !p.is_absolute() {
+            return Err(anyhow!(
+                "{label} must be an ABSOLUTE path, got {}",
+                p.display()
+            ));
+        }
+        let canon = canon_approx(p);
         for (other_label, other) in [
             ("git.workdir", cfg.git.resolved_workdir()),
             ("backup.snapshot_dir", &cfg.backup.snapshot_dir),
             ("storage.garage_data_dir", cfg.storage.resolved_garage_data_dir()),
         ] {
-            let other_canon = Path::new(other)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(other));
+            let other_canon = canon_approx(Path::new(other));
             if canon.starts_with(&other_canon) {
                 return Err(anyhow!(
                     "{label} ({}) must not live inside {other_label} ({}) — values would leak into the mirror/snapshot",
@@ -408,6 +470,24 @@ pub fn boot(cfg: &crate::store::Config) -> Result<SecretsStore> {
                 )
             })?;
             f.records.retain(|r| r.owner != "__canary__");
+            // LOW-4 (review PR #84): a corrupted/tampered store must not
+            // boot with invalid names (they end up in argv as mount targets).
+            for r in &f.records {
+                if let Err(e) = validate_secret_name(&r.name) {
+                    return Err(anyhow!(
+                        "secrets store {}: invalid record name {:?} ({e}) — refusing to boot",
+                        store_path.display(),
+                        r.name
+                    ));
+                }
+                if let Err(e) = crate::domain::validate_name(&r.owner) {
+                    return Err(anyhow!(
+                        "secrets store {}: invalid owner {:?} ({e}) — refusing to boot",
+                        store_path.display(),
+                        r.owner
+                    ));
+                }
+            }
             f
         }
     } else {
@@ -439,8 +519,13 @@ fn new_store_file(key: &[u8; 32]) -> Result<StoreFile> {
 impl SecretsStore {
     fn save(&self) -> Result<()> {
         let raw = serde_json::to_string_pretty(&self.file).context("serializing secrets store")?;
-        crate::store::write_private(&self.path.to_string_lossy(), &raw)
-            .with_context(|| format!("writing secrets store {}", self.path.display()))?;
+        // LOW-g4 (review PR #84): atomic write — temp file (0600) + rename,
+        // so a crash mid-write can never leave a truncated store.
+        let tmp = self.path.with_extension("json.tmp");
+        crate::store::write_private(&tmp.to_string_lossy(), &raw)
+            .with_context(|| format!("writing secrets store tmp {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("atomic rename onto {}", self.path.display()))?;
         Ok(())
     }
 
@@ -581,15 +666,16 @@ impl SecretsStore {
         }
         let now = crate::authx::now_epoch();
         let id = random_id();
-        let (kind, state, agent_linkable, nonce, ciphertext): (String, String, bool, String, String) = match generate {
+        let (kind, state, agent_linkable, nonce, ciphertext, encoding): (String, String, bool, String, String, String) = match generate {
             Some((bytes, enc)) => {
+                let enc = if enc == "base64url" { "base64url" } else { "hex" };
                 let v = generate_value(bytes, enc)?;
                 let (n, c) = seal(&self.key, owner, &id, 1, v.as_bytes())?;
                 drop(v);
-                ("generated".to_string(), "set".to_string(), true, n, c)
+                ("generated".to_string(), "set".to_string(), true, n, c, enc.to_string())
             }
             None => {
-                ("filled".to_string(), "unset".to_string(), false, String::new(), String::new())
+                ("filled".to_string(), "unset".to_string(), false, String::new(), String::new(), "hex".to_string())
             }
         };
         let mut grants = Vec::new();
@@ -608,6 +694,7 @@ impl SecretsStore {
             state,
             version: 1,
             agent_linkable,
+            encoding,
             nonce,
             ciphertext,
             grants,
@@ -655,7 +742,7 @@ impl SecretsStore {
     /// ciphertext replaced (no history). Returns the new value for rollout.
     pub fn rotate(&mut self, owner: &str, name: &str) -> Result<(SecretMeta, SecretValue)> {
         let now = crate::authx::now_epoch();
-        let (id, kind, state, old) = {
+        let (id, encoding, old) = {
             let rec = self
                 .get(owner, name)
                 .ok_or_else(|| anyhow!("secret {owner}/{name} not found"))?;
@@ -667,19 +754,18 @@ impl SecretsStore {
             if rec.state != "set" {
                 return Err(anyhow!("secret {owner}/{name} is unset — nothing to rotate"));
             }
-            (rec.id.clone(), rec.kind.clone(), rec.state.clone(), (rec.version, rec.nonce.clone(), rec.ciphertext.clone()))
+            (rec.id.clone(), rec.encoding.clone(), (rec.version, rec.nonce.clone(), rec.ciphertext.clone()))
         };
-        let _ = (kind, state);
+        // LOW-3 (review PR #84): keep the ORIGINAL encoding and recover the
+        // entropy size correctly for base64url (unpadded 4->3 mapping).
         let bytes = if old.2.is_empty() {
             MIN_GEN_BYTES
         } else {
-            // recover the entropy size from the current value length (hex = 2 chars/byte)
             let raw = open(&self.key, owner, &id, old.0, &old.1, &old.2)?;
-            let b = raw.as_bytes();
-            if rec_name_is_hex_len(b.len()) { b.len() / 2 } else { b.len().div_ceil(4) * 3 / 4 }
+            encoded_len_to_bytes(&encoding, raw.as_bytes().len())
         };
         let bytes = bytes.clamp(MIN_GEN_BYTES, MAX_GEN_BYTES);
-        let new_value = generate_value(bytes, "hex")?;
+        let new_value = generate_value(bytes, &encoding)?;
         let version = old.0 + 1;
         let (nonce, ciphertext) = seal(&self.key, owner, &id, version, new_value.as_bytes())?;
         let rec = self.get_mut(owner, name).expect("checked above");
@@ -866,8 +952,22 @@ impl SecretsStore {
     }
 }
 
-fn rec_name_is_hex_len(len: usize) -> bool {
-    len % 2 == 0 && len / 2 <= MAX_GEN_BYTES
+fn default_rec_encoding() -> String {
+    "hex".to_string()
+}
+
+/// Entropy size (bytes) of an encoded generated value: hex = 2 chars/byte;
+/// base64url unpadded = 4 chars per 3 bytes with 0..2 trailing chars.
+fn encoded_len_to_bytes(encoding: &str, len: usize) -> usize {
+    match encoding {
+        "hex" => len / 2,
+        _ => match len % 4 {
+            0 => len / 4 * 3,
+            2 => len / 4 * 3 + 1,
+            3 => len / 4 * 3 + 2,
+            _ => len / 4 * 3, // invalid unpadded length — clamped below anyway
+        },
+    }
 }
 
 // ---------- audit (ac86) ----------
@@ -931,10 +1031,25 @@ mod tests {
         let v = SecretValue(b"super-secret".to_vec());
         assert_eq!(format!("{v:?}"), "[redacted]");
         assert_eq!(format!("{v}"), "[redacted]");
-        // compile-time: SecretValue must not implement Serialize
-        fn assert_not_serialize<T>() {}
-        assert_not_serialize::<SecretValue>();
         let _ = v.as_bytes();
+        // LOW-g6 (review PR #84): autoref-specialization pin — if
+        // SecretValue ever gains `Serialize`, `(&w).ser()` resolves to the
+        // TRAIT method (true) instead of the inherent one (false) and this
+        // test FAILS at runtime.
+        struct Wrap<'a, T: ?Sized>(&'a T);
+        impl<T: ?Sized> Wrap<'_, T> {
+            fn ser(&self) -> bool {
+                false
+            }
+        }
+        trait SerYes {
+            fn ser(&self) -> bool {
+                true
+            }
+        }
+        impl<T: serde::Serialize + ?Sized> SerYes for &Wrap<'_, T> {}
+        let w = Wrap(&v);
+        assert!(!(&w).ser(), "SecretValue must NOT implement Serialize (a value would become JSON-reachable)");
     }
 
     #[test]
