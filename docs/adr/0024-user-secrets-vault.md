@@ -97,6 +97,14 @@ Options weighed:
 - Env-var injection (`type=env`) is NOT offered in v1 (#28 leans files;
   env leaks through `/proc` and child processes). A per-grant env opt-in can
   be added later without changing the model.
+- **RESOLVED (E5-S1b, #83, 2026-11-29 — open question 12):** the pre-existing
+  per-app S3 keys (`storage.app_keys`) follow the SAME path — one podman
+  secret `oi-s3-<user>-<site>-<S3_KEY>` per `S3_*` variable, created from
+  stdin, mounted ro at `/run/secrets/S3_*`; NO `--env S3_*` flag remains
+  anywhere (`rename_app`, `rerun_app_container`, `build_run_app` in
+  `src/providers/vps.rs`). File contract only, no env shim (spec ac89-ac92).
+  The at-rest plaintext in `config.yaml` (0600) migrates to the AEAD store
+  later (E5-S2+ follow-up).
 - Residual, accepted: on the runtime host the podman file driver keeps the
   materialized value in clear (0600, deploy user, outside the Garage data
   dir and the mirror). A container needs plaintext; minimisation = one
@@ -204,8 +212,11 @@ needs no change for them.
 - Env-var injection; build-time secrets.
 - Sharing secrets between users; cross-owner grants.
 - Value history, scheduled automatic rotation, reveal in any surface.
-- Migrating today's per-app S3 keys out of `config.yaml` / `--env` (a
-  follow-up once the podman-secret injection path exists).
+- Migrating today's per-app S3 keys out of `config.yaml` / `--env` —
+  **argv/env part RESOLVED by E5-S1b (#83, ac89-ac92)**: S3_* now travel
+  stdin → podman secret → `/run/secrets/S3_*` ro mount, no `--env S3_*`.
+  Remaining follow-up: at-rest migration of `storage.app_keys` into the
+  AEAD store (E5-S2+).
 - Managed databases (#19) — they reuse §1 grants, §3 injection, `generated`
   values, §7 quotas and §8 audit.
 
@@ -224,9 +235,10 @@ needs no change for them.
   values of live grants; an agent can expose any agent-linkable value it
   grants to an app it controls (by design: those values protect nothing
   outside that app).
-- Discovery to file (coordinator): today's `S3_SECRET_KEY` crosses the SSH
-  argv (`ps` on both hosts) and sits in `podman inspect` — the §3 stdin +
-  podman-secret path is the fix once it exists.
+- Discovery #83 CLOSED by E5-S1b: today's `S3_SECRET_KEY` used to cross the
+  SSH argv (`ps` on both hosts) and sit in `podman inspect` / `/proc/1/environ`
+  via `--env S3_*`; since E5-S1b the §3 stdin + podman-secret path applies to
+  S3_* too (`oi-s3-*` secrets, `/run/secrets/S3_*`, ac89-ac92).
 - Suggested split: E5-S1 store + crypto + surfaces + quotas + audit +
   manifest; E5-S2 injection + rollout + lifecycle + redaction. Both touch
   the security surface: two APPROVE reviews each (AGENTS.md §3.3).

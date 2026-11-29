@@ -1641,6 +1641,8 @@ pub async fn purge_user_secrets(cfg: &Config, owner: &str) -> (Vec<crate::secret
     for site in &sites {
         if let Ok(env) = resolve_site_env(cfg, None, owner, site).await {
             let _ = crate::providers::vps::remove_app_podman_secrets(env, owner, site).await;
+            // E5-S1b (ac92): sweep the S3 podman secrets of every site too.
+            let _ = crate::providers::vps::remove_s3_podman_secrets(env, owner, site).await;
         }
     }
     crate::secrets::with_mut(|s| s.purge_user(owner)).unwrap_or((Vec::new(), Vec::new()))
