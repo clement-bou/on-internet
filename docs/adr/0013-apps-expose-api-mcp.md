@@ -77,6 +77,19 @@ sites via the upstream map, else 404) with `auth_request
 JSON via `error_page 401 = @mcp_401`. `proxy_buffering off` + long
 timeouts for streamable-http/SSE.
 
+## Amendment 2026-12-09: apps never see platform credentials (SEC-98, #98)
+
+The platform checks the caller; the app does not take part. nginx removes the
+session cookie and every `Authorization` header, whatever its scheme, before
+proxying to an app. An app's own cookies are kept. Consequences:
+
+- an app that needs its own login or API key uses its own cookie or another
+  header (e.g. `X-Api-Key`), never `Authorization`;
+- a hosted MCP app cannot tell callers apart. A trusted identity header set
+  by nginx is possible later, if an app needs it.
+
+conf_lint refuses any nginx route to an app without both strip lines.
+
 ## Share-scoped tokens for exposed apps (2026-10-31)
 
 Sharing a **private app that exposes API/MCP** mints a **site-scoped
