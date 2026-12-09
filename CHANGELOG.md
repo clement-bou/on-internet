@@ -16,6 +16,22 @@ versioning follows [SemVer](https://semver.org/).
 - Tests: `tests/nginx_app_headers.rs` (real nginx 1.28 in podman, ac125-ac130)
   and a conf_lint ratchet on every app `proxy_pass` (ac131/ac132).
 - Not covered: scripts in hosted pages (browser side), see #100.
+### Security — vault step-up: human-only actions need a proof (#88, PR1)
+- A session alone no longer counts as a human. Filling a secret, making it
+  agent-linkable and linking a non-agent-linkable one take the account's
+  password or a 2FA code in the same request (`step_up`). Bearer calls stay
+  refused; a fill is bound to the record and apps its form showed (409
+  `secret_changed`).
+- **Breaking (API):** changing the email, enabling 2FA, renaming an account,
+  `PUT /admin/smtp` and `PUT /admin/environments/{name}` need the caller's
+  password (`step_up.password`). An account without a password sets its first
+  one through the emailed link only.
+- Every password check shares login's failure budget; TOTP step-ups have
+  their own (10 failures, 24 h). A seed enrolled before this change counts
+  after the next password + 2FA login. Proofs are refused on user subdomains.
+- An account rename keeps its secrets readable (values are re-sealed) and
+  MCP `delete_user` purges the vault as REST does.
+- e2e ac113-ac122, ac124, ac140-ac143 + a conf_lint on the subdomain vhost.
 
 ### Security — dependency advisories
 - serde_json 1.0.154 -> 1.0.157: closes RUSTSEC-2026-0649/0650/0659 (PR #92, squash e12573e, 2026-12-09; issue #91). Found by the 2026-12-09 security housekeeping cargo audit — advisories published 2026-12-06, after the last green audit; weekly advisory watch proposed as #95.

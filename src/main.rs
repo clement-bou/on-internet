@@ -163,6 +163,7 @@ async fn main() -> Result<()> {
                 totp_recovery: vec![],
                 required_totp: false,
                 totp_last_counter: None,
+                totp_step_up: false,
 
                 invited_by: None,
 
@@ -317,7 +318,11 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
         .to_string();
     let mut res = next.run(req).await;
     let h = res.headers_mut();
-    if path == "/home" {
+    // SEC-88 (ac142): on platform hosts /home carries password fields — it
+    // takes the deny-framing default below.
+    let label = host.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let platform_host = domain::RESERVED_NAMESPACES.contains(&label.as_str());
+    if path == "/home" && !platform_host {
         // Le dashboard est embarqué en iframe dans l'onglet Home du panel,
         // servi sur api.<domaine> ET <user>.<domaine> : autoriser le same-site.
         // frame-ancestors (CSP) prime sur X-Frame-Options dans les navigateurs

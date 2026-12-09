@@ -1467,10 +1467,6 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
 pub async fn rename_namespace(cfg: &Config, old: &str, new: &str) -> Result<()> {
     crate::providers::vps::validate_ns_legacy(old)?;
     crate::domain::validate_name(new)?;
-    // E5 (ac83): a namespace rename carries the user's secrets and grants over.
-    crate::secrets::with_mut(|s| {
-        s.rename_owner(old, new);
-    });
     for (_env_name, env) in &cfg.environments {
         if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
             crate::providers::vps::rename_namespace(env, old, new).await?;

@@ -136,6 +136,15 @@ Tools: `create_secret`, `list_secrets`, `link_secret`, `unlink_secret`,
   on the fill form before typing the value). Any further link of a
   non-agent-linkable secret goes through the panel; toggling the flag is
   panel-only. Denials are audited. **[OWNER]**
+- **Amended 2026-12-09 (SEC-88, #88) — step-up:** "panel" never meant
+  "human": an agent can open a web session. Fill, agent-linkable ON and a
+  link of a non-agent-linkable secret also need, in the same request, the
+  account's password or a TOTP code; nothing is remembered on the session.
+  A fill is bound to the record and the apps its form showed. Proofs are
+  refused on user subdomains, which share their origin with user apps.
+  Spec: `specs/SEC-88-vault-step-up.md`.
+- **B3, accepted:** whoever can deploy an app can read every secret granted
+  to that app, human-filled ones included.
 - Owner reveal policy: **none** in v1 (injection-only), panel included —
   the panel shows name, kind, state, version, grants, dates. A human who
   needs to know a value fills it themselves. **[OWNER]**

@@ -591,4 +591,56 @@ fn ac132_lint_rejects_bad_configs() {
 
     assert!(emits_proxy_pass("    push(\"proxy_pass http://x;\");"));
     assert!(!emits_proxy_pass("    // proxy_pass is nginx business\n/// proxy_pass"));
+/// ac124 (SEC-88): the vault stays off user origins. Every location of the
+/// subdomain vhost that proxies to the backend is matched against the vault
+/// paths, with `grep -P` standing in for the nginx regex engine.
+#[test]
+fn subdomain_vhost_never_routes_the_vault() {
+    fn vault_routes(conf: &str) -> Vec<String> {
+        let mut hits = Vec::new();
+        for block in conf.split("location ").skip(1) {
+            let head = block.split('{').next().unwrap().trim();
+            let code: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.starts_with('#')).collect();
+            for pass in code.iter().filter(|l| l.contains("proxy_pass ") && l.contains("127.0.0.1:8180")) {
+                let uri = pass.split("127.0.0.1:8180").nth(1).unwrap().trim_end_matches(';');
+                let (modifier, pat) = head.split_once(' ').unwrap_or(("", head));
+                for p in ["/secrets", "/secrets/", "/secrets/API_KEY/fill", "/panel/secrets", "/panel/secrets/"] {
+                    let hit = match modifier {
+                        "=" => pat == p,
+                        "~" | "~*" => {
+                            use std::io::Write;
+                            let flag = if modifier == "~*" { "-qiP" } else { "-qP" };
+                            let mut c = std::process::Command::new("grep").args([flag, "--", pat])
+                                .stdin(std::process::Stdio::piped()).spawn().unwrap();
+                            c.stdin.take().unwrap().write_all(p.as_bytes()).unwrap();
+                            let code = c.wait().unwrap().code();
+                            assert!(matches!(code, Some(0) | Some(1)), "grep cannot read {pat}");
+                            code == Some(0)
+                        }
+                        _ => p.starts_with(pat),
+                    };
+                    if hit {
+                        hits.push(format!("{head} -> {p}"));
+                    }
+                }
+                // a rewritten or variable URI could reach the vault under another path
+                if uri.contains("secrets") || (!uri.is_empty() && modifier != "=") {
+                    hits.push(format!("{head} rewrites to {uri}"));
+                }
+            }
+        }
+        hits
+    }
+    assert!(CONF.matches("proxy_pass http://127.0.0.1:8180").count() > 5, "the lint reads the real vhost");
+    assert_eq!(vault_routes(CONF), Vec::<String>::new(), "ac124: the vault must not be served on user subdomains");
+    // the lint itself catches each way of opening a route
+    for bad in [
+        "location = /panel/secrets { proxy_pass http://127.0.0.1:8180; }",
+        "location /panel { proxy_pass http://127.0.0.1:8180; }",
+        "location ~ ^/(auth|secrets)(/|$) { proxy_pass http://127.0.0.1:8180; }",
+        "location = /x { proxy_pass http://127.0.0.1:8180/secrets; }",
+        "location /x/ { proxy_pass http://127.0.0.1:8180/; }",
+    ] {
+        assert!(!vault_routes(bad).is_empty(), "lint misses: {bad}");
+    }
 }

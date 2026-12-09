@@ -1,7 +1,7 @@
 //! Panel admin : configuration du miroir Git (ADR-0005) et statut de sync.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
@@ -205,13 +205,18 @@ pub struct SmtpAdminUpdate {
     #[serde(default)]
     pub password: Option<String>,
     pub from: Option<String>,
+    /// The ADMIN's password (SEC-88): reset mails leave through this server.
+    #[serde(default)]
+    pub step_up: super::auth_routes::StepUp,
 }
 
 pub(crate) async fn update_smtp(
-    _admin: AdminOnly,
+    admin: AdminOnly,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SmtpAdminUpdate>,
 ) -> Result<Json<SmtpAdminStatus>, (StatusCode, String)> {
+    super::auth_routes::require_step_up(&state, &headers, &admin.0.name, &req.step_up, true)?;
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
     // disk persist — closes the read-clone/persist lost-update window.
     let mut cfg = state.cfg.write().expect("lock config");
@@ -331,6 +336,9 @@ pub struct EnvAdminUpdate {
     pub context: Option<String>,
     pub max_sites_per_host: Option<usize>,
     pub min_free_disk_mb: Option<u64>,
+    /// The ADMIN's password (SEC-88): deploys deliver secrets to this host.
+    #[serde(default)]
+    pub step_up: super::auth_routes::StepUp,
 }
 
 fn upd_opt_field(field: &mut Option<String>, value: Option<String>) {
@@ -342,11 +350,13 @@ fn upd_opt_field(field: &mut Option<String>, value: Option<String>) {
 }
 
 pub(crate) async fn update_environment(
-    _admin: AdminOnly,
+    admin: AdminOnly,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<EnvAdminUpdate>,
 ) -> Result<Json<EnvAdmin>, (StatusCode, String)> {
+    super::auth_routes::require_step_up(&state, &headers, &admin.0.name, &req.step_up, true)?;
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
     // disk persist — closes the read-clone/persist lost-update window.
     let mut cfg = state.cfg.write().expect("lock config");

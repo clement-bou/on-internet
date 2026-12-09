@@ -896,6 +896,7 @@ mod profile_tests {
             required_totp: false,
         must_change_password: false,
             totp_last_counter: None,
+            totp_step_up: false,
             invited_by: None,
             default_public: false,
         }

@@ -1,7 +1,8 @@
 //! E5 secrets vault (#28, ADR-0024) — REST + panel surfaces.
 //!
 //! WRITE-ONLY towards machines: a value write (fill) or an agent-channel
-//! link/toggle carrying a Bearer token is refused 403 (ac74/ac80). Values
+//! link/toggle carrying a Bearer token is refused 403 (ac74/ac80), and a
+//! session must add a password or TOTP proof (SEC-88). Values
 //! enter only via the panel fill form (session + CSRF, enforced by the
 //! csrf_guard middleware) or are platform-generated (CSPRNG). No response
 //! ever carries a value, a length, a hash or a ciphertext (ac75) — only
@@ -13,6 +14,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::api::auth_routes::StepUp;
 use crate::authx::Identity;
 use crate::store::AppState;
 
@@ -42,16 +44,28 @@ fn default_encoding() -> String {
 #[derive(Deserialize)]
 pub struct FillRequest {
     pub value: String,
+    /// What the form showed (ac143): the record id and the granted apps.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub apps: Option<Vec<String>>,
+    #[serde(default)]
+    pub step_up: StepUp,
 }
 
 #[derive(Deserialize)]
 pub struct LinkRequest {
     pub site: String,
+    /// Looked at only when linking a non-agent-linkable secret.
+    #[serde(default)]
+    pub step_up: StepUp,
 }
 
 #[derive(Deserialize)]
 pub struct ToggleRequest {
     pub enabled: bool,
+    #[serde(default)]
+    pub step_up: StepUp,
 }
 
 #[derive(Serialize)]
@@ -152,7 +166,9 @@ fn unwrap_store<T>(r: Option<Result<T, anyhow::Error>>) -> Result<T, (StatusCode
 
 fn map_err(e: anyhow::Error) -> (StatusCode, String) {
     let msg = e.to_string();
-    if msg.contains("quota") {
+    if msg.starts_with("secret_changed") {
+        err(StatusCode::CONFLICT, msg)
+    } else if msg.contains("quota") {
         err(StatusCode::TOO_MANY_REQUESTS, msg)
     } else if msg.contains("FORBIDDEN") {
         err(StatusCode::FORBIDDEN, msg)
@@ -164,6 +180,22 @@ fn map_err(e: anyhow::Error) -> (StatusCode, String) {
         tracing::warn!("secrets op failed: {e:#}");
         err(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
     }
+}
+
+/// SEC-88: audits a refused human-only action. The reason is the code the
+/// refusal starts with, never the proof.
+fn audit_refusal(state: &AppState, identity: &Identity, owner: &str, name: &str, e: (StatusCode, String)) -> (StatusCode, String) {
+    let reason = e.1.split(':').next().unwrap_or_default();
+    if reason.starts_with("step_up_") || reason == "secret_changed" {
+        crate::secrets::audit(state, "secret_step_up_denied", &identity.name, owner, name, Some(reason), "panel");
+    }
+    e
+}
+
+/// SEC-88: the caller's password or TOTP code, in this very request.
+fn step_up(state: &AppState, headers: &HeaderMap, identity: &Identity, owner: &str, name: &str, proof: &StepUp) -> Result<(), (StatusCode, String)> {
+    crate::api::auth_routes::require_step_up(state, headers, &identity.name, proof, false)
+        .map_err(|e| audit_refusal(state, identity, owner, name, e))
 }
 
 /// GET /secrets — metadata only. Own secrets; an admin sees all (ac88).
@@ -237,7 +269,11 @@ pub(crate) async fn fill_secret(
         ));
     }
     let owner = resolve_owner(&state, &identity, &name)?;
-    let meta = unwrap_store(crate::secrets::with_mut(|s| s.fill(&owner, &name, req.value.as_bytes())))?;
+    step_up(&state, &headers, &identity, &owner, &name, &req.step_up)?;
+    let meta = unwrap_store(crate::secrets::with_mut(|s| {
+        s.fill_shown(&owner, &name, req.value.as_bytes(), req.id.as_deref(), req.apps.as_deref())
+    }))
+    .map_err(|e| audit_refusal(&state, &identity, &owner, &name, e))?;
     crate::secrets::audit(&state, "secret_fill", &identity.name, &owner, &name, Some(&meta.version.to_string()), "panel");
     crate::git::schedule_sync(&state);
     let cfg = state.cfg.read().expect("lock config").clone();
@@ -282,7 +318,12 @@ pub(crate) async fn link_secret(
             format!("secret {name} is not agent_linkable — link it from the panel or toggle the flag there"),
         ));
     }
-    let meta = unwrap_store(crate::secrets::with_mut(|s| s.link(&owner, &name, &site, via_agent)))?;
+    if !linkable {
+        step_up(&state, &headers, &identity, &owner, &name, &req.step_up)?;
+    }
+    // Unproven links are re-checked under the store lock: the flag may have
+    // been turned off since it was read.
+    let meta = unwrap_store(crate::secrets::with_mut(|s| s.link(&owner, &name, &site, linkable)))?;
     crate::secrets::audit(&state, "secret_link", &identity.name, &owner, &name, Some(&site), if via_agent { "rest" } else { "panel" });
     crate::git::schedule_sync(&state);
     let cfg = state.cfg.read().expect("lock config").clone();
@@ -324,6 +365,9 @@ pub(crate) async fn set_agent_linkable(
         ));
     }
     let owner = resolve_owner(&state, &identity, &name)?;
+    if req.enabled {
+        step_up(&state, &headers, &identity, &owner, &name, &req.step_up)?;
+    }
     let meta = unwrap_store(crate::secrets::with_mut(|s| s.set_agent_linkable(&owner, &name, req.enabled)))?;
     crate::secrets::audit(&state, "secret_agent_linkable", &identity.name, &owner, &name, Some(if req.enabled { "true" } else { "false" }), "panel");
     crate::git::schedule_sync(&state);
