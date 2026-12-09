@@ -391,6 +391,31 @@ mod tests {
         assert!(!app_key_is(&cfg, "mia", "other", "GK_winner"), "site-scoped");
     }
 
+    /// BUG-89 (#89): the read-only resolver — off / no key / no secret / ok.
+    #[test]
+    fn existing_app_s3_env_is_read_only_and_fails_on_a_missing_secret() {
+        let mut cfg: Config = serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap();
+        cfg.storage.app_keys.push(crate::store::AppS3KeyEntry {
+            owner: "mia".into(),
+            site: "todo".into(),
+            access_key: "GK_mia".into(),
+            secret_key: None,
+            created_at: 0,
+        });
+        assert!(existing_app_s3_env(&cfg, "mia", "todo").unwrap().is_none(), "storage off");
+        cfg.default_environment = "v".into();
+        cfg.environments.insert("v".into(), serde_yaml::from_str("type: vps\nhost: 127.0.0.1\n").unwrap());
+        cfg.storage.garage_config = Some("/x/garage.toml".into());
+        assert!(existing_app_s3_env(&cfg, "mia", "other").unwrap().is_none(), "no key for the site");
+        assert!(existing_app_s3_env(&cfg, "admin", "todo").unwrap().is_none(), "no key for the owner");
+        assert!(existing_app_s3_env(&cfg, "mia", "todo").is_err(), "key without a secret");
+        cfg.storage.app_keys[0].secret_key = Some("sec".into());
+        let env = existing_app_s3_env(&cfg, "mia", "todo").unwrap().unwrap();
+        assert!(env.contains(&("S3_ACCESS_KEY".into(), "GK_mia".into())));
+        assert!(env.contains(&("S3_SECRET_KEY".into(), "sec".into())));
+        assert_eq!(cfg.storage.app_keys.len(), 1);
+    }
+
     #[test]
     fn app_key_names_are_deterministic_and_dnn_safe() {
         assert_eq!(app_key_name("clement", "todo"), "oi-app-clement-todo");
@@ -786,6 +811,33 @@ pub async fn app_s3_env(
         return None;
     }
     let entry = ensure_app_key(state, owner, site).await.ok()?;
+    s3_env_pairs(&cfg, &entry)
+}
+
+/// Read-only twin of `app_s3_env` (BUG-89, #89), over one config snapshot:
+/// same values, but no Garage call and no key minting. `Ok(None)` = storage
+/// off or the app holds no key; `Err` = its key has no stored secret.
+pub fn existing_app_s3_env(
+    cfg: &Config,
+    owner: &str,
+    site: &str,
+) -> Result<Option<Vec<(String, String)>>> {
+    if storage_env(cfg).is_err() {
+        return Ok(None);
+    }
+    let Some(entry) = cfg.storage.app_keys.iter().find(|k| k.owner == owner && k.site == site) else {
+        return Ok(None);
+    };
+    s3_env_pairs(cfg, entry)
+        .map(Some)
+        .ok_or_else(|| anyhow!("the S3 key of {owner}/{site} has no stored secret: the app's storage credentials cannot be restored"))
+}
+
+/// The S3_* pairs of an app key. None = the key has no stored secret.
+fn s3_env_pairs(
+    cfg: &Config,
+    entry: &crate::store::AppS3KeyEntry,
+) -> Option<Vec<(String, String)>> {
     let secret = entry.secret_key.clone()?;
     let mut env = vec![
         ("S3_ENDPOINT".into(), cfg.storage.app_s3_endpoint.clone()),
@@ -800,7 +852,7 @@ pub async fn app_s3_env(
         .storage
         .buckets
         .iter()
-        .find(|b| b.owner == owner && b.site.as_deref() == Some(site))
+        .find(|b| b.owner == entry.owner && b.site.as_deref() == Some(entry.site.as_str()))
     {
         env.push(("S3_BUCKET".into(), b.full_name.clone()));
     }

@@ -8049,6 +8049,11 @@ storage:
       access_key: {canary_access}
       secret_key: {canary_secret}
       created_at: 0
+    # BUG-89 ac111: a key whose secret was never stored
+    - owner: admin
+      site: {site}nosec
+      access_key: {canary_access}
+      created_at: 0
 smtp:
   enabled: true
   host: 127.0.0.1
@@ -8317,4 +8322,268 @@ async fn ac92_s3_secret_lifecycle_rename_and_delete() {
     // (garage_cred): no key id in any local ssh command line
     let sshlog = std::fs::read_to_string(i.dir.join("ssh.argv.log")).unwrap_or_default();
     assert!(!sshlog.contains(secret) && !sshlog.contains(access), "ac92: canary in a local ssh argv (garage_cred leak):\n{sshlog}");
+}
+
+// ---------- BUG-89 publish_preview keeps the S3 credentials (#89): ac108-ac112 ----------
+// Creates and preview updates already emit the same mounts and the same
+// secret names as a correct publish: every assertion below therefore reads
+// only what the fake podman logged AFTER the publish call (Bug89Mark).
+
+/// Offsets in the fake podman logs, taken right before the call under test.
+struct Bug89Mark {
+    argv: usize,
+    stdin: usize,
+}
+
+fn bug89_log(i: &Instance, file: &str) -> String {
+    std::fs::read_to_string(i.dir.join(file)).unwrap_or_default()
+}
+
+fn bug89_mark(i: &Instance) -> Bug89Mark {
+    Bug89Mark { argv: bug89_log(i, "podman.argv.log").len(), stdin: bug89_log(i, "podman.stdin.log").len() }
+}
+
+/// (last non `-pv` `run -d` line, secret-create stdin bytes) since the mark.
+fn bug89_live_run(i: &Instance, m: &Bug89Mark) -> (String, String) {
+    let argv = bug89_log(i, "podman.argv.log");
+    let run = argv[m.argv..]
+        .lines()
+        .filter(|l| l.strip_prefix("run -d --name ").is_some_and(|r| !r.split(' ').next().unwrap().ends_with("-pv")))
+        .last()
+        .unwrap_or_else(|| panic!("no live run line after the call:\n{}", &argv[m.argv..]))
+        .to_string();
+    (run, bug89_log(i, "podman.stdin.log")[m.stdin..].to_string())
+}
+
+/// App created, then a preview pushed with different sources.
+async fn bug89_app_with_preview(i: &Instance, tok: &str, site: &str) {
+    mcp_create_app(i, tok, site).await;
+    let v = mcp_tool(i, tok, "update_site", serde_json::json!({
+        "name": site, "preview": true,
+        "files": { "Dockerfile": "FROM scratch\nCOPY . .\n", "main.py": "print('preview v2')\n" },
+    })).await;
+    assert!(!mcp_is_error(&v), "preview of {site}: {}", mcp_text(&v));
+}
+
+async fn bug89_publish_rest(i: &Instance, site: &str) -> (reqwest::StatusCode, String) {
+    let res = i.admin("POST", &format!("/sites/{site}/publish-preview")).await.send().await.unwrap();
+    (res.status(), res.text().await.unwrap())
+}
+
+/// A garage CLI that logs its calls and mints a DISTINCT key per app
+/// (`GK-<key name>` / `sec-<key name>`), plus the storage settings to use it.
+async fn bug89_enable_storage(i: &Instance) {
+    let bin = i.dir.join("garage-keys");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" = \"-c\" ]; do shift 2; done\nprintf '%s\\n' \"$*\" >> {}\nif [ \"$1 $2\" = \"key create\" ]; then printf 'Key ID: GK-%s\\nSecret key: sec-%s\\n' \"$3\" \"$3\"; fi\n",
+            i.dir.join("garage.argv.log").display()
+        ),
+    )
+    .unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&bin).status().unwrap().success());
+    let res = i.admin("PUT", "/admin/storage").await
+        .json(&serde_json::json!({
+            "garage_config": "/tmp/fake-garage.toml", "garage_bin": bin.display().to_string(),
+            "max_buckets_per_user": 5, "bucket_quota_mb": 100
+        }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "storage settings: {res:?}");
+}
+
+/// Shared body of ac108 (REST) / ac109 (MCP): one app with a linked bucket,
+/// one without; the publish hands the live container exactly the mounts and
+/// values a redeploy does right after it.
+async fn bug89_publish_keeps_s3(tag: &str, mcp: bool) {
+    let s = start_s3_instance(tag, true).await;
+    let i = &s.i;
+    let bucket = format!("admin-{}-data", s.site);
+    let base = format!("{}{}{}on-internet", s.endpoint, s.access, s.secret);
+    for (site, keys, values) in [
+        (&s.site, &S3_KEYS[..], format!("{base}{bucket}")),
+        (&s.site2, &S3_KEYS_BASE[..], base.clone()),
+    ] {
+        bug89_app_with_preview(i, &i.admin_token, site).await;
+
+        let m = bug89_mark(i);
+        if mcp {
+            let v = mcp_tool(i, &i.admin_token, "publish_preview", serde_json::json!({ "name": site })).await;
+            assert!(!mcp_is_error(&v), "{tag} publish {site}: {}", mcp_text(&v));
+        } else {
+            let (st, body) = bug89_publish_rest(i, site).await;
+            assert_eq!(st, 204, "{tag} publish {site}: {body}");
+        }
+        let (run, stdin) = bug89_live_run(i, &m);
+        for k in S3_KEYS {
+            let mount = format!("--secret oi-s3-admin-{site}-{k},type=mount,target=/run/secrets/{k},mode=0400");
+            assert_eq!(run.contains(&mount), keys.contains(&k), "{tag}: {k} mount on the published {site}: {run}");
+        }
+        assert_eq!(stdin, values, "{tag}: values of the published {site}");
+        let live = std::fs::read_to_string(i.dir.join(format!("apps/admin/{site}/main.py"))).unwrap();
+        assert!(live.contains("preview v2"), "{tag}: the preview sources are live");
+
+        let m = bug89_mark(i);
+        let res = i.admin("POST", &format!("/sites/{site}/redeploy")).await.send().await.unwrap();
+        assert_eq!(res.status(), 204, "{tag} redeploy {site}");
+        assert_eq!((run, stdin), bug89_live_run(i, &m), "{tag}: publish == redeploy for {site}");
+    }
+}
+
+/// ac108 — a REST publish runs the live container with the same S3 secret
+/// mounts and values as redeploy_site (S3_BUCKET only with a linked bucket).
+#[tokio::test]
+async fn ac108_publish_preview_rest_keeps_s3_secrets() {
+    if !e2e_ssh_gate_strict("ac108_publish_preview_rest_keeps_s3_secrets") { return; }
+    bug89_publish_keeps_s3("bug89-ac108", false).await;
+}
+
+/// ac109 — same contract over MCP.
+#[tokio::test]
+async fn ac109_publish_preview_mcp_keeps_s3_secrets() {
+    if !e2e_ssh_gate_strict("ac109_publish_preview_mcp_keeps_s3_secrets") { return; }
+    bug89_publish_keeps_s3("bug89-ac109", true).await;
+}
+
+/// ac108, real podman: the published container really reads the values.
+#[tokio::test]
+async fn ac108_publish_preview_real_podman_mounted_values() {
+    if !e2e_ssh_gate_strict("ac108_publish_preview_real_podman_mounted_values") { return; }
+    if !podman_ready() {
+        eprintln!("skip: podman required");
+        return;
+    }
+    let _podman_lock = PodmanLock::acquire().await;
+    let s = start_s3_instance("bug89-real", false).await;
+    let i = &s.i;
+    let files = |version: &str| serde_json::json!({
+        "Dockerfile": "FROM docker.io/library/python:3-alpine\nCOPY . .\nCMD [\"python3\", \"main.py\"]\n",
+        "version.txt": version,
+        "main.py": "import socket, time\ns = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('0.0.0.0', 8080)); s.listen(16)\nwhile True:\n    try:\n        c, _ = s.accept(); c.close()\n    except OSError:\n        time.sleep(0.2)\n"
+    });
+    let v = mcp_tool(i, &i.admin_token, "create_site", serde_json::json!({
+        "name": s.site, "kind": "app", "files": files("live-v1"), "public": false
+    })).await;
+    assert!(!mcp_is_error(&v), "create_site: {}", mcp_text(&v));
+    let v = mcp_tool(i, &i.admin_token, "update_site", serde_json::json!({
+        "name": s.site, "preview": true, "files": files("preview-v2")
+    })).await;
+    assert!(!mcp_is_error(&v), "preview: {}", mcp_text(&v));
+    let (st, body) = bug89_publish_rest(i, &s.site).await;
+    assert_eq!(st, 204, "publish: {body}");
+    let names = ssh_host_out("podman ps --format '{{.Names}}'").unwrap_or_default();
+    let ctr = names.lines().find(|l| l.contains(&s.site) && !l.ends_with("-pv")).expect("live container running").to_string();
+    let exec = |cmd: &str| ssh_host_out(&format!("podman exec {ctr} {cmd}")).unwrap_or_default();
+    assert_eq!(exec("cat version.txt"), "preview-v2", "the published sources run");
+    let bucket = format!("admin-{}-data", s.site);
+    for (k, want) in [
+        ("S3_ENDPOINT", s.endpoint.as_str()),
+        ("S3_ACCESS_KEY", s.access.as_str()),
+        ("S3_SECRET_KEY", s.secret.as_str()),
+        ("S3_REGION", "on-internet"),
+        ("S3_BUCKET", bucket.as_str()),
+    ] {
+        assert_eq!(exec(&format!("cat /run/secrets/{k}")), want, "/run/secrets/{k} in the published container");
+    }
+}
+
+/// ac110 — an app without an S3 key publishes fine (REST and MCP) and the
+/// publish never mints one. Created and previewed with storage OFF, because
+/// both operations mint when it is on.
+#[tokio::test]
+async fn ac110_publish_preview_never_mints_a_key() {
+    if !e2e_ssh_gate_strict("ac110_publish_preview_never_mints_a_key") { return; }
+    let i = start_secrets_instance("bug89-ac110", false, true).await;
+    bug89_app_with_preview(&i, &i.admin_token, "nokeyrest").await;
+    bug89_app_with_preview(&i, &i.admin_token, "nokeymcp").await;
+    bug89_enable_storage(&i).await;
+    let no_key = |run: &str, site: &str| {
+        assert!(!run.contains("oi-s3-"), "ac110: no S3 mount on {site}: {run}");
+        let garage = bug89_log(&i, "garage.argv.log");
+        assert!(!garage.contains("key create"), "ac110: publish of {site} called garage: {garage}");
+        let cfg = bug89_log(&i, "config.yaml");
+        assert!(cfg.contains("garage-keys") && !cfg.contains("access_key"), "ac110: no key registered for {site}");
+    };
+
+    let m = bug89_mark(&i);
+    let (st, body) = bug89_publish_rest(&i, "nokeyrest").await;
+    assert_eq!(st, 204, "ac110 REST publish: {body}");
+    no_key(&bug89_live_run(&i, &m).0, "nokeyrest");
+
+    let m = bug89_mark(&i);
+    let v = mcp_tool(&i, &i.admin_token, "publish_preview", serde_json::json!({ "name": "nokeymcp" })).await;
+    assert!(!mcp_is_error(&v), "ac110 MCP publish: {}", mcp_text(&v));
+    no_key(&bug89_live_run(&i, &m).0, "nokeymcp");
+
+    // control: storage really is able to mint here
+    mcp_create_app(&i, &i.admin_token, "mintcontrol").await;
+    assert!(bug89_log(&i, "garage.argv.log").contains("key create"), "ac110 control: a create does mint");
+}
+
+/// ac111 — a key without a stored secret fails the publish (REST 409, MCP
+/// error, clear message) before the live container, its sources or the
+/// preview slot are touched.
+#[tokio::test]
+async fn ac111_publish_preview_key_without_secret_is_refused_untouched() {
+    if !e2e_ssh_gate_strict("ac111_publish_preview_key_without_secret_is_refused_untouched") { return; }
+    let s = start_s3_instance("bug89-ac111", true).await;
+    let i = &s.i;
+    let site = format!("{}nosec", s.site);
+    bug89_app_with_preview(i, &i.admin_token, &site).await;
+    let file = |p: &str| std::fs::read_to_string(i.dir.join(p)).unwrap();
+    let state = || (
+        bug89_log(i, "podman.argv.log"),
+        bug89_log(i, "podman.stdin.log"),
+        file(&format!("apps/admin/{site}/main.py")),
+        file(&format!("apps/admin/{site}-pv/main.py")),
+        file(&format!("www/admin/{site}/.on-internet.json")),
+    );
+    let before = state();
+    assert!(before.2.contains("e5 test app") && before.3.contains("preview v2") && before.4.contains("preview_port"), "ac111 setup: {before:?}");
+    let ssh_before = bug89_log(i, "ssh.argv.log").len();
+
+    let (st, body) = bug89_publish_rest(i, &site).await;
+    assert_eq!(st, 409, "ac111 REST: {body}");
+    let v = mcp_tool(i, &i.admin_token, "publish_preview", serde_json::json!({ "name": site })).await;
+    assert!(mcp_is_error(&v), "ac111 MCP: {}", mcp_text(&v));
+    for msg in [body, mcp_text(&v)] {
+        assert!(msg.contains("S3 key") && msg.contains("no stored secret"), "ac111: clear message: {msg}");
+        assert!(!msg.contains(&s.access), "ac111: the key id stays out of the message: {msg}");
+    }
+    assert_eq!(state(), before, "ac111: live container, sources and preview slot untouched");
+    let ssh = bug89_log(i, "ssh.argv.log");
+    for op in ["rm -f", "rm -rf", "build", "cat >"] {
+        assert!(!ssh[ssh_before..].contains(op), "ac111: `{op}` over ssh: {}", &ssh[ssh_before..]);
+    }
+}
+
+/// ac112 — an admin publishing with ?user=bob mounts BOB's values, although
+/// the admin owns a same-named app with another key.
+#[tokio::test]
+async fn ac112_publish_preview_admin_cross_user_mounts_owner_values() {
+    if !e2e_ssh_gate_strict("ac112_publish_preview_admin_cross_user_mounts_owner_values") { return; }
+    let i = start_secrets_instance("bug89-ac112", false, true).await;
+    let site = "s3bug89twin";
+    bug89_enable_storage(&i).await;
+    let _ = invited_user(&i, "bob", "bob@example.test").await;
+    let res = i.admin("POST", "/users/bob/tokens").await
+        .json(&serde_json::json!({ "name": "bob-agent" })).send().await.unwrap();
+    let bob_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    mcp_create_app(&i, &i.admin_token, site).await;
+    bug89_app_with_preview(&i, &bob_tok, site).await;
+    let garage = bug89_log(&i, "garage.argv.log");
+    for u in ["admin", "bob"] {
+        assert!(garage.contains(&format!("key create oi-app-{u}-{site}")), "ac112 setup: {u} holds a key: {garage}");
+    }
+
+    let m = bug89_mark(&i);
+    let res = i.admin("POST", &format!("/sites/{site}/publish-preview?user=bob")).await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "ac112 publish: {res:?}");
+    let (run, stdin) = bug89_live_run(&i, &m);
+    assert!(run.contains(&format!("-bob-{site} ")), "ac112: bob's container: {run}");
+    for k in S3_KEYS_BASE {
+        assert!(run.contains(&format!("--secret oi-s3-bob-{site}-{k},type=mount,target=/run/secrets/{k},mode=0400")), "ac112: {k}: {run}");
+    }
+    assert!(stdin.contains(&format!("GK-oi-app-bob-{site}")) && stdin.contains(&format!("sec-oi-app-bob-{site}")), "ac112: bob's values: {stdin}");
+    assert!(!stdin.contains(&format!("oi-app-admin-{site}")), "ac112: never the admin's values: {stdin}");
 }

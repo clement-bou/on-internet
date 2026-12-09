@@ -1135,10 +1135,14 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "publish_preview" => {
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
             match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
-                Ok(st) => crate::deploy::publish_preview(&cfg, Some(&st.environment), &identity.name, &name)
-                    .await
-                    .map(|_| { crate::git::schedule_sync(state); serde_json::json!({ "published": name }) })
-                    .map_err(|e| e.to_string()),
+                // BUG-89 (#89): resolved before anything is touched.
+                Ok(st) => match crate::storage::existing_app_s3_env(&cfg, &identity.name, &name) {
+                    Ok(s3_env) => crate::deploy::publish_preview(&cfg, Some(&st.environment), &identity.name, &name, s3_env.as_deref())
+                        .await
+                        .map(|_| { crate::git::schedule_sync(state); serde_json::json!({ "published": name }) })
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                },
                 Err(e) => Err(e.to_string()),
             }
         }

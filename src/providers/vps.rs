@@ -1164,7 +1164,7 @@ pub async fn update_app_preview(
 
 /// PUBLISH : le contenu du slot preview devient le live (rebuild du
 /// conteneur live depuis les sources preview), puis le slot est vidé.
-pub async fn publish_preview(env: &Environment, user: &str, name: &str) -> Result<()> {
+pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
     check_ns(user, name)?;
     let mut meta = site_meta(env, user, name)
         .await?
@@ -1188,9 +1188,8 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str) -> Resul
         return Err(anyhow!("preview sans Dockerfile — rien à publier"));
     }
     let port = meta.app_port.ok_or_else(|| anyhow!("méta d'app sans port"))?;
-    let s3 = None::<&[(String, String)]>;
     write_app_files(env, user, name, &files).await?;
-    build_run_app(env, user, name, port, s3, false).await?;
+    build_run_app(env, user, name, port, s3_env, false).await?;
     // Vide le slot preview.
     discard_preview(env, user, name).await?;
     Ok(())
