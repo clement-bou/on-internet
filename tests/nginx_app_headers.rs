@@ -19,8 +19,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CONF: &str = include_str!("../deploy/nginx/on-internet-subdomains.conf");
-/// Same minor version as production.
-const IMAGE: &str = "docker.io/library/nginx:1.28-alpine";
+/// Same minor version as production, pinned by digest: the test runs with host
+/// networking on the CI runner that holds the deploy key, so a floating tag
+/// must not pick the binary (PR #102 review). Digest from
+/// `podman image inspect nginx:1.28-alpine --format '{{.Digest}}'`; it matches
+/// the published amd64 manifest digest of tag `1.28-alpine` on Docker Hub
+/// (pushed 2026-03-25, still current on 2026-12-09). To re-pin:
+/// `podman pull docker.io/library/nginx:1.28-alpine && podman image inspect \
+///   nginx:1.28-alpine --format '{{.Digest}}'`.
+const IMAGE: &str =
+    "docker.io/library/nginx:1.28-alpine@sha256:0dcc88822d45581e65ae329f8be769762bf628d3b2bb7d2a077d4aa5c98b30e3";
 const HOST: &str = "alice.on-internet.cloud";
 const COOKIE_STRIP: &str = "proxy_set_header Cookie $oi_app_cookie;";
 const AUTH_STRIP: &str = "proxy_set_header Authorization \"\";";
