@@ -294,8 +294,8 @@ async fn create_site_impl(
 }
 
 /// Ops wrapper (#24): preview-publish failures alert the admin.
-pub async fn publish_preview(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
-    let res = publish_preview_impl(cfg, requested_env, user, name).await;
+pub async fn publish_preview(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
+    let res = publish_preview_impl(cfg, requested_env, user, name, s3_env).await;
     if let Err(e) = &res {
         ops_alert(cfg, requested_env, user, name, &format!("{e:#}"));
     }
@@ -303,13 +303,13 @@ pub async fn publish_preview(cfg: &Config, requested_env: Option<&str>, user: &s
 }
 
 /// Publishes an app's preview slot (it becomes the live site), then clears the slot.
-async fn publish_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str) -> Result<()> {
+async fn publish_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
     let env_name = site_status(cfg, user, name).await?.environment;
     let env = resolve_site_env(cfg, requested_env, user, name).await?;
     if env.type_ != ENV_VPS || env.host.is_empty() {
         return Err(anyhow!("publish preview : environnement VPS requis"));
     }
-    crate::providers::vps::publish_preview(env, user, name).await?;
+    crate::providers::vps::publish_preview(env, user, name, s3_env).await?;
     crate::access::invalidate_meta(&env_name, user, name);
     Ok(())
 }

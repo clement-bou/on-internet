@@ -542,10 +542,13 @@ pub(crate) async fn publish_preview_site(
     let cfg = state.cfg.read().expect("lock config").clone();
     let user = target_user(&identity, q.user.as_deref())?;
     access::require_site_access(&cfg, &identity, &user, &name).await.map_err(access_err)?;
+    // BUG-89 (#89): resolved before anything is touched, for the NAMESPACE owner.
+    let s3_env = crate::storage::existing_app_s3_env(&cfg, &user, &name)
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
     deploy::publish_preview(&cfg, q.environment.as_deref().or(Some(&{
         let st = access::require_site_access(&cfg, &identity, &user, &name).await.map_err(access_err)?;
         st.environment
-    })), &user, &name)
+    })), &user, &name, s3_env.as_deref())
         .await
         .map(|_| { crate::git::schedule_sync(&state); StatusCode::NO_CONTENT })
         .map_err(|e| super::internal_err("publish_preview", e))
