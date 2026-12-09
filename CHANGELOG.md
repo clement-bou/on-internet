@@ -6,6 +6,9 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — dependency advisories
+- serde_json 1.0.154 -> 1.0.157: closes RUSTSEC-2026-0649/0650/0659 (PR #92, squash e12573e, 2026-12-09; issue #91). Found by the 2026-12-09 security housekeeping cargo audit — advisories published 2026-12-06, after the last green audit; weekly advisory watch proposed as #95.
+
 ### E5 — secrets vault: per-user/per-app secrets, write-only to agents (#28)
 - Dedicated AEAD store (`secrets.store_file` 0600, XChaCha20-Poly1305 with
   AAD-bound ciphertexts) + per-instance key file (`secrets.key_file` 0400);
