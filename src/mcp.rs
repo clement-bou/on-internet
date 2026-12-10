@@ -2234,6 +2234,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 crate::secrets::audit(state, "secret_link_denied", &identity.name, &identity.name, &name, Some(&site), "mcp");
                 return tool_error(format!("FORBIDDEN: secret {name} is not agent_linkable — link it from the panel (session) or toggle the flag there"));
             }
+            // BUG-90 (#90): refuse BEFORE the link mutation when the site's S3
+            // key has no stored secret — the rollout would drop its S3 mounts.
+            if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &identity.name, std::slice::from_ref(&site)) {
+                crate::secrets::audit(state, "secret_link", &identity.name, &identity.name, &name, Some("s3_preflight_refused"), "mcp");
+                return tool_error(e.to_string());
+            }
             match crate::secrets::with_mut(|s| s.link(&identity.name, &name, &site, true)) {
                 Some(Ok(meta)) => {
                     crate::secrets::audit(state, "secret_link", &identity.name, &identity.name, &name, Some(&site), "mcp");
@@ -2248,6 +2254,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "unlink_secret" => {
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
             let Ok(site) = arg_str("site") else { return tool_error("missing argument: site".to_string()); };
+            // BUG-90 (#90): refuse BEFORE the unlink mutation when the site's
+            // S3 key has no stored secret — the rollout would drop its S3 mounts.
+            if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &identity.name, std::slice::from_ref(&site)) {
+                crate::secrets::audit(state, "secret_unlink", &identity.name, &identity.name, &name, Some("s3_preflight_refused"), "mcp");
+                return tool_error(e.to_string());
+            }
             match crate::secrets::with_mut(|s| s.unlink(&identity.name, &name, &site)) {
                 Some(Ok((meta, grant_id))) => {
                     crate::secrets::audit(state, "secret_unlink", &identity.name, &identity.name, &name, Some(&site), "mcp");
@@ -2261,6 +2273,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         }
         "rotate_secret" => {
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
+            // BUG-90 (#90): refuse BEFORE the rotation when a granted site's S3
+            // key has no stored secret — the rollout would drop its S3 mounts.
+            {
+                let sites = crate::secrets::with(|s| s.granted_sites(&identity.name, &name)).unwrap_or_default();
+                if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &identity.name, &sites) {
+                    crate::secrets::audit(state, "secret_rotate", &identity.name, &identity.name, &name, Some("s3_preflight_refused"), "mcp");
+                    return tool_error(e.to_string());
+                }
+            }
             match crate::secrets::with_mut(|s| s.rotate(&identity.name, &name)) {
                 Some(Ok((meta, _v))) => {
                     crate::secrets::audit(state, "secret_rotate", &identity.name, &identity.name, &name, Some(&meta.version.to_string()), "mcp");
@@ -2279,6 +2300,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .map(|r| r.grants.iter().map(|g| (g.site.clone(), g.id.clone())).collect())
                     .unwrap_or_default()
             }).unwrap_or_default();
+            // BUG-90 (#90): refuse BEFORE the delete when a granted site's S3
+            // key has no stored secret — the rollout would drop its S3 mounts.
+            {
+                let sites: Vec<String> = grants_by_site.iter().map(|(s, _)| s.clone()).collect();
+                if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &identity.name, &sites) {
+                    crate::secrets::audit(state, "secret_delete", &identity.name, &identity.name, &name, Some("s3_preflight_refused"), "mcp");
+                    return tool_error(e.to_string());
+                }
+            }
             match crate::secrets::with_mut(|s| s.delete(&identity.name, &name)) {
                 Some(Ok(_meta)) => {
                     crate::secrets::audit(state, "secret_delete", &identity.name, &identity.name, &name, None, "mcp");

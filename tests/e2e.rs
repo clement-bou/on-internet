@@ -9226,3 +9226,282 @@ async fn ac143_stale_fill_form_is_refused() {
     let got = panel_call(&i, &cookie, "POST", "/secrets/HUMAN_KEY/fill", None, fresh).await;
     assert_eq!(got.0, 200, "an up-to-date form fills: {}", got.1);
 }
+
+// ---------- BUG-90 vault rollouts keep the S3 credentials (#90): ac145-ac150 ----------
+// Spec: on-internet-doc/specs/BUG-90-vault-rollout-s3.md. start_s3_instance
+// pre-seeds the admin app keys (canary access/secret) for <site> and <site>x
+// plus the <site>nosec key WITHOUT a stored secret; the fake podman logs every
+// argv line (podman.argv.log) and every secret-create stdin value
+// (podman.stdin.log), so the assertions below read only what the call under
+// test emitted after its mark (bug89_mark / bug89_live_run).
+
+/// Expected S3 stdin tail of a re-run of s.site (bucket linked): the pairs in
+/// s3_env_pairs order — endpoint, access, secret, region, bucket.
+fn bug90_s3_stdin(s: &S3Inst) -> String {
+    format!("{}{}{}on-internetadmin-{}-data", s.endpoint, s.access, s.secret, s.site)
+}
+
+fn bug90_assert_s3_mounts(tag: &str, run: &str, site: &str) {
+    for k in S3_KEYS {
+        let mount = format!("--secret oi-s3-admin-{site}-{k},type=mount,target=/run/secrets/{k},mode=0400");
+        assert!(run.contains(&mount), "{tag}: {k} mount missing on the re-run: {run}");
+    }
+}
+
+/// App on s.site + one generated vault secret linked to it (the link itself
+/// rolls out WITH the S3 mounts — covered by the same assertions).
+async fn bug90_app_with_secret(s: &S3Inst, secret: &str) {
+    let i = &s.i;
+    mcp_create_app(i, &i.admin_token, &s.site).await;
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": secret, "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v), "create_secret {secret}: {}", mcp_text(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": secret, "site": s.site })).await;
+    assert!(!mcp_is_error(&v), "link_secret {secret}: {}", mcp_text(&v));
+}
+
+/// Shared body of ac145-ac147: after the vault call, the LAST live (non -pv)
+/// run line carries every oi-s3-* mount and the stdin tail carries the S3
+/// values — identical to what a redeploy emits right after.
+async fn bug90_assert_rollout_keeps_s3(tag: &str, s: &S3Inst, m: &Bug89Mark) {
+    let i = &s.i;
+    let (run, stdin) = bug89_live_run(i, m);
+    bug90_assert_s3_mounts(tag, &run, &s.site);
+    // the vault grant secret is also materialized (its value is write-only),
+    // so the S3 pairs are matched as a tail/contains, never an exact tuple
+    assert!(stdin.ends_with(&bug90_s3_stdin(s)), "{tag}: S3 values on the re-run stdin: {stdin}");
+    // same mounts and same values as a redeploy right after (the image token
+    // differs: the fake podman inspect artifact — not part of the contract)
+    let m2 = bug89_mark(i);
+    let res = i.admin("POST", &format!("/sites/{}/redeploy", s.site)).await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "{tag} redeploy: {:?}", res.text().await.unwrap());
+    let (run2, stdin2) = bug89_live_run(i, &m2);
+    bug90_assert_s3_mounts(tag, &run2, &s.site);
+    assert!(stdin2.contains(&bug90_s3_stdin(s)), "{tag}: redeploy carries the same S3 values: {stdin2}");
+}
+
+/// ac145 — a rotate (REST and MCP) re-runs the app WITH its S3 mounts/values.
+#[tokio::test]
+async fn ac145_rotate_rollout_keeps_s3_secrets() {
+    if !e2e_ssh_gate_strict("ac145_rotate_rollout_keeps_s3_secrets") { return; }
+    let s = start_s3_instance("bug90-ac145", true).await;
+    let i = &s.i;
+    bug90_app_with_secret(&s, "ROT_A").await;
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "ROT_B", "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": "ROT_B", "site": s.site })).await;
+    assert!(!mcp_is_error(&v));
+
+    let m = bug89_mark(i);
+    let res = i.admin("POST", "/secrets/ROT_A/rotate").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac145 REST rotate: {}", res.text().await.unwrap());
+    bug90_assert_rollout_keeps_s3("ac145-rest", &s, &m).await;
+
+    let m = bug89_mark(i);
+    let v = mcp_tool(i, &i.admin_token, "rotate_secret", serde_json::json!({ "name": "ROT_B" })).await;
+    assert!(!mcp_is_error(&v), "ac145 MCP rotate: {}", mcp_text(&v));
+    let mm: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    assert!(mm["rollout"].as_array().unwrap().iter().any(|r| r["container"] == "live" && r["ok"] == true), "ac145 rollout outcome: {mm}");
+    bug90_assert_rollout_keeps_s3("ac145-mcp", &s, &m).await;
+}
+
+/// ac146 — an unlink (REST and MCP) drops only the vault grant mount; the S3
+/// mounts stay on the re-run.
+#[tokio::test]
+async fn ac146_unlink_rollout_keeps_s3_secrets() {
+    if !e2e_ssh_gate_strict("ac146_unlink_rollout_keeps_s3_secrets") { return; }
+    let s = start_s3_instance("bug90-ac146", true).await;
+    let i = &s.i;
+    bug90_app_with_secret(&s, "UNL_A").await;
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "UNL_B", "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": "UNL_B", "site": s.site })).await;
+    assert!(!mcp_is_error(&v));
+
+    let m = bug89_mark(i);
+    let res = i.admin("POST", "/secrets/UNL_A/unlink").await
+        .json(&serde_json::json!({ "site": s.site })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac146 REST unlink: {}", res.text().await.unwrap());
+    let (run, _) = bug89_live_run(i, &m);
+    assert!(!run.contains("target=/run/secrets/UNL_A"), "ac146: grant mount dropped: {run}");
+    bug90_assert_s3_mounts("ac146-rest", &run, &s.site);
+
+    let m = bug89_mark(i);
+    let v = mcp_tool(i, &i.admin_token, "unlink_secret", serde_json::json!({ "name": "UNL_B", "site": s.site })).await;
+    assert!(!mcp_is_error(&v), "ac146 MCP unlink: {}", mcp_text(&v));
+    let (run, _) = bug89_live_run(i, &m);
+    assert!(!run.contains("target=/run/secrets/UNL_B"), "ac146: grant mount dropped: {run}");
+    bug90_assert_s3_mounts("ac146-mcp", &run, &s.site);
+}
+
+/// ac147 — a delete (REST and MCP) revokes the grants but the re-run keeps
+/// the S3 mounts.
+#[tokio::test]
+async fn ac147_delete_rollout_keeps_s3_secrets() {
+    if !e2e_ssh_gate_strict("ac147_delete_rollout_keeps_s3_secrets") { return; }
+    let s = start_s3_instance("bug90-ac147", true).await;
+    let i = &s.i;
+    bug90_app_with_secret(&s, "DEL_A").await;
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "DEL_B", "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": "DEL_B", "site": s.site })).await;
+    assert!(!mcp_is_error(&v));
+
+    let m = bug89_mark(i);
+    let res = i.admin("DELETE", "/secrets/DEL_A").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "ac147 REST delete: {:?}", res.text().await.unwrap());
+    let (run, _) = bug89_live_run(i, &m);
+    bug90_assert_s3_mounts("ac147-rest", &run, &s.site);
+
+    let m = bug89_mark(i);
+    let v = mcp_tool(i, &i.admin_token, "delete_secret", serde_json::json!({ "name": "DEL_B" })).await;
+    assert!(!mcp_is_error(&v), "ac147 MCP delete: {}", mcp_text(&v));
+    let (run, _) = bug89_live_run(i, &m);
+    bug90_assert_s3_mounts("ac147-mcp", &run, &s.site);
+}
+
+/// ac148 — a granted site whose S3 key has no stored secret: rotate / unlink /
+/// delete are refused (REST 409, MCP tool error) BEFORE any mutation — store
+/// record unchanged, no podman/ssh mutation at all.
+#[tokio::test]
+async fn ac148_key_without_secret_refuses_before_any_mutation() {
+    if !e2e_ssh_gate_strict("ac148_key_without_secret_refuses_before_any_mutation") { return; }
+    let s = start_s3_instance("bug90-ac148", true).await;
+    let i = &s.i;
+    let site = format!("{}nosec", s.site);
+    mcp_create_app(i, &i.admin_token, &site).await;
+    // the grant is recorded at creation time (create does not roll out)
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "NOSEC_KEY", "generate": { "bytes": 16, "encoding": "hex" }, "link_site": &site
+    })).await;
+    assert!(!mcp_is_error(&v), "ac148 setup create: {}", mcp_text(&v));
+    let list_secrets = || async {
+        let res = i.admin("GET", "/secrets").await.send().await.unwrap();
+        res.json::<Value>().await.unwrap()
+    };
+    let before_logs = (bug89_log(i, "podman.argv.log"), bug89_log(i, "podman.stdin.log"), bug89_log(i, "ssh.argv.log"));
+    let before_list = list_secrets().await;
+    let rec = before_list["secrets"].as_array().unwrap().iter().find(|m| m["name"] == "NOSEC_KEY").expect("NOSEC_KEY present").clone();
+    assert_eq!(rec["version"], 1, "ac148 setup: version 1");
+    assert_eq!(rec["grants"].as_array().unwrap().len(), 1, "ac148 setup: one grant");
+
+    // REST rotate -> 409 with a clear message, never the key id
+    let res = i.admin("POST", "/secrets/NOSEC_KEY/rotate").await.send().await.unwrap();
+    assert_eq!(res.status(), 409, "ac148 REST rotate: {}", res.text().await.unwrap());
+    let body = res.text().await.unwrap();
+    assert!(body.contains("S3 key") && body.contains("no stored secret"), "ac148 message: {body}");
+    assert!(!body.contains(&s.access) && !body.contains(&s.secret), "ac148: no credential in the message: {body}");
+    // MCP rotate -> tool error
+    let v = mcp_tool(i, &i.admin_token, "rotate_secret", serde_json::json!({ "name": "NOSEC_KEY" })).await;
+    assert!(mcp_is_error(&v) && mcp_text(&v).contains("no stored secret"), "ac148 MCP rotate: {}", mcp_text(&v));
+    // REST unlink -> 409 / MCP unlink -> error
+    let res = i.admin("POST", "/secrets/NOSEC_KEY/unlink").await
+        .json(&serde_json::json!({ "site": &site })).send().await.unwrap();
+    assert_eq!(res.status(), 409, "ac148 REST unlink: {}", res.text().await.unwrap());
+    let v = mcp_tool(i, &i.admin_token, "unlink_secret", serde_json::json!({ "name": "NOSEC_KEY", "site": &site })).await;
+    assert!(mcp_is_error(&v), "ac148 MCP unlink: {}", mcp_text(&v));
+    // REST delete -> 409 / MCP delete -> error
+    let res = i.admin("DELETE", "/secrets/NOSEC_KEY").await.send().await.unwrap();
+    assert_eq!(res.status(), 409, "ac148 REST delete: {}", res.text().await.unwrap());
+    let v = mcp_tool(i, &i.admin_token, "delete_secret", serde_json::json!({ "name": "NOSEC_KEY" })).await;
+    assert!(mcp_is_error(&v), "ac148 MCP delete: {}", mcp_text(&v));
+
+    // nothing was mutated: no podman/ssh activity, the record is untouched
+    assert_eq!((bug89_log(i, "podman.argv.log"), bug89_log(i, "podman.stdin.log"), bug89_log(i, "ssh.argv.log")), before_logs, "ac148: no podman/ssh mutation");
+    let after_list = list_secrets().await;
+    let rec2 = after_list["secrets"].as_array().unwrap().iter().find(|m| m["name"] == "NOSEC_KEY").expect("record still there").clone();
+    assert_eq!(rec2, rec, "ac148: vault record unchanged (version + grants)");
+}
+
+/// ac149 — real podman readback: after a rotate on a storage app, the LIVE
+/// container still mounts /run/secrets/S3_* with the same values.
+#[tokio::test]
+async fn ac149_rotate_real_podman_live_container_still_mounts_s3() {
+    if !e2e_ssh_gate_strict("ac149_rotate_real_podman_live_container_still_mounts_s3") { return; }
+    if !podman_ready() {
+        eprintln!("skip: podman required");
+        return;
+    }
+    let _podman_lock = PodmanLock::acquire().await;
+    let s = start_s3_instance("bug90-real", false).await;
+    let i = &s.i;
+    let files = |version: &str| serde_json::json!({
+        "Dockerfile": "FROM docker.io/library/python:3-alpine\nCOPY . .\nCMD [\"python3\", \"main.py\"]\n",
+        "version.txt": version,
+        "main.py": "import socket, time\ns = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('0.0.0.0', 8080)); s.listen(16)\nwhile True:\n    try:\n        c, _ = s.accept(); c.close()\n    except OSError:\n        time.sleep(0.2)\n"
+    });
+    let v = mcp_tool(i, &i.admin_token, "create_site", serde_json::json!({
+        "name": s.site, "kind": "app", "files": files("live-v1"), "public": false
+    })).await;
+    assert!(!mcp_is_error(&v), "ac149 create_site: {}", mcp_text(&v));
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "REAL_ROT", "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": "REAL_ROT", "site": s.site })).await;
+    assert!(!mcp_is_error(&v), "ac149 link: {}", mcp_text(&v));
+    let res = i.admin("POST", "/secrets/REAL_ROT/rotate").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac149 rotate: {}", res.text().await.unwrap());
+    let names = ssh_host_out("podman ps --format '{{.Names}}'").unwrap_or_default();
+    let ctr = names.lines().find(|l| l.contains(&s.site) && !l.ends_with("-pv")).expect("ac149: live container running").to_string();
+    let exec = |cmd: &str| ssh_host_out(&format!("podman exec {ctr} {cmd}")).unwrap_or_default();
+    let bucket = format!("admin-{}-data", s.site);
+    for (k, want) in [
+        ("S3_ENDPOINT", s.endpoint.as_str()),
+        ("S3_ACCESS_KEY", s.access.as_str()),
+        ("S3_SECRET_KEY", s.secret.as_str()),
+        ("S3_REGION", "on-internet"),
+        ("S3_BUCKET", bucket.as_str()),
+    ] {
+        assert_eq!(exec(&format!("cat /run/secrets/{k}")), want, "ac149: /run/secrets/{k} in the rotated live container");
+    }
+    let ls = exec("ls /run/secrets");
+    for k in S3_KEYS {
+        assert!(ls.contains(k), "ac149: /run/secrets/{k} mounted: {ls}");
+    }
+}
+
+/// ac150 — storage off / no app key: the rollouts succeed and mount no S3
+/// secret (the rollout never mints a key).
+#[tokio::test]
+async fn ac150_rollout_without_storage_mounts_no_s3() {
+    if !e2e_ssh_gate_strict("ac150_rollout_without_storage_mounts_no_s3") { return; }
+    let i = start_secrets_instance("bug90-ac150", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "plain-app").await;
+    let v = mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "PLAIN_A", "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v));
+    let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "PLAIN_A", "site": "plain-app" })).await;
+    assert!(!mcp_is_error(&v), "ac150 link: {}", mcp_text(&v));
+
+    let m = bug89_mark(&i);
+    let v = mcp_tool(&i, &i.admin_token, "rotate_secret", serde_json::json!({ "name": "PLAIN_A" })).await;
+    assert!(!mcp_is_error(&v), "ac150 MCP rotate without storage: {}", mcp_text(&v));
+    let (run, _) = bug89_live_run(&i, &m);
+    assert!(!run.contains("oi-s3-"), "ac150: no S3 mount without storage: {run}");
+
+    let m = bug89_mark(&i);
+    let res = i.admin("POST", "/secrets/PLAIN_A/unlink").await
+        .json(&serde_json::json!({ "site": "plain-app" })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac150 REST unlink: {}", res.text().await.unwrap());
+    let (run, _) = bug89_live_run(&i, &m);
+    assert!(!run.contains("oi-s3-"), "ac150: no S3 mount after unlink: {run}");
+
+    let v = mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": "PLAIN_B", "generate": { "bytes": 16, "encoding": "hex" }, "link_site": "plain-app"
+    })).await;
+    assert!(!mcp_is_error(&v));
+    let m = bug89_mark(&i);
+    let v = mcp_tool(&i, &i.admin_token, "delete_secret", serde_json::json!({ "name": "PLAIN_B" })).await;
+    assert!(!mcp_is_error(&v), "ac150 MCP delete without storage: {}", mcp_text(&v));
+    let (run, _) = bug89_live_run(&i, &m);
+    assert!(!run.contains("oi-s3-"), "ac150: no S3 mount after delete: {run}");
+}
