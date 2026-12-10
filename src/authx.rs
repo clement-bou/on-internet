@@ -147,6 +147,11 @@ pub struct AuthUser {
     /// est refusé, même dans sa fenêtre de validité).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_last_counter: Option<i64>,
+    /// SEC-88: a password holder vouched for the enrolled seed (enrolment
+    /// with the password, or a password + TOTP login) — only then does a
+    /// TOTP code count as a step-up proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub totp_step_up: bool,
     /// Visibilité par défaut des NOUVEAUX sites de ce user (grants/ADR-0008 :
     /// privé par défaut = safe default, override par site à la création).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

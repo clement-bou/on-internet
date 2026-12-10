@@ -1,7 +1,7 @@
 //! Users, rôles, tokens d'agents et quotas.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 
@@ -200,6 +200,7 @@ pub(crate) async fn create_user(
         required_totp: false,
         must_change_password: false,
         totp_last_counter: None,
+        totp_step_up: false,
 
         invited_by: None,
 
@@ -548,6 +549,9 @@ pub(crate) async fn set_required_totp(
 #[derive(Deserialize)]
 pub struct RenameUsernameRequest {
     pub new_name: String,
+    /// The CALLER's password (SEC-88).
+    #[serde(default)]
+    pub step_up: crate::api::auth_routes::StepUp,
 }
 
 /// Logique commune du renommage : validations, namespace disque + métas,
@@ -577,13 +581,20 @@ pub(crate) async fn apply_username_rename(
             return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
         }
     }
+    // SEC-88 (ac141): records left by a former account of that name must not
+    // be merged into this one.
+    if crate::secrets::with(|s| s.count_owner(new)).unwrap_or(0) > 0 {
+        return Err((StatusCode::CONFLICT, "this name still owns secrets, choose another one".into()));
+    }
     // Disk namespace (webroot/<old> -> webroot/<new>) + owner metadata.
     // No lock held here: the SSH step can be slow.
     {
         let cfg = state.cfg.read().expect("lock config").clone();
-        crate::deploy::rename_namespace(&cfg, old, new)
-            .await
-            .map_err(|e| super::internal_err("rename_namespace", e))?;
+        if let Err(e) = crate::deploy::rename_namespace(&cfg, old, new).await {
+            // it may have moved part of the way: put it back (best effort)
+            let _ = crate::deploy::rename_namespace(&cfg, new, old).await;
+            return Err(super::internal_err("rename_namespace", e));
+        }
     }
     // The account itself (login + namespace), under the WRITE lock,
     // RE-validated after the slow step (the state may have changed during
@@ -591,6 +602,7 @@ pub(crate) async fn apply_username_rename(
     // RwLockWriteGuard is !Send, so its scope must END before any .await
     // below.
     let res: Result<(), (StatusCode, String)> = {
+        let _proofs = crate::api::auth_routes::proof_guard();
         let mut cfg = state.cfg.write().expect("lock config");
         if !cfg.auth.users.iter().any(|u| u.name == old) {
             Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()))
@@ -604,13 +616,23 @@ pub(crate) async fn apply_username_rename(
                 .find(|u| u.name == old)
                 .expect("checked above");
             user.name = new.to_string();
-            if let Err(e) = super::persist_locked(state, &cfg) {
-                // disk write failed: roll the live change back, memory == disk
+            // SEC-88 (ac141): the vault moves last, once the account has.
+            let moved = super::persist_locked(state, &cfg).and_then(|_| {
+                crate::secrets::with_mut(|s| s.rename_owner(old, new))
+                    .unwrap_or(Ok(()))
+                    .map_err(|e| super::internal_err("rename_owner", e))
+            });
+            if let Err(e) = moved {
+                // roll the live change back, memory == disk
                 if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == new) {
                     u.name = old.to_string();
                 }
+                if let Err((_, m)) = super::persist_locked(state, &cfg) {
+                    tracing::warn!("rename rollback: {m}");
+                }
                 Err(e)
             } else {
+                crate::api::auth_routes::rename_account_budgets(old, new);
                 Ok(())
             }
         }
@@ -631,8 +653,10 @@ pub(crate) async fn apply_username_rename(
 pub(crate) async fn rename_self_username(
     State(state): State<AppState>,
     identity: Identity,
+    headers: HeaderMap,
     Json(req): Json<RenameUsernameRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    crate::api::auth_routes::require_step_up(&state, &headers, &identity.name, &req.step_up, true)?;
     apply_username_rename(&state, &identity.name, req.new_name.trim()).await?;
     crate::git::schedule_sync(&state);
     Ok(StatusCode::NO_CONTENT)
@@ -641,10 +665,12 @@ pub(crate) async fn rename_self_username(
 /// Renommage par un admin (n'importe quel user).
 pub(crate) async fn rename_user_username(
     State(state): State<AppState>,
-    _admin: AdminOnly,
+    admin: AdminOnly,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<RenameUsernameRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    crate::api::auth_routes::require_step_up(&state, &headers, &admin.0.name, &req.step_up, true)?;
     apply_username_rename(&state, &name, req.new_name.trim()).await?;
     crate::git::schedule_sync(&state);
     Ok(StatusCode::NO_CONTENT)

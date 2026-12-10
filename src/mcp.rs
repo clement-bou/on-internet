@@ -1624,6 +1624,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         required_totp: false,
                         must_change_password: false,
                         totp_last_counter: None,
+                        totp_step_up: false,
 
                         invited_by: None,
 
@@ -1687,6 +1688,14 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         return tool_error(e);
                     }
                 }
+                // SEC-88 (ac122): purge the vault as REST does, so that a new
+                // account of that name inherits nothing.
+                let cfg = state.cfg.read().expect("lock config").clone();
+                let (metas, _) = crate::deploy::purge_user_secrets(&cfg, &name).await;
+                for m in &metas {
+                    crate::secrets::audit(state, "secret_delete", &identity.name, &m.owner, &m.name, None, "mcp");
+                }
+                crate::git::schedule_sync(state);
                 Ok(serde_json::json!({ "deleted": name }))
             }
             Err(e) => Err(e),

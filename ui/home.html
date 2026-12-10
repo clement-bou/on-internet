@@ -224,13 +224,19 @@ document.getElementById('toks').insertAdjacentHTML('afterend',
   '<div class="item" style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
   + '<strong>MCP</strong><code id="mcp-url">'+MCPURL+'</code>'
   + '<button class="ghost" id="mcp-copy">'+t('copy_url')+'</button></div>');
-// mon compte : username / email / password
-document.getElementById('account').innerHTML =
-  '<div class="acc-row"><label data-i18n="acc_username"></label>'
+// SEC-88: apps share this origin on a user subdomain, so nothing is typed
+// here — the card links to the same one on the admin. host.
+const USER_ORIGIN = /[a-z]/i.test(__reg) && location.hostname.split('.').length > 2
+  && !['admin', 'api', 'www'].includes(location.hostname.split('.').slice(0, -2).join('.'));
+document.getElementById('account').innerHTML = USER_ORIGIN
+  ? '<a href="https://admin.'+esc(__reg)+'/home#sec-account" data-i18n="proof_on_admin"></a>'
+  : '<div class="acc-row"><label data-i18n="acc_username"></label>'
   + '<input id="acc-username" autocorrect="off" spellcheck="false" value="'+esc(D.user?.name||'')+'">'
+  + '<input id="acc-username-pw" type="password" autocomplete="current-password" data-i18n-ph="acc_current_pw_ph" style="max-width:200px">'
   + '<button id="acc-username-save" data-i18n="save_btn"></button></div>'
   + '<div class="acc-row"><label data-i18n="acc_email"></label>'
   + '<input id="acc-email" type="email" value="'+esc(D.user?.email||'')+'">'
+  + '<input id="acc-email-pw" type="password" autocomplete="current-password" data-i18n-ph="acc_current_pw_ph" style="max-width:200px">'
   + '<button id="acc-email-save" data-i18n="save_btn"></button></div>'
   + '<div class="acc-row"><label data-i18n="acc_password"></label>'
   + '<input id="acc-pw-cur" type="password" data-i18n-ph="acc_current_pw_ph" style="max-width:200px">'
@@ -572,14 +578,16 @@ document.getElementById('mcp-copy').onclick = () => {
   navigator.clipboard.writeText(document.getElementById('mcp-url').textContent);
   toast(t('copied'));
 };
-// ---------- mon compte : username / email / mot de passe ----------
+// ---------- my account: username / email / password ----------
+const pwProof = id => { const el = document.getElementById(id), v = el.value; el.value = ''; return v ? { password: v } : null; };
+if (!USER_ORIGIN) {
 document.getElementById('acc-username-save').onclick = async function() {
   const b = this, v = document.getElementById('acc-username').value.trim();
   const cur = (window.__HOME_DATA__.user||{}).name || '';
   if (!v || v === cur) return;
   busy(b); toast(t('working'));
   try {
-    await api('PUT', 'auth/rename-username', { new_name: v });
+    await api('PUT', 'auth/rename-username', { new_name: v, step_up: pwProof('acc-username-pw') });
     toast(t('acc_renamed_redirect'));
     const host = location.hostname, base = host.split('.').slice(-2).join('.');
     const target = (host.split('.')[0] === cur) ? 'https://'+v+'.'+base+'/' : '/';
@@ -592,7 +600,7 @@ document.getElementById('acc-email-save').onclick = async function() {
   if (!v || v === cur) return;
   busy(b); toast(t('working'));
   try {
-    await api('PUT', 'auth/email', { email: v });
+    await api('PUT', 'auth/email', { email: v, step_up: pwProof('acc-email-pw') });
     window.__HOME_DATA__.user.email = v;
     toast(t('acc_updated'));
   } catch (e) { unbusy(b); toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
@@ -607,6 +615,7 @@ document.getElementById('acc-pw-save').onclick = async function() {
     toast(t('acc_updated'));
   } catch (e) { unbusy(b); toast(t('err_generic') + ' — ' + String(e.message).slice(0,80), true); }
 };
+}
 </script>
 </body>
 </html>

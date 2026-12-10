@@ -3865,7 +3865,7 @@ async fn ac30_reserved_namespaces_role_and_self_tokens() {
         assert!(res.status() == 400 || res.status() == 422, "username réservé {bad} refusé: {}", res.status());
     }
     let res = i.admin("PUT", "/users/mar/username").await
-        .json(&serde_json::json!({ "new_name": "admin" }))
+        .json(&serde_json::json!({ "new_name": "admin", "step_up": pw_proof(&i.admin_password) }))
         .send().await.unwrap();
     assert!(res.status() == 400 || res.status() == 422, "rename vers admin refusé: {}", res.status());
 
@@ -3927,7 +3927,7 @@ async fn ac30_reserved_namespaces_role_and_self_tokens() {
 async fn ac31_self_email_change() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("email").await;
-    let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
+    let (_, pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
     // Email invalide -> 400 ; email inchangé -> 204 (no-op).
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
@@ -3953,7 +3953,7 @@ async fn ac31_self_email_change() {
 
     // Changement d'email : mar -> mar2@example.com.
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
-        .json(&serde_json::json!({ "email": "mar2@example.com" })).send().await.unwrap();
+        .json(&serde_json::json!({ "email": "mar2@example.com", "step_up": pw_proof(&pw) })).send().await.unwrap();
     assert_eq!(res.status(), 204, "changement d'email 204");
 
     // Le grant de doc est re-pointé vers la nouvelle adresse...
@@ -3970,7 +3970,7 @@ async fn ac31_self_email_change() {
     // Un autre user possède déjà cette adresse -> 409.
     let (_, _pw, _nemo_cookie) = invited_user(&i, "nemo", "nemo@example.com").await;
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
-        .json(&serde_json::json!({ "email": "nemo@example.com" })).send().await.unwrap();
+        .json(&serde_json::json!({ "email": "nemo@example.com", "step_up": pw_proof(&pw) })).send().await.unwrap();
     assert_eq!(res.status(), 409, "email déjà pris par un autre compte");
 }
 
@@ -4542,7 +4542,7 @@ async fn ac41_totp_lockout() {
     let secret = v["secret"].as_str().unwrap().to_string();
     let res = i.req("POST", "/auth/totp/enable").await
         .header("cookie", &cookie).header("x-oi-csrf", &token)
-        .json(&serde_json::json!({ "code": totp_code(&secret, 0) }))
+        .json(&serde_json::json!({ "code": totp_code(&secret, 0), "step_up": pw_proof(&pw) }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "totp enable with the valid code");
     let v: serde_json::Value = res.json().await.unwrap();
@@ -7071,11 +7071,7 @@ async fn ac74_filled_slot_human_only_value_entry() {
     assert_eq!(list["secrets"][0]["state"], "unset", "bearer fill stored nothing");
     // panel fill (session cookie + CSRF) -> sealed
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/SESSION_KEY/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "SESSION_KEY", &canary).await;
     assert_eq!(res.status(), 200, "panel fill accepted: {res:?}");
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["state"], "set");
@@ -7098,11 +7094,7 @@ async fn ac75_canary_sweep_all_surfaces_and_schemas() {
     let canary = format!("CANARY-{}", rand_hex(24));
     mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "DB_PASSWORD" })).await;
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/DB_PASSWORD/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary.clone() }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "DB_PASSWORD", &canary).await;
     assert_eq!(res.status(), 200);
     let b64 = {
         // base64 of the canary (standard alphabet)
@@ -7170,11 +7162,7 @@ async fn ac76_encrypted_at_rest_file_modes() {
     let canary = format!("CANARY-{}", rand_hex(24));
     mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "AT_REST" })).await;
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/AT_REST/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary.clone() }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "AT_REST", &canary).await;
     assert_eq!(res.status(), 200);
     let sp = std::fs::metadata(i.dir.join("secrets.json")).unwrap();
     let kp = std::fs::metadata(i.dir.join("secrets.key")).unwrap();
@@ -7272,11 +7260,7 @@ async fn ac78_podman_secret_stdin_only_file_injection() {
     let m: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
     assert_eq!(m["grants"][0], "vaultapp", "pre-link at creation: {m}");
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/APP_TOKEN/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary.clone() }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "APP_TOKEN", &canary).await;
     assert_eq!(res.status(), 200, "fill triggers the rollout: {res:?}");
     // redeploy the app so build_run_app materializes the grant
     let v = mcp_tool(&i, &i.admin_token, "redeploy_site", serde_json::json!({ "name": "vaultapp" })).await;
@@ -7373,7 +7357,7 @@ async fn ac80_agent_linkable_rule() {
     let res = i.req("POST", "/secrets/HUMAN_SECRET/agent-linkable").await
         .header(reqwest::header::COOKIE, &cookie)
         .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "enabled": true })).send().await.unwrap();
+        .json(&serde_json::json!({ "enabled": true, "step_up": pw_proof(&i.admin_password) })).send().await.unwrap();
     assert_eq!(res.status(), 200, "panel toggle accepted: {res:?}");
     let res = i.req("POST", "/secrets/HUMAN_SECRET/link").await
         .header(reqwest::header::COOKIE, &cookie)
@@ -7549,17 +7533,9 @@ async fn ac84_quotas_and_input_bounds() {
     // oversize value -> 400 (panel fill)
     mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "BIG" })).await;
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/BIG/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": "x".repeat(16 * 1024 + 1) }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "BIG", &"x".repeat(16 * 1024 + 1)).await;
     assert_eq!(res.status(), 400, "oversize value 400: {res:?}");
-    let res = i.req("POST", "/secrets/BIG/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": "x".repeat(16 * 1024) }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "BIG", &"x".repeat(16 * 1024)).await;
     assert_eq!(res.status(), 200, "16 KiB exactly accepted: {res:?}");
 }
 
@@ -7577,11 +7553,7 @@ async fn ac85_redaction_of_relayed_app_output() {
     })).await;
     assert!(!mcp_is_error(&v));
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/LEAK_KEY/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary.clone() }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "LEAK_KEY", &canary).await;
     assert_eq!(res.status(), 200);
     // the app "echoes" the mounted secret to stdout (canned podman logs)
     std::fs::write(i.dir.join("canned-logs.txt"), format!("starting... token={canary}\n")).unwrap();
@@ -7615,11 +7587,7 @@ async fn ac86_audit_events_names_only() {
     // a filled secret filled from the panel for secret_fill
     mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "AUD_FILLED" })).await;
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/AUD_FILLED/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary.clone() }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "AUD_FILLED", &canary).await;
     assert_eq!(res.status(), 200);
     let log = std::fs::read_to_string(i.dir.join("stdout.log")).unwrap();
     for action in ["secret_create", "secret_link", "secret_rotate", "secret_unlink", "secret_delete", "secret_fill"] {
@@ -7649,11 +7617,7 @@ async fn ac87_manifest_metadata_only_mirror_clean() {
     })).await;
     assert!(!mcp_is_error(&v));
     let (cookie, csrf) = admin_session(&i).await;
-    let res = i.req("POST", "/secrets/MIR_KEY/fill").await
-        .header(reqwest::header::COOKIE, &cookie)
-        .header("x-oi-csrf", &csrf)
-        .json(&serde_json::json!({ "value": canary.clone() }))
-        .send().await.unwrap();
+    let res = panel_fill(&i, &cookie, &csrf, "MIR_KEY", &canary).await;
     assert_eq!(res.status(), 200);
     // trigger a mirror sync
     let res = i.admin("POST", "/admin/git/sync").await.send().await.unwrap();
@@ -8586,4 +8550,679 @@ async fn ac112_publish_preview_admin_cross_user_mounts_owner_values() {
     }
     assert!(stdin.contains(&format!("GK-oi-app-bob-{site}")) && stdin.contains(&format!("sec-oi-app-bob-{site}")), "ac112: bob's values: {stdin}");
     assert!(!stdin.contains(&format!("oi-app-admin-{site}")), "ac112: never the admin's values: {stdin}");
+}
+
+// ---------- SEC-88 vault step-up (#88): ac113-ac122, ac124, ac140-ac143 ----------
+// Spec: on-internet-doc/specs/SEC-88-vault-step-up.md.
+
+/// Panel call: session cookie + CSRF, optional Host override. Returns
+/// (status, body text).
+async fn panel_call(i: &Instance, cookie: &str, method: &str, path: &str, host: Option<&str>, body: Value) -> (u16, String) {
+    let mut r = i.req(method, path).await
+        .header("cookie", cookie)
+        .header("x-oi-csrf", csrf_for(i, cookie))
+        .json(&body);
+    if let Some(h) = host {
+        r = r.header("host", h);
+    }
+    let res = r.send().await.unwrap();
+    (res.status().as_u16(), res.text().await.unwrap())
+}
+
+fn pw_proof(pw: &str) -> Value {
+    serde_json::json!({ "password": pw })
+}
+
+fn totp_proof(code: &str) -> Value {
+    serde_json::json!({ "totp_code": code })
+}
+
+/// Fill body bound to the record the form showed (ac143): id + apps read
+/// from the metadata as the page does.
+async fn fill_body(i: &Instance, owner: &str, name: &str, value: &str, step_up: Value) -> Value {
+    let list: Value = i.admin("GET", "/secrets").await.send().await.unwrap().json().await.unwrap();
+    let s = list["secrets"].as_array().unwrap().iter()
+        .find(|s| s["owner"] == owner && s["name"] == name)
+        .unwrap_or_else(|| panic!("no secret {owner}/{name}: {list}")).clone();
+    serde_json::json!({ "value": value, "id": s["id"], "apps": s["grants"], "step_up": step_up })
+}
+
+/// Human fill from the panel as the admin, with a password proof.
+async fn panel_fill(i: &Instance, cookie: &str, csrf: &str, name: &str, value: &str) -> reqwest::Response {
+    let body = fill_body(i, "admin", name, value, pw_proof(&i.admin_password)).await;
+    i.req("POST", &format!("/secrets/{name}/fill")).await
+        .header(reqwest::header::COOKIE, cookie)
+        .header("x-oi-csrf", csrf)
+        .json(&body)
+        .send().await.unwrap()
+}
+
+/// Session opened by an agent through the `ui_link` MCP tool.
+async fn ui_link_session(i: &Instance, tok: &str) -> String {
+    let v = mcp_tool(i, tok, "ui_link", serde_json::json!({})).await;
+    let link = serde_json::from_str::<Value>(&mcp_text(&v)).unwrap()["url"].as_str().unwrap().to_string();
+    let noredir = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let res = noredir.get(&link).send().await.unwrap();
+    assert_eq!(res.status(), 303, "ui_link session");
+    session_cookie(&res).expect("ui_link session cookie")
+}
+
+async fn user_token(i: &Instance, name: &str) -> String {
+    let res = i.admin("POST", &format!("/users/{name}/tokens")).await
+        .json(&serde_json::json!({ "name": "sec88-agent" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "agent token for {name}");
+    res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+}
+
+async fn login_status(i: &Instance, body: Value) -> u16 {
+    i.req("POST", "/auth/login").await.json(&body).send().await.unwrap().status().as_u16()
+}
+
+/// Code for an absolute counter = now + offset, taken at the START of a
+/// 30 s step so that the +-1 tolerance covers the whole sequence.
+async fn fresh_totp_step() {
+    let into = chrono_util_epoch() % 30;
+    if into > 4 {
+        tokio::time::sleep(Duration::from_secs((30 - into) as u64)).await;
+    }
+}
+
+/// Enrol 2FA with the password. The enrolment consumes the step `-1`.
+async fn enrol_totp(i: &Instance, cookie: &str, pw: &str) -> (String, String) {
+    let (st, body) = panel_call(i, cookie, "POST", "/auth/totp/setup", None, serde_json::json!({})).await;
+    assert_eq!(st, 200, "totp setup: {body}");
+    let seed = serde_json::from_str::<Value>(&body).unwrap()["secret"].as_str().unwrap().to_string();
+    let (st, body) = panel_call(i, cookie, "POST", "/auth/totp/enable", None,
+        serde_json::json!({ "code": totp_code(&seed, -1), "step_up": pw_proof(pw) })).await;
+    assert_eq!(st, 200, "totp enable: {body}");
+    let rec = serde_json::from_str::<Value>(&body).unwrap()["recovery_codes"][0].as_str().unwrap().to_string();
+    (seed, rec)
+}
+
+/// Empty filled slot owned by the session's user (no proof needed).
+async fn empty_slot(i: &Instance, cookie: &str, name: &str) {
+    let (st, body) = panel_call(i, cookie, "POST", "/secrets", None, serde_json::json!({ "name": name })).await;
+    assert_eq!(st, 201, "create slot {name}: {body}");
+}
+
+/// Vault step-up attempt on the cheapest protected action: the toggle.
+async fn toggle_on(i: &Instance, cookie: &str, name: &str, step_up: Value) -> (u16, String) {
+    panel_call(i, cookie, "POST", &format!("/secrets/{name}/agent-linkable"), None,
+        serde_json::json!({ "enabled": true, "step_up": step_up })).await
+}
+
+/// Six digits that are not valid in any accepted step.
+fn bad_code(seed: &str) -> String {
+    let good: Vec<String> = (-2..=3).map(|o| totp_code(seed, o)).collect();
+    (0..).map(|k| format!("{:06}", 111_111 + k)).find(|c| !good.contains(c)).unwrap()
+}
+
+fn assert_refused(got: &(u16, String), status: u16, code: &str, what: &str) {
+    assert!(got.0 == status && got.1.starts_with(code), "{what}: expected {status} {code}, got {} {}", got.0, got.1);
+}
+
+/// Stop the server, let `edit` change its files, start it again.
+async fn restart_with(i: &mut Instance, edit: impl FnOnce(&std::path::Path)) {
+    let _ = i.child.kill();
+    let _ = i.child.wait();
+    edit(&i.dir);
+    let open = |n: &str| std::fs::OpenOptions::new().append(true).open(i.dir.join(n)).unwrap();
+    i.child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
+        .env("ON_INTERNET_CONFIG", i.dir.join("config.yaml"))
+        .env("RUST_LOG", "on_internet=debug,info")
+        .stdout(open("stdout.log"))
+        .stderr(open("stderr.log"))
+        .spawn()
+        .expect("restart on-internet");
+    for _ in 0..150 {
+        if let Ok(r) = i.client.get(format!("{}/healthz", i.base)).send().await {
+            if r.status().is_success() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("healthz never reached after the restart");
+}
+
+fn read_or_empty(p: std::path::PathBuf) -> String {
+    std::fs::read_to_string(p).unwrap_or_default()
+}
+
+/// ac113 — a session an agent opened (ui_link) without a proof cannot fill,
+/// toggle ON or link a non-agent-linkable secret; nothing changes.
+#[tokio::test]
+async fn ac113_agent_session_without_proof_is_refused() {
+    if !e2e_ssh_gate_strict("ac113_agent_session_without_proof_is_refused") { return; }
+    let i = start_secrets_instance("sec88-ac113", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "hole-app").await;
+    mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "HUMAN_KEY" })).await;
+    let cookie = ui_link_session(&i, &i.admin_token).await;
+    let store = std::fs::read(i.dir.join("secrets.json")).unwrap();
+    let argv = read_or_empty(i.dir.join("podman.argv.log"));
+    assert!(argv.lines().any(|l| l.starts_with("run ")), "the app really ran (no vacuous pass): {argv}");
+    let fill = fill_body(&i, "admin", "HUMAN_KEY", "agent-value", Value::Null).await;
+    for (path, body) in [
+        ("/secrets/HUMAN_KEY/fill", fill),
+        ("/secrets/HUMAN_KEY/agent-linkable", serde_json::json!({ "enabled": true })),
+        ("/secrets/HUMAN_KEY/link", serde_json::json!({ "site": "hole-app" })),
+    ] {
+        let got = panel_call(&i, &cookie, "POST", path, None, body).await;
+        assert_refused(&got, 403, "step_up_required", path);
+    }
+    assert_eq!(std::fs::read(i.dir.join("secrets.json")).unwrap(), store, "store byte-identical");
+    assert_eq!(read_or_empty(i.dir.join("podman.argv.log")), argv, "no container run");
+    let page: Value = i.admin("GET", "/admin/audit?type=secret_step_up_denied").await.send().await.unwrap().json().await.unwrap();
+    let hits = page["events"].as_array().unwrap().iter()
+        .filter(|e| e["target"] == "admin/HUMAN_KEY" && e["new"] == "step_up_required").count();
+    assert_eq!(hits, 3, "each refusal audited: {page}");
+}
+
+/// ac114 — the correct password performs each action once; the next call
+/// without a proof is refused; the password never shows up anywhere.
+#[tokio::test]
+async fn ac114_password_proof_is_per_request_and_never_echoed() {
+    if !e2e_ssh_gate_strict("ac114_password_proof_is_per_request_and_never_echoed") { return; }
+    let i = start_secrets_instance("sec88-ac114", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "proof-app").await;
+    mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "HUMAN_KEY" })).await;
+    // even a session an agent opened passes once the HUMAN typed the password
+    let cookie = ui_link_session(&i, &i.admin_token).await;
+    let pw = i.admin_password.clone();
+    let mut bodies = String::new();
+
+    let ok = fill_body(&i, "admin", "HUMAN_KEY", "v1", pw_proof(&pw)).await;
+    let mut steps = vec![("/secrets/HUMAN_KEY/fill", ok)];
+    steps.push(("/secrets/HUMAN_KEY/link", serde_json::json!({ "site": "proof-app", "step_up": pw_proof(&pw) })));
+    steps.push(("/secrets/HUMAN_KEY/agent-linkable", serde_json::json!({ "enabled": true, "step_up": pw_proof(&pw) })));
+    for (path, body) in steps {
+        let got = panel_call(&i, &cookie, "POST", path, None, body).await;
+        assert_eq!(got.0, 200, "{path} with the password: {}", got.1);
+        bodies.push_str(&got.1);
+        let again = fill_body(&i, "admin", "HUMAN_KEY", "v2", Value::Null).await;
+        let got = panel_call(&i, &cookie, "POST", "/secrets/HUMAN_KEY/fill", None, again).await;
+        assert_refused(&got, 403, "step_up_required", "next call without a proof");
+        bodies.push_str(&got.1);
+    }
+    // wrong and malformed proofs: refused, nothing echoed
+    let wrong = format!("Wrong-{}", rand_hex(12));
+    let got = toggle_on(&i, &cookie, "HUMAN_KEY", pw_proof(&wrong)).await;
+    assert_refused(&got, 403, "step_up_failed", "wrong password");
+    bodies.push_str(&got.1);
+    for bad in [serde_json::json!(pw), serde_json::json!([pw]), serde_json::json!({ "password": { "x": pw } }), serde_json::json!({ "password": pw, "totp_code": "123456" })] {
+        let got = toggle_on(&i, &cookie, "HUMAN_KEY", bad).await;
+        assert_refused(&got, 403, "step_up_required", "malformed proof");
+        bodies.push_str(&got.1);
+    }
+    let audit = i.admin("GET", "/admin/audit").await.send().await.unwrap().text().await.unwrap();
+    assert!(audit.contains("secret_step_up_denied"), "refusals are audited: {audit}");
+    let log = read_or_empty(i.dir.join("stdout.log")) + &read_or_empty(i.dir.join("stderr.log"));
+    for secret in [&pw, &wrong] {
+        for (what, hay) in [("response", &bodies), ("audit", &audit), ("log", &log)] {
+            assert!(!hay.contains(secret.as_str()), "a password in a {what}");
+        }
+    }
+}
+
+/// ac115 — TOTP proofs: accepted once; replay, login code, recovery code and
+/// a seed no password holder vouched for are refused.
+#[tokio::test]
+async fn ac115_totp_proof_once_and_vouched_only() {
+    if !e2e_ssh_gate_strict("ac115_totp_proof_once_and_vouched_only") { return; }
+    let mut i = start_secrets_instance("sec88-ac115", false, false).await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.test").await;
+    empty_slot(&i, &cookie, "MAR_KEY").await;
+    fresh_totp_step().await;
+    let (seed, recovery) = enrol_totp(&i, &cookie, &pw).await;
+
+    let got = toggle_on(&i, &cookie, "MAR_KEY", serde_json::json!({ "password": pw, "totp_code": totp_code(&seed, 0) })).await;
+    assert_refused(&got, 403, "step_up_required", "both fields");
+    let code = totp_code(&seed, 0);
+    let got = toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&code)).await;
+    assert_eq!(got.0, 200, "vouched-for code accepted: {}", got.1);
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&code)).await, 403, "step_up_failed", "replay");
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&recovery)).await, 403, "step_up_failed", "recovery code");
+    // the step-up code is refused at login too, the next one is not
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar", "password": pw, "totp_code": code })).await, 401, "step-up code replayed at login");
+    let code = totp_code(&seed, 1);
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar", "password": pw, "totp_code": code })).await, 200);
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&code)).await, 403, "step_up_failed", "code used at login");
+
+    // a seed enrolled before this fix: no totp_step_up in the config
+    restart_with(&mut i, |dir| {
+        let p = dir.join("config.yaml");
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(raw.contains("totp_step_up: true"), "the enrolment vouched for the seed");
+        let kept: Vec<&str> = raw.lines().filter(|l| !l.contains("totp_step_up:") && !l.contains("totp_last_counter:")).collect();
+        std::fs::write(&p, kept.join("\n") + "\n").unwrap();
+    }).await;
+    fresh_totp_step().await;
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&totp_code(&seed, -1))).await, 403, "step_up_failed", "seed not vouched for");
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar", "password": pw, "recovery_code": recovery })).await, 200);
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&totp_code(&seed, -1))).await, 403, "step_up_failed", "a recovery login does not vouch");
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar", "password": pw, "totp_code": totp_code(&seed, 0) })).await, 200);
+    let got = toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&totp_code(&seed, 1))).await;
+    assert_eq!(got.0, 200, "vouched for by a password + TOTP login: {}", got.1);
+}
+
+/// ac116 — one password budget across every check and login; a separate
+/// TOTP budget that leaves password proofs and login usable.
+#[tokio::test]
+async fn ac116_shared_password_budget_and_totp_budget() {
+    if !e2e_ssh_gate_strict("ac116_shared_password_budget_and_totp_budget") { return; }
+    let i = start_secrets_instance("sec88-ac116", false, false).await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.test").await;
+    empty_slot(&i, &cookie, "MAR_KEY").await;
+    let calls = |p: &str| -> Vec<(&'static str, &'static str, Value)> {
+        vec![
+            ("POST", "/secrets/MAR_KEY/agent-linkable", serde_json::json!({ "enabled": true, "step_up": pw_proof(p) })),
+            ("POST", "/auth/set-password", serde_json::json!({ "current_password": p, "new_password": "Another-Passw0rd" })),
+            ("PUT", "/auth/email", serde_json::json!({ "email": "other@example.test", "step_up": pw_proof(p) })),
+            ("POST", "/auth/totp/enable", serde_json::json!({ "code": "123456", "step_up": pw_proof(p) })),
+            ("POST", "/auth/totp/disable", serde_json::json!({ "password": p })),
+            ("PUT", "/auth/rename-username", serde_json::json!({ "new_name": "marie", "step_up": pw_proof(p) })),
+        ]
+    };
+    for (method, path, body) in calls("Wrong-Passw0rd").into_iter().take(5) {
+        let got = panel_call(&i, &cookie, method, path, None, body).await;
+        assert_eq!(got.0, 403, "wrong password on {path}: {}", got.1);
+    }
+    for (method, path, body) in calls(&pw) {
+        let got = panel_call(&i, &cookie, method, path, None, body).await;
+        assert_eq!(got.0, 429, "budget spent, correct password on {path}: {}", got.1);
+    }
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar", "password": pw })).await, 429, "login shares the budget");
+
+    // SMTP and environments share it too (ac121 routes)
+    let (admin_cookie, _) = admin_session(&i).await;
+    let admin_calls = |p: &str| [
+        ("/admin/smtp", serde_json::json!({ "host": "127.0.0.9", "step_up": pw_proof(p) })),
+        ("/admin/environments/vps-test", serde_json::json!({ "host": "127.0.0.9", "step_up": pw_proof(p) })),
+        ("/users/mar/username", serde_json::json!({ "new_name": "marie", "step_up": pw_proof(p) })),
+    ];
+    let wrong = admin_calls("Wrong-Passw0rd");
+    for k in 0..5 {
+        let (path, body) = wrong[k % 3].clone();
+        let got = panel_call(&i, &admin_cookie, "PUT", path, None, body).await;
+        assert_eq!(got.0, 403, "wrong admin password on {path}: {}", got.1);
+    }
+    for (path, body) in admin_calls(&i.admin_password) {
+        let got = panel_call(&i, &admin_cookie, "PUT", path, None, body).await;
+        assert_eq!(got.0, 429, "admin budget spent on {path}: {}", got.1);
+    }
+
+    // TOTP budget
+    let (_, pw, cookie) = invited_user(&i, "tot", "tot@example.test").await;
+    empty_slot(&i, &cookie, "TOT_KEY").await;
+    fresh_totp_step().await;
+    let (seed, _) = enrol_totp(&i, &cookie, &pw).await;
+    for _ in 0..10 {
+        let got = toggle_on(&i, &cookie, "TOT_KEY", totp_proof(&bad_code(&seed))).await;
+        assert_refused(&got, 403, "step_up_failed", "wrong TOTP step-up");
+    }
+    assert_refused(&toggle_on(&i, &cookie, "TOT_KEY", totp_proof(&totp_code(&seed, 0))).await, 429, "step_up_locked", "TOTP budget spent");
+    assert_eq!(toggle_on(&i, &cookie, "TOT_KEY", pw_proof(&pw)).await.0, 200, "password proofs still work");
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "tot", "password": pw, "totp_code": totp_code(&seed, 0) })).await, 200, "login still works");
+    assert_refused(&toggle_on(&i, &cookie, "TOT_KEY", totp_proof(&totp_code(&seed, 1))).await, 429, "step_up_locked", "neither reset the TOTP budget");
+}
+
+/// ac117 — Bearer stays refused even with a valid proof, spends no budget;
+/// the actions without a proof keep working.
+#[tokio::test]
+async fn ac117_bearer_refused_even_with_proof() {
+    if !e2e_ssh_gate_strict("ac117_bearer_refused_even_with_proof") { return; }
+    let i = start_secrets_instance("sec88-ac117", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "bear-app").await;
+    mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "HUMAN_KEY" })).await;
+    for p in [i.admin_password.clone(), "Wrong-Passw0rd".into(), "Wrong-Passw0rd".into()] {
+        let fill = fill_body(&i, "admin", "HUMAN_KEY", "v", pw_proof(&p)).await;
+        for (path, body) in [
+            ("/secrets/HUMAN_KEY/fill", fill),
+            ("/secrets/HUMAN_KEY/agent-linkable", serde_json::json!({ "enabled": true, "step_up": pw_proof(&p) })),
+            ("/secrets/HUMAN_KEY/agent-linkable", serde_json::json!({ "enabled": false })),
+            ("/secrets/HUMAN_KEY/link", serde_json::json!({ "site": "bear-app", "step_up": pw_proof(&p) })),
+        ] {
+            let res = i.admin("POST", path).await.json(&body).send().await.unwrap();
+            assert_eq!(res.status(), 403, "bearer on {path}");
+            assert!(!res.text().await.unwrap().starts_with("step_up_"), "refused as a bearer, proof not looked at");
+        }
+    }
+    // 6+ wrong bearer proofs spent nothing
+    let (cookie, _) = admin_session(&i).await;
+    // the "no proof" rows, from a session
+    let none = serde_json::json!({});
+    for (method, path, body, want) in [
+        ("POST", "/secrets", serde_json::json!({ "name": "GEN_KEY", "generate": { "bytes": 16 } }), 201),
+        ("POST", "/secrets/GEN_KEY/link", serde_json::json!({ "site": "bear-app" }), 200),
+        ("POST", "/secrets/GEN_KEY/rotate", none.clone(), 200),
+        ("POST", "/secrets/GEN_KEY/unlink", serde_json::json!({ "site": "bear-app" }), 200),
+        ("POST", "/secrets/HUMAN_KEY/agent-linkable", serde_json::json!({ "enabled": false }), 200),
+        ("DELETE", "/secrets/GEN_KEY", none.clone(), 204),
+        ("DELETE", "/admin/secrets/admin/HUMAN_KEY", none.clone(), 204),
+    ] {
+        let got = panel_call(&i, &cookie, method, path, None, body).await;
+        assert_eq!(got.0, want, "no proof needed on {method} {path}: {}", got.1);
+    }
+}
+
+/// ac118 — an account without a password cannot pass a step-up nor set a
+/// first password itself; the emailed links still can.
+#[tokio::test]
+async fn ac118_passwordless_account_first_password_by_email_only() {
+    let i = start_secrets_instance("sec88-ac118", false, false).await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "nopw" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let cookie = ui_link_session(&i, &tok).await;
+    empty_slot(&i, &cookie, "NOPW_KEY").await;
+    assert_refused(&toggle_on(&i, &cookie, "NOPW_KEY", pw_proof("whatever-pw")).await, 403, "step_up_unavailable", "step-up");
+    let set = serde_json::json!({ "new_password": "Agent-Chosen-1" });
+    assert_refused(&panel_call(&i, &cookie, "POST", "/auth/set-password", None, set.clone()).await, 403, "step_up_unavailable", "set-password by session");
+    let res = i.req("POST", "/auth/set-password").await.bearer_auth(&tok).json(&set).send().await.unwrap();
+    assert_eq!(res.status(), 403, "set-password by token");
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "nopw", "password": "Agent-Chosen-1" })).await, 401);
+    // emailed invite: sets the first password
+    let (_, pw, _) = invited_user(&i, "inv", "inv@example.test").await;
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "inv", "password": pw })).await, 200, "invite link");
+    // emailed reset of a pending invite: same
+    let res = i.admin("POST", "/auth/invites").await
+        .json(&serde_json::json!({ "name": "pend", "email": "pend@example.test" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let _unused_invite = i.smtp.wait_link("/auth/accept?token=").await;
+    let res = i.admin("POST", "/auth/resets").await.json(&serde_json::json!({ "name": "pend" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let link = i.smtp.wait_link("/auth/accept?token=").await;
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": link.split("token=").nth(1).unwrap(), "password": "By-Email-123" })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "reset link");
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "pend", "password": "By-Email-123" })).await, 200);
+}
+
+/// ac119 — the email only changes with the current password.
+#[tokio::test]
+async fn ac119_email_change_needs_the_password() {
+    if !e2e_ssh_gate_strict("ac119_email_change_needs_the_password") { return; }
+    let i = start_secrets_instance("sec88-ac119", false, false).await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.test").await;
+    let tok = user_token(&i, "mar").await;
+    for body in [
+        serde_json::json!({ "email": "agent@example.test" }),
+        serde_json::json!({ "email": "agent@example.test", "step_up": pw_proof("Wrong-Passw0rd") }),
+        serde_json::json!({ "email": "agent@example.test", "step_up": totp_proof("123456") }),
+    ] {
+        assert_eq!(panel_call(&i, &cookie, "PUT", "/auth/email", None, body.clone()).await.0, 403, "by session: {body}");
+        let res = i.req("PUT", "/auth/email").await.bearer_auth(&tok).json(&body).send().await.unwrap();
+        assert_eq!(res.status(), 403, "by token: {body}");
+    }
+    let same = serde_json::json!({ "email": "mar@example.test" });
+    assert_eq!(panel_call(&i, &cookie, "PUT", "/auth/email", None, same).await.0, 204, "unchanged address");
+    // resets keep going to the old address
+    let before = i.smtp.bodies().len();
+    let res = i.req("POST", "/auth/forgot-password").await.json(&serde_json::json!({ "login": "mar" })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let _ = i.smtp.wait_link("/auth/accept?token=").await;
+    let mails = i.smtp.bodies()[before..].join("\n");
+    assert!(mails.contains("mar@example.test") && !mails.contains("agent@example.test"), "reset to the old address: {mails}");
+    let body = serde_json::json!({ "email": "mar2@example.test", "step_up": pw_proof(&pw) });
+    let got = panel_call(&i, &cookie, "PUT", "/auth/email", None, body).await;
+    assert_eq!(got.0, 204, "with the password: {}", got.1);
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar2@example.test", "password": pw })).await, 200, "the address changed");
+}
+
+/// ac120 — 2FA enrolment needs the current password.
+#[tokio::test]
+async fn ac120_totp_enrolment_needs_the_password() {
+    if !e2e_ssh_gate_strict("ac120_totp_enrolment_needs_the_password") { return; }
+    let i = start_secrets_instance("sec88-ac120", false, false).await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.test").await;
+    let tok = user_token(&i, "mar").await;
+    let (_, body) = panel_call(&i, &cookie, "POST", "/auth/totp/setup", None, serde_json::json!({})).await;
+    let seed = serde_json::from_str::<Value>(&body).unwrap()["secret"].as_str().unwrap().to_string();
+    for step_up in [Value::Null, pw_proof("Wrong-Passw0rd")] {
+        let body = serde_json::json!({ "code": totp_code(&seed, 0), "step_up": step_up });
+        let got = panel_call(&i, &cookie, "POST", "/auth/totp/enable", None, body.clone()).await;
+        assert_eq!(got.0, 403, "by session: {}", got.1);
+        let res = i.req("POST", "/auth/totp/enable").await.bearer_auth(&tok).json(&body).send().await.unwrap();
+        assert_eq!(res.status(), 403, "by token");
+    }
+    assert_eq!(login_status(&i, serde_json::json!({ "login": "mar", "password": pw })).await, 200, "2FA still off");
+    empty_slot(&i, &cookie, "MAR_KEY").await;
+    fresh_totp_step().await;
+    let (seed, _) = enrol_totp(&i, &cookie, &pw).await;
+    let got = toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&totp_code(&seed, 0))).await;
+    assert_eq!(got.0, 200, "the seed counts for step-up: {}", got.1);
+}
+
+/// ac121 — SMTP and environment settings need the admin's password.
+#[tokio::test]
+async fn ac121_smtp_and_environments_need_the_admin_password() {
+    let i = start_secrets_instance("sec88-ac121", false, false).await;
+    let (cookie, _) = admin_session(&i).await;
+    let read = |p: &'static str| async {
+        i.admin("GET", p).await.send().await.unwrap().text().await.unwrap()
+    };
+    for (path, list, body) in [
+        ("/admin/smtp", "/admin/smtp", serde_json::json!({ "host": "127.0.0.9", "password": "smtp-pass" })),
+        ("/admin/environments/vps-test", "/admin/environments", serde_json::json!({ "host": "127.0.0.9" })),
+    ] {
+        let before = read(list).await;
+        let with = |s: Value| { let mut b = body.clone(); b["step_up"] = s; b };
+        for step_up in [Value::Null, pw_proof("Wrong-Passw0rd"), totp_proof("123456")] {
+            let res = i.admin("PUT", path).await.json(&with(step_up.clone())).send().await.unwrap();
+            assert_eq!(res.status(), 403, "{path} by token with {step_up}");
+        }
+        let got = panel_call(&i, &cookie, "PUT", path, None, body.clone()).await;
+        assert_refused(&got, 403, "step_up_required", path);
+        assert_eq!(read(list).await, before, "{path}: nothing changed");
+        let got = panel_call(&i, &cookie, "PUT", path, None, with(pw_proof(&i.admin_password))).await;
+        assert_eq!(got.0, 200, "{path} with the password: {}", got.1);
+        assert!(read(list).await.contains("127.0.0.9"), "{path}: changed");
+    }
+}
+
+/// ac122 — MCP delete_user purges the vault as REST does.
+#[tokio::test]
+async fn ac122_mcp_delete_user_purges_secrets() {
+    let i = start_secrets_instance("sec88-ac122", false, false).await;
+    let create = || async {
+        let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia" })).send().await.unwrap();
+        assert_eq!(res.status(), 201);
+        res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+    };
+    let tok = create().await;
+    let v = mcp_tool(&i, &tok, "create_secret", serde_json::json!({ "name": "MIA_KEY", "generate": { "bytes": 16, "encoding": "hex" } })).await;
+    assert!(!mcp_is_error(&v), "{}", mcp_text(&v));
+    let v = mcp_tool(&i, &i.admin_token, "delete_user", serde_json::json!({ "name": "mia" })).await;
+    assert!(!mcp_is_error(&v), "{}", mcp_text(&v));
+    let tok = create().await;
+    let list: Value = i.get(&tok, "/secrets").await.json().await.unwrap();
+    assert_eq!(list["secrets"].as_array().unwrap().len(), 0, "nothing inherited: {list}");
+    let page: Value = i.admin("GET", "/admin/audit?type=secret_delete").await.send().await.unwrap().json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["target"] == "mia/MIA_KEY"), "purge audited: {page}");
+}
+
+/// ac124 (served page) — the vault page denies framing and asks for a proof.
+#[tokio::test]
+async fn ac124_vault_page_denies_framing_and_has_proof_field() {
+    let i = start_secrets_instance("sec88-ac124", false, false).await;
+    let res = i.admin("GET", "/panel/secrets").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["x-frame-options"], "DENY");
+    assert_eq!(res.headers()["content-security-policy"], "frame-ancestors 'none'");
+    let page = res.text().await.unwrap();
+    for id in ["id=\"fill-proof\"", "id=\"proof-value\"", "id=\"fill-apps\"", "step_up"] {
+        assert!(page.contains(id), "vault page misses {id}");
+    }
+}
+
+/// ac140 — a rename needs the caller's password and keeps the failure
+/// budgets, whether it succeeds or not.
+#[tokio::test]
+async fn ac140_rename_needs_password_and_keeps_budgets() {
+    if !e2e_ssh_gate_strict("ac140_rename_needs_password_and_keeps_budgets") { return; }
+    let i = start_secrets_instance("sec88-ac140", false, false).await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.test").await;
+    empty_slot(&i, &cookie, "MAR_KEY").await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "nemo" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let self_path = "/auth/rename-username";
+    let rename = |to: &str, s: Value| serde_json::json!({ "new_name": to, "step_up": s });
+    assert_refused(&panel_call(&i, &cookie, "PUT", self_path, None, rename("marie", Value::Null)).await, 403, "step_up_required", "self");
+    let res = i.admin("PUT", "/users/mar/username").await.json(&rename("marie", Value::Null)).send().await.unwrap();
+    assert_eq!(res.status(), 403, "by an admin token");
+    // the TARGET's password is not the admin's
+    let res = i.admin("PUT", "/users/mar/username").await.json(&rename("marie", pw_proof(&pw))).send().await.unwrap();
+    assert_eq!(res.status(), 403, "by an admin with another account's password");
+    assert!(i.req("GET", "/auth/whoami").await.header("cookie", &cookie).send().await.unwrap().text().await.unwrap().contains("\"mar\""), "nothing changed");
+
+    fresh_totp_step().await;
+    let (seed, _) = enrol_totp(&i, &cookie, &pw).await;
+    let wrong = || async {
+        assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&bad_code(&seed))).await, 403, "step_up_failed", "wrong code");
+    };
+    for _ in 0..8 { wrong().await; }
+    let got = panel_call(&i, &cookie, "PUT", self_path, None, rename("nemo", pw_proof(&pw))).await;
+    assert_eq!(got.0, 409, "taken name: {}", got.1);
+    wrong().await;
+    let got = panel_call(&i, &cookie, "PUT", self_path, None, rename("marie", pw_proof(&pw))).await;
+    assert_eq!(got.0, 204, "rename with the password: {}", got.1);
+    wrong().await;
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&totp_code(&seed, 0))).await, 429, "step_up_locked", "count kept across renames");
+    // an admin renames with its own password
+    let res = i.admin("PUT", "/users/marie/username").await.json(&rename("mar", pw_proof(&i.admin_password))).send().await.unwrap();
+    assert_eq!(res.status(), 204, "admin rename");
+    assert_refused(&toggle_on(&i, &cookie, "MAR_KEY", totp_proof(&totp_code(&seed, 1))).await, 429, "step_up_locked", "still locked");
+
+    for _ in 0..5 {
+        assert_refused(&panel_call(&i, &cookie, "PUT", self_path, None, rename("marie", pw_proof("Wrong-Passw0rd"))).await, 403, "step_up_failed", "wrong password");
+    }
+    assert_refused(&panel_call(&i, &cookie, "PUT", self_path, None, rename("marie", pw_proof(&pw))).await, 429, "step_up_locked", "password-locked");
+}
+
+/// ac141 — secrets survive a rename, a failed rename, and a rename onto a
+/// name that already owns records is refused.
+#[tokio::test]
+async fn ac141_secrets_survive_a_rename() {
+    if !e2e_ssh_gate_strict("ac141_secrets_survive_a_rename") { return; }
+    let mut i = start_secrets_instance("sec88-ac141", false, true).await;
+    let (_, pw, cookie) = invited_user(&i, "mar", "mar@example.test").await;
+    let tok = user_token(&i, "mar").await;
+    mcp_create_app(&i, &tok, "ren-app").await;
+    mcp_tool(&i, &tok, "create_secret", serde_json::json!({ "name": "GEN_KEY", "generate": { "bytes": 16, "encoding": "hex" } })).await;
+    let v = mcp_tool(&i, &tok, "link_secret", serde_json::json!({ "name": "GEN_KEY", "site": "ren-app" })).await;
+    assert!(!mcp_is_error(&v), "{}", mcp_text(&v));
+    mcp_tool(&i, &tok, "create_secret", serde_json::json!({ "name": "FILL_KEY", "link_site": "ren-app" })).await;
+    let canary = format!("CANARY-{}", rand_hex(20));
+    let body = fill_body(&i, "mar", "FILL_KEY", &canary, pw_proof(&pw)).await;
+    let got = panel_call(&i, &cookie, "POST", "/secrets/FILL_KEY/fill", None, body).await;
+    assert_eq!(got.0, 200, "fill: {}", got.1);
+
+    let mounted = |i: &Instance| read_or_empty(i.dir.join("podman.stdin.log")).matches(&canary).count();
+    let n0 = mounted(&i);
+    assert!(n0 > 0, "the fill rolled out");
+    let rename = |to: &str| serde_json::json!({ "new_name": to, "step_up": pw_proof(&pw) });
+
+    let got = panel_call(&i, &cookie, "PUT", "/auth/rename-username", None, rename("marie")).await;
+    assert_eq!(got.0, 204, "rename: {}", got.1);
+    let got = panel_call(&i, &cookie, "POST", "/secrets/GEN_KEY/rotate", None, serde_json::json!({})).await;
+    assert_eq!(got.0, 200, "rotate after the rename: {}", got.1);
+    assert!(got.1.contains("\"ok\":true"), "rollout ran: {}", got.1);
+    let n1 = mounted(&i);
+    assert!(n1 > n0, "the same value is mounted after the rename");
+
+    // disk step fails: the target directory already exists
+    std::fs::create_dir_all(i.dir.join("www/blocked")).unwrap();
+    let got = panel_call(&i, &cookie, "PUT", "/auth/rename-username", None, rename("blocked")).await;
+    assert_eq!(got.0, 500, "disk step fails: {}", got.1);
+    let got = panel_call(&i, &cookie, "POST", "/secrets/GEN_KEY/rotate", None, serde_json::json!({})).await;
+    assert_eq!(got.0, 200, "usable under the old name: {}", got.1);
+    assert!(mounted(&i) > n1, "the same value is mounted after the failed rename");
+
+    // target name already owns records (left by a deleted account)
+    let res = i.admin("POST", "/secrets").await.json(&serde_json::json!({ "name": "ORPHAN", "generate": { "bytes": 16 } })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    restart_with(&mut i, |dir| {
+        let p = dir.join("secrets.json");
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(raw.contains("\"owner\": \"admin\""));
+        std::fs::write(&p, raw.replace("\"owner\": \"admin\"", "\"owner\": \"ghost\"")).unwrap();
+    }).await;
+    let got = panel_call(&i, &cookie, "PUT", "/auth/rename-username", None, rename("ghost")).await;
+    assert_eq!(got.0, 409, "target name owns records: {}", got.1);
+    assert!(i.dir.join("www/marie").exists() && !i.dir.join("www/ghost").exists(), "nothing moved on disk");
+}
+
+/// ac142 — proofs are refused on user subdomains before being looked at;
+/// `/home` on admin. denies framing.
+#[tokio::test]
+async fn ac142_proofs_refused_on_user_subdomains() {
+    if !e2e_ssh_gate_strict("ac142_proofs_refused_on_user_subdomains") { return; }
+    let i = start_secrets_instance("sec88-ac142", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "orig-app").await;
+    mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "HUMAN_KEY" })).await;
+    let (cookie, _) = admin_session(&i).await;
+    let wrong = || pw_proof("Wrong-Passw0rd");
+    let fill = fill_body(&i, "admin", "HUMAN_KEY", "v", wrong()).await;
+    let calls = [
+        ("POST", "/secrets/HUMAN_KEY/fill", fill),
+        ("POST", "/secrets/HUMAN_KEY/agent-linkable", serde_json::json!({ "enabled": true, "step_up": wrong() })),
+        ("POST", "/secrets/HUMAN_KEY/link", serde_json::json!({ "site": "orig-app", "step_up": wrong() })),
+        ("PUT", "/auth/email", serde_json::json!({ "email": "x@example.test", "step_up": wrong() })),
+        ("POST", "/auth/totp/enable", serde_json::json!({ "code": "123456", "step_up": wrong() })),
+        ("POST", "/auth/totp/disable", serde_json::json!({ "password": "Wrong-Passw0rd" })),
+        ("PUT", "/auth/rename-username", serde_json::json!({ "new_name": "boss", "step_up": wrong() })),
+        ("PUT", "/users/admin/username", serde_json::json!({ "new_name": "boss", "step_up": wrong() })),
+        ("PUT", "/admin/smtp", serde_json::json!({ "host": "127.0.0.9", "step_up": wrong() })),
+        ("PUT", "/admin/environments/vps-test", serde_json::json!({ "host": "127.0.0.9", "step_up": wrong() })),
+    ];
+    for host in ["mar.e2e.local", "MAR.E2E.local:443", "mar.e2e.local."] {
+        for (method, path, body) in calls.clone() {
+            let got = panel_call(&i, &cookie, method, path, Some(host), body).await;
+            assert_refused(&got, 403, "step_up_wrong_origin", &format!("{path} on {host}"));
+        }
+    }
+    let page: Value = i.admin("GET", "/admin/audit?type=secret_step_up_denied").await.send().await.unwrap().json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["new"] == "step_up_wrong_origin"), "audited: {page}");
+    // 30 wrong passwords later the budget is intact, on admin. and the apex
+    for host in ["admin.e2e.local", "e2e.local"] {
+        let body = serde_json::json!({ "enabled": true, "step_up": pw_proof(&i.admin_password) });
+        let got = panel_call(&i, &cookie, "POST", "/secrets/HUMAN_KEY/agent-linkable", Some(host), body).await;
+        assert_eq!(got.0, 200, "proof accepted on {host}: {}", got.1);
+    }
+    let res = i.admin("GET", "/home").await.header("host", "admin.e2e.local").send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["x-frame-options"], "DENY");
+    assert_eq!(res.headers()["content-security-policy"], "frame-ancestors 'none'");
+}
+
+/// ac143 — a fill only reaches the record and the apps its form showed.
+#[tokio::test]
+async fn ac143_stale_fill_form_is_refused() {
+    if !e2e_ssh_gate_strict("ac143_stale_fill_form_is_refused") { return; }
+    let i = start_secrets_instance("sec88-ac143", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "late-app").await;
+    mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "HUMAN_KEY" })).await;
+    let (cookie, _) = admin_session(&i).await;
+    let stale = fill_body(&i, "admin", "HUMAN_KEY", "v", pw_proof(&i.admin_password)).await;
+    assert!(stale["id"].is_string(), "metadata carries the record id: {stale}");
+    // an agent swaps the slot for one pre-linked to its app
+    mcp_tool(&i, &i.admin_token, "delete_secret", serde_json::json!({ "name": "HUMAN_KEY" })).await;
+    mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "HUMAN_KEY", "link_site": "late-app" })).await;
+    let fresh = fill_body(&i, "admin", "HUMAN_KEY", "v", pw_proof(&i.admin_password)).await;
+    let with = |k: &str, v: Value| { let mut b = fresh.clone(); b[k] = v; b };
+    let store = std::fs::read(i.dir.join("secrets.json")).unwrap();
+    for body in [
+        stale.clone(),
+        with("id", stale["id"].clone()),
+        with("id", Value::Null),
+        with("apps", serde_json::json!([])),
+        with("apps", Value::Null),
+        with("apps", serde_json::json!(["late-app", "other"])),
+    ] {
+        let got = panel_call(&i, &cookie, "POST", "/secrets/HUMAN_KEY/fill", None, body.clone()).await;
+        assert_refused(&got, 409, "secret_changed", &format!("id {} apps {}", body["id"], body["apps"]));
+    }
+    assert_eq!(std::fs::read(i.dir.join("secrets.json")).unwrap(), store, "nothing stored");
+    let got = panel_call(&i, &cookie, "POST", "/secrets/HUMAN_KEY/fill", None, fresh).await;
+    assert_eq!(got.0, 200, "an up-to-date form fills: {}", got.1);
 }

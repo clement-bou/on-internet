@@ -149,6 +149,8 @@ pub struct Grant {
 /// value, no length, no hash, no ciphertext.
 #[derive(Serialize, Clone)]
 pub struct SecretMeta {
+    /// Random record id: a fill names the record its form showed (ac143).
+    pub id: String,
     pub name: String,
     pub owner: String,
     pub kind: String,
@@ -163,6 +165,7 @@ pub struct SecretMeta {
 impl SecretRecord {
     fn meta(&self) -> SecretMeta {
         SecretMeta {
+            id: self.id.clone(),
             name: self.name.clone(),
             owner: self.owner.clone(),
             kind: self.kind.clone(),
@@ -738,6 +741,30 @@ impl SecretsStore {
         Ok(meta)
     }
 
+    /// SEC-88 (ac143): fill only the record and the apps the human saw on the
+    /// form — the slot may have been re-created, pre-linked elsewhere, since.
+    pub fn fill_shown(
+        &mut self,
+        owner: &str,
+        name: &str,
+        value: &[u8],
+        id: Option<&str>,
+        apps: Option<&[String]>,
+    ) -> Result<SecretMeta> {
+        if let Some(rec) = self.get(owner, name) {
+            let mut now: Vec<&str> = rec.grants.iter().map(|g| g.site.as_str()).collect();
+            let mut shown: Option<Vec<&str>> = apps.map(|a| a.iter().map(String::as_str).collect());
+            now.sort_unstable();
+            if let Some(s) = shown.as_mut() {
+                s.sort_unstable();
+            }
+            if id != Some(rec.id.as_str()) || shown != Some(now) {
+                return Err(anyhow!("secret_changed: this secret or its apps changed since the form was opened, reload it"));
+            }
+        }
+        self.fill(owner, name, value)
+    }
+
     /// ac81: rotate a generated secret — new CSPRNG value, version bump,
     /// ciphertext replaced (no history). Returns the new value for rollout.
     pub fn rotate(&mut self, owner: &str, name: &str) -> Result<(SecretMeta, SecretValue)> {
@@ -911,16 +938,32 @@ impl SecretsStore {
         (metas, grant_ids)
     }
 
-    /// ac83: namespace rename carries secrets and grants over.
-    pub fn rename_owner(&mut self, from: &str, to: &str) {
-        let now = crate::authx::now_epoch();
-        for r in &mut self.file.records {
-            if r.owner == from {
-                r.owner = to.to_string();
-                r.updated_at = now;
-            }
+    /// ac83/ac141: an account rename carries secrets and grants over. The
+    /// owner is bound into each ciphertext, so values are re-sealed. All or
+    /// nothing: on error the store is unchanged.
+    pub fn rename_owner(&mut self, from: &str, to: &str) -> Result<()> {
+        if self.count_owner(to) > 0 {
+            return Err(anyhow!("{to} already owns secrets"));
         }
-        let _ = self.save_mut();
+        let now = crate::authx::now_epoch();
+        let mut records = self.file.records.clone();
+        for r in records.iter_mut().filter(|r| r.owner == from) {
+            if r.state == "set" {
+                match open(&self.key, from, &r.id, r.version, &r.nonce, &r.ciphertext) {
+                    Ok(v) => (r.nonce, r.ciphertext) = seal(&self.key, to, &r.id, r.version, v.as_bytes())?,
+                    // already unreadable: carried over as is
+                    Err(_) => tracing::warn!("secret {from}/{} is unreadable, renamed as is", r.name),
+                }
+            }
+            r.owner = to.to_string();
+            r.updated_at = now;
+        }
+        let before = std::mem::replace(&mut self.file.records, records);
+        if let Err(e) = self.save_mut() {
+            self.file.records = before;
+            return Err(e);
+        }
+        Ok(())
     }
 
     // ----- redaction (ac85) -----
@@ -1136,6 +1179,28 @@ mod tests {
         assert_eq!(metas.len(), 1);
         assert!(gids.is_empty());
         assert!(store2.get("bob", "X").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_owner_reseals_and_carries_unreadable_records_ac141() {
+        let d = tempdir("rename");
+        let mut store = boot(&test_cfg(&d)).unwrap();
+        store.create("mar", "GOOD", None, None).unwrap();
+        store.fill("mar", "GOOD", b"value-1").unwrap();
+        store.create("mar", "BROKEN", Some((16, "hex")), None).unwrap();
+        // sealed under another owner, as a rename before this fix left it
+        let (n, c) = seal(&store.key, "old-mar", &store.get("mar", "BROKEN").unwrap().id, 1, b"lost").unwrap();
+        let rec = store.get_mut("mar", "BROKEN").unwrap();
+        (rec.nonce, rec.ciphertext) = (n, c.clone());
+        store.rename_owner("mar", "marie").unwrap();
+        assert_eq!(store.value_of("marie", "GOOD").unwrap().unwrap().as_bytes(), b"value-1");
+        assert!(store.value_of("marie", "BROKEN").is_err());
+        assert_eq!(store.get("marie", "BROKEN").unwrap().ciphertext, c, "carried over as is");
+        // a target that owns records is refused and nothing moves
+        store.create("bob", "X", None, None).unwrap();
+        assert!(store.rename_owner("marie", "bob").is_err());
+        assert_eq!(store.count_owner("marie"), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 

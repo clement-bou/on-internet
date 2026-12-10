@@ -573,6 +573,8 @@ function setTheme(v) {
       <input id="smtp-pass" type="password" placeholder="">
       <label for="smtp-from" data-i18n="smtp_from"></label>
       <input id="smtp-from" placeholder="on-internet <no-reply@on-internet.cloud>">
+      <label for="smtp-proof" data-i18n="current_pw"></label>
+      <input id="smtp-proof" type="password" autocomplete="current-password">
       <label class="chk"><input id="smtp-enabled" type="checkbox"><span data-i18n="smtp_enabled"></span></label>
       <div style="display:flex;gap:8px;margin-top:12px">
         <button id="btn-smtp-save" data-i18n="git_save"></button>
@@ -694,6 +696,7 @@ function setTheme(v) {
       <label for="def-username" data-i18n="username_label"></label>
       <input id="def-username" autocorrect="off" spellcheck="false" style="text-transform:lowercase">
       <p class="mut small" data-i18n="username_hint"></p>
+      <input id="def-username-pw" type="password" autocomplete="current-password" data-i18n-placeholder="current_pw">
       <button id="btn-username-save" data-i18n="save"></button>
       <div class="ok-msg small" id="un-ok"></div>
       <div class="error" id="un-err"></div>
@@ -1213,6 +1216,17 @@ const MAGIC = new URLSearchParams(location.search).get('token');
 // Endpoint MCP canonique : l'apex du domaine (https://on-internet.cloud/mcp),
 // quel que soit l'hôte où le panel est servi (admin, sous-domaine user).
 const __reg = location.hostname.split('.').slice(-2).join('.');
+// SEC-88: apps share this origin on a user subdomain, so the cards that take
+// a password become a link to the admin. host.
+const USER_ORIGIN = /[a-z]/i.test(__reg) && location.hostname.split('.').length > 2
+  && !['admin', 'api', 'www'].includes(location.hostname.split('.').slice(0, -2).join('.'));
+if (USER_ORIGIN) ['pw-cur', 'def-username', 'totp-body', 'smtp-proof'].forEach(id => {
+  const card = $(id).closest('.card');
+  card.querySelectorAll(':scope > :not(h2)').forEach(el => el.classList.add('hidden'));
+  card.insertAdjacentHTML('beforeend', '<a href="https://admin.' + esc(__reg) + '/">' + esc(t('proof_on_admin')) + '</a>');
+});
+// The proof leaves its field with the request, whatever the answer.
+function pwProof(el) { const v = el.value; el.value = ''; return v ? { password: v } : null; }
 const MCP_URL = /[a-z]/i.test(__reg) && !/^\d+(\.\d+)+$/.test(__reg) ? 'https://' + __reg + '/mcp' : location.origin + '/mcp';
 // Lien MCP affiché en clair dans l'onglet Mon compte (statique, rempli une fois).
 document.getElementById('mcp-url').textContent = MCP_URL;
@@ -2544,7 +2558,7 @@ $('def-public').addEventListener('change', async () => {
 $('btn-username-save').onclick = async () => {
   $('un-ok').textContent = ''; $('un-err').textContent = '';
   try {
-    await api('PUT', '/auth/rename-username', { new_name: $('def-username').value.trim() });
+    await api('PUT', '/auth/rename-username', { new_name: $('def-username').value.trim(), step_up: pwProof($('def-username-pw')) });
     $('un-ok').textContent = t('saved');
     setTimeout(() => { $('un-ok').textContent = ''; }, 2500);
     refresh();
@@ -2658,10 +2672,12 @@ async function startTotpSetup() {
       + '<div class="token-row"><code>' + esc(st.otpauth_uri) + '</code>' + copyBtn(st.otpauth_uri) + '</div>'
       + '<label>' + t('totp_confirm') + '</label>'
       + '<input id="totp-code" inputmode="numeric" placeholder="123456">'
+      + '<label>' + t('current_pw') + '</label>'
+      + '<input id="totp-pw" type="password" autocomplete="current-password">'
       + '<button id="btn-totp-confirm">' + t('totp_confirm_btn') + '</button>';
     $('btn-totp-confirm').onclick = async () => {
       try {
-        const en = await api('POST', '/auth/totp/enable', { code: $('totp-code').value.trim() });
+        const en = await api('POST', '/auth/totp/enable', { code: $('totp-code').value.trim(), step_up: pwProof($('totp-pw')) });
         const codes = en.recovery_codes.join('\n');
         box.innerHTML = '<p class="ok-msg">' + t('totp_enabled_txt') + '</p>'
           + '<p class="mut">' + t('totp_recovery_warn') + '</p>'
@@ -2786,7 +2802,8 @@ $('btn-smtp-save').onclick = () => busy('btn-smtp-save', async () => {
       host: $('smtp-host').value.trim(),
       port: parseInt($('smtp-port').value.trim(), 10) || 587,
       username: $('smtp-user').value.trim(),
-      from: $('smtp-from').value.trim()
+      from: $('smtp-from').value.trim(),
+      step_up: pwProof($('smtp-proof'))
     };
     if ($('smtp-pass').value) body.password = $('smtp-pass').value;
     await api('PUT', '/admin/smtp', body);
@@ -2825,6 +2842,7 @@ async function loadEnvironments() {
       }
       f += '<label>' + t('env_max_sites') + '</label><input data-f="max_sites_per_host" inputmode="numeric" value="' + (e.max_sites_per_host != null ? e.max_sites_per_host : '') + '">'
         + '<label>' + t('env_min_disk') + '</label><input data-f="min_free_disk_mb" inputmode="numeric" value="' + (e.min_free_disk_mb != null ? e.min_free_disk_mb : '') + '">'
+        + '<label>' + t('current_pw') + '</label><input data-proof type="password" autocomplete="current-password">'
         + '<button class="ghost mini" data-envsave="' + esc(e.name) + '" style="margin-top:12px">' + t('git_save') + '</button>'
         + '</div>';
       return f;
@@ -2843,6 +2861,7 @@ async function loadEnvironments() {
       });
       if (body.max_sites_per_host !== undefined) body.max_sites_per_host = num('max_sites_per_host');
       if (body.min_free_disk_mb !== undefined) body.min_free_disk_mb = num('min_free_disk_mb');
+      body.step_up = pwProof(card.querySelector('[data-proof]'));
       try {
         await api('PUT', '/admin/environments/' + encodeURIComponent(b.dataset.envsave), body);
         toast(t('saved_toast'), 'ok');

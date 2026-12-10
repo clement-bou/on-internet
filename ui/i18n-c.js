@@ -972,3 +972,35 @@ const I18N_C22 = {
 for (const [code, dict] of Object.entries(I18N_C22)) {
   if (I18N[code]) Object.assign(I18N[code], dict);
 }
+
+// --- SEC-88 (#88): password or 2FA proof on human-only actions ---
+const I18N_C23 = {
+  en: { ph_proof: 'password or 2FA code', proof_title: 'Confirm it is you', btn_proof: 'Confirm', fill_apps: 'Apps that will receive the value:', fill_apps_none: 'none yet', proof_on_admin: 'Manage this on the admin site' },
+  fr: { ph_proof: 'mot de passe ou code 2FA', proof_title: 'Confirmez que c\'est vous', btn_proof: 'Confirmer', fill_apps: 'Apps qui recevront la valeur :', fill_apps_none: 'aucune pour le moment', proof_on_admin: 'Gérer cela sur le site d\'administration' },
+  de: { ph_proof: 'Passwort oder 2FA-Code', proof_title: 'Bestätigen Sie Ihre Identität', btn_proof: 'Bestätigen', fill_apps: 'Apps, die den Wert erhalten:', fill_apps_none: 'noch keine', proof_on_admin: 'Auf der Admin-Seite verwalten' },
+  es: { ph_proof: 'contraseña o código 2FA', proof_title: 'Confirme que es usted', btn_proof: 'Confirmar', fill_apps: 'Apps que recibirán el valor:', fill_apps_none: 'ninguna por ahora', proof_on_admin: 'Gestionar en el sitio de administración' },
+  it: { ph_proof: 'password o codice 2FA', proof_title: 'Conferma la tua identità', btn_proof: 'Conferma', fill_apps: 'App che riceveranno il valore:', fill_apps_none: 'nessuna per ora', proof_on_admin: 'Gestisci sul sito di amministrazione' },
+  pt: { ph_proof: 'palavra-passe ou código 2FA', proof_title: 'Confirme a sua identidade', btn_proof: 'Confirmar', fill_apps: 'Apps que vão receber o valor:', fill_apps_none: 'nenhuma por agora', proof_on_admin: 'Gerir no site de administração' },
+  nl: { ph_proof: 'wachtwoord of 2FA-code', proof_title: 'Bevestig dat u het bent', btn_proof: 'Bevestigen', fill_apps: 'Apps die de waarde ontvangen:', fill_apps_none: 'nog geen', proof_on_admin: 'Beheren op de beheersite' },
+  pl: { ph_proof: 'hasło lub kod 2FA', proof_title: 'Potwierdź swoją tożsamość', btn_proof: 'Potwierdź', fill_apps: 'Aplikacje, które otrzymają wartość:', fill_apps_none: 'na razie brak', proof_on_admin: 'Zarządzaj na stronie administracyjnej' },
+  sv: { ph_proof: 'lösenord eller 2FA-kod', proof_title: 'Bekräfta att det är du', btn_proof: 'Bekräfta', fill_apps: 'Appar som får värdet:', fill_apps_none: 'inga än', proof_on_admin: 'Hantera på adminsidan' },
+  da: { ph_proof: 'adgangskode eller 2FA-kode', proof_title: 'Bekræft, at det er dig', btn_proof: 'Bekræft', fill_apps: 'Apps, der modtager værdien:', fill_apps_none: 'ingen endnu', proof_on_admin: 'Administrer på adminsiden' },
+  fi: { ph_proof: 'salasana tai 2FA-koodi', proof_title: 'Vahvista henkilöllisyytesi', btn_proof: 'Vahvista', fill_apps: 'Sovellukset, jotka saavat arvon:', fill_apps_none: 'ei vielä yhtään', proof_on_admin: 'Hallitse ylläpitosivustolla' },
+  nb: { ph_proof: 'passord eller 2FA-kode', proof_title: 'Bekreft at det er deg', btn_proof: 'Bekreft', fill_apps: 'Apper som får verdien:', fill_apps_none: 'ingen ennå', proof_on_admin: 'Administrer på adminsiden' },
+  cs: { ph_proof: 'heslo nebo kód 2FA', proof_title: 'Potvrďte svou totožnost', btn_proof: 'Potvrdit', fill_apps: 'Aplikace, které hodnotu obdrží:', fill_apps_none: 'zatím žádné', proof_on_admin: 'Spravovat na administrátorském webu' },
+  sk: { ph_proof: 'heslo alebo kód 2FA', proof_title: 'Potvrďte svoju totožnosť', btn_proof: 'Potvrdiť', fill_apps: 'Aplikácie, ktoré dostanú hodnotu:', fill_apps_none: 'zatiaľ žiadne', proof_on_admin: 'Spravovať na administrátorskom webe' },
+  hu: { ph_proof: 'jelszó vagy 2FA-kód', proof_title: 'Erősítse meg személyazonosságát', btn_proof: 'Megerősítés', fill_apps: 'Az értéket megkapó alkalmazások:', fill_apps_none: 'még nincs', proof_on_admin: 'Kezelés az adminisztrációs oldalon' },
+  ro: { ph_proof: 'parolă sau cod 2FA', proof_title: 'Confirmați-vă identitatea', btn_proof: 'Confirmă', fill_apps: 'Aplicații care vor primi valoarea:', fill_apps_none: 'niciuna deocamdată', proof_on_admin: 'Gestionați pe site-ul de administrare' },
+  bg: { ph_proof: 'парола или 2FA код', proof_title: 'Потвърдете самоличността си', btn_proof: 'Потвърди', fill_apps: 'Приложения, които ще получат стойността:', fill_apps_none: 'засега няма', proof_on_admin: 'Управление в администраторския сайт' },
+  el: { ph_proof: 'κωδικός πρόσβασης ή κωδικός 2FA', proof_title: 'Επιβεβαιώστε την ταυτότητά σας', btn_proof: 'Επιβεβαίωση', fill_apps: 'Εφαρμογές που θα λάβουν την τιμή:', fill_apps_none: 'καμία προς το παρόν', proof_on_admin: 'Διαχείριση στον ιστότοπο διαχείρισης' },
+  hr: { ph_proof: 'lozinka ili 2FA kod', proof_title: 'Potvrdite svoj identitet', btn_proof: 'Potvrdi', fill_apps: 'Aplikacije koje će primiti vrijednost:', fill_apps_none: 'još nijedna', proof_on_admin: 'Upravljajte na administratorskoj stranici' },
+  sl: { ph_proof: 'geslo ali koda 2FA', proof_title: 'Potrdite svojo identiteto', btn_proof: 'Potrdi', fill_apps: 'Aplikacije, ki bodo prejele vrednost:', fill_apps_none: 'še nobena', proof_on_admin: 'Upravljajte na skrbniškem mestu' },
+  et: { ph_proof: 'parool või 2FA-kood', proof_title: 'Kinnitage oma isik', btn_proof: 'Kinnita', fill_apps: 'Rakendused, mis saavad väärtuse:', fill_apps_none: 'veel pole', proof_on_admin: 'Halda haldussaidil' },
+  lv: { ph_proof: 'parole vai 2FA kods', proof_title: 'Apstipriniet savu identitāti', btn_proof: 'Apstiprināt', fill_apps: 'Lietotnes, kas saņems vērtību:', fill_apps_none: 'pagaidām nav', proof_on_admin: 'Pārvaldīt administrēšanas vietnē' },
+  lt: { ph_proof: 'slaptažodis arba 2FA kodas', proof_title: 'Patvirtinkite savo tapatybę', btn_proof: 'Patvirtinti', fill_apps: 'Programos, kurios gaus reikšmę:', fill_apps_none: 'kol kas nėra', proof_on_admin: 'Tvarkyti administravimo svetainėje' },
+  mt: { ph_proof: 'password jew kodiċi 2FA', proof_title: 'Ikkonferma li int', btn_proof: 'Ikkonferma', fill_apps: 'Apps li se jirċievu l-valur:', fill_apps_none: 'għadhom xejn', proof_on_admin: 'Immaniġġja fuq is-sit tal-amministrazzjoni' },
+  ga: { ph_proof: 'pasfhocal nó cód 2FA', proof_title: 'Deimhnigh gur tusa atá ann', btn_proof: 'Deimhnigh', fill_apps: 'Aipeanna a gheobhaidh an luach:', fill_apps_none: 'ceann ar bith fós', proof_on_admin: 'Bainistigh ar an suíomh riaracháin' }
+};
+for (const [code, dict] of Object.entries(I18N_C23)) {
+  if (I18N[code]) Object.assign(I18N[code], dict);
+}

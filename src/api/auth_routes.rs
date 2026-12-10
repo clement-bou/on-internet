@@ -141,7 +141,11 @@ fn sweep_fails(fails: &mut BTreeMap<String, (u32, i64, i64)>) {
 /// map bounded. The lock is only consulted for a RESOLVED account name
 /// here (the caller holds the identity), so no per-IP dimension exists.
 fn account_locked(account: &str) -> bool {
-    let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    budget_spent(&LOGIN_FAILS, account)
+}
+
+fn budget_spent(map: &Mutex<BTreeMap<String, (u32, i64, i64)>>, account: &str) -> bool {
+    let mut fails = map.lock().unwrap_or_else(|e| e.into_inner());
     sweep_fails(&mut fails);
     match fails.get(account) {
         Some((_, blocked_until, _)) if *blocked_until != 0 => {
@@ -157,14 +161,18 @@ fn account_locked(account: &str) -> bool {
 }
 
 fn record_login_fail(login: &str) {
-    let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+    record_fail(&LOGIN_FAILS, login, LOGIN_MAX_FAILS, LOGIN_BLOCK_SECS);
+}
+
+fn record_fail(map: &Mutex<BTreeMap<String, (u32, i64, i64)>>, key: &str, max: u32, block_secs: i64) {
+    let mut fails = map.lock().unwrap_or_else(|e| e.into_inner());
     let now = authx::now_epoch();
     sweep_fails(&mut fails);
-    let entry = fails.entry(login.to_string()).or_insert((0, 0, now));
+    let entry = fails.entry(key.to_string()).or_insert((0, 0, now));
     entry.2 = now;
     entry.0 += 1;
-    if entry.0 >= LOGIN_MAX_FAILS {
-        entry.1 = now + LOGIN_BLOCK_SECS;
+    if entry.0 >= max {
+        entry.1 = now + block_secs;
     }
 }
 
@@ -265,6 +273,196 @@ fn totp_locked(account: &str) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+// ---------- SEC-88: step-up proofs for human-only actions ----------
+//
+// A session proves nothing about a human: an agent can open one (`ui_link`).
+// These actions carry the account's password, or a TOTP code where allowed,
+// in the SAME request; nothing is remembered on the session.
+
+/// Built from any JSON value: a malformed proof is a plain refusal, never a
+/// parse error that would echo it. No `Debug` on purpose.
+#[derive(Deserialize, Default)]
+#[serde(from = "serde_json::Value")]
+pub struct StepUp {
+    password: Option<String>,
+    totp_code: Option<String>,
+}
+
+impl From<serde_json::Value> for StepUp {
+    fn from(v: serde_json::Value) -> Self {
+        let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        StepUp { password: field("password"), totp_code: field("totp_code") }
+    }
+}
+
+/// Wrong TOTP step-ups per account, apart from login's own counter: 10, then
+/// TOTP proofs are refused for 24 h. Only a successful TOTP step-up resets it
+/// early. `sweep_fails` forgets it after 24 h without a failure.
+static STEP_UP_TOTP_FAILS: Mutex<BTreeMap<String, (u32, i64, i64)>> = Mutex::new(BTreeMap::new());
+const STEP_UP_TOTP_MAX_FAILS: u32 = 10;
+const STEP_UP_TOTP_BLOCK_SECS: i64 = 24 * 3600;
+
+/// Highest TOTP counter accepted per account, also kept in memory: a stale
+/// config write (#70) cannot revive a used code.
+static TOTP_USED: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+
+/// Covers check + verify + record of every proof, so that parallel guesses
+/// cannot outrun a budget. Lock order: this one, then `state.cfg`.
+static PROOF_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn proof_guard() -> std::sync::MutexGuard<'static, ()> {
+    PROOF_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// True, once, for a counter newer than every accepted one.
+fn claim_totp_counter(account: &str, counter: i64, persisted: Option<i64>) -> bool {
+    let mut used = TOTP_USED.lock().unwrap_or_else(|e| e.into_inner());
+    if used.get(account).copied().max(persisted).is_some_and(|last| counter <= last) {
+        return false;
+    }
+    used.insert(account.to_string(), counter);
+    true
+}
+
+/// A renamed account keeps its failure budgets and used TOTP codes.
+pub(crate) fn rename_account_budgets(old: &str, new: &str) {
+    for map in [&LOGIN_FAILS, &TOTP_FAILS, &STEP_UP_TOTP_FAILS] {
+        let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = m.remove(old) {
+            let n = m.entry(new.to_string()).or_insert(e);
+            *n = (n.0.max(e.0), n.1.max(e.1), n.2.max(e.2));
+        }
+    }
+    let mut used = TOTP_USED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = used.remove(old) {
+        let n = used.entry(new.to_string()).or_insert(c);
+        *n = (*n).max(c);
+    }
+}
+
+type Refusal = (StatusCode, String);
+
+fn step_up_failed() -> Refusal {
+    (StatusCode::FORBIDDEN, "step_up_failed: wrong password or code".into())
+}
+
+fn step_up_locked() -> Refusal {
+    (StatusCode::TOO_MANY_REQUESTS, "step_up_locked: too many failed attempts, try again later".into())
+}
+
+fn step_up_unavailable() -> Refusal {
+    (
+        StatusCode::FORBIDDEN,
+        "step_up_unavailable: this account has no password yet, set one through the emailed \"forgot password\" link".into(),
+    )
+}
+
+/// `<label>.<base domain>` hosts user apps on the panel's origin, unless the
+/// label is reserved for the platform.
+fn is_user_origin(cfg: &crate::store::Config, host: &str) -> bool {
+    let bare = |h: &str| h.split([':', '/']).next().unwrap_or("").trim_matches('.').to_ascii_lowercase();
+    let host = bare(host);
+    let public = cfg.server.public_url.as_deref().unwrap_or("");
+    if host == bare(public.split("://").last().unwrap_or("")) {
+        return false;
+    }
+    cfg.environments
+        .values()
+        .filter_map(|e| e.subdomain_base.as_deref().map(bare))
+        .chain([registrable_of(cfg)])
+        .filter(|base| !base.is_empty())
+        .any(|base| {
+            host.strip_suffix(&base)
+                .and_then(|l| l.strip_suffix('.'))
+                .is_some_and(|label| !crate::domain::RESERVED_NAMESPACES.contains(&label))
+        })
+}
+
+/// Proofs are never taken on a user subdomain: apps share that origin.
+fn refuse_user_origin(state: &AppState, headers: &HeaderMap) -> Result<(), Refusal> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if is_user_origin(&state.cfg.read().expect("lock config"), host) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "step_up_wrong_origin: do this on the admin. host, not on a user subdomain".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn password_hash_of(state: &AppState, account: &str) -> Option<String> {
+    let cfg = state.cfg.read().expect("lock config");
+    cfg.auth.users.iter().find(|u| u.name == account).and_then(|u| u.password_hash.clone())
+}
+
+/// The one password check of a logged-in account; shares its failure budget
+/// with login.
+fn check_password(state: &AppState, account: &str, password: &str) -> Result<(), Refusal> {
+    let _one = proof_guard();
+    let hash = password_hash_of(state, account).ok_or_else(step_up_unavailable)?;
+    if account_locked(account) {
+        return Err(step_up_locked());
+    }
+    if !authx::verify_password(&hash, password) {
+        record_login_fail(account);
+        return Err(step_up_failed());
+    }
+    LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
+    Ok(())
+}
+
+fn check_totp(state: &AppState, account: &str, code: &str) -> Result<(), Refusal> {
+    let _one = proof_guard();
+    let mut cfg = state.cfg.write().expect("lock config");
+    let user = cfg.auth.users.iter_mut().find(|u| u.name == account).ok_or_else(step_up_failed)?;
+    if user.password_hash.is_none() {
+        return Err(step_up_unavailable());
+    }
+    // a seed nobody vouched for is refused as is: no guess, no budget spent
+    let seed = user.totp_secret.clone().filter(|_| user.totp_step_up).ok_or_else(step_up_failed)?;
+    if budget_spent(&STEP_UP_TOTP_FAILS, account) {
+        return Err(step_up_locked());
+    }
+    let last = user.totp_last_counter;
+    let Some(counter) = authx::verify_totp(&seed, code).filter(|c| claim_totp_counter(account, *c, last)) else {
+        record_fail(&STEP_UP_TOTP_FAILS, account, STEP_UP_TOTP_MAX_FAILS, STEP_UP_TOTP_BLOCK_SECS);
+        return Err(step_up_failed());
+    };
+    user.totp_last_counter = Some(counter);
+    super::persist_or_revert(state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == account) {
+            u.totp_last_counter = last;
+        }
+    })?;
+    STEP_UP_TOTP_FAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
+    Ok(())
+}
+
+/// Step-up proof of `account`: its password or, unless `password_only`, a
+/// TOTP code.
+pub(crate) fn require_step_up(
+    state: &AppState,
+    headers: &HeaderMap,
+    account: &str,
+    proof: &StepUp,
+    password_only: bool,
+) -> Result<(), Refusal> {
+    refuse_user_origin(state, headers)?;
+    match (&proof.password, &proof.totp_code) {
+        (Some(p), None) => check_password(state, account, p),
+        (None, Some(c)) if !password_only => check_totp(state, account, c),
+        _ if password_hash_of(state, account).is_none() => Err(step_up_unavailable()),
+        _ if password_only => Err((
+            StatusCode::FORBIDDEN,
+            "step_up_required: confirm with your current password".into(),
+        )),
+        _ => Err((
+            StatusCode::FORBIDDEN,
+            "step_up_required: confirm with your password or a 2FA code".into(),
+        )),
     }
 }
 
@@ -434,10 +632,8 @@ pub(crate) fn login_core(
             .as_deref()
             .and_then(|c| authx::verify_totp(secret, c));
         // Anti-rejeu (M1) : un compteur TOTP déjà accepté est refusé.
-        let totp_ok = match totp_counter {
-            Some(c) => !matches!(user.totp_last_counter, Some(last) if c <= last),
-            None => false,
-        };
+        let totp_ok = totp_counter
+            .is_some_and(|c| claim_totp_counter(&user_name, c, user.totp_last_counter));
         let recovery_hash = req.recovery_code.as_deref().map(|c| authx::hash_token(c.trim()));
         // H3 : un code de récupération n'est valable que pour SON utilisateur
         // (comparaison à temps constant, consommé chez ce user uniquement).
@@ -459,6 +655,7 @@ pub(crate) fn login_core(
         if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == user_name) {
             if let Some(c) = totp_counter.filter(|_| totp_ok) {
                 u.totp_last_counter = Some(c);
+                u.totp_step_up = true;
             }
             if let Some(hash) = recovery_hash.filter(|_| recovery_ok) {
                 u.totp_recovery.retain(|r| !authx::ct_eq(r, &hash));
@@ -546,6 +743,8 @@ fn current_session_ids(headers: &HeaderMap) -> Vec<String> {
 #[derive(serde::Deserialize)]
 pub struct SetEmailRequest {
     pub email: String,
+    #[serde(default)]
+    pub step_up: StepUp,
 }
 
 /// Change l'email de SON PROPRE compte (self-service). Les grants des sites
@@ -555,23 +754,24 @@ pub struct SetEmailRequest {
 pub(crate) async fn set_email(
     State(state): State<AppState>,
     identity: Identity,
+    headers: HeaderMap,
     Json(req): Json<SetEmailRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let email = req.email.trim().to_lowercase();
     if !crate::authx::validate_email(&email) {
         return Err((StatusCode::BAD_REQUEST, "adresse email invalide".into()));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let rec = cfg
-        .auth
-        .users
-        .iter()
-        .find(|u| u.name == identity.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".into()))?;
-    let old = rec.email.clone();
+    let old = {
+        let cfg = state.cfg.read().expect("lock config");
+        let rec = cfg.auth.users.iter().find(|u| u.name == identity.name);
+        rec.ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?.email.clone()
+    };
     if old.as_deref() == Some(email.as_str()) {
         return Ok(StatusCode::NO_CONTENT);
     }
+    // SEC-88: reset links go to this address, so changing it takes the password.
+    require_step_up(&state, &headers, &identity.name, &req.step_up, true)?;
+    let mut cfg = state.cfg.read().expect("lock config").clone();
     if cfg
         .auth
         .users
@@ -669,15 +869,10 @@ pub(crate) async fn set_password(
             "mot de passe trop court (8 caractères minimum)".into(),
         ));
     }
-    // G2 (#21): the current-password verification follows the throttle
-    // semantics of login (LOGIN_FAILS, M4/SEC-6): a stolen flagged session
-    // does NOT get an unthrottled brute-force probe on this endpoint.
-    if account_locked(&identity.name) {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many attempts, try again later".to_string(),
-        ));
-    }
+    // G2 (#21) + SEC-88: same budget as login, so no unthrottled probe here;
+    // an account without a password gets its first one by email only, which
+    // also keeps a flagged account without a hash from clearing its flag (F3).
+    check_password(&state, &identity.name, req.current_password.as_deref().unwrap_or(""))?;
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let user = cfg
         .auth
@@ -686,34 +881,7 @@ pub(crate) async fn set_password(
         .find(|u| u.name == identity.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
     let was_flagged = user.must_change_password;
-    // F3 (goldfish round 2): a FLAGGED account without a password hash
-    // must never be able to clear the flag through this endpoint (the
-    // G1 obligationFall_guards the hash, not the flag). Unreachable
-    // today — the only flag-setter (bootstrap) always writes a hash —
-    // but the reviewer asked for exactly this fail-closed guard.
-    if was_flagged && user.password_hash.is_none() {
-        tracing::error!(
-            "set_password: account {} carries must_change_password without a password hash — refusing (F3)",
-            identity.name
-        );
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "account state inconsistent: flagged without a password hash, contact the administrator".to_string(),
-        ));
-    }
     if let Some(existing) = &user.password_hash {
-        let ok = req
-            .current_password
-            .as_deref()
-            .map(|c| authx::verify_password(existing, c))
-            .unwrap_or(false);
-        if !ok {
-            record_login_fail(&identity.name);
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mot de passe actuel incorrect".into(),
-            ));
-        }
         // G1 (#21): the flag must never be cleared without a REAL change —
         // the new password must FAIL verification against the CURRENT hash.
         // Same-password "changes" are rejected (also covers the voluntary
@@ -734,11 +902,6 @@ pub(crate) async fn set_password(
     // password with the flag gone (or the reverse).
     user.must_change_password = false;
     persist(&state, cfg)?;
-    // Success resets the account-failure counter (G2).
-    LOGIN_FAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&identity.name);
     // G4 (#21): FORCED change (flagged account): the performing session
     // SURVIVES, every OTHER session of the account is revoked; existing
     // API tokens stay valid (RQ-3 approved deviation — an agent holding a
@@ -814,6 +977,7 @@ pub(crate) async fn create_invite(
         required_totp: false,
         must_change_password: false,
         totp_last_counter: None,
+        totp_step_up: false,
         default_public: false,
 
     });
@@ -1294,6 +1458,8 @@ pub(crate) async fn logout_everywhere(
 #[derive(Deserialize)]
 pub struct TotpEnableRequest {
     pub code: String,
+    #[serde(default)]
+    pub step_up: StepUp,
 }
 
 #[derive(Deserialize)]
@@ -1328,8 +1494,11 @@ pub(crate) async fn totp_setup(
 pub(crate) async fn totp_enable(
     State(state): State<AppState>,
     identity: Identity,
+    headers: HeaderMap,
     Json(req): Json<TotpEnableRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // SEC-88: whoever confirms the seed may later prove it, so it takes the password.
+    require_step_up(&state, &headers, &identity.name, &req.step_up, true)?;
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let user = cfg
         .auth
@@ -1347,6 +1516,8 @@ pub(crate) async fn totp_enable(
     user.totp_pending_secret = None;
     // Le compteur accepté est mémorisé : pas de rejeu du même code (M1).
     user.totp_last_counter = Some(counter);
+    user.totp_step_up = true;
+    claim_totp_counter(&identity.name, counter, None);
     let codes = authx::generate_recovery_codes();
     user.totp_recovery = codes.iter().map(|(_, h)| h.clone()).collect();
     persist(&state, cfg)?;
@@ -1360,8 +1531,11 @@ pub(crate) async fn totp_enable(
 pub(crate) async fn totp_disable(
     State(state): State<AppState>,
     identity: Identity,
+    headers: HeaderMap,
     Json(req): Json<TotpDisableRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    refuse_user_origin(&state, &headers)?;
+    check_password(&state, &identity.name, &req.password)?;
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let user = cfg
         .auth
@@ -1369,15 +1543,8 @@ pub(crate) async fn totp_disable(
         .iter_mut()
         .find(|u| u.name == identity.name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    let ok = user
-        .password_hash
-        .as_deref()
-        .map(|h| authx::verify_password(h, &req.password))
-        .unwrap_or(false);
-    if !ok {
-        return Err((StatusCode::FORBIDDEN, "mot de passe incorrect".to_string()));
-    }
     user.totp_secret = None;
+    user.totp_step_up = false;
     user.totp_pending_secret = None;
     user.totp_recovery = vec![];
     persist(&state, cfg)?;
@@ -1726,6 +1893,7 @@ pub(crate) async fn share_accept(
                 required_totp: false,
                 must_change_password: false,
                 totp_last_counter: None,
+                totp_step_up: false,
                 default_public: false,
             });
             persist(&state, cfg.clone())?;
@@ -1985,6 +2153,7 @@ pub(crate) async fn approve_invite_core(
         required_totp: false,
         must_change_password: false,
         totp_last_counter: None,
+        totp_step_up: false,
         default_public: false,
     });
     let secret = authx::session_secret(&cfg)
