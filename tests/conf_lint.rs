@@ -591,6 +591,8 @@ fn ac132_lint_rejects_bad_configs() {
 
     assert!(emits_proxy_pass("    push(\"proxy_pass http://x;\");"));
     assert!(!emits_proxy_pass("    // proxy_pass is nginx business\n/// proxy_pass"));
+}
+
 /// ac124 (SEC-88): the vault stays off user origins. Every location of the
 /// subdomain vhost that proxies to the backend is matched against the vault
 /// paths, with `grep -P` standing in for the nginx regex engine.
