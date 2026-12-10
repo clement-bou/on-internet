@@ -270,13 +270,21 @@ pub(crate) async fn fill_secret(
     }
     let owner = resolve_owner(&state, &identity, &name)?;
     step_up(&state, &headers, &identity, &owner, &name, &req.step_up)?;
+    // BUG-90 (#90): refuse BEFORE the store mutation when a granted site's S3
+    // key has no stored secret — the rotation rollout would drop its S3
+    // mounts. 409, record untouched.
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let sites = crate::secrets::with(|s| s.granted_sites(&owner, &name)).unwrap_or_default();
+    if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &owner, &sites) {
+        crate::secrets::audit(&state, "secret_fill", &identity.name, &owner, &name, Some("s3_preflight_refused"), "panel");
+        return Err(err(StatusCode::CONFLICT, e.to_string()));
+    }
     let meta = unwrap_store(crate::secrets::with_mut(|s| {
         s.fill_shown(&owner, &name, req.value.as_bytes(), req.id.as_deref(), req.apps.as_deref())
     }))
     .map_err(|e| audit_refusal(&state, &identity, &owner, &name, e))?;
     crate::secrets::audit(&state, "secret_fill", &identity.name, &owner, &name, Some(&meta.version.to_string()), "panel");
     crate::git::schedule_sync(&state);
-    let cfg = state.cfg.read().expect("lock config").clone();
     let rollout = crate::deploy::rotate_secret_rollout(&cfg, &owner, &name).await;
     Ok(Json(RolloutResponse { meta, rollout }))
 }
@@ -289,10 +297,17 @@ pub(crate) async fn rotate_secret(
     Path(name): Path<String>,
 ) -> Result<Json<RolloutResponse>, (StatusCode, String)> {
     let owner = resolve_owner(&state, &identity, &name)?;
+    // BUG-90 (#90): refuse BEFORE the rotation when a granted site's S3 key
+    // has no stored secret — the rollout would drop its S3 mounts. 409.
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let sites = crate::secrets::with(|s| s.granted_sites(&owner, &name)).unwrap_or_default();
+    if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &owner, &sites) {
+        crate::secrets::audit(&state, "secret_rotate", &identity.name, &owner, &name, Some("s3_preflight_refused"), "rest");
+        return Err(err(StatusCode::CONFLICT, e.to_string()));
+    }
     let (meta, _new_value) = unwrap_store(crate::secrets::with_mut(|s| s.rotate(&owner, &name)))?;
     crate::secrets::audit(&state, "secret_rotate", &identity.name, &owner, &name, Some(&meta.version.to_string()), "rest");
     crate::git::schedule_sync(&state);
-    let cfg = state.cfg.read().expect("lock config").clone();
     let rollout = crate::deploy::rotate_secret_rollout(&cfg, &owner, &name).await;
     Ok(Json(RolloutResponse { meta, rollout }))
 }
@@ -321,12 +336,18 @@ pub(crate) async fn link_secret(
     if !linkable {
         step_up(&state, &headers, &identity, &owner, &name, &req.step_up)?;
     }
+    // BUG-90 (#90): refuse BEFORE the link mutation when the site's S3 key
+    // has no stored secret — the rollout would drop its S3 mounts. 409.
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &owner, std::slice::from_ref(&site)) {
+        crate::secrets::audit(&state, "secret_link", &identity.name, &owner, &name, Some("s3_preflight_refused"), if via_agent { "rest" } else { "panel" });
+        return Err(err(StatusCode::CONFLICT, e.to_string()));
+    }
     // Unproven links are re-checked under the store lock: the flag may have
     // been turned off since it was read.
     let meta = unwrap_store(crate::secrets::with_mut(|s| s.link(&owner, &name, &site, linkable)))?;
     crate::secrets::audit(&state, "secret_link", &identity.name, &owner, &name, Some(&site), if via_agent { "rest" } else { "panel" });
     crate::git::schedule_sync(&state);
-    let cfg = state.cfg.read().expect("lock config").clone();
     let rollout = crate::deploy::rollout_site_secrets(&cfg, &owner, &site).await;
     Ok(Json(RolloutResponse { meta, rollout }))
 }
@@ -340,10 +361,16 @@ pub(crate) async fn unlink_secret(
 ) -> Result<Json<RolloutResponse>, (StatusCode, String)> {
     let owner = resolve_owner(&state, &identity, &name)?;
     let site = req.site.trim().to_string();
+    // BUG-90 (#90): refuse BEFORE the unlink mutation when the site's S3 key
+    // has no stored secret — the rollout would drop its S3 mounts. 409.
+    let cfg = state.cfg.read().expect("lock config").clone();
+    if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &owner, std::slice::from_ref(&site)) {
+        crate::secrets::audit(&state, "secret_unlink", &identity.name, &owner, &name, Some("s3_preflight_refused"), "rest");
+        return Err(err(StatusCode::CONFLICT, e.to_string()));
+    }
     let (meta, grant_id) = unwrap_store(crate::secrets::with_mut(|s| s.unlink(&owner, &name, &site)))?;
     crate::secrets::audit(&state, "secret_unlink", &identity.name, &owner, &name, Some(&site), "rest");
     crate::git::schedule_sync(&state);
-    let cfg = state.cfg.read().expect("lock config").clone();
     let rollout = crate::deploy::unlink_secret_rollout(&cfg, &owner, &site, &grant_id).await;
     Ok(Json(RolloutResponse { meta, rollout }))
 }
@@ -388,10 +415,17 @@ pub(crate) async fn delete_secret(
             .unwrap_or_default()
     })
     .unwrap_or_default();
+    // BUG-90 (#90): refuse BEFORE the delete when a granted site's S3 key has
+    // no stored secret — the rollout would drop its S3 mounts. 409.
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let sites: Vec<String> = grants_by_site.iter().map(|(s, _)| s.clone()).collect();
+    if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &owner, &sites) {
+        crate::secrets::audit(&state, "secret_delete", &identity.name, &owner, &name, Some("s3_preflight_refused"), "rest");
+        return Err(err(StatusCode::CONFLICT, e.to_string()));
+    }
     let meta = unwrap_store(crate::secrets::with_mut(|s| s.delete(&owner, &name)))?;
     crate::secrets::audit(&state, "secret_delete", &identity.name, &owner, &name, None, "rest");
     crate::git::schedule_sync(&state);
-    let cfg = state.cfg.read().expect("lock config").clone();
     let _rollout = crate::deploy::delete_secret_rollout(&cfg, &owner, &grants_by_site).await;
     let _ = meta;
     Ok(StatusCode::NO_CONTENT)
@@ -412,10 +446,17 @@ pub(crate) async fn admin_delete_secret(
             .unwrap_or_default()
     })
     .unwrap_or_default();
+    // BUG-90 (#90): refuse BEFORE the delete when a granted site's S3 key has
+    // no stored secret — the rollout would drop its S3 mounts. 409.
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let sites: Vec<String> = grants_by_site.iter().map(|(s, _)| s.clone()).collect();
+    if let Err(e) = crate::deploy::preflight_rollout_s3(&cfg, &owner, &sites) {
+        crate::secrets::audit(&state, "secret_delete", &admin.0.name, &owner, &name, Some("s3_preflight_refused"), "admin");
+        return Err(err(StatusCode::CONFLICT, e.to_string()));
+    }
     unwrap_store(crate::secrets::with_mut(|s| s.delete(&owner, &name)))?;
     crate::secrets::audit(&state, "secret_delete", &admin.0.name, &owner, &name, None, "admin");
     crate::git::schedule_sync(&state);
-    let cfg = state.cfg.read().expect("lock config").clone();
     let _rollout = crate::deploy::delete_secret_rollout(&cfg, &owner, &grants_by_site).await;
     Ok(StatusCode::NO_CONTENT)
 }

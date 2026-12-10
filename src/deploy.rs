@@ -1565,6 +1565,16 @@ pub async fn sites_activity(cfg: &Config) -> Result<Vec<SiteActivity>> {
 /// replaced by materialize_app_secrets).
 pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<serde_json::Value> {
     let mut outcomes = Vec::new();
+    // BUG-90 (#90): resolve the app's S3 env with the SAME read-only resolver
+    // as publish_preview (#93) and hand it to every re-run — a vault rollout
+    // must not drop /run/secrets/S3_*. Err = key without a stored secret:
+    // fail closed, the container is NOT re-run without its S3 env.
+    let s3 = match crate::storage::existing_app_s3_env(cfg, owner, site) {
+        Ok(s3) => s3,
+        Err(e) => {
+            return vec![serde_json::json!({ "site": site, "container": "live", "ok": false, "error": e.to_string() })];
+        }
+    };
     let env = match resolve_site_env(cfg, None, owner, site).await {
         Ok(e) => e,
         Err(e) => {
@@ -1579,20 +1589,33 @@ pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<
         _ => return outcomes,
     };
     if let Some(port) = meta.app_port {
-        let r = crate::providers::vps::rerun_app_container(env, owner, site, port, None, false).await;
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, port, s3.as_deref(), false).await;
         outcomes.push(serde_json::json!({
             "site": site, "container": "live", "ok": r.is_ok(),
             "error": r.err().map(|e| e.to_string()),
         }));
     }
     if let Some(pv) = meta.preview_port.filter(|p| *p > 0) {
-        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, None, true).await;
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, s3.as_deref(), true).await;
         outcomes.push(serde_json::json!({
             "site": site, "container": "preview", "ok": r.is_ok(),
             "error": r.err().map(|e| e.to_string()),
         }));
     }
     outcomes
+}
+
+/// BUG-90 (#90): read-only preflight over one config snapshot — call BEFORE
+/// any vault mutation (store write, podman secret removal, container re-run).
+/// Refuses (Err) when a site about to be rolled out holds an S3 key with no
+/// stored secret, so the caller can answer 409 (REST) / tool error (MCP)
+/// before touching anything. Same resolver semantics as #93: storage off or
+/// no app key -> Ok, key without a stored secret -> Err.
+pub fn preflight_rollout_s3(cfg: &Config, owner: &str, sites: &[String]) -> Result<()> {
+    for site in sites {
+        crate::storage::existing_app_s3_env(cfg, owner, site)?;
+    }
+    Ok(())
 }
 
 /// ac81: rotation rollout over every site holding a grant on the secret.
