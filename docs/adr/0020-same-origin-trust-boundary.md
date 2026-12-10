@@ -72,6 +72,11 @@ fingerprinting involved.
 - Content hosted on a user's OWN subdomain can read that user's token
   (same-origin by definition): self-compromise of the owner. Cross-tenant
   forgery — the actual SEC-1 threat — is closed.
+  **Amended 2026-12-09 (SEC-98, #98)**: "self-compromise of the owner" is
+  wrong when someone else visits. Their session is valid on the page owner's
+  subdomain too, so a hosted script runs with the **visitor's** rights, admin
+  included. Open, tracked in #100. SEC-98 only closes the server-side leak
+  (credentials forwarded to app containers).
 - Legacy sites named like a reserved prefix must be audited before the
   nginx change ships; discovered at deploy, they hard-fail (visible).
 

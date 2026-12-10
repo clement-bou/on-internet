@@ -6,6 +6,17 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — hosted apps no longer receive platform credentials (SEC-98, #98)
+- nginx strips the session cookie and every `Authorization` header before
+  proxying to an app (web, preview and MCP routes). Access control still gets
+  the originals. Owner, after the deploy: run the cleanup in
+  specs/SEC-98-app-credentials.md (sessions, tokens).
+- **Breaking for apps**: one that reads `Authorization` for its own login or
+  API key must use another header (e.g. `X-Api-Key`) or its own cookie.
+- Tests: `tests/nginx_app_headers.rs` (real nginx 1.28 in podman, ac125-ac130)
+  and a conf_lint ratchet on every app `proxy_pass` (ac131/ac132).
+- Not covered: scripts in hosted pages (browser side), see #100.
+
 ### Security — dependency advisories
 - serde_json 1.0.154 -> 1.0.157: closes RUSTSEC-2026-0649/0650/0659 (PR #92, squash e12573e, 2026-12-09; issue #91). Found by the 2026-12-09 security housekeeping cargo audit — advisories published 2026-12-06, after the last green audit; weekly advisory watch proposed as #95.
 

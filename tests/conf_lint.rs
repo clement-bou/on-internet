@@ -340,3 +340,255 @@ fn i18n_blocks_unique_and_wired() {
         }
     }
 }
+
+// ---------- SEC-98 (#98): no platform credential to an app (ac131/ac132) ----------
+
+/// One nginx directive: its words (quotes removed) and, for a block, its body.
+struct Directive {
+    words: Vec<String>,
+    body: Option<Vec<Directive>>,
+}
+
+impl Directive {
+    fn is(&self, words: &[&str]) -> bool {
+        self.words == words
+    }
+    fn name(&self) -> &str {
+        self.words.first().map_or("", String::as_str)
+    }
+}
+
+/// Minimal nginx parser: comments, quotes, escapes, `${var}`, blocks.
+fn parse_nginx(conf: &str) -> Result<Vec<Directive>, String> {
+    let mut stack: Vec<(Vec<String>, Vec<Directive>)> = vec![(Vec::new(), Vec::new())];
+    let (mut words, mut word): (Vec<String>, Option<String>) = (Vec::new(), None);
+    let mut chars = conf.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // A quote opens a string only at the start of a word, like `#`.
+            '"' | '\'' if word.is_none() => {
+                let mut s = String::new();
+                loop {
+                    match chars.next().ok_or("unterminated string")? {
+                        '\\' => s.extend(['\\', chars.next().ok_or("unterminated string")?]),
+                        q if q == c => break,
+                        o => s.push(o),
+                    }
+                }
+                words.push(s);
+            }
+            '#' if word.is_none() => while chars.next_if(|&n| n != '\n').is_some() {},
+            '\\' => word.get_or_insert_default().extend(['\\', chars.next().ok_or("trailing backslash")?]),
+            '$' if chars.peek() == Some(&'{') => {
+                let w = word.get_or_insert_default();
+                w.push('$');
+                loop {
+                    let n = chars.next().ok_or("unterminated variable")?;
+                    w.push(n);
+                    if n == '}' {
+                        break;
+                    }
+                }
+            }
+            ';' | '{' | '}' => {
+                words.extend(word.take());
+                match c {
+                    ';' => {
+                        let d = Directive { words: std::mem::take(&mut words), body: None };
+                        stack.last_mut().unwrap().1.push(d);
+                    }
+                    '{' => stack.push((std::mem::take(&mut words), Vec::new())),
+                    _ => {
+                        let (head, body) = stack.pop().unwrap();
+                        let parent = stack.last_mut().ok_or("unbalanced }")?;
+                        if !words.is_empty() {
+                            return Err(format!("missing ; after {words:?}"));
+                        }
+                        parent.1.push(Directive { words: head, body: Some(body) });
+                    }
+                }
+            }
+            c if c.is_whitespace() => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word.take());
+    match stack.pop() {
+        Some((_, top)) if stack.is_empty() && words.is_empty() => Ok(top),
+        _ => Err("unbalanced block or missing ;".into()),
+    }
+}
+
+/// The platform itself: exactly this address, optionally followed by `/path`.
+fn is_platform(target: &str) -> bool {
+    target
+        .strip_prefix("http://127.0.0.1:8180")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// ac131 on one config file. Returns (violations, number of app proxy_pass).
+fn lint_app_proxies(conf: &str) -> (Vec<String>, usize) {
+    fn header_in_if(body: &[Directive], in_if: bool) -> bool {
+        body.iter().any(|d| {
+            (in_if && d.name() == "proxy_set_header")
+                || d.body.as_ref().is_some_and(|b| header_in_if(b, in_if || d.name() == "if"))
+        })
+    }
+    fn walk(body: &[Directive], location: Option<&Directive>, bad: &mut Vec<String>, apps: &mut usize) {
+        for d in body {
+            match d.name() {
+                "fastcgi_pass" | "grpc_pass" | "uwsgi_pass" | "scgi_pass" => {
+                    bad.push(format!("{} is not allowed", d.name()))
+                }
+                "proxy_pass" if !d.words.get(1).is_some_and(|t| is_platform(t)) => {
+                    *apps += 1;
+                    let at = location.map_or("no location".into(), |l| l.words.join(" "));
+                    let direct = location.and_then(|l| l.body.as_deref()).unwrap_or(&[]);
+                    for (name, value) in [("Cookie", "$oi_app_cookie"), ("Authorization", "")] {
+                        // Any spelling counts: a second line would also be sent.
+                        let set: Vec<_> = direct
+                            .iter()
+                            .filter(|h| h.name() == "proxy_set_header")
+                            .filter(|h| h.words.get(1).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                            .collect();
+                        if set.len() != 1 || !set[0].is(&["proxy_set_header", name, value]) {
+                            bad.push(format!("{at}: needs exactly one `proxy_set_header {name} \"{value}\";`"));
+                        }
+                    }
+                    if header_in_if(direct, false) {
+                        bad.push(format!("{at}: proxy_set_header inside an if"));
+                    }
+                }
+                _ => {}
+            }
+            if let Some(b) = &d.body {
+                walk(b, if d.name() == "location" { Some(d) } else { location }, bad, apps);
+            }
+        }
+    }
+    let top = match parse_nginx(conf) {
+        Ok(top) => top,
+        Err(e) => return (vec![format!("cannot parse: {e}")], 0),
+    };
+    let (mut bad, mut apps) = (Vec::new(), 0);
+    walk(&top, None, &mut bad, &mut apps);
+    if apps > 0 {
+        let maps: Vec<_> = top
+            .iter()
+            .filter(|d| d.name() == "map" && d.words.last().is_some_and(|w| w == "$oi_app_cookie"))
+            .filter_map(|d| d.body.as_ref())
+            .collect();
+        let defaults: Vec<_> =
+            maps.iter().flat_map(|m| m.iter()).filter(|d| d.name() == "default").collect();
+        if maps.len() != 1 || defaults.len() != 1 || !defaults[0].is(&["default", ""]) {
+            bad.push("the $oi_app_cookie map must exist once, with `default \"\";`".into());
+        }
+    }
+    (bad, apps)
+}
+
+/// ac131 on Rust source: no nginx route emitted outside the linted files.
+fn emits_proxy_pass(src: &str) -> bool {
+    src.lines().any(|l| l.contains("proxy_pass") && !l.trim_start().starts_with("//"))
+}
+
+fn files_under(dir: std::path::PathBuf, ext: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            out.extend(files_under(p, ext));
+        } else if p.extension().is_some_and(|e| e == ext) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn ac131_apps_never_get_platform_credentials() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let confs = files_under(root.join("deploy/nginx"), "conf");
+    assert!(confs.len() >= 3, "nginx templates not found");
+    for path in confs {
+        let (bad, _) = lint_app_proxies(&std::fs::read_to_string(&path).unwrap());
+        assert!(bad.is_empty(), "{}: {bad:#?}", path.display());
+    }
+    let sources = files_under(root.join("src"), "rs");
+    assert!(sources.len() >= 10, "sources not found");
+    for path in sources {
+        assert!(
+            !emits_proxy_pass(&std::fs::read_to_string(&path).unwrap()),
+            "{}: nginx routes live in deploy/nginx, where SEC-98 is checked",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn ac132_lint_rejects_bad_configs() {
+    // The real file has the app routes the lint is about.
+    assert!(lint_app_proxies(CONF).1 >= 2, "the two app locations must be seen");
+
+    const MAP: &str = "map $oi_ck2 $oi_app_cookie { default \"\"; \"~^(?<c>a{2};.*)$\" $c; }\n";
+    const COOKIE: &str = "proxy_set_header Cookie $oi_app_cookie;";
+    const AUTH: &str = "proxy_set_header Authorization \"\";";
+    let conf = |map: &str, body: &str| format!("{map}server {{ location / {{ {body} }} }}");
+    let pass = "proxy_pass http://$app_upstream;";
+    let in_if = "if ($app_upstream != \"\") { proxy_pass http://$app_upstream; }";
+
+    for body in [
+        format!("{COOKIE}\n{AUTH}\n{pass}"),
+        format!("{COOKIE} {AUTH} {in_if}"),
+        format!("# it's a {{ comment\n{COOKIE} {AUTH} {pass}"),
+    ] {
+        let got = lint_app_proxies(&conf(MAP, &body));
+        assert!(got.0.is_empty() && got.1 == 1, "good config rejected: {body}: {got:?}");
+    }
+    for target in ["http://127.0.0.1:8180", "http://127.0.0.1:8180/panel?user=$ns_user"] {
+        let got = lint_app_proxies(&conf("", &format!("proxy_pass {target};")));
+        assert_eq!(got, (vec![], 0), "platform route rejected: {target}");
+    }
+
+    let strip = format!("{COOKIE} {AUTH}");
+    let bad = [
+        ("no strip", conf(MAP, pass)),
+        ("no strip, in an if", conf(MAP, in_if)),
+        ("cookie line only", conf(MAP, &format!("{COOKIE} {pass}"))),
+        ("authorization line only", conf(MAP, &format!("{AUTH} {pass}"))),
+        ("cookie line commented out", conf(MAP, &format!("# {COOKIE}\n{AUTH} {pass}"))),
+        ("authorization line commented out", conf(MAP, &format!("{COOKIE}\n#{AUTH}\n{pass}"))),
+        ("lines only in the if", conf(MAP, &format!("if ($a) {{ {strip} {pass} }}"))),
+        ("one line also in an if", conf(MAP, &format!("{strip} if ($a) {{ {COOKIE} }} {pass}"))),
+        ("other header in an if", conf(MAP, &format!("{strip} if ($a) {{ proxy_set_header X-A b; }} {pass}"))),
+        ("other upstream variable", conf(MAP, "proxy_pass http://$other;")),
+        ("quoted target", conf(MAP, "proxy_pass \"http://$app_upstream\";")),
+        ("literal app address", conf(MAP, "proxy_pass http://127.0.0.2:30001;")),
+        ("platform lookalike port", conf(MAP, "proxy_pass http://127.0.0.1:81800;")),
+        ("platform address + variable", conf(MAP, "proxy_pass http://127.0.0.1:8180$x;")),
+        ("platform address as userinfo", conf(MAP, "proxy_pass http://127.0.0.1:8180@127.0.0.2;")),
+        ("raw cookie", conf(MAP, &format!("proxy_set_header Cookie $http_cookie; {AUTH} {pass}"))),
+        ("raw authorization", conf(MAP, &format!("{COOKIE} proxy_set_header Authorization $http_authorization; {pass}"))),
+        ("twice", conf(MAP, &format!("{strip} {COOKIE} {pass}"))),
+        ("raw cookie added, odd case", conf(MAP, &format!("{strip} proxy_set_header cookie $http_cookie; {pass}"))),
+        ("strip in the parent location", conf(MAP, &format!("{strip} location /x {{ {pass} }}"))),
+        ("strip in another location", format!("{MAP}server {{ location /a {{ {strip} }} location /b {{ {pass} }} }}")),
+        ("strip at server level", format!("{MAP}server {{ {strip} location / {{ {pass} }} }}")),
+        ("new location next to a good one", format!("{MAP}server {{ location /a {{ {strip} {pass} }} location /b {{ {pass} }} }}")),
+        ("no map", conf("", &format!("{strip} {pass}"))),
+        ("map passes by default", conf(&MAP.replace("default \"\"", "default $oi_ck2"), &format!("{strip} {pass}"))),
+        ("map without default", conf(&MAP.replace("default \"\";", ""), &format!("{strip} {pass}"))),
+        ("map default commented out", conf(&MAP.replace("default", "\n#default\n"), &format!("{strip} {pass}"))),
+        ("unbalanced", format!("{MAP}server {{ location / {{ {strip} {pass} }}")),
+        ("fastcgi", conf(MAP, "fastcgi_pass 127.0.0.1:9000;")),
+        ("grpc", conf(MAP, "grpc_pass 127.0.0.1:9000;")),
+        ("uwsgi", conf(MAP, "uwsgi_pass 127.0.0.1:9000;")),
+        ("scgi", conf(MAP, "scgi_pass 127.0.0.1:9000;")),
+    ];
+    for (label, conf) in bad {
+        assert!(!lint_app_proxies(&conf).0.is_empty(), "bad config accepted: {label}\n{conf}");
+    }
+
+    assert!(emits_proxy_pass("    push(\"proxy_pass http://x;\");"));
+    assert!(!emits_proxy_pass("    // proxy_pass is nginx business\n/// proxy_pass"));
+}
