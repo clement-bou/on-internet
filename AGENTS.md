@@ -60,7 +60,8 @@ a hole exploitable now overrides this.
 ### 3.0 Lanes (F8)
 - Risk decides the lane, not the files touched. Full cycle (below) when the
   change can, even by mistake, alter who may access what, expose secrets or
-  private data, lose data, or weaken CI/deploy checks or privileges.
+  private data, lose data, weaken CI/deploy checks, or change CI/deploy
+  privileges.
   "Security surface" and "security/auth/mcp touch" mean exactly that
   everywhere in these rules and in the ADRs. Everything else may be
   `lane:light` (conditions below), even in a sensitive file.
