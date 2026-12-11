@@ -1,5 +1,5 @@
 //! Ratchet lint: no French in the repo except the UI language versions
-//! (`ui/i18n-*.js`). Rule (AGENTS.md §5): English only, except UI language files.
+//! (`ui/i18n-*.js`). Rule (AGENTS.md §7): English only, except UI language files.
 //!
 //! Scope: every line added/changed relative to `origin/main` (override with
 //! env NO_FRENCH_BASELINE), plus the full content of new (untracked) files.
