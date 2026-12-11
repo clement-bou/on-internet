@@ -15,6 +15,19 @@ versioning follows [SemVer](https://semver.org/).
   never a real site named like one.
 - Tests: ac170/ac171 (real nginx), ac172-ac174, ac176, ac177 (e2e), ac175
   (conf_lint).
+### BUG-101 — a refused site rename changes nothing (#101)
+- Renaming a site onto a taken name moved its vault grants and bucket links,
+  touched the target's S3 secrets, and answered 500. The rename now checks
+  first, moves the directories, and only then touches anything else. REST
+  answers 409 (taken), 404 (missing) or 400 (invalid name).
+- A renamed app gets `S3_BUCKET` and a key allowed on its bucket; before, the
+  key was minted before the bucket was re-linked.
+- If the container does not start after the move, the site keeps its new name
+  with its grants, links and key, and the error asks for a redeploy.
+- An unreachable host no longer reads as "site not found" (500, not 404).
+- App logs use the configured `podman_bin`.
+- e2e ac180-ac186; ac78, ac79, ac81, ac82 and ac85 repaired.
+
 ### Security — hosted apps no longer receive platform credentials (SEC-98, #98)
 - nginx strips the session cookie and every `Authorization` header before
   proxying to an app (web, preview and MCP routes). Access control still gets

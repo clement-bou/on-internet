@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::authx::{Identity, OptionalIdentity};
 use crate::store::AppState;
 use crate::{access, deploy};
-use crate::domain::{SiteInfo, SiteStatus};
+use crate::domain::{RenameError, SiteInfo, SiteStatus};
 
 use super::access_err;
 
@@ -618,67 +618,19 @@ pub(crate) async fn rename_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    // App (kind=app) : on minte la clé S3 du NOUVEAU nom et on re-linke
-    // les buckets avant le déplacement (F3/ADR-0015).
-    // PR #73 round-1 MED-1: mint only when the renamed site already has an
-    // app key (a static rename must not create one).
-    // PR #73 round-2 MED-B: remember whether the NEW name already had a key,
-    // so a failed rename rolls back only the freshly minted one.
-    let old_has_key = app_key_preexists(&cfg, &user, &name);
-    let new_key_pre = app_key_preexists(&cfg, &user, &req.new_name);
-    let new_s3 = if old_has_key {
-        crate::storage::app_s3_env(&state, &user, &req.new_name).await
-    } else {
-        None
-    };
-    // PR #69 round-2 fix (R1/N1): re-link under the WRITE lock; on a failed
-    // disk write the links are rolled back (memory == disk). Best-effort
-    // semantics preserved (revert on error, no user-facing failure).
-    {
-        let mut cfg = state.cfg.write().expect("lock config");
-        let mut touched: Vec<(String, Option<String>)> = Vec::new();
-        for b in cfg.storage.buckets.iter_mut() {
-            if b.owner == user && b.site.as_deref() == Some(name.as_str()) {
-                touched.push((b.full_name.clone(), b.site.clone()));
-                b.site = Some(req.new_name.clone());
-            }
-        }
-        if !touched.is_empty() {
-            let _ = crate::store::persist_or_revert(&state, &mut cfg, |c| {
-                for (full, old) in touched.clone() {
-                    if let Some(b) = c.storage.buckets.iter_mut().find(|b| b.full_name == full) {
-                        b.site = old;
-                    }
-                }
-            });
-        }
-    }
-    match deploy::rename_site(&cfg, Some(&st.environment), &user, &name, &req.new_name, new_s3.as_deref()).await {
-        Ok(info) => {
-            crate::git::schedule_sync(&state);
-            // Renommage OK : l'ancienne clé par app est révoquée.
-            let _ = crate::storage::delete_app_key(&state, &user, &name).await;
-            Ok(Json(info))
-        }
-        Err(e) => {
-            // PR #73 round-2 MED-B + redteam LOW race: a failed rename must
-            // not leave an orphan app key for the NEW name — roll back the
-            // fresh key only, and only if it is still ours.
-            if old_has_key && !new_key_pre {
-                rollback_fresh_key(&state, &new_s3, &user, &req.new_name).await;
-            }
+    deploy::rename_site(&state, &st.environment, &user, &name, &req.new_name)
+        .await
+        .map(Json)
+        .map_err(|e| {
             let msg = e.to_string();
-            if msg.contains("existe déjà") {
-                Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
-            } else if msg.contains("introuvable") {
-                Err((StatusCode::NOT_FOUND, msg))
-            } else if msg.starts_with("nom invalide") {
-                Err((StatusCode::BAD_REQUEST, msg))
-            } else {
-                Err(super::internal_err("rename_site", e))
+            match e {
+                RenameError::Taken => (StatusCode::CONFLICT, msg),
+                RenameError::Missing => (StatusCode::NOT_FOUND, msg),
+                RenameError::Invalid(_) => (StatusCode::BAD_REQUEST, msg),
+                RenameError::State(_) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+                RenameError::Other(e) => super::internal_err("rename_site", e),
             }
-        }
-    }
+        })
 }
 
 /// QR code (SVG) de l'URL publique du site — pour partager hors email

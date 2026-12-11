@@ -879,7 +879,7 @@ impl SecretsStore {
     // ----- lifecycle -----
 
     /// ac82: site rename carries its grants to the new name.
-    pub fn rename_site_grants(&mut self, owner: &str, from: &str, to: &str) {
+    pub fn rename_site_grants(&mut self, owner: &str, from: &str, to: &str) -> Result<()> {
         let now = crate::authx::now_epoch();
         for r in &mut self.file.records {
             if r.owner == owner {
@@ -891,7 +891,7 @@ impl SecretsStore {
                 r.updated_at = now;
             }
         }
-        let _ = self.save_mut();
+        self.save_mut()
     }
 
     /// ac82: app deleted or converted to static — its grants are removed
