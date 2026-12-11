@@ -124,6 +124,28 @@ pub async fn site_access_allowed(
     Ok(true)
 }
 
+/// SEC-107: the names whose access rules apply to the page `/<site>/`.
+/// `<base>-pv` can be a real site or the preview of `<base>`: check both,
+/// except when no site can bear that name (too long, the preview of a 38-40
+/// character app).
+pub(crate) fn page_names(site: &str) -> Vec<&str> {
+    match site.strip_suffix("-pv") {
+        None => vec![site],
+        Some(base) if crate::domain::validate_name(site).is_err() => vec![base],
+        Some(base) => vec![site, base],
+    }
+}
+
+/// Does a site of this name have metadata? Err: it could not be read.
+pub(crate) async fn site_has_meta(cfg: &Config, user: &str, name: &str) -> Result<bool, String> {
+    for env_name in cfg.environments.keys() {
+        if cached_meta(cfg, env_name, user, name).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Vérifie que l'identité peut opérer ce site (admin ou propriétaire)
 /// et retourne son statut. Err si introuvable ou accès refusé.
 /// Vérifie que l'identité peut opérer ce site. Le namespace `user` est

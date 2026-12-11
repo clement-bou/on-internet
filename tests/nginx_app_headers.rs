@@ -8,6 +8,7 @@
 //! stops it even if the test process is killed).
 //!
 //! Spec: on-internet-doc/specs/SEC-98-app-credentials.md (ac125-ac130).
+//! Also SEC-107 (#107, specs/SEC-107-private-pages.md): ac170, ac171.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -36,6 +37,18 @@ const AUTH_STRIP: &str = "proxy_set_header Authorization \"\";";
 const SESSION: &str = "on-internet_session";
 const DUMMY_COOKIE: &str = "dummycookie98";
 const DUMMY_AUTH: &str = "dummyauth98";
+
+/// Fixture pages under /var/www/on-internet/alice (SEC-107). "priv" is the one
+/// private name: the platform stub refuses it unless `x-test-grant` is sent.
+const FILES: &[(&str, &str)] = &[
+    ("priv/index.html", "private-file"),
+    ("priv/page.html", "private-file"),
+    ("index/index.html", "public-file"),
+    ("pub/index.html", "public-file"),
+    ("pub/page.html", "public-file"),
+    ("pub/a b.html", "public-file"),
+    ("pub/\u{e9}.html", "public-file"),
+];
 
 /// Every route that ends in an app (ac125).
 const APP_PATHS: &[&str] = &[
@@ -116,6 +129,12 @@ fn serve(mut conn: TcpStream, tag: &str, log: &Mutex<Vec<Seen>>) {
     let seen = Seen { path, headers };
     let status = match seen.all("x-test-deny").first() {
         Some(s) if is_auth_subrequest(&seen.path) => s.to_string(),
+        None if is_auth_subrequest(&seen.path)
+            && seen.path.ends_with("&site=priv")
+            && seen.all("x-test-grant").is_empty() =>
+        {
+            "403".to_string()
+        }
         _ => "200".to_string(),
     };
     log.lock().unwrap().push(seen);
@@ -210,6 +229,11 @@ impl Rig {
             a = app.addr
         );
         std::fs::write(dir.join("apps.map"), map).unwrap();
+        for (file, text) in FILES {
+            let path = dir.join("www").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
         let log = std::fs::File::create(dir.join("log")).unwrap();
         let mount = |file: &str, to: &str| format!("{}:{to}:ro", dir.join(file).display());
         let child = Command::new(podman)
@@ -217,6 +241,7 @@ impl Rig {
             .args(["--security-opt", "label=disable"])
             .args(["-v", &mount("nginx.conf", "/etc/nginx/nginx.conf")])
             .args(["-v", &mount("apps.map", "/etc/nginx/on-internet-apps.map")])
+            .args(["-v", &mount("www", "/var/www/on-internet/alice")])
             .args(["--entrypoint", "nginx", IMAGE, "-g", "daemon off;"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -510,4 +535,127 @@ fn ac130_the_test_can_see_a_leak() {
 #[test]
 fn ac130_no_podman_is_a_failure_not_a_skip() {
     assert!(Rig::start("/nonexistent/podman", CONF).is_err());
+}
+
+// ---------- SEC-107 (#107): the page checked is the page served ----------
+
+const GRANT: (&str, &str) = ("X-Test-Grant", "1");
+
+/// What a request reached: hosted files by their text, apps by their stub.
+fn served(rig: &Rig, res: &Res) -> bool {
+    res.text.contains("private-file") || res.text.contains("public-file") || !rig.app.by_id(&res.id).is_empty()
+}
+
+/// `seg` with the characters selected by each bit mask percent-encoded.
+fn encodings(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for mask in 1..1u32 << seg.len() {
+        let enc = |upper: bool| -> String {
+            seg.bytes()
+                .enumerate()
+                .map(|(i, b)| match (mask >> i & 1, upper) {
+                    (0, _) => (b as char).to_string(),
+                    (_, true) => format!("%{b:02X}"),
+                    _ => format!("%{b:02x}"),
+                })
+                .collect()
+        };
+        out.extend([enc(false), enc(true)]);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[test]
+fn ac170_an_unclear_page_name_is_refused() {
+    let rig = Rig::new(CONF);
+    // Control: the private files and the app are there, and the stub guards them.
+    for path in ["/priv/", "/priv/page.html"] {
+        assert!(rig.send(path, &[GRANT]).text.ends_with("private-file"), "{path} with access");
+        assert!(!served(&rig, &rig.send(path, &[])), "{path} without access");
+    }
+    rig.via_app("/demo/", &[]);
+
+    let mut paths = Vec::new();
+    for (seg, rests) in [
+        ("priv", &["/", "/page.html", "/index.html", "", "/page.html?q=1"][..]),
+        ("demo", &["/", "/mcp", "/mcp/", "/page?q=1"][..]),
+    ] {
+        let firsts = encodings(seg).into_iter().chain(
+            ["%2f", "%2F", "./", "../", "%2e/", "%2E%2e/", "/", "//", "%2f%2e%2e%2f"].map(|p| format!("{p}{seg}")),
+        );
+        for first in firsts {
+            paths.extend(rests.iter().map(|rest| format!("/{first}{rest}")));
+        }
+        for sep in ["%2f", "%2F", "%5c", "#/", "#"] {
+            paths.push(format!("/{seg}{sep}"));
+            paths.push(format!("/{seg}{sep}page.html"));
+        }
+        paths.push(format!("/_/../{seg}/page.html"));
+        paths.push(format!("/%2e%2e/_/%2e%2e/{seg}/page.html"));
+    }
+    let mut bad = Vec::new();
+    for path in &paths {
+        // Even a caller with access to the page: the name is refused as such.
+        for headers in [&[][..], &[GRANT][..]] {
+            let res = rig.send(path, headers);
+            if served(&rig, &res) || res.status.starts_with('3') {
+                bad.push(format!("{path} {headers:?}: {}", res.status));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {} requests were served: {bad:#?}", bad.len(), 2 * paths.len());
+}
+
+#[test]
+fn ac171_a_plain_page_name_is_served_as_today() {
+    let rig = Rig::new(CONF);
+    let checked = |res: &Res, want: &str| {
+        let seen = rig.platform.by_id(&res.id);
+        let sites: Vec<_> = seen
+            .iter()
+            .filter(|s| s.path.starts_with("/auth/site-access"))
+            .filter_map(|s| s.path.split("&site=").nth(1))
+            .collect();
+        // Index files make nginx check again after its internal redirect.
+        assert!(!sites.is_empty() && sites.iter().all(|s| *s == want), "{want}: {sites:?}");
+    };
+    for path in [
+        "/pub/",
+        "/pub/?q=1",
+        "/pub/page.html",
+        "/pub/p%61ge.html",
+        "/pub/a%20b.html",
+        "/pub/%C3%A9.html",
+        "/pub/page.html?q=%41&r=a/b",
+        "/pub/page.html?/priv/",
+    ] {
+        let res = rig.send(path, &[]);
+        assert!(res.status == "200" && res.text.ends_with("public-file"), "{path}: {}", res.text);
+        checked(&res, "pub");
+    }
+    // No trailing slash: nginx's usual redirect to the directory.
+    for path in ["/pub", "/pub?q=1"] {
+        let res = rig.send(path, &[]);
+        assert_eq!(res.status, "301", "{path}");
+        checked(&res, "pub");
+    }
+    for (path, site) in [("/demo/p%61ge?q=%41", "demo"), ("/demo-pv/", "demo-pv"), ("/demo/mcp", "demo")] {
+        let res = rig.send(path, &[]);
+        assert!(res.text.ends_with("app-stub"), "{path}: {}", res.text);
+        checked(&res, site);
+    }
+    // The bare root stays the dashboard, named "index" when it is refused.
+    for path in ["/", "/?q=1"] {
+        let res = rig.send(path, &[]);
+        assert!(rig.platform.by_id(&res.id).iter().any(|s| s.path.starts_with("/home?")), "{path}");
+        let res = rig.send(path, &[("X-Test-Deny", "403")]);
+        let seen = rig.platform.by_id(&res.id);
+        assert!(seen.iter().any(|s| s.path == "/auth/private-landing?user=alice&site=index"), "{path}: {seen:?}");
+    }
+    // Platform-owned locations are not pages.
+    for path in ["/favicon.ico", "/favicon.svg", "/.well-known/oauth-protected-resource"] {
+        assert!(rig.send(path, &[]).text.ends_with("platform-stub"), "{path}");
+    }
 }

@@ -6,6 +6,15 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — access is checked on the page that is served (SEC-107, #107)
+- nginx: a request whose first path segment is not a plain site name is now
+  refused (404) instead of being checked as the page `index`. **Breaking:** a
+  file at the top of a namespace, outside any page, is no longer served.
+- Platform: a page named `<base>-pv` needs access to both the site of that
+  exact name, if any, and `<base>`. A token scoped to `<base>` opens a preview,
+  never a real site named like one.
+- Tests: ac170/ac171 (real nginx), ac172-ac174, ac176, ac177 (e2e), ac175
+  (conf_lint).
 ### Security — hosted apps no longer receive platform credentials (SEC-98, #98)
 - nginx strips the session cookie and every `Authorization` header before
   proxying to an app (web, preview and MCP routes). Access control still gets

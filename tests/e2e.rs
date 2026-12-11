@@ -9505,3 +9505,175 @@ async fn ac150_rollout_without_storage_mounts_no_s3() {
     let (run, _) = bug89_live_run(&i, &m);
     assert!(!run.contains("oi-s3-"), "ac150: no S3 mount after delete: {run}");
 }
+
+// ---------- SEC-107 (#107): access is checked on the page that is served ----------
+
+/// Status of an nginx access subrequest for a page of `admin`.
+async fn sec107_check(i: &Instance, endpoint: &str, site: &str, bearer: Option<&str>) -> u16 {
+    let mut r = i
+        .req("GET", &format!("/auth/{endpoint}?user=admin&site={site}"))
+        .await
+        .header("X-OI-Internal-Auth", &i.internal_secret);
+    if let Some(t) = bearer {
+        r = r.header("Authorization", format!("Bearer {t}"));
+    }
+    r.send().await.unwrap().status().as_u16()
+}
+
+const SEC107_WEB: &str = "site-access";
+const SEC107_MCP: &str = "site-access-bearer";
+
+/// The page's scoped tokens: (api, mcp).
+async fn sec107_tokens(i: &Instance, site: &str) -> (String, String) {
+    let res = i
+        .admin("POST", &format!("/sites/{site}/shares/rollout"))
+        .await
+        .json(&serde_json::json!({ "email": "guest@test.local" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "tokens of {site}");
+    let t = res.json::<Value>().await.unwrap()["tokens"].clone();
+    (t["api"].as_str().unwrap().into(), t["mcp"].as_str().unwrap().into())
+}
+
+async fn sec107_site(i: &Instance, name: &str, public: bool) {
+    let res = create_site(i, &i.admin_token, name, "<h1>x</h1>", Some(public)).await;
+    let status = res.status();
+    assert_eq!(status, 200, "create {name}: {}", res.text().await.unwrap());
+}
+
+/// An app's metadata, without building a container.
+fn sec107_app_meta(i: &Instance, name: &str, expose_mcp: bool) {
+    std::fs::create_dir_all(i.webroot(name)).unwrap();
+    let meta = serde_json::json!({ "owner": "admin", "public": true, "kind": "app", "expose_mcp": expose_mcp });
+    std::fs::write(i.webroot(name).join(".on-internet.json"), meta.to_string()).unwrap();
+}
+
+/// An account with no access to the admin's private pages, as a bearer token.
+async fn sec107_stranger(i: &Instance) -> String {
+    invited_user(i, "stranger", "stranger@test.local").await;
+    let res = i
+        .admin("POST", "/users/stranger/tokens")
+        .await
+        .json(&serde_json::json!({ "name": "t" }))
+        .send()
+        .await
+        .unwrap();
+    res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn ac172_invalid_page_name_is_refused() {
+    if !e2e_ssh_gate_strict("ac172_invalid_page_name_is_refused") { return; }
+    let i = Instance::start("sec107-ac172").await;
+    for site in ["_", "_-pv", "-pv"] {
+        for bearer in [None, Some(i.admin_token.as_str())] {
+            assert_eq!(sec107_check(&i, SEC107_WEB, site, bearer).await, 403, "ac172 web {site}");
+            assert_eq!(sec107_check(&i, SEC107_MCP, site, bearer).await, 401, "ac172 mcp {site}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac173_private_site_named_like_a_preview() {
+    if !e2e_ssh_gate_strict("ac173_private_site_named_like_a_preview") { return; }
+    let i = Instance::start("sec107-ac173").await;
+    let stranger = sec107_stranger(&i).await;
+    sec107_site(&i, "pub", true).await;
+    sec107_site(&i, "priv", false).await;
+    // Base public, private, absent.
+    for site in ["pub-pv", "priv-pv", "none-pv"] {
+        sec107_site(&i, site, false).await;
+        assert_eq!(sec107_check(&i, SEC107_WEB, site, None).await, 403, "ac173 anonymous {site}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, site, Some(&stranger)).await, 403, "ac173 web {site}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, site, Some(&stranger)).await, 401, "ac173 mcp {site}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, site, Some(&i.admin_token)).await, 200, "ac173 owner {site}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, site, Some(&i.admin_token)).await, 200, "ac173 owner mcp {site}");
+    }
+    // A public page of that name does not open a private base (its preview).
+    sec107_site(&i, "base", false).await;
+    sec107_site(&i, "base-pv", true).await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "base-pv", Some(&stranger)).await, 403, "ac173 private base");
+}
+
+#[tokio::test]
+async fn ac174_preview_keeps_the_base_visibility() {
+    if !e2e_ssh_gate_strict("ac174_preview_keeps_the_base_visibility") { return; }
+    let i = Instance::start("sec107-ac174").await;
+    let stranger = sec107_stranger(&i).await;
+    // 40 characters: the preview name is too long to be a site.
+    for (n, len) in [5, 37, 38, 40].into_iter().enumerate() {
+        let (open, closed) = ("a".repeat(len), "b".repeat(len));
+        sec107_site(&i, &open, true).await;
+        sec107_site(&i, &closed, false).await;
+        let (open_pv, closed_pv) = (format!("{open}-pv"), format!("{closed}-pv"));
+        assert_eq!(sec107_check(&i, SEC107_WEB, &open_pv, None).await, 200, "ac174 public, {len}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, &open_pv, Some(&stranger)).await, 200, "ac174 public mcp, {len}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, &open_pv, None).await, 401, "ac174 no bearer, {len}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, None).await, 403, "ac174 private, {len}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, Some(&stranger)).await, 403, "ac174 stranger, {len}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, Some(&i.admin_token)).await, 200, "ac174 owner, {len}");
+        if n % 3 == 0 {
+            let (api, mcp) = sec107_tokens(&i, &closed).await;
+            assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, Some(&api)).await, 200, "ac174 api token, {len}");
+            assert_eq!(sec107_check(&i, SEC107_MCP, &closed_pv, Some(&mcp)).await, 200, "ac174 mcp token, {len}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac176_scoped_token_opens_only_its_page() {
+    if !e2e_ssh_gate_strict("ac176_scoped_token_opens_only_its_page") { return; }
+    let i = Instance::start("sec107-ac176").await;
+    for site in ["shop", "shop-pv", "bad", "gone-pv"] {
+        sec107_site(&i, site, false).await;
+    }
+    // A site of that name whose metadata cannot be read.
+    std::fs::create_dir_all(i.webroot("bad-pv")).unwrap();
+    std::fs::write(i.webroot("bad-pv").join(".on-internet.json"), "{ not json").unwrap();
+
+    let (api, mcp) = sec107_tokens(&i, "shop").await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop", Some(&api)).await, 200, "ac176 control web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop", Some(&mcp)).await, 200, "ac176 control mcp");
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop-pv", Some(&api)).await, 403, "ac176 web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop-pv", Some(&mcp)).await, 401, "ac176 mcp");
+
+    let (api, mcp) = sec107_tokens(&i, "bad").await;
+    assert_ne!(sec107_check(&i, SEC107_WEB, "bad-pv", Some(&api)).await, 200, "ac176 unreadable web");
+    assert_ne!(sec107_check(&i, SEC107_MCP, "bad-pv", Some(&mcp)).await, 200, "ac176 unreadable mcp");
+
+    // A token for the exact name opens that page, not the base.
+    let (api, mcp) = sec107_tokens(&i, "shop-pv").await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop-pv", Some(&api)).await, 200, "ac176 exact web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop-pv", Some(&mcp)).await, 200, "ac176 exact mcp");
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop", Some(&api)).await, 403, "ac176 base web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop", Some(&mcp)).await, 401, "ac176 base mcp");
+
+    // ...and nothing once no such site exists: the name then means a preview.
+    // (Never asked about before, so no cached metadata.)
+    let (api, mcp) = sec107_tokens(&i, "gone-pv").await;
+    std::fs::remove_dir_all(i.webroot("gone-pv")).unwrap();
+    sec107_site(&i, "gone", false).await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "gone-pv", Some(&api)).await, 403, "ac176 preview web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "gone-pv", Some(&mcp)).await, 401, "ac176 preview mcp");
+}
+
+#[tokio::test]
+async fn ac177_mcp_off_on_either_name_is_404() {
+    if !e2e_ssh_gate_strict("ac177_mcp_off_on_either_name_is_404") { return; }
+    let i = Instance::start("sec107-ac177").await;
+    for (site, base, exact, want) in [
+        ("a", Some(false), None, 404),
+        ("b", Some(true), None, 200),
+        ("c", Some(true), Some(false), 404),
+        ("d", Some(false), Some(true), 404),
+        ("e", Some(true), Some(true), 200),
+        ("f", None, Some(false), 404),
+    ] {
+        let pv = format!("{site}-pv");
+        if let Some(on) = base { sec107_app_meta(&i, site, on); }
+        if let Some(on) = exact { sec107_app_meta(&i, &pv, on); }
+        assert_eq!(sec107_check(&i, SEC107_MCP, &pv, Some(&i.admin_token)).await, want, "ac177 {pv}");
+    }
+}

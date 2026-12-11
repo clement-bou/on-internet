@@ -593,6 +593,57 @@ fn ac132_lint_rejects_bad_configs() {
     assert!(!emits_proxy_pass("    // proxy_pass is nginx business\n/// proxy_pass"));
 }
 
+// ---------- SEC-107 (#107): the page checked is the page served (ac175) ----------
+
+fn lint_page_name(conf: &str) -> Vec<String> {
+    let top = match parse_nginx(conf) {
+        Ok(top) => top,
+        Err(e) => return vec![format!("cannot parse: {e}")],
+    };
+    let mut bad = Vec::new();
+
+    // `_` cannot be a site name (domain::validate_name).
+    let maps: Vec<_> = top.iter().filter(|d| d.is(&["map", "$request_uri", "$path_site"])).collect();
+    let want: [&[&str]; 3] =
+        [&["~^/(?<s1>[a-z0-9-]+)(/|\\?|$)", "$s1"], &["~^/(\\?|$)", "index"], &["default", "_"]];
+    let lines = maps.first().and_then(|m| m.body.as_deref()).unwrap_or(&[]);
+    if maps.len() != 1 || lines.len() != 3 || !want.iter().all(|w| lines.iter().any(|l| l.is(w))) {
+        bad.push("the $path_site map must be: plain first segment, bare root -> index, default _".into());
+    }
+
+    // The last server is the :443 one.
+    let server = top.iter().filter(|d| d.is(&["server"])).next_back().and_then(|s| s.body.as_deref());
+    let root = server.unwrap_or(&[]).iter().find(|d| d.is(&["location", "/"]));
+    let guard = root.and_then(|l| l.body.as_deref()).unwrap_or(&[]).iter().any(|d| {
+        d.is(&["if", "($path_site", "=", "_)"])
+            && d.body.as_deref().is_some_and(|b| b.first().is_some_and(|r| r.is(&["return", "404"])))
+    });
+    if !guard {
+        bad.push("location / must answer 404 when $path_site is _".into());
+    }
+    bad
+}
+
+#[test]
+fn ac175_no_access_check_under_a_fallback_name() {
+    assert_eq!(lint_page_name(CONF), Vec::<String>::new());
+
+    for (from, to) in [
+        ("    default _;", "    default index;"),
+        ("    default _;", "    default other;"),
+        ("    default _;", ""),
+        ("    default _;", "    #default _;"),
+        ("    default _;", "    default _;\n    ~^/ index;"),
+        ("    ~^/(\\?|$) index;", "    ~^/ index;"),
+        ("if ($path_site = _) {\n            return 404;\n        }", ""),
+        ("if ($path_site = _) {", "if ($path_site = index) {"),
+        ("if ($path_site = _) {\n            return 404;", "if ($path_site = _) {\n            #return 404;"),
+    ] {
+        assert_eq!(CONF.matches(from).count(), 1, "template changed, adapt this test: {from}");
+        assert!(!lint_page_name(&CONF.replace(from, to)).is_empty(), "accepted: {from:?} -> {to:?}");
+    }
+}
+
 /// ac124 (SEC-88): the vault stays off user origins. Every location of the
 /// subdomain vhost that proxies to the backend is matched against the vault
 /// paths, with `grep -P` standing in for the nginx regex engine.
