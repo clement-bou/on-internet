@@ -525,8 +525,11 @@ fn roadmap_claims_table_ratchet() {
     };
     merged.extend(merged_prs_from_gh());
     let (violations, warnings) = evaluate_claims(&doc, &merged, now_minutes());
+    // v4 (2026-12-11): advisory only. A merge used to turn every in-flight PR
+    // red here until someone released the claim — pure token burn. The table is
+    // a queue now, not a gate.
     for w in &warnings { eprintln!("doc_lint check 6 WARN: {rel}: {w}"); }
-    assert!(violations.is_empty(), "doc_lint check 6 (claims table) findings in {rel}:\n{}", violations.join("\n"));
+    for v in &violations { eprintln!("doc_lint check 6 INFO (non-blocking): {rel}: {v}"); }
 }
 
 #[cfg(test)]
