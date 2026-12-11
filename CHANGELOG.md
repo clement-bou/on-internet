@@ -6,6 +6,15 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — OAuth consent token is now bound to the user (#112)
+- The signed consent token of the authorization flow covers the signed-in
+  account, not only the client and request parameters: a consent page
+  fetched by one user can no longer be approved under another user's
+  session (broken object-level authorization on `/oauth/approve`), and the
+  `/oauth/authorize`, `/oauth/login` and `/oauth/approve` pages are refused
+  (403) on user subdomains, where hosted pages are same-origin with them.
+  e2e ac200, ac202.
+
 ### Security — access is checked on the page that is served (SEC-107, #107)
 - nginx: a request whose first path segment is not a plain site name is now
   refused (404) instead of being checked as the page `index`. **Breaking:** a

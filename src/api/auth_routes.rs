@@ -362,7 +362,7 @@ fn step_up_unavailable() -> Refusal {
 
 /// `<label>.<base domain>` hosts user apps on the panel's origin, unless the
 /// label is reserved for the platform.
-fn is_user_origin(cfg: &crate::store::Config, host: &str) -> bool {
+pub(crate) fn is_user_origin(cfg: &crate::store::Config, host: &str) -> bool {
     let bare = |h: &str| h.split([':', '/']).next().unwrap_or("").trim_matches('.').to_ascii_lowercase();
     let host = bare(host);
     let public = cfg.server.public_url.as_deref().unwrap_or("");
