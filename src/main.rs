@@ -405,22 +405,8 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     res
 }
 
-/// CSRF guard: any mutating request carrying a session cookie must be
-/// same-origin (ADR-0020 — exact Origin match; the registrable-domain
-/// fallback was the SEC-1 hole, closed 2026-11-18). Hosted pages live on the
-/// same site (subdomains of on-internet.cloud), and the session cookie
-/// (Domain=., SameSite=Lax) travels same-site — only same-origin requests
-/// may mutate with a session cookie.
-///
-/// Rules:
-/// - Sec-Fetch-Site must be same-origin, none (no browser), or absent
-///   (non-browser client: curl, SDK);
-/// - if an Origin header is present it must match the request's
-///   scheme://host exactly (scheme read from X-Forwarded-Proto since
-///   nginx terminates TLS).
-///
-/// True when the request carries no `Origin` (native clients, `null` in a
-/// popup) or one that designates the host being addressed. nginx always sets
+/// True when the request carries no `Origin` (native clients) or one that
+/// designates the host being addressed. nginx always sets
 /// X-Forwarded-Proto in production; when it is present, Origin must match
 /// scheme://authority EXACTLY (ADR-0020), with both sides normalized:
 /// lowercase + the scheme default port stripped, so a proxy forwarding
@@ -433,9 +419,6 @@ fn origin_matches_host(req: &axum::extract::Request) -> bool {
     else {
         return true;
     };
-    if o.eq_ignore_ascii_case("null") {
-        return true;
-    }
     let xf_proto = req
         .headers()
         .get("x-forwarded-proto")
@@ -457,6 +440,36 @@ fn origin_matches_host(req: &axum::extract::Request) -> bool {
     }
 }
 
+/// SEC-100: `/oauth/login` must be reachable from a client's popup, where
+/// the Origin is absent (native client) or `null` (observed on Firefox), and
+/// from our own consent page (the request host). Any other Origin — a page of
+/// a sibling host of the base above all — is refused. `null` is accepted
+/// HERE ONLY: the general guard keeps refusing it with the CSRF token check.
+fn oauth_login_origin_ok(req: &axum::extract::Request) -> bool {
+    match req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => true,
+        Some(o) if o.eq_ignore_ascii_case("null") => true,
+        Some(_) => origin_matches_host(req),
+    }
+}
+
+/// CSRF guard: any mutating request carrying a session cookie must be
+/// same-origin (ADR-0020 — exact Origin match; the registrable-domain
+/// fallback was the SEC-1 hole, closed 2026-11-18). Hosted pages live on the
+/// same site (subdomains of on-internet.cloud), and the session cookie
+/// (Domain=., SameSite=Lax) travels same-site — only same-origin requests
+/// may mutate with a session cookie.
+///
+/// Rules:
+/// - Sec-Fetch-Site must be same-origin, none (no browser), or absent
+///   (non-browser client: curl, SDK);
+/// - if an Origin header is present it must match the request's
+///   scheme://host exactly (scheme read from X-Forwarded-Proto since
+///   nginx terminates TLS).
 async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::{Method, StatusCode};
 
@@ -478,7 +491,7 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
     // whether or not a session cookie is present. Sec-Fetch-Site stays
     // unusable here (a popup reports it unreliably), so the Origin decides;
     // absent or `null` is the popup / native-client case and stays accepted.
-    if is_mutating && path == "/oauth/login" && !origin_matches_host(&req) {
+    if is_mutating && path == "/oauth/login" && !oauth_login_origin_ok(&req) {
         tracing::warn!("SEC-100: /oauth/login refused from a foreign Origin");
         return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
     }

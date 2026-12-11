@@ -9888,7 +9888,6 @@ async fn ac155_credential_surfaces_are_platform_only() {
         ("POST", "/auth/accept", Some(r#"{"token":"deadbeef","password":"whatever1"}"#)),
         ("GET", "/auth/share", None),
         ("GET", "/share/access?token=deadbeef", None),
-        ("GET", "/oauth/authorize?response_type=code&client_id=x", None),
     ];
     for (method, path, body) in cases {
         let (st, headers, _) = raw_http(&i.base, RawReq {
@@ -9900,6 +9899,23 @@ async fn ac155_credential_surfaces_are_platform_only() {
             "ac155: {method} {path} sets no cookie"
         );
     }
+    // The OAuth consent/login pages answer #114's refusal (403
+    // `oauth_wrong_origin`) rather than Control 3's 404: that control is
+    // merged on main and owns the surface, ac202 pins it. Same outcome, one
+    // status, no shadowing.
+    // The two POST forms are pinned by ac202 (which builds a real form body
+    // and drives the whole flow); the GET is enough to prove Control 3 does
+    // not shadow #114's status.
+    let (st, headers, body) = raw_http(&i.base, RawReq {
+        method: "GET", path: "/oauth/authorize?response_type=code&client_id=x",
+        host: Some(NS100), ..Default::default()
+    });
+    assert_eq!(st, 403, "ac155: /oauth/authorize stays refused (#114)");
+    assert!(body.starts_with("oauth_wrong_origin"), "ac155: {body}");
+    assert!(
+        !headers.iter().any(|(k, _)| k == "set-cookie"),
+        "ac155: no cookie on the refusal"
+    );
     // ...and no credential was verified: no lockout, no session created.
     // glm finding 4: prove that on the ACCOUNT BUDGET, not by inferring it
     // from one later success. LOGIN_MAX_FAILS (5) wrong passwords on the

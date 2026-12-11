@@ -108,11 +108,11 @@ pub fn is_credential_surface(method: &str, path: &str) -> bool {
         "/auth/share" => method_is("GET"),
         "/share/access" => method_is("GET"),
         "/share/access/rollout" => method_is("POST"),
-        "/oauth/register"
-        | "/oauth/login"
-        | "/oauth/approve"
-        | "/oauth/deny" => method_is("POST"),
-        "/oauth/authorize" => method_is("GET"),
+        // The consent/login pages are NOT here: #114 (`1466c23`) already
+        // refuses them on a user subdomain, with its own 403
+        // (`oauth_wrong_origin`), pinned by ac202 on main. Duplicating the
+        // refusal here would shadow that status for no gain.
+        "/oauth/register" | "/oauth/deny" => method_is("POST"),
         p if p.starts_with("/auth/totp/") => true,
         _ => false,
     }
@@ -223,9 +223,6 @@ mod tests {
             ("GET", "/share/access"),
             ("POST", "/share/access/rollout"),
             ("POST", "/oauth/register"),
-            ("GET", "/oauth/authorize"),
-            ("POST", "/oauth/login"),
-            ("POST", "/oauth/approve"),
             ("POST", "/oauth/deny"),
         ] {
             assert!(is_credential_surface(m, p), "{m} {p} must be refused");
@@ -241,6 +238,10 @@ mod tests {
             ("GET", "/auth/whoami"),
             ("GET", "/oauth/token"),
             ("POST", "/oauth/token"),
+            // #114 owns the consent/login pages on a user subdomain (403).
+            ("GET", "/oauth/authorize"),
+            ("POST", "/oauth/login"),
+            ("POST", "/oauth/approve"),
             ("GET", "/.well-known/oauth-authorization-server"),
             ("POST", "/auth/loginx"),
             ("GET", "/auth/totp"),
