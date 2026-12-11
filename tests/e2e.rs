@@ -9660,6 +9660,19 @@ async fn ac176_scoped_token_opens_only_its_page() {
 }
 
 #[tokio::test]
+async fn ac176_exact_token_refused_when_the_base_is_an_app() {
+    if !e2e_ssh_gate_strict("ac176_exact_token_refused_when_the_base_is_an_app") { return; }
+    let i = Instance::start("sec107-ac176b").await;
+    // A real site <base>-pv whose base is an app: nginx may serve the app's
+    // preview at that address, so the exact-name token must not open it.
+    sec107_app_meta(&i, "app", true);
+    sec107_site(&i, "app-pv", false).await;
+    let (api, mcp) = sec107_tokens(&i, "app-pv").await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "app-pv", Some(&api)).await, 403, "ac176 app base web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "app-pv", Some(&mcp)).await, 401, "ac176 app base mcp");
+}
+
+#[tokio::test]
 async fn ac177_mcp_off_on_either_name_is_404() {
     if !e2e_ssh_gate_strict("ac177_mcp_off_on_either_name_is_404") { return; }
     let i = Instance::start("sec107-ac177").await;

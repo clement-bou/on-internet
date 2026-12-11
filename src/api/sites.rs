@@ -744,8 +744,10 @@ pub(crate) fn internal_auth_ok(secret: Option<&str>, provided: &str) -> bool {
 }
 
 /// SEC-107: is the request's scoped token good for this page? On a `-pv`
-/// page, the exact name's token needs a real site of that name, the base
-/// name's token needs that there is none (a preview).
+/// page, the exact name's token needs a real site of that name AND a base
+/// that is not an app (an app's preview is served at that address); the
+/// base name's token needs that no real site has the exact name (a
+/// preview). Unreadable metadata on either name: refuse.
 async fn scoped_token_opens(
     state: &AppState,
     cfg: &crate::store::Config,
@@ -758,8 +760,24 @@ async fn scoped_token_opens(
     match names {
         [name] => allows(name),
         [exact, base] if allows(exact) || allows(base) => {
+            // The base's metadata: an app there serves its preview at the
+            // exact name's address.
+            let mut base_is_app = false;
+            for env_name in cfg.environments.keys() {
+                match access::cached_meta(cfg, env_name, user, base).await {
+                    Ok(Some(m)) => {
+                        base_is_app = m.kind.as_deref() == Some(crate::domain::KIND_APP);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("scoped_token_opens: {user}/{base}: {e}");
+                        return false;
+                    }
+                }
+            }
             match access::site_has_meta(cfg, user, exact).await {
-                Ok(true) => allows(exact),
+                Ok(true) => allows(exact) && !base_is_app,
                 Ok(false) => allows(base),
                 Err(e) => {
                     tracing::warn!("scoped_token_opens: {e}");

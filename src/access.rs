@@ -126,13 +126,21 @@ pub async fn site_access_allowed(
 
 /// SEC-107: the names whose access rules apply to the page `/<site>/`.
 /// `<base>-pv` can be a real site or the preview of `<base>`: check both,
-/// except when no site can bear that name (too long, the preview of a 38-40
-/// character app).
+/// except when one of the names cannot bear a site (invalid or too long).
 pub(crate) fn page_names(site: &str) -> Vec<&str> {
-    match site.strip_suffix("-pv") {
-        None => vec![site],
-        Some(base) if crate::domain::validate_name(site).is_err() => vec![base],
-        Some(base) => vec![site, base],
+    let Some(base) = site.strip_suffix("-pv") else {
+        return vec![site];
+    };
+    let (exact_ok, base_ok) = (
+        crate::domain::validate_name(site).is_ok(),
+        crate::domain::validate_name(base).is_ok(),
+    );
+    match (exact_ok, base_ok) {
+        (true, true) => vec![site, base],
+        // Exact name impossible (too long): the base only.
+        (false, true) => vec![base],
+        // Base impossible: the exact name only (refused later if invalid too).
+        (_, false) => vec![site],
     }
 }
 
@@ -252,6 +260,20 @@ mod s6_tests {
             });
         }
         cfg
+    }
+
+    #[test]
+    fn page_names_keep_only_valid_names() {
+        assert_eq!(page_names("shop"), ["shop"]);
+        assert_eq!(page_names("shop-pv"), ["shop-pv", "shop"]);
+        // Invalid base (trailing dash): the exact name only.
+        assert_eq!(page_names("x--pv"), ["x--pv"]);
+        // Both invalid: the exact name, refused later.
+        assert_eq!(page_names("-pv"), ["-pv"]);
+        // Exact name too long (preview of a 40-char site): the base only.
+        let long = "a".repeat(40);
+        let got: Vec<String> = page_names(&format!("{long}-pv")).into_iter().map(String::from).collect();
+        assert_eq!(got, vec![long]);
     }
 
     #[test]
