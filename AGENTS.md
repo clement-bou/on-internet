@@ -99,3 +99,13 @@ Never probe `POST /auth/login` with a real password. Logs are the `ssh` unit.
 ## 7. Language & hygiene
 English everywhere except `ui/i18n-*.js` (`tests/no_french.rs`). Docs carry
 front-matter (`tests/doc_lint.rs`). Minimal diffs, no drive-by refactors.
+
+## 8. Reporting to the owner
+The owner reads the report, not the registry. Every report opens with the
+story, not the identifiers: one sentence on the problem, one on what leaving
+it open would have allowed, one on what was done. Issue/PR/sha numbers come
+last, as a trace — never as the spine of the report. One theme at a time:
+product, security and process are reported separately, never interleaved, and
+a PR number is never called a story. Numbers describe work that was already
+explained in plain words; if a report needs the registry to be understood, it
+is not done.
