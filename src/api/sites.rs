@@ -743,6 +743,52 @@ pub(crate) fn internal_auth_ok(secret: Option<&str>, provided: &str) -> bool {
     }
 }
 
+/// SEC-107: is the request's scoped token good for this page? On a `-pv`
+/// page, the exact name's token needs a real site of that name AND a base
+/// that is not an app (an app's preview is served at that address); the
+/// base name's token needs that no real site has the exact name (a
+/// preview). Unreadable metadata on either name: refuse.
+async fn scoped_token_opens(
+    state: &AppState,
+    cfg: &crate::store::Config,
+    headers: &axum::http::HeaderMap,
+    user: &str,
+    names: &[&str],
+    channel: &str,
+) -> bool {
+    let allows = |name: &str| crate::authx::scoped_site_token_allows(state, headers, user, name, channel);
+    match names {
+        [name] => allows(name),
+        [exact, base] if allows(exact) || allows(base) => {
+            // The base's metadata: an app there serves its preview at the
+            // exact name's address.
+            let mut base_is_app = false;
+            for env_name in cfg.environments.keys() {
+                match access::cached_meta(cfg, env_name, user, base).await {
+                    Ok(Some(m)) => {
+                        base_is_app = m.kind.as_deref() == Some(crate::domain::KIND_APP);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("scoped_token_opens: {user}/{base}: {e}");
+                        return false;
+                    }
+                }
+            }
+            match access::site_has_meta(cfg, user, exact).await {
+                Ok(true) => allows(exact) && !base_is_app,
+                Ok(false) => allows(base),
+                Err(e) => {
+                    tracing::warn!("scoped_token_opens: {e}");
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn site_access(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
@@ -762,20 +808,23 @@ pub(crate) async fn site_access(
     let _ = &identity;
     let user = q.user.as_deref().unwrap_or("");
     // Le slot preview /<name>-pv/ hérite de la visibilité du site de base.
-    let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
+    let names = access::page_names(&q.site);
     // Token scopé « site#user#site#email » (ADR-0013) : ouvre le site en
     // bearer même sans compte (endpoints API/MCP exposés d'une app).
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "api") {
+    if scoped_token_opens(&state, &cfg, &headers, user, &names, "api").await {
         return StatusCode::OK;
     }
-    match access::site_access_allowed(&cfg, identity.as_ref(), user, site).await {
-        Ok(true) => StatusCode::OK,
-        Ok(false) => StatusCode::FORBIDDEN,
-        Err(e) => {
-            tracing::warn!("site_access: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
+    for name in names {
+        match access::site_access_allowed(&cfg, identity.as_ref(), user, name).await {
+            Ok(true) => {}
+            Ok(false) => return StatusCode::FORBIDDEN,
+            Err(e) => {
+                tracing::warn!("site_access: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
         }
     }
+    StatusCode::OK
 }
 
 /// Endpoint interne nginx (auth_request) pour les endpoints MCP des apps
@@ -801,36 +850,40 @@ pub(crate) async fn site_access_bearer(
         return SC::FORBIDDEN;
     }
     let user = q.user.as_deref().unwrap_or("");
-    let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
+    let names = access::page_names(&q.site);
     // Vrai toggle MCP (ADR-0013 étendu) : l'endpoint /<site>/mcp est mort
     // si l'app n'expose pas explicitement le MCP dans sa méta.
-    for (env_name, env) in &cfg.environments {
-        if env.type_ != "vps" || env.host.is_empty() {
-            continue;
-        }
-        if let Ok(Some(meta)) = crate::access::cached_meta(&cfg, env_name, user, site).await {
-            // App dont l'exposition MCP est coupée : endpoint mort (404).
-            // Site statique ou app exposée : auth normale (jamais de 404
-            // ici — le bearer reste requis, pas de fallback cookie).
-            if meta.kind.as_deref() == Some(crate::domain::KIND_APP)
-                && meta.expose_mcp != Some(true)
-            {
-                return SC::NOT_FOUND;
+    for &name in &names {
+        for (env_name, env) in &cfg.environments {
+            if env.type_ != "vps" || env.host.is_empty() {
+                continue;
             }
-            break;
+            if let Ok(Some(meta)) = crate::access::cached_meta(&cfg, env_name, user, name).await {
+                // An app that does not expose MCP: dead endpoint (404). A static
+                // site or an exposed app: the bearer check below.
+                if meta.kind.as_deref() == Some(crate::domain::KIND_APP)
+                    && meta.expose_mcp != Some(true)
+                {
+                    return SC::NOT_FOUND;
+                }
+                break;
+            }
         }
     }
     // Token scopé du site (partage API/MCP d'une app) accepté même sans compte.
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "mcp") {
+    if scoped_token_opens(&state, &cfg, &headers, user, &names, "mcp").await {
         return SC::OK;
     }
     let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
         return SC::UNAUTHORIZED;
     };
-    match access::site_access_allowed(&cfg, Some(&identity), user, site).await {
-        Ok(true) => SC::OK,
-        _ => SC::UNAUTHORIZED,
+    for name in names {
+        match access::site_access_allowed(&cfg, Some(&identity), user, name).await {
+            Ok(true) => {}
+            _ => return SC::UNAUTHORIZED,
+        }
     }
+    SC::OK
 }
 
 
