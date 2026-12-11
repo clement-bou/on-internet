@@ -132,20 +132,21 @@ jobs:
           SURFACE='^src/|^deploy/|^k8s/|^Dockerfile$|^Cargo\.toml$|^Cargo\.lock$|^build\.rs$|^\.cargo/|^ui/|^scripts/|^tests/|^\.github/workflows/'
           LINT_ONLY='^tests/(doc_lint|no_french|conf_lint)\.rs$'
           GATED="$(printf '%s\n' "$FILES" | grep -E "$SURFACE" | grep -vE "$LINT_ONLY" || true)"
+          # ac117-10: a PR editing .github/ is not silently judged by what it
+          # edits — GitHub runs the merge ref on pull_request, so an edit
+          # applies to this very run. Print it and the diff BEFORE the early
+          # exit, so a CODEOWNERS/template change still surfaces. Real
+          # enforcement is the owner-side branch protection (#57).
+          if printf '%s\n' "$FILES" | grep -qE '^\.github/'; then
+            echo "::warning::this PR changes .github/ itself — an edit applies to this run; review the diff below"
+            git --no-pager diff --stat origin/main...HEAD -- .github/
+          fi
           if [ -z "$GATED" ]; then
             echo "no security surface touched (lint infrastructure only) — gate not applicable"
             exit 0
           fi
           echo "security surface touched: $(esc "$(printf '%s' "$GATED" | tr '\n' ' ')")"
           echo "security surface touched — spec-review required (AGENTS.md §2, #42; link must resolve per #60)"
-          # ac117-10: a PR editing the workflows cannot be silently gated by
-          # them — GitHub runs the merge ref on pull_request, so an edit applies
-          # to this very run. Print it and the diff; real enforcement is the
-          # owner-side branch protection (#57).
-          if printf '%s\n' "$FILES" | grep -qE '^\.github/'; then
-            echo "::warning::this PR changes the workflow files themselves — an edit applies to this run; review the diff below"
-            git --no-pager diff --stat origin/main...HEAD -- .github/
-          fi
           BODY="$(gh pr view "$PR" --json body -q .body)"
           EXPECTED='spec-review: <url-or-path>'
           # R3-F6: anchored — only a line STARTING with spec-review: counts
@@ -360,7 +361,7 @@ jobs:
       # nginx_app_headers (SEC-98) also uses podman, but only a local nginx and
       # local stubs: no VPS, no SSH, no secret.
       - run: cargo test --bin on-internet --test conf_lint --test no_french --test validation_harness --test nginx_app_headers
-      # SPEC-117 ac117-9 (goldfish R1 on #118): libtest captures stdout and
+      # SPEC-117 ac117-7 (goldfish R1 on #118): libtest captures stdout and
       # stderr of a PASSING test, so the advisory check-6 findings were printed
       # into the void. Run that suite on its own with --nocapture so a claims
       # drift is visible in the log.
