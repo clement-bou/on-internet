@@ -21,10 +21,12 @@
 //!    with an open-state prefix — IN PROGRESS, AT REVIEW, INTERRUPTED,
 //!    BLOCKED, CLAIMED — is never DONE ("round 1 DONE, round 2 pending" is
 //!    prose).
-//!    What still BLOCKS is check 1: a ROADMAP/doc artifact with no valid
-//!    front-matter, and the strict claims-table STRUCTURE assertions (row
-//!    shape, cell count) inside the claims self-tests. Do not read this item
-//!    as "the registry is unvalidated".
+//!    What still BLOCKS: check 1 (a ROADMAP or any other changed doc artifact
+//!    with no valid front-matter) and the `claims_selftests`, the pure-function
+//!    parse/rule tests with synthetic input. Only the verdict on the LIVE table
+//!    is advisory, so do not read this item as "the registry is unvalidated".
+//!    The findings go to stderr, so the suite runs with `-- --nocapture` in CI
+//!    (libtest hides the output of a passing test).
 //!    Convention: the State cell cites the row's OWN PR as `PR #N` (also
 //!    "merged PR #N" — that is exactly the drift (b) catches). Only a cite
 //!    right after the whole words "follow-up to" or "supersedes", with one

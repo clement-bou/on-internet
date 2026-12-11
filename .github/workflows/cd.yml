@@ -32,6 +32,7 @@ jobs:
         with:
           shared-key: cargo-release
           cache-on-failure: true
+          cache-bin: false
       - run: cargo build --release --locked
       - name: SSH setup
         env:
