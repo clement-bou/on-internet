@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::authx::{Identity, OptionalIdentity};
 use crate::store::AppState;
 use crate::{access, deploy};
-use crate::domain::{SiteInfo, SiteStatus};
+use crate::domain::{RenameError, SiteInfo, SiteStatus};
 
 use super::access_err;
 
@@ -618,67 +618,19 @@ pub(crate) async fn rename_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    // App (kind=app) : on minte la clé S3 du NOUVEAU nom et on re-linke
-    // les buckets avant le déplacement (F3/ADR-0015).
-    // PR #73 round-1 MED-1: mint only when the renamed site already has an
-    // app key (a static rename must not create one).
-    // PR #73 round-2 MED-B: remember whether the NEW name already had a key,
-    // so a failed rename rolls back only the freshly minted one.
-    let old_has_key = app_key_preexists(&cfg, &user, &name);
-    let new_key_pre = app_key_preexists(&cfg, &user, &req.new_name);
-    let new_s3 = if old_has_key {
-        crate::storage::app_s3_env(&state, &user, &req.new_name).await
-    } else {
-        None
-    };
-    // PR #69 round-2 fix (R1/N1): re-link under the WRITE lock; on a failed
-    // disk write the links are rolled back (memory == disk). Best-effort
-    // semantics preserved (revert on error, no user-facing failure).
-    {
-        let mut cfg = state.cfg.write().expect("lock config");
-        let mut touched: Vec<(String, Option<String>)> = Vec::new();
-        for b in cfg.storage.buckets.iter_mut() {
-            if b.owner == user && b.site.as_deref() == Some(name.as_str()) {
-                touched.push((b.full_name.clone(), b.site.clone()));
-                b.site = Some(req.new_name.clone());
-            }
-        }
-        if !touched.is_empty() {
-            let _ = crate::store::persist_or_revert(&state, &mut cfg, |c| {
-                for (full, old) in touched.clone() {
-                    if let Some(b) = c.storage.buckets.iter_mut().find(|b| b.full_name == full) {
-                        b.site = old;
-                    }
-                }
-            });
-        }
-    }
-    match deploy::rename_site(&cfg, Some(&st.environment), &user, &name, &req.new_name, new_s3.as_deref()).await {
-        Ok(info) => {
-            crate::git::schedule_sync(&state);
-            // Renommage OK : l'ancienne clé par app est révoquée.
-            let _ = crate::storage::delete_app_key(&state, &user, &name).await;
-            Ok(Json(info))
-        }
-        Err(e) => {
-            // PR #73 round-2 MED-B + redteam LOW race: a failed rename must
-            // not leave an orphan app key for the NEW name — roll back the
-            // fresh key only, and only if it is still ours.
-            if old_has_key && !new_key_pre {
-                rollback_fresh_key(&state, &new_s3, &user, &req.new_name).await;
-            }
+    deploy::rename_site(&state, &st.environment, &user, &name, &req.new_name)
+        .await
+        .map(Json)
+        .map_err(|e| {
             let msg = e.to_string();
-            if msg.contains("existe déjà") {
-                Err((StatusCode::CONFLICT, "un site avec ce nom existe déjà".to_string()))
-            } else if msg.contains("introuvable") {
-                Err((StatusCode::NOT_FOUND, msg))
-            } else if msg.starts_with("nom invalide") {
-                Err((StatusCode::BAD_REQUEST, msg))
-            } else {
-                Err(super::internal_err("rename_site", e))
+            match e {
+                RenameError::Taken => (StatusCode::CONFLICT, msg),
+                RenameError::Missing => (StatusCode::NOT_FOUND, msg),
+                RenameError::Invalid(_) => (StatusCode::BAD_REQUEST, msg),
+                RenameError::State(_) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+                RenameError::Other(e) => super::internal_err("rename_site", e),
             }
-        }
-    }
+        })
 }
 
 /// QR code (SVG) de l'URL publique du site — pour partager hors email
@@ -743,6 +695,52 @@ pub(crate) fn internal_auth_ok(secret: Option<&str>, provided: &str) -> bool {
     }
 }
 
+/// SEC-107: is the request's scoped token good for this page? On a `-pv`
+/// page, the exact name's token needs a real site of that name AND a base
+/// that is not an app (an app's preview is served at that address); the
+/// base name's token needs that no real site has the exact name (a
+/// preview). Unreadable metadata on either name: refuse.
+async fn scoped_token_opens(
+    state: &AppState,
+    cfg: &crate::store::Config,
+    headers: &axum::http::HeaderMap,
+    user: &str,
+    names: &[&str],
+    channel: &str,
+) -> bool {
+    let allows = |name: &str| crate::authx::scoped_site_token_allows(state, headers, user, name, channel);
+    match names {
+        [name] => allows(name),
+        [exact, base] if allows(exact) || allows(base) => {
+            // The base's metadata: an app there serves its preview at the
+            // exact name's address.
+            let mut base_is_app = false;
+            for env_name in cfg.environments.keys() {
+                match access::cached_meta(cfg, env_name, user, base).await {
+                    Ok(Some(m)) => {
+                        base_is_app = m.kind.as_deref() == Some(crate::domain::KIND_APP);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("scoped_token_opens: {user}/{base}: {e}");
+                        return false;
+                    }
+                }
+            }
+            match access::site_has_meta(cfg, user, exact).await {
+                Ok(true) => allows(exact) && !base_is_app,
+                Ok(false) => allows(base),
+                Err(e) => {
+                    tracing::warn!("scoped_token_opens: {e}");
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn site_access(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
@@ -762,20 +760,23 @@ pub(crate) async fn site_access(
     let _ = &identity;
     let user = q.user.as_deref().unwrap_or("");
     // Le slot preview /<name>-pv/ hérite de la visibilité du site de base.
-    let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
+    let names = access::page_names(&q.site);
     // Token scopé « site#user#site#email » (ADR-0013) : ouvre le site en
     // bearer même sans compte (endpoints API/MCP exposés d'une app).
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "api") {
+    if scoped_token_opens(&state, &cfg, &headers, user, &names, "api").await {
         return StatusCode::OK;
     }
-    match access::site_access_allowed(&cfg, identity.as_ref(), user, site).await {
-        Ok(true) => StatusCode::OK,
-        Ok(false) => StatusCode::FORBIDDEN,
-        Err(e) => {
-            tracing::warn!("site_access: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
+    for name in names {
+        match access::site_access_allowed(&cfg, identity.as_ref(), user, name).await {
+            Ok(true) => {}
+            Ok(false) => return StatusCode::FORBIDDEN,
+            Err(e) => {
+                tracing::warn!("site_access: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
         }
     }
+    StatusCode::OK
 }
 
 /// Endpoint interne nginx (auth_request) pour les endpoints MCP des apps
@@ -801,36 +802,40 @@ pub(crate) async fn site_access_bearer(
         return SC::FORBIDDEN;
     }
     let user = q.user.as_deref().unwrap_or("");
-    let site = q.site.strip_suffix("-pv").unwrap_or(&q.site);
+    let names = access::page_names(&q.site);
     // Vrai toggle MCP (ADR-0013 étendu) : l'endpoint /<site>/mcp est mort
     // si l'app n'expose pas explicitement le MCP dans sa méta.
-    for (env_name, env) in &cfg.environments {
-        if env.type_ != "vps" || env.host.is_empty() {
-            continue;
-        }
-        if let Ok(Some(meta)) = crate::access::cached_meta(&cfg, env_name, user, site).await {
-            // App dont l'exposition MCP est coupée : endpoint mort (404).
-            // Site statique ou app exposée : auth normale (jamais de 404
-            // ici — le bearer reste requis, pas de fallback cookie).
-            if meta.kind.as_deref() == Some(crate::domain::KIND_APP)
-                && meta.expose_mcp != Some(true)
-            {
-                return SC::NOT_FOUND;
+    for &name in &names {
+        for (env_name, env) in &cfg.environments {
+            if env.type_ != "vps" || env.host.is_empty() {
+                continue;
             }
-            break;
+            if let Ok(Some(meta)) = crate::access::cached_meta(&cfg, env_name, user, name).await {
+                // An app that does not expose MCP: dead endpoint (404). A static
+                // site or an exposed app: the bearer check below.
+                if meta.kind.as_deref() == Some(crate::domain::KIND_APP)
+                    && meta.expose_mcp != Some(true)
+                {
+                    return SC::NOT_FOUND;
+                }
+                break;
+            }
         }
     }
     // Token scopé du site (partage API/MCP d'une app) accepté même sans compte.
-    if crate::authx::scoped_site_token_allows(&state, &headers, user, site, "mcp") {
+    if scoped_token_opens(&state, &cfg, &headers, user, &names, "mcp").await {
         return SC::OK;
     }
     let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
         return SC::UNAUTHORIZED;
     };
-    match access::site_access_allowed(&cfg, Some(&identity), user, site).await {
-        Ok(true) => SC::OK,
-        _ => SC::UNAUTHORIZED,
+    for name in names {
+        match access::site_access_allowed(&cfg, Some(&identity), user, name).await {
+            Ok(true) => {}
+            _ => return SC::UNAUTHORIZED,
+        }
     }
+    SC::OK
 }
 
 

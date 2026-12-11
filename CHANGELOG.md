@@ -6,6 +6,37 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — OAuth consent token is now bound to the user (#112)
+- The signed consent token of the authorization flow covers the signed-in
+  account, not only the client and request parameters: a consent page
+  fetched by one user can no longer be approved under another user's
+  session (broken object-level authorization on `/oauth/approve`), and the
+  `/oauth/authorize`, `/oauth/login` and `/oauth/approve` pages are refused
+  (403) on user subdomains, where hosted pages are same-origin with them.
+  e2e ac200, ac202.
+
+### Security — access is checked on the page that is served (SEC-107, #107)
+- nginx: a request whose first path segment is not a plain site name is now
+  refused (404) instead of being checked as the page `index`. **Breaking:** a
+  file at the top of a namespace, outside any page, is no longer served.
+- Platform: a page named `<base>-pv` needs access to both the site of that
+  exact name, if any, and `<base>`. A token scoped to `<base>` opens a preview,
+  never a real site named like one.
+- Tests: ac170/ac171 (real nginx), ac172-ac174, ac176, ac177 (e2e), ac175
+  (conf_lint).
+### BUG-101 — a refused site rename changes nothing (#101)
+- Renaming a site onto a taken name moved its vault grants and bucket links,
+  touched the target's S3 secrets, and answered 500. The rename now checks
+  first, moves the directories, and only then touches anything else. REST
+  answers 409 (taken), 404 (missing) or 400 (invalid name).
+- A renamed app gets `S3_BUCKET` and a key allowed on its bucket; before, the
+  key was minted before the bucket was re-linked.
+- If the container does not start after the move, the site keeps its new name
+  with its grants, links and key, and the error asks for a redeploy.
+- An unreachable host no longer reads as "site not found" (500, not 404).
+- App logs use the configured `podman_bin`.
+- e2e ac180-ac186; ac78, ac79, ac81, ac82 and ac85 repaired.
+
 ### Security — hosted apps no longer receive platform credentials (SEC-98, #98)
 - nginx strips the session cookie and every `Authorization` header before
   proxying to an app (web, preview and MCP routes). Access control still gets

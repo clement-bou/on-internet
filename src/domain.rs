@@ -164,6 +164,34 @@ pub fn validate_site_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why a site rename failed (BUG-101): callers map the variant, not the text.
+#[derive(Debug)]
+pub enum RenameError {
+    Taken,
+    Missing,
+    Invalid(String),
+    /// Partly done or unknown; the message says where things stand.
+    State(String),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for RenameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Taken => f.write_str("a site with this name already exists"),
+            Self::Missing => f.write_str("site not found"),
+            Self::Invalid(m) | Self::State(m) => f.write_str(m),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<anyhow::Error> for RenameError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
+}
+
 pub const RESERVED_NAMESPACES: &[&str] = &["admin", "api", "www"];
 
 /// Valide un USERNAME (namespace) : DNS-1123 + non réservé.

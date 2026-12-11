@@ -5,8 +5,8 @@
 use anyhow::{anyhow, Context, Result};
 use kube::Client;
 
-use crate::store::{Config, Environment, ENV_KUBERNETES, ENV_VPS};
-use crate::domain::{HostMetrics, SiteActivity, SiteInfo, SiteStatus, validate_name, validate_site_name};
+use crate::store::{AppState, Config, Environment, ENV_KUBERNETES, ENV_VPS};
+use crate::domain::{HostMetrics, RenameError, SiteActivity, SiteInfo, SiteStatus, validate_name, validate_site_name};
 use crate::providers::k8s;
 
 /// Client Kubernetes pour un environnement donné :
@@ -718,6 +718,7 @@ pub async fn site_status(cfg: &Config, user: &str, name: &str) -> Result<SiteSta
     validate_name(name)?;
     crate::domain::validate_name(user)?;
     let mut last_err: Option<String> = None;
+    let mut unreachable: Option<String> = None;
     for (env_name, env) in &cfg.environments {
         match env.type_.as_str() {
             ENV_KUBERNETES => {
@@ -742,7 +743,9 @@ pub async fn site_status(cfg: &Config, user: &str, name: &str) -> Result<SiteSta
                     continue;
                 }
                 // kind=app (ADR-0011) : « prêt » = conteneur podman vivant.
-                let meta = crate::providers::vps::site_meta(env, user, name).await.unwrap_or(None);
+                let meta = crate::providers::vps::site_meta(env, user, name).await;
+                let meta_failed = meta.is_err();
+                let meta = meta.unwrap_or(None);
                 let is_app = meta
                     .as_ref()
                     .map(|m| m.kind.as_deref() == Some(crate::domain::KIND_APP))
@@ -750,9 +753,16 @@ pub async fn site_status(cfg: &Config, user: &str, name: &str) -> Result<SiteSta
                 let exists = if is_app {
                     true
                 } else {
-                    crate::providers::vps::site_exists(env, user, name)
-                        .await
-                        .unwrap_or(false)
+                    match crate::providers::vps::site_exists(env, user, name).await {
+                        Ok(false) if !meta_failed => false,
+                        Ok(true) => true,
+                        // Unreachable is not "missing" (BUG-101, ac182).
+                        other => {
+                            tracing::warn!("site_status {user}/{name} on {env_name}: {other:?}");
+                            unreachable = Some(format!("cannot read the site on environment {env_name}"));
+                            false
+                        }
+                    }
                 };
                 if exists {
                     let owner = meta.as_ref().and_then(|m| m.owner.clone());
@@ -780,6 +790,9 @@ pub async fn site_status(cfg: &Config, user: &str, name: &str) -> Result<SiteSta
             }
             _ => {}
         }
+    }
+    if let Some(e) = unreachable {
+        return Err(anyhow!(e));
     }
     Err(anyhow!("{}", last_err.unwrap_or_else(|| format!("site {user}/{name} introuvable"))))
 }
@@ -839,69 +852,78 @@ pub async fn delete_site(
 
 /// Renomme une page dans le namespace de son owner — le nouveau nom
 /// devient l'URL (deuxième segment), le propriétaire est conservé.
+///
+/// BUG-101: the single path behind REST and MCP. The directories move first,
+/// everything else after, so a refusal has nothing to undo. Runs in its own
+/// task: a dropped request must not stop it halfway.
 pub async fn rename_site(
-    cfg: &Config,
-    requested_env: Option<&str>,
+    state: &AppState,
+    env_name: &str,
     user: &str,
     from: &str,
     to: &str,
-    s3_env: Option<&[(String, String)]>,
-) -> Result<SiteInfo> {
+) -> Result<SiteInfo, RenameError> {
+    validate_site_name(to).map_err(|e| RenameError::Invalid(e.to_string()))?;
     validate_name(from)?;
-    validate_site_name(to)?;
-    crate::domain::validate_name(user)?;
-    let env_name = match requested_env {
-        Some(r) => r.to_string(),
-        None => site_status(cfg, user, from).await?.environment,
-    };
+    validate_name(user)?;
+    let (state, env_name) = (state.clone(), env_name.to_string());
+    let (user, from, to) = (user.to_string(), from.to_string(), to.to_string());
+    tokio::spawn(async move { rename_site_task(&state, env_name, &user, &from, &to).await })
+        .await
+        .map_err(|e| RenameError::Other(anyhow!("rename task: {e}")))?
+}
+
+async fn rename_site_task(
+    state: &AppState,
+    env_name: String,
+    user: &str,
+    from: &str,
+    to: &str,
+) -> Result<SiteInfo, RenameError> {
+    let cfg = state.cfg.read().expect("lock config").clone();
     let env = cfg
         .environments
         .get(&env_name)
-        .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
-    // kind=app : rename complet (dirs + conteneur + réseau + map nginx),
-    // supporté depuis #22 — voir providers::vps::rename_app.
-    let is_app = env.type_.as_str() == ENV_VPS
-        && !env.host.is_empty()
-        && matches!(
-            crate::providers::vps::site_meta(env, user, from).await,
-            Ok(Some(ref m)) if m.kind.as_deref() == Some(crate::domain::KIND_APP)
-        );
-    let (owner, created_at, public) = match env.type_.as_str() {
+        .ok_or_else(|| anyhow!("unknown environment: {env_name}"))?;
+    let (owner, created_at, public, app_port) = match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;
             if k8s::get_site_html(&client, &cfg.kubernetes, to).await?.is_some() {
-                return Err(anyhow!("le nom {to} existe déjà sur {env_name}"));
+                return Err(RenameError::Taken);
             }
             let html = k8s::get_site_html(&client, &cfg.kubernetes, from)
                 .await?
-                .ok_or_else(|| anyhow!("site {from} introuvable sur {env_name}"))?;
+                .ok_or(RenameError::Missing)?;
             let old = k8s::site_status(&client, &cfg.kubernetes, from).await?;
             k8s::create_site(&client, &cfg.kubernetes, to, old.owner.as_deref(), &html).await?;
             k8s::delete_site(&client, &cfg.kubernetes, from).await?;
-            (old.owner, old.created_at, old.public)
+            (old.owner, old.created_at, old.public, None)
         }
         ENV_VPS => {
             if env.host.is_empty() {
-                return Err(anyhow!("host non configuré pour cet environnement"));
+                return Err(RenameError::Other(anyhow!("no host configured for this environment")));
             }
-            let meta = crate::providers::vps::site_meta(env, user, from)
-                .await?
-                .unwrap_or_default();
-            if is_app {
-                // E5 (ac82): the site rename carries its secret grants over.
-                crate::secrets::with_mut(|s| {
-                    s.rename_site_grants(user, from, to);
-                });
-                crate::providers::vps::rename_app(env, user, from, to, s3_env).await?;
-            } else {
-                crate::providers::vps::rename_site(env, user, from, to).await?;
-            }
+            let site = crate::providers::vps::rename_preflight(env, user, from, to).await?;
+            let moved = crate::providers::vps::rename_move(env, user, from, to, &site).await;
             crate::access::invalidate_meta(&env_name, user, from);
             crate::access::invalidate_meta(&env_name, user, to);
-            (meta.owner, meta.created_at, meta.public)
+            moved?;
+            let app_port = site.meta.app_port.filter(|_| site.is_app());
+            (site.meta.owner, site.meta.created_at, site.meta.public, app_port)
         }
-        other => return Err(anyhow!("type d'environnement inconnu: {other}")),
+        other => return Err(RenameError::Other(anyhow!("unknown environment type: {other}"))),
     };
+    let finished = finish_rename(state, env, user, from, to, app_port).await;
+    crate::git::schedule_sync(state);
+    if let Err(e) = finished {
+        tracing::warn!("rename {user}/{from} -> {to}: moved, then failed: {e:#}");
+        if app_port.is_some() {
+            crate::providers::vps::rename_abandon(env, user, from, to).await;
+        }
+        return Err(RenameError::State(format!(
+            "the site was renamed to {to}, but the rename could not be completed: redeploy {to}"
+        )));
+    }
     Ok(SiteInfo {
         name: to.to_string(),
         user: user.to_string(),
@@ -917,6 +939,28 @@ pub async fn rename_site(
         expose_api: None,
         preview: false,
     })
+}
+
+/// BUG-101 steps 3-4: carry grants, bucket links and key over to the new
+/// name, then (apps) replace the container, then revoke the old key.
+async fn finish_rename(
+    state: &AppState,
+    env: &Environment,
+    user: &str,
+    from: &str,
+    to: &str,
+    app_port: Option<u16>,
+) -> Result<()> {
+    if app_port.is_some() {
+        // E5 (ac82): the site rename carries its secret grants over.
+        crate::secrets::with_mut(|s| s.rename_site_grants(user, from, to)).transpose()?;
+    }
+    let s3_env = crate::storage::rename_site_storage(state, user, from, to).await?;
+    if let Some(port) = app_port {
+        crate::providers::vps::rename_container(env, user, from, to, port, s3_env.as_deref()).await?;
+    }
+    let _ = crate::storage::delete_app_key(state, user, from).await;
+    Ok(())
 }
 
 /// Change la visibilité d'un site (owner/admin via l'API).

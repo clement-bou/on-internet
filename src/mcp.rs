@@ -1240,60 +1240,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            // App : minte la clé S3 du nouveau nom + re-linke les buckets (F3).
-                            // PR #73 round-1 MED-1: mint only when the renamed
-                            // site already has an app key.
-                            // PR #73 round-2 MED-B: remember whether the NEW
-                            // name already had a key, to roll back only a
-                            // fresh one on failure.
-                            let old_has_key = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
-                            let new_key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == new_name);
-                            let new_s3 = if old_has_key {
-                                crate::storage::app_s3_env(state, &identity.name, &new_name).await
-                            } else {
-                                None
-                            };
-                            // PR #69 round-2 fix (R1/N1): WRITE-locked
-                            // re-link; on a failed disk write the links are
-                            // rolled back (memory == disk). Best effort.
-                            {
-                                let mut cfg = state.cfg.write().expect("lock config");
-                                let mut touched: Vec<(String, Option<String>)> = Vec::new();
-                                for b in cfg.storage.buckets.iter_mut() {
-                                    if b.owner == identity.name && b.site.as_deref() == Some(name.as_str()) {
-                                        touched.push((b.full_name.clone(), b.site.clone()));
-                                        b.site = Some(new_name.clone());
-                                    }
-                                }
-                                if !touched.is_empty() {
-                                    let _ = crate::store::persist_or_revert(state, &mut cfg, |c| {
-                                        for (full, old) in touched.clone() {
-                                            if let Some(b) = c.storage.buckets.iter_mut().find(|b| b.full_name == full) {
-                                                b.site = old;
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                            let renamed = crate::deploy::rename_site(&cfg, Some(&st.environment), &identity.name, &name, &new_name, new_s3.as_deref()).await;
-                            match renamed {
-                                Ok(s) => {
-                                    crate::git::schedule_sync(state);
-                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name).await;
-                                    Ok(serde_json::to_value(s).unwrap())
-                                }
-                                Err(e) => {
-                                    // PR #73 round-2 MED-B + redteam LOW race:
-                                    // roll back THIS call's fresh key for the
-                                    // NEW name on failure, conditionally.
-                                    if old_has_key && !new_key_pre {
-                                        if let Some(ak) = minted_ak(&new_s3) {
-                                            crate::storage::delete_app_key_if_minted(state, &identity.name, &new_name, &ak).await;
-                                        }
-                                    }
-                                    Err(e.to_string())
-                                }
-                            }
+                            crate::deploy::rename_site(state, &st.environment, &identity.name, &name, &new_name)
+                                .await
+                                .map(|s| serde_json::to_value(s).unwrap())
+                                .map_err(|e| e.to_string())
                         }
                     }
                     Err(e) => Err(e.to_string()),

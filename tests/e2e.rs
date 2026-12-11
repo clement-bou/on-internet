@@ -406,10 +406,26 @@ struct Instance {
     salt: u32,
 }
 
+/// BUG-101: the fake podman's listeners must not outlive their test. The
+/// command line is checked so that a recycled pid is never killed.
+fn kill_fake_podman_listeners(dir: &std::path::Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !f.file_name().to_string_lossy().starts_with("podman.state.pid.") {
+            continue;
+        }
+        let pid = std::fs::read_to_string(f.path()).unwrap_or_default().trim().to_string();
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if String::from_utf8_lossy(&cmdline).contains("127.0.0.2") {
+            let _ = Command::new("kill").arg(&pid).status();
+        }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        kill_fake_podman_listeners(&self.dir);
         // #44 root cause: the server spawns oi-app-* containers on the host
         // over SSH and they SURVIVE the process (--restart=always) — remove
         // them here so every test (success, failure or panic) leaves no
@@ -6700,6 +6716,7 @@ case "$1" in
     exit 0 ;;
   build|image|network|tag) exit 0 ;;
   run)
+    if [ -f "$DIR/fail-run" ]; then echo "run refused" >&2; exit 125; fi
     ctr=""; port=""; prev=""
     for a in "$@"; do
       if [ "$prev" = "--name" ]; then ctr="$a"; fi
@@ -7270,10 +7287,11 @@ async fn ac78_podman_secret_stdin_only_file_injection() {
     assert!(!argv.contains(&canary), "ac78: canary in a podman argv:\n{argv}");
     assert!(stdinlog.contains(&canary), "ac78: canary on stdin of secret create");
     assert!(argv.contains("secret create") && argv.contains("oi-sec-"), "podman secret created: {argv}");
-    let run_lines: Vec<&str> = argv.lines().filter(|l| l.contains(" run ")).collect();
+    let run_lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ")).collect();
     assert!(run_lines.iter().any(|l| l.contains("--secret") && l.contains("target=/run/secrets/APP_TOKEN") && l.contains("mode=0400")),
         "mount flag on run: {argv}");
-    let build_lines: Vec<&str> = argv.lines().filter(|l| l.contains(" build ")).collect();
+    let build_lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("build ")).collect();
+    assert!(!build_lines.is_empty(), "ac78: a build line exists: {argv}");
     assert!(build_lines.iter().all(|l| !l.contains("--secret")), "ac78: build never receives a secret");
     assert!(argv.contains("OI_SECRETS_DIR=/run/secrets"), "non-secret pointer env present");
     // the service log and the store never see the canary
@@ -7299,10 +7317,11 @@ async fn ac79_grant_scoping_live_preview_and_cross_owner_refused() {
     let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "SHARED_KEY", "site": "app-a" })).await;
     assert!(!mcp_is_error(&v), "link app-a: {}", mcp_text(&v));
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    let runs: Vec<&str> = argv.lines().filter(|l| l.contains(" run ")).collect();
+    let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ")).collect();
     // container names embed user+name: oi-app-<salt>-admin-app-a
-    let a_line = runs.iter().find(|l| l.contains("admin-app-a")).expect("run line for app-a");
-    let b_line = runs.iter().find(|l| l.contains("admin-app-b")).expect("run line for app-b");
+    // the LAST run: the one after the link
+    let a_line = runs.iter().rfind(|l| l.contains("admin-app-a")).expect("run line for app-a");
+    let b_line = runs.iter().rfind(|l| l.contains("admin-app-b")).expect("run line for app-b");
     assert!(a_line.contains("target=/run/secrets/SHARED_KEY"), "app-a mounts the secret: {a_line}");
     assert!(!b_line.contains("target=/run/secrets/SHARED_KEY"), "app-b must NOT mount it: {b_line}");
     // cross-owner: mar owns her own app; admin's secret cannot be linked to it
@@ -7388,14 +7407,15 @@ async fn ac81_rotation_is_rollout() {
     let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "ROT_KEY", "site": "rot-app" })).await;
     assert!(!mcp_is_error(&v));
     let argv_before = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    let builds_before = argv_before.lines().filter(|l| l.contains(" build ")).count();
+    let builds_before = argv_before.lines().filter(|l| l.starts_with("build ")).count();
+    assert!(builds_before > 0, "ac81: the build was logged: {argv_before}");
     let v = mcp_tool(&i, &i.admin_token, "rotate_secret", serde_json::json!({ "name": "ROT_KEY" })).await;
     assert!(!mcp_is_error(&v), "rotate: {}", mcp_text(&v));
     let m: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
     assert_eq!(m["secret"]["version"], 2, "version bumped: {m}");
     assert!(m["rollout"].as_array().unwrap().iter().any(|r| r["container"] == "live" && r["ok"] == true), "rollout outcome: {m}");
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    let builds_after = argv.lines().filter(|l| l.contains(" build ")).count();
+    let builds_after = argv.lines().filter(|l| l.starts_with("build ")).count();
     assert_eq!(builds_after, builds_before, "ac81: rollout re-runs WITHOUT rebuild");
     // previous podman secret removed before the new create
     let rm_pos = argv.find("secret rm oi-sec-");
@@ -7403,7 +7423,7 @@ async fn ac81_rotation_is_rollout() {
     assert!(rm_pos.is_some() && create_pos.is_some() && rm_pos.unwrap() < create_pos.unwrap(),
         "ac81: previous podman secret revoked (rm before create):\n{argv}");
     // the re-run still mounts the secret
-    let runs: Vec<&str> = argv.lines().filter(|l| l.contains(" run ") && l.contains("rot-app")).collect();
+    let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ") && l.contains("rot-app")).collect();
     assert!(runs.last().unwrap().contains("target=/run/secrets/ROT_KEY"), "re-run keeps the mount");
     // rotate on a filled secret over MCP is refused (panel fill is the path)
     mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "FILLED_ROT" })).await;
@@ -7431,7 +7451,7 @@ async fn ac82_revocation_on_unlink_and_app_lifecycle() {
     assert_eq!(m["secret"]["grants"].as_array().unwrap().len(), 0);
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
     assert!(argv.contains("secret rm oi-sec-"), "podman secret removed on unlink");
-    let runs: Vec<&str> = argv.lines().filter(|l| l.contains(" run ") && l.contains("life-app")).collect();
+    let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ") && l.contains("life-app")).collect();
     assert!(!runs.last().unwrap().contains("target=/run/secrets/LIFE_KEY"), "re-run without the mount");
     // re-link then rename the site: grants follow
     let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "LIFE_KEY", "site": "life-app" })).await;
@@ -8262,15 +8282,14 @@ async fn ac92_s3_secret_lifecycle_rename_and_delete() {
         assert!(state(i).contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: created {k}: {}", state(i));
     }
     // rename site -> site2 (a key for site2 is pre-seeded, so the mint is
-    // a no-op; the bucket re-link happens AFTER the S3 env is computed, so
-    // the renamed app gets the 4 base keys, no S3_BUCKET)
+    // a no-op; the bucket is re-linked first, so S3_BUCKET follows)
     let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": s.site, "new_name": s.site2 })).await;
     assert!(!mcp_is_error(&v), "ac92 rename: {}", mcp_text(&v));
     let st = state(i);
     for k in S3_KEYS {
         assert!(!st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: old-name secret {k} swept: {st}");
     }
-    for k in S3_KEYS_BASE {
+    for k in S3_KEYS {
         assert!(st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site2)), "ac92: new-name secret {k}: {st}");
     }
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
@@ -10202,4 +10221,787 @@ async fn ac155b_namespace_links_are_absolute_on_the_platform_host() {
         "http://localhost/auth/change-password",
         "ac155b: forced-change Location falls back to the apex base"
     );
+}
+// ---------- SEC-107 (#107): access is checked on the page that is served ----------
+
+/// Status of an nginx access subrequest for a page of `admin`.
+async fn sec107_check(i: &Instance, endpoint: &str, site: &str, bearer: Option<&str>) -> u16 {
+    let mut r = i
+        .req("GET", &format!("/auth/{endpoint}?user=admin&site={site}"))
+        .await
+        .header("X-OI-Internal-Auth", &i.internal_secret);
+    if let Some(t) = bearer {
+        r = r.header("Authorization", format!("Bearer {t}"));
+    }
+    r.send().await.unwrap().status().as_u16()
+}
+
+const SEC107_WEB: &str = "site-access";
+const SEC107_MCP: &str = "site-access-bearer";
+
+/// The page's scoped tokens: (api, mcp).
+async fn sec107_tokens(i: &Instance, site: &str) -> (String, String) {
+    let res = i
+        .admin("POST", &format!("/sites/{site}/shares/rollout"))
+        .await
+        .json(&serde_json::json!({ "email": "guest@test.local" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "tokens of {site}");
+    let t = res.json::<Value>().await.unwrap()["tokens"].clone();
+    (t["api"].as_str().unwrap().into(), t["mcp"].as_str().unwrap().into())
+}
+
+async fn sec107_site(i: &Instance, name: &str, public: bool) {
+    let res = create_site(i, &i.admin_token, name, "<h1>x</h1>", Some(public)).await;
+    let status = res.status();
+    assert_eq!(status, 200, "create {name}: {}", res.text().await.unwrap());
+}
+
+/// An app's metadata, without building a container.
+fn sec107_app_meta(i: &Instance, name: &str, expose_mcp: bool) {
+    std::fs::create_dir_all(i.webroot(name)).unwrap();
+    let meta = serde_json::json!({ "owner": "admin", "public": true, "kind": "app", "expose_mcp": expose_mcp });
+    std::fs::write(i.webroot(name).join(".on-internet.json"), meta.to_string()).unwrap();
+}
+
+/// An account with no access to the admin's private pages, as a bearer token.
+async fn sec107_stranger(i: &Instance) -> String {
+    invited_user(i, "stranger", "stranger@test.local").await;
+    let res = i
+        .admin("POST", "/users/stranger/tokens")
+        .await
+        .json(&serde_json::json!({ "name": "t" }))
+        .send()
+        .await
+        .unwrap();
+    res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn ac172_invalid_page_name_is_refused() {
+    if !e2e_ssh_gate_strict("ac172_invalid_page_name_is_refused") { return; }
+    let i = Instance::start("sec107-ac172").await;
+    for site in ["_", "_-pv", "-pv"] {
+        for bearer in [None, Some(i.admin_token.as_str())] {
+            assert_eq!(sec107_check(&i, SEC107_WEB, site, bearer).await, 403, "ac172 web {site}");
+            assert_eq!(sec107_check(&i, SEC107_MCP, site, bearer).await, 401, "ac172 mcp {site}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac173_private_site_named_like_a_preview() {
+    if !e2e_ssh_gate_strict("ac173_private_site_named_like_a_preview") { return; }
+    let i = Instance::start("sec107-ac173").await;
+    let stranger = sec107_stranger(&i).await;
+    sec107_site(&i, "pub", true).await;
+    sec107_site(&i, "priv", false).await;
+    // Base public, private, absent.
+    for site in ["pub-pv", "priv-pv", "none-pv"] {
+        sec107_site(&i, site, false).await;
+        assert_eq!(sec107_check(&i, SEC107_WEB, site, None).await, 403, "ac173 anonymous {site}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, site, Some(&stranger)).await, 403, "ac173 web {site}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, site, Some(&stranger)).await, 401, "ac173 mcp {site}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, site, Some(&i.admin_token)).await, 200, "ac173 owner {site}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, site, Some(&i.admin_token)).await, 200, "ac173 owner mcp {site}");
+    }
+    // A public page of that name does not open a private base (its preview).
+    sec107_site(&i, "base", false).await;
+    sec107_site(&i, "base-pv", true).await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "base-pv", Some(&stranger)).await, 403, "ac173 private base");
+}
+
+#[tokio::test]
+async fn ac174_preview_keeps_the_base_visibility() {
+    if !e2e_ssh_gate_strict("ac174_preview_keeps_the_base_visibility") { return; }
+    let i = Instance::start("sec107-ac174").await;
+    let stranger = sec107_stranger(&i).await;
+    // 40 characters: the preview name is too long to be a site.
+    for (n, len) in [5, 37, 38, 40].into_iter().enumerate() {
+        let (open, closed) = ("a".repeat(len), "b".repeat(len));
+        sec107_site(&i, &open, true).await;
+        sec107_site(&i, &closed, false).await;
+        let (open_pv, closed_pv) = (format!("{open}-pv"), format!("{closed}-pv"));
+        assert_eq!(sec107_check(&i, SEC107_WEB, &open_pv, None).await, 200, "ac174 public, {len}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, &open_pv, Some(&stranger)).await, 200, "ac174 public mcp, {len}");
+        assert_eq!(sec107_check(&i, SEC107_MCP, &open_pv, None).await, 401, "ac174 no bearer, {len}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, None).await, 403, "ac174 private, {len}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, Some(&stranger)).await, 403, "ac174 stranger, {len}");
+        assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, Some(&i.admin_token)).await, 200, "ac174 owner, {len}");
+        if n % 3 == 0 {
+            let (api, mcp) = sec107_tokens(&i, &closed).await;
+            assert_eq!(sec107_check(&i, SEC107_WEB, &closed_pv, Some(&api)).await, 200, "ac174 api token, {len}");
+            assert_eq!(sec107_check(&i, SEC107_MCP, &closed_pv, Some(&mcp)).await, 200, "ac174 mcp token, {len}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac176_scoped_token_opens_only_its_page() {
+    if !e2e_ssh_gate_strict("ac176_scoped_token_opens_only_its_page") { return; }
+    let i = Instance::start("sec107-ac176").await;
+    for site in ["shop", "shop-pv", "bad", "gone-pv"] {
+        sec107_site(&i, site, false).await;
+    }
+    // A site of that name whose metadata cannot be read.
+    std::fs::create_dir_all(i.webroot("bad-pv")).unwrap();
+    std::fs::write(i.webroot("bad-pv").join(".on-internet.json"), "{ not json").unwrap();
+
+    let (api, mcp) = sec107_tokens(&i, "shop").await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop", Some(&api)).await, 200, "ac176 control web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop", Some(&mcp)).await, 200, "ac176 control mcp");
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop-pv", Some(&api)).await, 403, "ac176 web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop-pv", Some(&mcp)).await, 401, "ac176 mcp");
+
+    let (api, mcp) = sec107_tokens(&i, "bad").await;
+    assert_ne!(sec107_check(&i, SEC107_WEB, "bad-pv", Some(&api)).await, 200, "ac176 unreadable web");
+    assert_ne!(sec107_check(&i, SEC107_MCP, "bad-pv", Some(&mcp)).await, 200, "ac176 unreadable mcp");
+
+    // A token for the exact name opens that page, not the base.
+    let (api, mcp) = sec107_tokens(&i, "shop-pv").await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop-pv", Some(&api)).await, 200, "ac176 exact web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop-pv", Some(&mcp)).await, 200, "ac176 exact mcp");
+    assert_eq!(sec107_check(&i, SEC107_WEB, "shop", Some(&api)).await, 403, "ac176 base web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "shop", Some(&mcp)).await, 401, "ac176 base mcp");
+
+    // ...and nothing once no such site exists: the name then means a preview.
+    // (Never asked about before, so no cached metadata.)
+    let (api, mcp) = sec107_tokens(&i, "gone-pv").await;
+    std::fs::remove_dir_all(i.webroot("gone-pv")).unwrap();
+    sec107_site(&i, "gone", false).await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "gone-pv", Some(&api)).await, 403, "ac176 preview web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "gone-pv", Some(&mcp)).await, 401, "ac176 preview mcp");
+}
+
+#[tokio::test]
+async fn ac176_exact_token_refused_when_the_base_is_an_app() {
+    if !e2e_ssh_gate_strict("ac176_exact_token_refused_when_the_base_is_an_app") { return; }
+    let i = Instance::start("sec107-ac176b").await;
+    // A real site <base>-pv whose base is an app: nginx may serve the app's
+    // preview at that address, so the exact-name token must not open it.
+    sec107_app_meta(&i, "app", true);
+    sec107_site(&i, "app-pv", false).await;
+    let (api, mcp) = sec107_tokens(&i, "app-pv").await;
+    assert_eq!(sec107_check(&i, SEC107_WEB, "app-pv", Some(&api)).await, 403, "ac176 app base web");
+    assert_eq!(sec107_check(&i, SEC107_MCP, "app-pv", Some(&mcp)).await, 401, "ac176 app base mcp");
+}
+
+#[tokio::test]
+async fn ac177_mcp_off_on_either_name_is_404() {
+    if !e2e_ssh_gate_strict("ac177_mcp_off_on_either_name_is_404") { return; }
+    let i = Instance::start("sec107-ac177").await;
+    for (site, base, exact, want) in [
+        ("a", Some(false), None, 404),
+        ("b", Some(true), None, 200),
+        ("c", Some(true), Some(false), 404),
+        ("d", Some(false), Some(true), 404),
+        ("e", Some(true), Some(true), 200),
+        ("f", None, Some(false), 404),
+    ] {
+        let pv = format!("{site}-pv");
+        if let Some(on) = base { sec107_app_meta(&i, site, on); }
+        if let Some(on) = exact { sec107_app_meta(&i, &pv, on); }
+        assert_eq!(sec107_check(&i, SEC107_MCP, &pv, Some(&i.admin_token)).await, want, "ac177 {pv}");
+// ---------- BUG-101 a refused rename changes nothing (#101): ac180-ac186 ----------
+
+/// App A = s.site (linked bucket, S3 key, vault grant A_KEY), app B = s.site2
+/// (grant B_KEY), on a garage that really mints.
+async fn bug101_apps(tag: &str) -> S3Inst {
+    let s = start_s3_instance(tag, true).await;
+    bug89_enable_storage(&s.i).await;
+    for (site, secret) in [(&s.site, "A_KEY"), (&s.site2, "B_KEY")] {
+        bug101_app(&s.i, site, secret).await;
+    }
+    s
+}
+
+async fn bug101_app(i: &Instance, site: &str, secret: &str) {
+    mcp_create_app(i, &i.admin_token, site).await;
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": secret, "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v), "create_secret {secret}: {}", mcp_text(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": secret, "site": site })).await;
+    assert!(!mcp_is_error(&v), "link_secret {secret}: {}", mcp_text(&v));
+}
+
+async fn bug101_rename(i: &Instance, from: &str, to: &str) -> (u16, String) {
+    let res = i.admin("POST", &format!("/sites/{from}/rename")).await
+        .json(&serde_json::json!({ "new_name": to })).send().await.unwrap();
+    (res.status().as_u16(), res.text().await.unwrap())
+}
+
+fn bug101_storage(i: &Instance) -> serde_yaml::Value {
+    let cfg = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    serde_yaml::from_str::<serde_yaml::Value>(&cfg).unwrap()["storage"].clone()
+}
+
+async fn bug101_grants(i: &Instance, secret: &str) -> Value {
+    let list: Value = i.admin("GET", "/secrets").await.send().await.unwrap().json().await.unwrap();
+    list["secrets"].as_array().unwrap().iter().find(|r| r["name"] == secret).unwrap()["grants"].clone()
+}
+
+/// Site of the bucket pre-linked to s.site.
+fn bug101_bucket_site(s: &S3Inst) -> String {
+    let st = bug101_storage(&s.i);
+    let b = st["buckets"].as_sequence().unwrap().iter().find(|b| b["full_name"] == format!("admin-{}-data", s.site)).unwrap();
+    b["site"].as_str().unwrap_or_default().to_string()
+}
+
+fn bug101_has_key(i: &Instance, site: &str) -> bool {
+    bug101_storage(i)["app_keys"].as_sequence().unwrap().iter().any(|k| k["site"] == site)
+}
+
+/// Everything a refused rename must leave alone.
+async fn bug101_state(i: &Instance) -> String {
+    let tree = Command::new("sh").current_dir(&i.dir).args(["-c", "find www apps | sort"]).output().unwrap();
+    let st = bug101_storage(i);
+    format!(
+        "A {} B {}\nbuckets {:?}\nkeys {:?}\npodman {}\n{}\n{}",
+        bug101_grants(i, "A_KEY").await,
+        bug101_grants(i, "B_KEY").await,
+        st["buckets"],
+        st["app_keys"],
+        bug89_log(i, "podman.state.ctr"),
+        bug89_log(i, "podman.state.secrets"),
+        String::from_utf8_lossy(&tree.stdout),
+    )
+}
+
+/// State and log lengths taken just before a rename that must change nothing.
+struct Bug101Mark {
+    state: String,
+    argv: usize,
+    garage: usize,
+}
+
+async fn bug101_mark(i: &Instance) -> Bug101Mark {
+    Bug101Mark {
+        state: bug101_state(i).await,
+        argv: bug89_log(i, "podman.argv.log").len(),
+        garage: bug89_log(i, "garage.argv.log").len(),
+    }
+}
+
+async fn bug101_assert_unchanged(tag: &str, i: &Instance, m: &Bug101Mark) {
+    assert_eq!(bug101_state(i).await, m.state, "{tag}: state changed");
+    let argv = bug89_log(i, "podman.argv.log");
+    let calls: Vec<&str> = argv[m.argv..]
+        .lines()
+        .filter(|l| !["ps", "inspect", "logs"].contains(&l.split(' ').next().unwrap()))
+        .collect();
+    assert!(calls.is_empty(), "{tag}: mutating podman calls: {calls:?}");
+    assert_eq!(&bug89_log(i, "garage.argv.log")[m.garage..], "", "{tag}: garage calls");
+}
+
+/// Make the platform's ssh run `action` first for remote commands matching
+/// the shell `pattern` (empty pattern: back to normal).
+fn bug101_hook_ssh(i: &Instance, pattern: &str, action: &str) {
+    let hook = if pattern.is_empty() { String::new() } else { format!("case \"$last\" in {pattern}) {action} ;; esac\n") };
+    let tmp = i.dir.join("bin/ssh.new");
+    std::fs::write(&tmp, format!("#!/bin/sh\nfor last in \"$@\"; do :; done\n{hook}exec /usr/bin/ssh \"$@\"\n")).unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&tmp).status().unwrap().success());
+    std::fs::rename(&tmp, i.dir.join("bin/ssh")).unwrap();
+}
+
+const BUG101_MOVE: &str = "*'mv '*";
+
+/// ac180 — REST, taken names: 409 and nothing changes on either site.
+#[tokio::test]
+async fn ac180_refused_rename_rest_changes_nothing() {
+    if !e2e_ssh_gate_strict("ac180_refused_rename_rest_changes_nothing") { return; }
+    let s = bug101_apps("bug101-ac180").await;
+    let i = &s.i;
+    assert_eq!(create_site(i, &i.admin_token, "plain", "<h1>x</h1>", None).await.status(), 200);
+    // a name held by a leftover preview directory only
+    std::fs::create_dir_all(i.dir.join("apps/admin/leftover-pv")).unwrap();
+    let m = bug101_mark(i).await;
+    for (from, to) in [(&*s.site, &*s.site2), (&s.site, "plain"), (&s.site, &s.site), (&s.site, "leftover"), ("plain", &s.site2)] {
+        let (st, body) = bug101_rename(i, from, to).await;
+        assert_eq!(st, 409, "ac180 {from} -> {to}: {body}");
+        bug101_assert_unchanged(&format!("ac180 {from} -> {to}"), i, &m).await;
+    }
+}
+
+/// ac181 — the same over MCP: a tool error, nothing changes.
+#[tokio::test]
+async fn ac181_refused_rename_mcp_changes_nothing() {
+    if !e2e_ssh_gate_strict("ac181_refused_rename_mcp_changes_nothing") { return; }
+    let s = bug101_apps("bug101-ac181").await;
+    let i = &s.i;
+    assert_eq!(create_site(i, &i.admin_token, "plain", "<h1>x</h1>", None).await.status(), 200);
+    let m = bug101_mark(i).await;
+    for to in [&*s.site2, "plain", &s.site] {
+        let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": s.site, "new_name": to })).await;
+        assert!(mcp_is_error(&v) && mcp_text(&v).contains("already exists"), "ac181 -> {to}: {}", mcp_text(&v));
+        bug101_assert_unchanged(&format!("ac181 -> {to}"), i, &m).await;
+    }
+}
+
+/// ac182 — missing source 404, invalid name 400, unreachable host or
+/// unreadable meta neither; nothing changes, apps and static sites alike.
+#[tokio::test]
+async fn ac182_missing_invalid_or_unreachable_changes_nothing() {
+    if !e2e_ssh_gate_strict("ac182_missing_invalid_or_unreachable_changes_nothing") { return; }
+    let s = bug101_apps("bug101-ac182").await;
+    let i = &s.i;
+    assert_eq!(create_site(i, &i.admin_token, "plain", "<h1>x</h1>", None).await.status(), 200);
+    let m = bug101_mark(i).await;
+    let (st, body) = bug101_rename(i, "ghost", "free").await;
+    assert_eq!(st, 404, "ac182 missing: {body}");
+    let mut cases = vec![];
+    for from in [&*s.site, "plain"] {
+        for to in ["Bad_Name", "-x", ""] {
+            let (st, body) = bug101_rename(i, from, to).await;
+            assert_eq!(st, 400, "ac182 {from} -> '{to}': {body}");
+        }
+        // no ssh at all, then only the preflight probe fails
+        for pattern in ["*", "*'printf 1'*"] {
+            cases.push((from, pattern));
+        }
+    }
+    for (from, pattern) in cases {
+        bug101_hook_ssh(i, pattern, "exit 255");
+        let (st, body) = bug101_rename(i, from, "free").await;
+        bug101_hook_ssh(i, "", "");
+        assert_eq!(st, 500, "ac182 {from} unreachable ({pattern}): {body}");
+    }
+    bug101_assert_unchanged("ac182", i, &m).await;
+    for from in [&*s.site, "plain"] {
+        let meta = i.webroot(from).join(".on-internet.json");
+        let good = std::fs::read(&meta).unwrap();
+        // not JSON, yet still an app for the site_exists-style checks
+        std::fs::write(&meta, "{\"kind\":\"app\"").unwrap();
+        let (st, body) = bug101_rename(i, from, "free").await;
+        std::fs::write(&meta, good).unwrap();
+        assert_eq!(st, 500, "ac182 {from} unreadable meta: {body}");
+    }
+    bug101_assert_unchanged("ac182 meta", i, &m).await;
+}
+
+/// ac183 — the target appears after the preflight, or a move fails: refused,
+/// nothing nested or half-moved, nothing else changed.
+#[tokio::test]
+async fn ac183_target_appearing_after_preflight() {
+    if !e2e_ssh_gate_strict("ac183_target_appearing_after_preflight") { return; }
+    let s = bug101_apps("bug101-ac183").await;
+    let i = &s.i;
+    let m = bug101_mark(i).await;
+    for target in ["www/admin/free", "apps/admin/free", "apps/admin/free-pv"] {
+        let d = i.dir.join(target);
+        bug101_hook_ssh(i, BUG101_MOVE, &format!("mkdir -p {d} && touch {d}/foreign", d = d.display()));
+        let (st, body) = bug101_rename(i, &s.site, "free").await;
+        bug101_hook_ssh(i, "", "");
+        assert_eq!(st, 409, "ac183 {target}: {body}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "ac183: nothing nested in {target}");
+        std::fs::remove_dir_all(&d).unwrap();
+        bug101_assert_unchanged(&format!("ac183 {target}"), i, &m).await;
+    }
+    // the second move fails: the first one is undone
+    let apps = i.dir.join("apps/admin");
+    assert!(Command::new("chmod").arg("555").arg(&apps).status().unwrap().success());
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    assert!(Command::new("chmod").arg("755").arg(&apps).status().unwrap().success());
+    assert_eq!(st, 500, "ac183 failed move: {body}");
+    bug101_assert_unchanged("ac183 failed move", i, &m).await;
+    // connection lost before the move ran: re-probed, nothing moved
+    bug101_hook_ssh(i, BUG101_MOVE, "exit 255");
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    assert!(st == 500 && body.contains(&format!("site: {}", s.site)), "ac183 lost, not moved: {st} {body}");
+    bug101_assert_unchanged("ac183 lost, not moved", i, &m).await;
+    // and when the re-probe fails too, the outcome is unknown
+    let down = i.dir.join("down");
+    bug101_hook_ssh(i, "*", &format!("[ ! -f {d} ] || exit 255; case \"$last\" in {BUG101_MOVE}) touch {d}; exit 255 ;; esac", d = down.display()));
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    bug101_hook_ssh(i, "", "");
+    assert!(st == 500 && body.contains("unknown"), "ac183 unknown: {st} {body}");
+    bug101_assert_unchanged("ac183 unknown", i, &m).await;
+    // connection lost after the move ran: the re-probe lets it go on
+    bug101_hook_ssh(i, BUG101_MOVE, "/usr/bin/ssh \"$@\"; exit 255");
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    bug101_hook_ssh(i, "", "");
+    assert_eq!(st, 200, "ac183 lost after the move: {body}");
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!(["free"]));
+}
+
+/// ac184 — a successful rename carries grants, bucket links and a working key.
+#[tokio::test]
+async fn ac184_successful_rename_carries_everything() {
+    if !e2e_ssh_gate_strict("ac184_successful_rename_carries_everything") { return; }
+    let s = start_s3_instance("bug101-ac184", true).await;
+    let i = &s.i;
+    bug89_enable_storage(i).await;
+    bug101_app(i, &s.site, "A_KEY").await;
+    let v = mcp_tool(i, &i.admin_token, "update_site", serde_json::json!({
+        "name": s.site, "preview": true,
+        "files": { "Dockerfile": "FROM scratch\nCOPY . .\n", "main.py": "print('pv')\n" },
+    })).await;
+    assert!(!mcp_is_error(&v), "preview: {}", mcp_text(&v));
+    let bucket = format!("admin-{}-data", s.site);
+    let fresh = format!("{}new", s.site);
+
+    // REST, to a name without a key: minted after the re-link
+    let m = bug89_mark(i);
+    let g = bug89_log(i, "garage.argv.log").len();
+    let (st, body) = bug101_rename(i, &s.site, &fresh).await;
+    assert_eq!(st, 200, "ac184 REST: {body}");
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!([fresh]));
+    assert_eq!(bug101_bucket_site(&s), fresh);
+    assert!(bug101_has_key(i, &fresh) && !bug101_has_key(i, &s.site), "ac184: key carried, old one revoked");
+    let garage = bug89_log(i, "garage.argv.log")[g..].to_string();
+    let key = format!("GK-oi-app-admin-{fresh}");
+    let allow = format!("bucket allow --read --write {bucket} --key {key}");
+    assert!(garage.lines().any(|l| l == allow), "ac184: {allow}\n{garage}");
+    assert!(garage.contains(&format!("key delete --yes {}", s.access)), "ac184: old key revoked\n{garage}");
+    let (run, stdin) = bug89_live_run(i, &m);
+    assert!(run.contains(&format!("admin-{fresh} ")), "ac184: {run}");
+    bug90_assert_s3_mounts("ac184", &run, &fresh);
+    assert!(run.contains("target=/run/secrets/A_KEY"), "ac184: vault mount: {run}");
+    assert!(stdin.contains(&key) && stdin.contains(&bucket), "ac184: key and bucket values: {stdin}");
+    assert!(i.dir.join(format!("apps/admin/{fresh}/main.py")).exists());
+    assert!(i.dir.join(format!("apps/admin/{fresh}-pv/main.py")).exists());
+
+    // MCP, to a name whose stale key was never allowed on the bucket
+    let m = bug89_mark(i);
+    let g = bug89_log(i, "garage.argv.log").len();
+    let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": fresh, "new_name": s.site2 })).await;
+    assert!(!mcp_is_error(&v), "ac184 MCP: {}", mcp_text(&v));
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!([s.site2]));
+    assert_eq!(bug101_bucket_site(&s), s.site2);
+    let garage = bug89_log(i, "garage.argv.log")[g..].to_string();
+    let allow = format!("bucket allow --read --write {bucket} --key {}", s.access);
+    assert!(garage.lines().any(|l| l == allow), "ac184: {allow}\n{garage}");
+    let (run, _) = bug89_live_run(i, &m);
+    bug90_assert_s3_mounts("ac184 MCP", &run, &s.site2);
+}
+
+/// ac184 — a client that gives up does not stop the rename halfway.
+#[tokio::test]
+async fn ac184_dropped_request_still_completes() {
+    if !e2e_ssh_gate_strict("ac184_dropped_request_still_completes") { return; }
+    let s = bug101_apps("bug101-drop").await;
+    let i = &s.i;
+    bug101_hook_ssh(i, BUG101_MOVE, &format!("touch {}; sleep 2", i.dir.join("moving").display()));
+    let req = i.admin("POST", &format!("/sites/{}/rename", s.site)).await.json(&serde_json::json!({ "new_name": "free" }));
+    let call = tokio::spawn(req.send());
+    for _ in 0..200 {
+        if i.dir.join("moving").exists() { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(i.dir.join("moving").exists(), "the move started");
+    call.abort();
+    let _ = call.await;
+    for _ in 0..200 {
+        if bug101_has_key(i, "free") && !bug101_has_key(i, &s.site) { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!bug101_has_key(i, &s.site), "the rename ran to its end");
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!(["free"]));
+    assert_eq!(bug101_bucket_site(&s), "free");
+}
+
+/// ac185 — the fake podman's listeners die with their test.
+#[tokio::test]
+async fn ac185_fake_podman_listeners_die_with_their_test() {
+    if !e2e_ssh_gate_strict("ac185_fake_podman_listeners_die_with_their_test") { return; }
+    // a listener leaked by an older run may hold the port: try a few instances
+    let mut live = None;
+    for _ in 0..5 {
+        let i = start_secrets_instance("bug101-ac185", false, true).await;
+        mcp_create_app(&i, &i.admin_token, "listens").await;
+        let f = std::fs::read_dir(&i.dir).unwrap().flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with("podman.state.pid.")).expect("a listener");
+        let proc = format!("/proc/{}", std::fs::read_to_string(f.path()).unwrap().trim());
+        if std::path::Path::new(&proc).exists() {
+            live = Some((i, proc));
+            break;
+        }
+    }
+    let (i, proc) = live.expect("a live listener");
+    drop(i);
+    for _ in 0..50 {
+        if !std::path::Path::new(&proc).exists() { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("listener {proc} outlived its test");
+}
+
+/// ac186 — the container does not start after the move: grants, links and the
+/// new key stay on the new name, and the error says so.
+#[tokio::test]
+async fn ac186_container_failure_after_the_move() {
+    if !e2e_ssh_gate_strict("ac186_container_failure_after_the_move") { return; }
+    let s = bug101_apps("bug101-ac186").await;
+    let i = &s.i;
+    for (mcp, from, to) in [(false, &*s.site, "free1"), (true, "free1", "free2")] {
+        std::fs::write(i.dir.join("fail-run"), "").unwrap();
+        let (st, body) = if mcp {
+            let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": from, "new_name": to })).await;
+            (if mcp_is_error(&v) { 500 } else { 200 }, mcp_text(&v))
+        } else {
+            bug101_rename(i, from, to).await
+        };
+        std::fs::remove_file(i.dir.join("fail-run")).unwrap();
+        assert_eq!(st, 500, "ac186: {body}");
+        assert!(body.contains(&format!("renamed to {to}")) && body.contains("redeploy"), "ac186: {body}");
+        assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!([to]));
+        assert_eq!(bug101_bucket_site(&s), to);
+        assert!(bug101_has_key(i, to), "ac186: the new key stays");
+        // and a redeploy of the new name repairs it
+        let m = bug89_mark(i);
+        let res = i.admin("POST", &format!("/sites/{to}/redeploy")).await.send().await.unwrap();
+        assert_eq!(res.status(), 204, "ac186 redeploy: {}", res.text().await.unwrap());
+        let (run, _) = bug89_live_run(i, &m);
+        bug90_assert_s3_mounts("ac186", &run, to);
+        assert!(run.contains("target=/run/secrets/A_KEY"), "ac186: {run}");
+    }
+}
+
+// ---------- #112 : the consent token is bound to the user ----------
+
+/// ac200 — a consent token is bound to the account whose consent page
+/// emitted it: user B submitting A's token with B's OWN session is refused
+/// (403, no code in the body or any Location header), while B approving
+/// with B's own token in the same test still gets a code — the refusal is
+/// about the token, not about B or the flow. No sshd needed (no deploy).
+#[tokio::test]
+async fn ac200_consent_token_bound_to_user() {
+    use sha2::Digest as _;
+    let i = Instance::start("oauth-userbind").await;
+    let (_a_name, _a_pw, cookie_a) = invited_user(&i, "alice-ob", "alice-ob@example.com").await;
+    let (_b_name, _b_pw, cookie_b) = invited_user(&i, "bob-ob", "bob-ob@example.com").await;
+
+    // Dynamic client registration (RFC 7591), same as the main flow test.
+    let res = i
+        .req("POST", "/oauth/register")
+        .await
+        .json(&serde_json::json!({
+            "client_name": "Claude (test)",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "DCR must succeed");
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
+
+    let verifier = rand_hex(64);
+    let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st200&code_challenge={}&code_challenge_method=S256",
+        urlencode(&client_id), urlencode(&redirect_uri), urlencode(&challenge),
+    );
+
+    // Alice fetches HER consent page and extracts her signed token.
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("/oauth/approve"), "consent page expected for alice");
+    let consent_a = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent_a.is_empty(), "consent token expected in alice's page");
+
+    // Client without redirect following: the callback is external.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // Bob submits ALICE's token with BOB's own session: refused — no code
+    // in the response body or in any Location header.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie_b)
+        .header("x-oi-csrf", &csrf_for(&i, &cookie_b))
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st200"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent_a.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "another user's consent token must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header on refusal");
+    let body = res.text().await.unwrap();
+    assert!(!body.contains("code="), "no code may appear in the refusal body: {body}");
+
+    // Bob then fetches HIS OWN page and approves normally: success — so
+    // the refusal above was really about the token, not about Bob.
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    let consent_b = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent_b.is_empty(), "consent token expected in bob's page");
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie_b)
+        .header("x-oi-csrf", &csrf_for(&i, &cookie_b))
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st200"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent_b.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "bob approving with his own token must get a code");
+    let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(location.starts_with(&redirect_uri) && location.contains("code="), "callback with a code expected: {location}");
+}
+
+/// ac202 — the OAuth pages are refused on user subdomains: with the
+/// subdomain base configured (e2e.local), a hosted page's script is
+/// same-origin with them there. A signed-in user's GET /oauth/authorize,
+/// POST /oauth/login with CORRECT credentials and POST /oauth/approve with
+/// their OWN valid consent token are each 403 on the user subdomain — no
+/// consent token or code in the body, no Location, no Set-Cookie — and the
+/// same approve on the normal host succeeds. No sshd needed (no deploy).
+#[tokio::test]
+async fn ac202_oauth_pages_refused_on_user_subdomains() {
+    use sha2::Digest as _;
+    let i = Instance::start("oauth-userorig").await;
+    let (uname, pw, cookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let sub = format!("{uname}.e2e.local");
+
+    // Dynamic client registration + PKCE, same as ac200.
+    let res = i
+        .req("POST", "/oauth/register")
+        .await
+        .json(&serde_json::json!({
+            "client_name": "Claude (test)",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "DCR must succeed");
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
+
+    let verifier = rand_hex(64);
+    let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st202&code_challenge={}&code_challenge_method=S256",
+        urlencode(&client_id), urlencode(&redirect_uri), urlencode(&challenge),
+    );
+    let hidden: Vec<(&'static str, String)> = vec![
+        ("response_type", "code".to_string()),
+        ("client_id", client_id.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("state", "st202".to_string()),
+        ("code_challenge", challenge.clone()),
+        ("code_challenge_method", "S256".to_string()),
+    ];
+    let as_pairs = |extra: Vec<(&'static str, String)>| -> Vec<(&'static str, String)> {
+        let mut v = hidden.clone();
+        v.extend(extra);
+        v
+    };
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // GET /oauth/authorize with a signed-in session on the user subdomain:
+    // 403, no consent page (without the block it would carry the token).
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("host", &sub)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "authorize on {sub} must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header");
+    assert!(res.headers().get(reqwest::header::SET_COOKIE).is_none(), "no Set-Cookie header");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("oauth_wrong_origin"), "fixed refusal text: {body}");
+    assert!(!body.contains("name=\"consent\""), "no consent token in the body: {body}");
+
+    // POST /oauth/login with CORRECT credentials on the user subdomain:
+    // 403, no session cookie, no redirect.
+    let res = no_redirect
+        .post(format!("{}/oauth/login", i.base))
+        .header("host", &sub)
+        .form(&as_pairs(vec![
+            ("username", uname.clone()),
+            ("password", pw.clone()),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "login with correct credentials on {sub} must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header");
+    assert!(res.headers().get(reqwest::header::SET_COOKIE).is_none(), "no session cookie on refusal");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("oauth_wrong_origin"), "fixed refusal text: {body}");
+    assert!(!body.contains("code="), "no code in the body: {body}");
+
+    // The consent token is obtained on the NORMAL host.
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    let consent = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent.is_empty(), "consent token expected on the normal host");
+
+    // POST /oauth/approve with the user's OWN session and valid token on
+    // the user subdomain: 403, no code, no redirect, no cookie.
+    let form = as_pairs(vec![("consent", consent.clone())]);
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header("host", &sub)
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "approve with a valid token on {sub} must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header (no code minted)");
+    assert!(res.headers().get(reqwest::header::SET_COOKIE).is_none(), "no Set-Cookie header");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("oauth_wrong_origin"), "fixed refusal text: {body}");
+    assert!(!body.contains("code="), "no code in the refusal body: {body}");
+
+    // The SAME approve on the normal host still succeeds.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "the same approve on the normal host must succeed");
+    let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(location.starts_with(&redirect_uri) && location.contains("code="), "callback with a code expected: {location}");
 }
