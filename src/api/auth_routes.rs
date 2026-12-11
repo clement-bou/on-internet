@@ -1415,7 +1415,8 @@ pub(crate) async fn list_sessions(
             .into_iter()
             .map(|s| PublicSession {
                 current: current.iter().any(|c| c == &s.id),
-                id: s.id,
+                // SEC-100: opaque handle, never the cookie value.
+                id: crate::sessions::handle_for(&state, &s.id).unwrap_or_default(),
                 created_at: s.created_at,
                 last_seen_at: s.last_seen_at,
                 user_agent: s.user_agent,
@@ -1425,12 +1426,14 @@ pub(crate) async fn list_sessions(
 }
 
 /// Révoque une session par id (les siennes uniquement).
+/// SEC-100: `id` is the opaque handle from the listing — a raw cookie value
+/// is not accepted as a credential.
 pub(crate) async fn revoke_session(
     State(state): State<AppState>,
     identity: Identity,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if crate::sessions::revoke(&state, &identity.name, &id) {
+    if crate::sessions::revoke_handle(&state, &identity.name, &id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err((StatusCode::NOT_FOUND, "session introuvable".to_string()))
@@ -1958,15 +1961,18 @@ pub(crate) async fn private_landing(
     };
     let (title, body, action) = if identity.is_none() {
         // Anonyme : page privée, bouton login avec retour (next).
-        // Lien RELATIF ("/") : jamais de redirection vers l'hôte admin —
-        // le panel est servi aussi bien sur api.<domain> que sur <user>.<domain>/.
+        // SEC-100 (#100 review): a login form exists on the PLATFORM hosts
+        // only (a namespace host redirects /panel there), so the href is
+        // absolute — a relative link would land on a namespace 404. The
+        // next return address is kept as-is.
         let next = site_url.clone().unwrap_or_else(|| {
             // racine du namespace : retour sur la racine elle-même
             let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
             format!("https://{}", host)
         });
         let login = format!(
-            "<a class=\"btn\" href=\"/panel?login=1&amp;next={}\">{}</a>",
+            "<a class=\"btn\" href=\"{}/panel?login=1&amp;next={}\">{}</a>",
+            crate::api::platform_base(&cfg),
             esc(&urlencoding_compat(&next)),
             if lang_fr { "Se connecter" } else { "Sign in" }
         );

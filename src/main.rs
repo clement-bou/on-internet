@@ -11,6 +11,7 @@ mod domain;
 mod git;
 mod mail;
 mod manifest;
+mod nsorigin;
 mod ops;
 mod mcp;
 mod oauth;
@@ -290,9 +291,15 @@ async fn main() -> Result<()> {
     // only when backup.enabled). Needs the full state (audit ring), so it
     // is armed after the state exists, before the serve loop.
     backup::spawn_nightly_task(state.clone());
-    let app = api::router(state)
+    let app = api::router(state.clone())
         .layer(axum::middleware::from_fn(security_headers))
-        .layer(axum::middleware::from_fn(csrf_guard));
+        .layer(axum::middleware::from_fn(csrf_guard))
+        // SEC-100: outermost, so a namespace host gets its opaque 404 before
+        // any credential parsing (and before the CSRF guard's own refusal).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            namespace_origin_guard,
+        ));
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!("on-internet écoute sur {listen} (UI : http://{listen}/)");
@@ -302,6 +309,46 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// SEC-100 (issue #100): credential, consent and CSRF-bearing-shell surfaces
+/// exist on the PLATFORM hosts only (apex, admin.<base>). On a user subdomain
+/// they answer an opaque 404 — no form, no Set-Cookie, no credential check at
+/// all (so no lockout either). The cookie identity gate for everything else
+/// lives in `authx::Identity`; the owner's own dashboard (/home) stays served
+/// there, while /panel redirects to the platform host (below).
+async fn namespace_origin_guard(
+    axum::extract::State(state): axum::extract::State<store::AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().as_str().to_ascii_uppercase();
+    if let Some(ns) = authx::request_namespace(&state, req.headers()).as_deref() {
+        if crate::nsorigin::is_credential_surface(&method, &path) {
+            tracing::warn!("SEC-100: {method} {path} refused on namespace host {ns}");
+            return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
+        }
+        // SEC-100 (#100 review): the panel shell embeds the session CSRF
+        // token and most of its account actions 404 here — /panel lives on
+        // the platform host, so EVERY request (owner, foreign session or
+        // anonymous) is redirected there, path and query preserved.
+        if path == "/panel" || path.starts_with("/panel/") {
+            let pq = req
+                .uri()
+                .path_and_query()
+                .map(|v| v.as_str().to_string())
+                .unwrap_or_default();
+            let cfg = state.cfg.read().expect("lock config");
+            let target = format!("{}{}", api::platform_base(&cfg), pq);
+            if let Ok(loc) = axum::http::HeaderValue::from_str(&target) {
+                let mut resp = axum::http::StatusCode::FOUND.into_response();
+                resp.headers_mut().insert(axum::http::header::LOCATION, loc);
+                return resp;
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
