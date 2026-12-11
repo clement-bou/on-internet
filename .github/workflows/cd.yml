@@ -25,7 +25,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # SPEC-117 ac117-6: its own key (release profile + LTO must never be
+      # invalidated by a CI debug build), but it is still saved when the run
+      # fails so a retried deploy does not rebuild from scratch.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cargo-release
+          cache-on-failure: true
+          cache-bin: false
       - run: cargo build --release --locked
       - name: SSH setup
         env:

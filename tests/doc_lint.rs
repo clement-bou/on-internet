@@ -9,17 +9,24 @@
 //! 3. handoffs/*.md must contain the 5 mandatory sections.
 //! 4. specs/*.md must contain "## Acceptance criteria" and "WHEN".
 //! 5. ROADMAP.md must NOT regrow history/ADR-list content (F6 guard).
-//! 6. ROADMAP claims-table ratchet (F11, whole-table, current state): FAIL on
-//!    (a) a story key with both an open row (Released empty) and a DONE row;
-//!    (b) an open row whose State cites a merged PR as `PR #N` (merged, never
-//!    released); (c) out-of-range Since / Released stamps (e.g. month 13),
-//!    day not valid for the month (2026-02-31), rows with too few cells, or
-//!    Released earlier than Since — pure format errors are left to the
-//!    strict parse above (no double report); (d) DONE state with an empty
+//! 6. ROADMAP claims-table ratchet (F11, whole-table, current state) — ADVISORY
+//!    since SPEC-117 (ac117-7): every finding is an eprintln, never a failure.
+//!    The table is a queue, not a gate; a merge no longer turns in-flight PRs
+//!    red. Findings: (a) a story key with both an open row (Released empty) and
+//!    a DONE row; (b) an open row whose State cites a merged PR as `PR #N`
+//!    (merged, never released); (c) out-of-range Since / Released stamps (e.g.
+//!    month 13), day not valid for the month (2026-02-31), rows with too few
+//!    cells, or Released earlier than Since; (d) DONE state with an empty
 //!    Released. A State starting (case-insensitive, after `*`/`~`/spaces)
 //!    with an open-state prefix — IN PROGRESS, AT REVIEW, INTERRUPTED,
 //!    BLOCKED, CLAIMED — is never DONE ("round 1 DONE, round 2 pending" is
 //!    prose).
+//!    What still BLOCKS: check 1 (a ROADMAP or any other changed doc artifact
+//!    with no valid front-matter) and the `claims_selftests`, the pure-function
+//!    parse/rule tests with synthetic input. Only the verdict on the LIVE table
+//!    is advisory, so do not read this item as "the registry is unvalidated".
+//!    The findings go to stderr, so the suite runs with `-- --nocapture` in CI
+//!    (libtest hides the output of a passing test).
 //!    Convention: the State cell cites the row's OWN PR as `PR #N` (also
 //!    "merged PR #N" — that is exactly the drift (b) catches). Only a cite
 //!    right after the whole words "follow-up to" or "supersedes", with one
@@ -526,7 +533,9 @@ fn roadmap_claims_table_ratchet() {
     merged.extend(merged_prs_from_gh());
     let (violations, warnings) = evaluate_claims(&doc, &merged, now_minutes());
     for w in &warnings { eprintln!("doc_lint check 6 WARN: {rel}: {w}"); }
-    assert!(violations.is_empty(), "doc_lint check 6 (claims table) findings in {rel}:\n{}", violations.join("\n"));
+    // SPEC-117 ac117-7: advisory. A merge used to turn every in-flight PR red
+    // here until someone released a claim — pure token burn on a registry.
+    for v in &violations { eprintln!("doc_lint check 6 INFO (non-blocking): {rel}: {v}"); }
 }
 
 #[cfg(test)]
