@@ -230,11 +230,11 @@ pub struct AuthorizeParams {
     pub code_challenge: String,
     #[serde(default)]
     pub code_challenge_method: String,
-    /// Consentement signé (anti-CSRF du POST /oauth/approve, pattern
-    /// synchronizer) : la page de consentement embarque un token HMAC
-    /// lié au client + callback + PKCE, court TTL. Les en-têtes
-    /// navigateurs (Origin, Sec-Fetch-Site) sont inutilisables dans un
-    /// popup ouvert par un tiers (Origin: null constaté sur Firefox).
+    /// Signed consent (anti-CSRF for POST /oauth/approve, synchronizer
+    /// pattern): the consent page embeds a short-TTL HMAC token bound to
+    /// the signed-in user + client + callback + PKCE. Browser headers
+    /// (Origin, Sec-Fetch-Site) are unusable in a third-party popup
+    /// (Origin: null observed on Firefox).
     #[serde(default)]
     pub consent: String,
 }
@@ -246,16 +246,32 @@ fn consent_digest(p: &AuthorizeParams) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string()
 }
 
-/// Token de consentement pour ces paramètres (TTL 10 min).
-fn consent_token(secret: &str, p: &AuthorizeParams) -> String {
-    authx::sign_token(secret, "consent", &format!("{}|{}", p.client_id, consent_digest(p)), 600)
+/// Consent token for this user and these parameters (TTL 10 min). The
+/// signed subject is "<user>|<client_id>|<digest>": the token is bound to
+/// the account whose consent page emitted it, not to whoever presents it.
+fn consent_token(secret: &str, user: &str, p: &AuthorizeParams) -> String {
+    authx::sign_token(
+        secret,
+        "consent",
+        &format!("{}|{}|{}", user, p.client_id, consent_digest(p)),
+        600,
+    )
 }
 
-/// Vérifie le token de consentement soumis par le formulaire.
-fn consent_valid(secret: &str, p: &AuthorizeParams) -> bool {
+/// Checks the consent token submitted by the form: it must have been
+/// signed for THIS user — one issued on another account's page is
+/// refused, as is any pre-user-binding legacy token (its subject has one
+/// field fewer and never matches). The subject is unambiguous: usernames
+/// are DNS-1123 ([a-z0-9-], domain::validate_name), client ids are
+/// "cc-<hex>" and the digest is hex, so no part contains '|' or ':' — a
+/// name that would carry a separator is refused fail-closed.
+fn consent_valid(secret: &str, user: &str, p: &AuthorizeParams) -> bool {
+    if user.contains('|') || user.contains(':') {
+        return false;
+    }
     match authx::verify_token(secret, &p.consent) {
         Some((purpose, subject)) if purpose == "consent" => {
-            authx::ct_eq(&subject, &format!("{}|{}", p.client_id, consent_digest(p)))
+            authx::ct_eq(&subject, &format!("{}|{}|{}", user, p.client_id, consent_digest(p)))
         }
         _ => false,
     }
@@ -401,6 +417,26 @@ fn login_form(
     )
 }
 
+/// #112: user subdomains host pages whose scripts are SAME-ORIGIN with
+/// these routes — refuse before any consent token, login or code.
+fn oauth_user_origin_refused(state: &AppState, headers: &HeaderMap) -> Option<axum::response::Response> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if crate::api::auth_routes::is_user_origin(&state.cfg.read().expect("lock config"), host) {
+        Some(
+            (
+                StatusCode::FORBIDDEN,
+                "oauth_wrong_origin: the OAuth pages are not served on user subdomains",
+            )
+                .into_response(),
+        )
+    } else {
+        None
+    }
+}
+
 pub(crate) async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -413,6 +449,9 @@ pub(crate) async fn authorize(
     // consent page (whose SIGNED token must not be handed out while the
     // account still owes its own password).
 
+    if let Some(resp) = oauth_user_origin_refused(&state, &headers) {
+        return resp;
+    }
     let fr = lang_fr(&headers);
     let cfg = state.cfg.read().expect("lock config").clone();
     let client = match validate_authorize(&cfg, &p) {
@@ -471,7 +510,7 @@ pub(crate) async fn authorize(
             };
             let consent = authx::session_secret(&cfg)
                 .filter(|s| !s.is_empty())
-                .map(|s| consent_token(&s, &p))
+                .map(|s| consent_token(&s, &id.name, &p))
                 .unwrap_or_default();
             page(
                 fr,
@@ -539,6 +578,9 @@ pub(crate) async fn oauth_login(
     headers: HeaderMap,
     Form(form): Form<OAuthLoginForm>,
 ) -> axum::response::Response {
+    if let Some(resp) = oauth_user_origin_refused(&state, &headers) {
+        return resp;
+    }
     let fr = lang_fr(&headers);
     let req = LoginRequest {
         login: form.username.clone(),
@@ -613,6 +655,9 @@ pub(crate) async fn oauth_approve(
     OptionalIdentity(identity): OptionalIdentity,
     Form(p): Form<AuthorizeParams>,
 ) -> axum::response::Response {
+    if let Some(resp) = oauth_user_origin_refused(&state, &headers) {
+        return resp;
+    }
     let fr = lang_fr(&headers);
     let Some(id) = identity else {
         return Redirect::to(&format!("/oauth/authorize?{}", params_query(&p))).into_response();
@@ -623,13 +668,14 @@ pub(crate) async fn oauth_approve(
         return page(fr, if fr { "Connexion impossible" } else { "Cannot connect" },
             &format!("<p>{}</p>", esc(&e))).into_response();
     }
-    // Anti-CSRF du consentement : token signé émis UNIQUEMENT dans la page
-    // de consentement (accessible avec la session). Un POST forgé depuis
-    // un site tiers ne peut pas le connaître — indépendant des en-têtes
-    // navigateurs (Origin: null en popup, Sec-Fetch-Site trompeur).
+    // Consent anti-CSRF: signed token issued ONLY inside the consent page
+    // (which needs the session) and bound to the user of that very page.
+    // A POST forged from a third-party site cannot know it — independent
+    // of browser headers (Origin: null in popups, Sec-Fetch-Site
+    // unreliable).
     let consent_ok = authx::session_secret(&cfg)
         .filter(|s| !s.is_empty())
-        .map(|s| consent_valid(&s, &p))
+        .map(|s| consent_valid(&s, &id.name, &p))
         .unwrap_or(false);
     if !consent_ok {
         tracing::warn!("oauth approve: token de consentement invalide/absent");

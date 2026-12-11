@@ -9690,3 +9690,250 @@ async fn ac177_mcp_off_on_either_name_is_404() {
         assert_eq!(sec107_check(&i, SEC107_MCP, &pv, Some(&i.admin_token)).await, want, "ac177 {pv}");
     }
 }
+
+// ---------- #112 : the consent token is bound to the user ----------
+
+/// ac200 — a consent token is bound to the account whose consent page
+/// emitted it: user B submitting A's token with B's OWN session is refused
+/// (403, no code in the body or any Location header), while B approving
+/// with B's own token in the same test still gets a code — the refusal is
+/// about the token, not about B or the flow. No sshd needed (no deploy).
+#[tokio::test]
+async fn ac200_consent_token_bound_to_user() {
+    use sha2::Digest as _;
+    let i = Instance::start("oauth-userbind").await;
+    let (_a_name, _a_pw, cookie_a) = invited_user(&i, "alice-ob", "alice-ob@example.com").await;
+    let (_b_name, _b_pw, cookie_b) = invited_user(&i, "bob-ob", "bob-ob@example.com").await;
+
+    // Dynamic client registration (RFC 7591), same as the main flow test.
+    let res = i
+        .req("POST", "/oauth/register")
+        .await
+        .json(&serde_json::json!({
+            "client_name": "Claude (test)",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "DCR must succeed");
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
+
+    let verifier = rand_hex(64);
+    let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st200&code_challenge={}&code_challenge_method=S256",
+        urlencode(&client_id), urlencode(&redirect_uri), urlencode(&challenge),
+    );
+
+    // Alice fetches HER consent page and extracts her signed token.
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("/oauth/approve"), "consent page expected for alice");
+    let consent_a = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent_a.is_empty(), "consent token expected in alice's page");
+
+    // Client without redirect following: the callback is external.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // Bob submits ALICE's token with BOB's own session: refused — no code
+    // in the response body or in any Location header.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie_b)
+        .header("x-oi-csrf", &csrf_for(&i, &cookie_b))
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st200"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent_a.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "another user's consent token must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header on refusal");
+    let body = res.text().await.unwrap();
+    assert!(!body.contains("code="), "no code may appear in the refusal body: {body}");
+
+    // Bob then fetches HIS OWN page and approves normally: success — so
+    // the refusal above was really about the token, not about Bob.
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    let consent_b = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent_b.is_empty(), "consent token expected in bob's page");
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie_b)
+        .header("x-oi-csrf", &csrf_for(&i, &cookie_b))
+        .form(&[
+            ("response_type", "code"), ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()), ("state", "st200"),
+            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"),
+            ("consent", consent_b.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "bob approving with his own token must get a code");
+    let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(location.starts_with(&redirect_uri) && location.contains("code="), "callback with a code expected: {location}");
+}
+
+/// ac202 — the OAuth pages are refused on user subdomains: with the
+/// subdomain base configured (e2e.local), a hosted page's script is
+/// same-origin with them there. A signed-in user's GET /oauth/authorize,
+/// POST /oauth/login with CORRECT credentials and POST /oauth/approve with
+/// their OWN valid consent token are each 403 on the user subdomain — no
+/// consent token or code in the body, no Location, no Set-Cookie — and the
+/// same approve on the normal host succeeds. No sshd needed (no deploy).
+#[tokio::test]
+async fn ac202_oauth_pages_refused_on_user_subdomains() {
+    use sha2::Digest as _;
+    let i = Instance::start("oauth-userorig").await;
+    let (uname, pw, cookie) = invited_user(&i, "mia", "mia@example.com").await;
+    let sub = format!("{uname}.e2e.local");
+
+    // Dynamic client registration + PKCE, same as ac200.
+    let res = i
+        .req("POST", "/oauth/register")
+        .await
+        .json(&serde_json::json!({
+            "client_name": "Claude (test)",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "DCR must succeed");
+    let reg: Value = res.json().await.unwrap();
+    let client_id = reg["client_id"].as_str().unwrap().to_string();
+    let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
+
+    let verifier = rand_hex(64);
+    let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st202&code_challenge={}&code_challenge_method=S256",
+        urlencode(&client_id), urlencode(&redirect_uri), urlencode(&challenge),
+    );
+    let hidden: Vec<(&'static str, String)> = vec![
+        ("response_type", "code".to_string()),
+        ("client_id", client_id.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("state", "st202".to_string()),
+        ("code_challenge", challenge.clone()),
+        ("code_challenge_method", "S256".to_string()),
+    ];
+    let as_pairs = |extra: Vec<(&'static str, String)>| -> Vec<(&'static str, String)> {
+        let mut v = hidden.clone();
+        v.extend(extra);
+        v
+    };
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    // GET /oauth/authorize with a signed-in session on the user subdomain:
+    // 403, no consent page (without the block it would carry the token).
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("host", &sub)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "authorize on {sub} must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header");
+    assert!(res.headers().get(reqwest::header::SET_COOKIE).is_none(), "no Set-Cookie header");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("oauth_wrong_origin"), "fixed refusal text: {body}");
+    assert!(!body.contains("name=\"consent\""), "no consent token in the body: {body}");
+
+    // POST /oauth/login with CORRECT credentials on the user subdomain:
+    // 403, no session cookie, no redirect.
+    let res = no_redirect
+        .post(format!("{}/oauth/login", i.base))
+        .header("host", &sub)
+        .form(&as_pairs(vec![
+            ("username", uname.clone()),
+            ("password", pw.clone()),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "login with correct credentials on {sub} must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header");
+    assert!(res.headers().get(reqwest::header::SET_COOKIE).is_none(), "no session cookie on refusal");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("oauth_wrong_origin"), "fixed refusal text: {body}");
+    assert!(!body.contains("code="), "no code in the body: {body}");
+
+    // The consent token is obtained on the NORMAL host.
+    let res = i
+        .req("GET", &auth_url)
+        .await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.text().await.unwrap();
+    let consent = body
+        .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(!consent.is_empty(), "consent token expected on the normal host");
+
+    // POST /oauth/approve with the user's OWN session and valid token on
+    // the user subdomain: 403, no code, no redirect, no cookie.
+    let form = as_pairs(vec![("consent", consent.clone())]);
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header("host", &sub)
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "approve with a valid token on {sub} must be refused");
+    assert!(res.headers().get("location").is_none(), "no Location header (no code minted)");
+    assert!(res.headers().get(reqwest::header::SET_COOKIE).is_none(), "no Set-Cookie header");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("oauth_wrong_origin"), "fixed refusal text: {body}");
+    assert!(!body.contains("code="), "no code in the refusal body: {body}");
+
+    // The SAME approve on the normal host still succeeds.
+    let res = no_redirect
+        .post(format!("{}/oauth/approve", i.base))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303, "the same approve on the normal host must succeed");
+    let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
+    assert!(location.starts_with(&redirect_uri) && location.contains("code="), "callback with a code expected: {location}");
+}
