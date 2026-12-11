@@ -696,7 +696,8 @@ pub(crate) async fn admin_list_sessions(
             .into_iter()
             .map(|s| crate::api::auth_routes::PublicSession {
                 current: false,
-                id: s.id,
+                // SEC-100: opaque handle, never the cookie value.
+                id: crate::sessions::handle_for(&state, &s.id).unwrap_or_default(),
                 created_at: s.created_at,
                 last_seen_at: s.last_seen_at,
                 user_agent: s.user_agent,
@@ -705,13 +706,14 @@ pub(crate) async fn admin_list_sessions(
     ))
 }
 
-/// Revoke ONE session of any user, admin only (E3-S2).
+/// Revoke ONE session of any user, admin only (E3-S2). SEC-100: `id` is the
+/// opaque handle from the listing — a raw cookie value is not accepted.
 pub(crate) async fn admin_revoke_session(
     State(state): State<AppState>,
     _admin: AdminOnly,
     Path((name, id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if crate::sessions::revoke(&state, &name, &id) {
+    if crate::sessions::revoke_handle(&state, &name, &id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err((StatusCode::NOT_FOUND, "session not found".into()))

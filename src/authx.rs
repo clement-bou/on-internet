@@ -322,6 +322,81 @@ pub fn session_csrf(secret: &str, sid: &str) -> String {
     hmac_hex(secret, &format!("csrf:{sid}"))
 }
 
+/// SEC-100 (issue #100): opaque session HANDLE, the only session identifier
+/// the API ever serialises. `UserSession.id` IS the cookie value, so listing
+/// it handed a live credential to any script sharing the origin; the handle
+/// is a one-way function of the id, stable for the life of the session, and
+/// useless as a cookie. Single-stage HMAC over "handle:" + id, keyed with its
+/// OWN derived key (a hosted page that reads a handle must not be able to
+/// turn it into the CSRF token, and vice versa).
+pub fn derived_handle_key(secret: &str) -> String {
+    hmac_hex(secret, "session-handle-key-v1")
+}
+
+pub fn session_handle(secret: &str, sid: &str) -> String {
+    hmac_hex(&derived_handle_key(secret), &format!("handle:{sid}"))
+}
+
+/// SEC-100: the namespace label when this request was addressed to a user
+/// subdomain (`<ns>.<base>`), None on a platform host. `crate::nsorigin` owns
+/// the definition, resolved from the Host header AND the configured subdomain
+/// bases — a request cannot steer it. SEC-88's `is_user_origin`
+/// (api::auth_routes) keeps answering its own, broader question for the
+/// step-up refusal and is left untouched.
+pub fn request_namespace(
+    state: &crate::store::AppState,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
+    let host = headers.get(axum::http::header::HOST)?.to_str().ok()?;
+    let bases = {
+        let cfg = state.cfg.read().expect("lock config");
+        namespace_bases(&cfg)
+    };
+    crate::nsorigin::namespace_of_host(host, &bases)
+}
+
+/// SEC-100 (#100 review): the bases a namespace host can sit under — every
+/// configured `environments.*.subdomain_base`, PLUS the registrable form of
+/// `server.public_url`, the fallback SEC-88's `is_user_origin` already takes.
+/// Without it a deployment that never set `subdomain_base` has no namespace
+/// host at all, so the whole gate silently does not exist while nginx keeps
+/// serving the wildcard vhost.
+pub(crate) fn namespace_bases(cfg: &crate::store::Config) -> Vec<String> {
+    let configured: Vec<String> = cfg
+        .environments
+        .values()
+        .filter_map(|e| e.subdomain_base.clone())
+        .collect();
+    namespace_bases_for(configured, &crate::api::auth_routes::registrable_of(cfg))
+}
+
+/// The pure half of `namespace_bases`: the configured bases plus the
+/// registrable fallback, which is dropped when empty or already covered.
+fn namespace_bases_for(configured: Vec<String>, registrable: &str) -> Vec<String> {
+    let registrable = crate::nsorigin::normalize_host(registrable);
+    let mut bases = configured;
+    if !registrable.is_empty()
+        && !bases
+            .iter()
+            .any(|b| crate::nsorigin::normalize_host(b) == registrable)
+    {
+        bases.push(registrable);
+    }
+    bases
+}
+
+/// SEC-100: refusal of a cookie identity that is not the namespace owner.
+/// Fixed body: it names neither the session nor the user, and does not say
+/// whether the session exists at all.
+fn namespace_refusal() -> AuthError {
+    AuthError {
+        status: StatusCode::FORBIDDEN,
+        location: None,
+        message: "forbidden: platform session not accepted on this namespace host"
+            .to_string(),
+    }
+}
+
 /// Session id from a raw Cookie header value, if present.
 pub fn session_id_from_cookie_header(cookie_header: &str) -> Option<String> {
     for pair in cookie_header.split(';') {
@@ -478,7 +553,7 @@ pub const FORCED_CHANGE_PAGE: &str = "/auth/change-password";
 #[derive(Debug, Clone)]
 pub struct AuthError {
     pub status: StatusCode,
-    pub location: Option<&'static str>,
+    pub location: Option<String>,
     pub message: String,
 }
 
@@ -486,12 +561,23 @@ impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         let mut resp = (self.status, self.message).into_response();
         if let Some(loc) = self.location {
-            resp.headers_mut().insert(
-                axum::http::header::LOCATION,
-                axum::http::HeaderValue::from_static(loc),
-            );
+            if let Ok(v) = axum::http::HeaderValue::from_str(&loc) {
+                resp.headers_mut().insert(axum::http::header::LOCATION, v);
+            }
         }
         resp
+    }
+}
+
+/// SEC-100 (#100 review): the forced-change landing page. On a namespace
+/// host the relative page would 404 (the form is a credential surface),
+/// so the Location points at the platform host there. Computed by callers
+/// that already hold the config lock — the gate must not re-lock it.
+fn forced_change_page(namespace: Option<&str>, cfg: &crate::store::Config) -> String {
+    if namespace.is_some() {
+        format!("{}/auth/change-password", crate::api::platform_base(cfg))
+    } else {
+        FORCED_CHANGE_PAGE.to_string()
     }
 }
 
@@ -503,11 +589,11 @@ impl IntoResponse for AuthError {
 /// RQ-3 condition (i)). Hosted-content reads via SCOPED site tokens
 /// (nginx auth_request internal path) are NOT account actions and stay
 /// allowed (ADR-0022).
-fn forced_change_gate(flagged: bool, path: &str) -> Result<(), AuthError> {
+fn forced_change_gate(flagged: bool, path: &str, forced_page: &str) -> Result<(), AuthError> {
     if flagged && path != FORCED_CHANGE_PATH {
         Err(AuthError {
             status: StatusCode::FORBIDDEN,
-            location: Some(FORCED_CHANGE_PAGE),
+            location: Some(forced_page.to_string()),
             message: "password_change_required: this account was created with a password it did not choose - set a new one via POST /auth/set-password before any other action".to_string(),
         })
     } else {
@@ -527,6 +613,10 @@ impl FromRequestParts<crate::store::AppState> for Identity {
             location: None,
             message: msg.to_string(),
         };
+        // SEC-100: namespace label of this request, resolved ONCE — the
+        // bearer branch below holds the config lock across its loop, so
+        // the gate and forced_change_page must not re-resolve it.
+        let namespace = request_namespace(state, &parts.headers);
 
         // 1) Bearer : tokens d'agents (tokens[] + legacy token_hash).
         // Si le Bearer est invalide, on NE REJETTE PAS immédiatement : un
@@ -541,6 +631,9 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     let hash = hash_token(token);
                     let now = now_epoch();
                     let mut cfg = state.cfg.write().expect("lock config");
+                    // Forced-change Location, computed under the lock we
+                    // already hold (SEC-100 review).
+                    let forced_page = forced_change_page(namespace.as_deref(), &cfg);
                     for user in &mut cfg.auth.users {
                         // Fin de vie OBLIGATOIRE (issue #11) : un token
                         // expiré (ou sans date, fail-closed) est refusé —
@@ -555,14 +648,22 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                             if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
                                 tok.last_used_at = Some(now_epoch());
                             }
-                            forced_change_gate(user.must_change_password, parts.uri.path())?;
+                            forced_change_gate(
+                                user.must_change_password,
+                                parts.uri.path(),
+                                &forced_page,
+                            )?;
                             return Ok(Identity {
                                 name: user.name.clone(),
                                 role: user.role.clone(),
                             });
                         }
                         if user.token_hash.as_deref() == Some(hash.as_str()) {
-                            forced_change_gate(user.must_change_password, parts.uri.path())?;
+                            forced_change_gate(
+                                user.must_change_password,
+                                parts.uri.path(),
+                                &forced_page,
+                            )?;
                             return Ok(Identity {
                                 name: user.name.clone(),
                                 role: user.role.clone(),
@@ -581,12 +682,39 @@ impl FromRequestParts<crate::store::AppState> for Identity {
         if let Some(value) = parts.headers.get(axum::http::header::COOKIE) {
             let cookies = value.to_str().map_err(|_| err("cookie invalide"))?;
             let candidates = session_cookie_values(cookies);
+            // SEC-100: on a user subdomain a COOKIE identity is accepted only
+            // for that namespace's owner — a hosted page shares the origin,
+            // so every other ambient session (admins included: they belong
+            // on admin.<base>) is refused here, before any handler runs.
+            // Page-visibility subrequests keep resolving the visitor.
+            // Review fix: a refusing candidate does NOT end the search — a
+            // jar can carry a foreign cookie in front of the owner's own —
+            // so the next candidate is tried; 403 only when NO candidate is
+            // acceptable AND at least one was refused for the namespace.
+            let exempt = crate::nsorigin::is_exempt_path(parts.uri.path());
+            let mut refused_for_namespace = false;
+            let mut gate_ok = |user: &str| -> bool {
+                match namespace.as_deref() {
+                    Some(ns) if !exempt && user != ns => {
+                        refused_for_namespace = true;
+                        false
+                    }
+                    _ => true,
+                }
+            };
             // a) Sessions serveur (B1a) : identifiants opaques dans le store.
             for token in &candidates {
                 if let Some(session) = crate::sessions::lookup(state, token) {
                     let cfg = state.cfg.read().expect("lock config");
                     if let Some(user) = cfg.auth.users.iter().find(|u| u.name == session.user) {
-                        forced_change_gate(user.must_change_password, parts.uri.path())?;
+                        if !gate_ok(&user.name) {
+                            continue;
+                        }
+                        forced_change_gate(
+                            user.must_change_password,
+                            parts.uri.path(),
+                            &forced_change_page(namespace.as_deref(), &cfg),
+                        )?;
                         return Ok(Identity {
                             name: user.name.clone(),
                             role: user.role.clone(),
@@ -602,7 +730,14 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     if let Some((purpose, user_name)) = verify_token(&secret, token) {
                         if purpose == "session" {
                             if let Some(user) = cfg.auth.users.iter().find(|u| u.name == user_name) {
-                                forced_change_gate(user.must_change_password, parts.uri.path())?;
+                                if !gate_ok(&user.name) {
+                                    continue;
+                                }
+                                forced_change_gate(
+                                    user.must_change_password,
+                                    parts.uri.path(),
+                                    &forced_change_page(namespace.as_deref(), &cfg),
+                                )?;
                                 return Ok(Identity {
                                     name: user.name.clone(),
                                     role: user.role.clone(),
@@ -611,6 +746,9 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                         }
                     }
                 }
+            }
+            if refused_for_namespace {
+                return Err(namespace_refusal());
             }
         }
 
@@ -805,6 +943,62 @@ mod tests {
         assert!(!verify_password(DUMMY_HASH, "anything"));
         assert!(!verify_password(DUMMY_HASH, "on-internet-dummy-verify-x"));
         assert!(argon2::PasswordHash::new(DUMMY_HASH).is_ok());
+    }
+
+    /// SEC-100 (ac159): the session handle is deterministic per session, is
+    /// distinct per session, is one-way, and is a DIFFERENT value from the
+    /// CSRF token of the same session (separate derived keys), so a handle a
+    /// hosted page may read never becomes a CSRF token.
+    #[test]
+    fn session_handle_is_stable_distinct_and_not_the_csrf_token() {
+        let secret = "test-secret-0123456789";
+        let sid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let h = session_handle(secret, sid);
+        assert_eq!(h, session_handle(secret, sid), "stable for the session");
+        assert_ne!(h, session_handle(secret, other), "distinct per session");
+        assert_ne!(h, sid, "never the cookie value");
+        assert_ne!(h, session_csrf(secret, sid), "separate key from CSRF");
+        assert_ne!(h, session_csrf(secret, other), "separate key from CSRF");
+        assert_eq!(h.len(), 64, "lowercase hex HMAC-SHA256");
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(h, session_handle(secret, sid), "deterministic across calls");
+        assert_ne!(h, session_handle("another-secret", sid), "keyed");
+        assert_ne!(
+            derived_handle_key(secret),
+            derived_csrf_key(secret),
+            "handle and CSRF keys are separated"
+        );
+    }
+
+    /// SEC-100 (#100 review, deepseek finding 5): a config that never set
+    /// `subdomain_base` must still be gated — the registrable form of
+    /// `server.public_url` is appended, as SEC-88's `is_user_origin` does,
+    /// and an empty/failing public_url appends nothing (fail-closed is the
+    /// configured base's job, not a bogus `""` host).
+    #[test]
+    fn namespace_bases_take_the_registrable_fallback() {
+        // Nothing configured: the fallback is the only base.
+        assert_eq!(
+            namespace_bases_for(vec![], "on-internet.cloud"),
+            vec!["on-internet.cloud".to_string()]
+        );
+        // Already covered, whatever the spelling of the configured base.
+        for same in [".on-internet.cloud", "ON-INTERNET.cloud", "on-internet.cloud."] {
+            assert_eq!(
+                namespace_bases_for(vec![same.to_string()], "on-internet.cloud"),
+                vec![same.to_string()],
+                "no duplicate for {same:?}"
+            );
+        }
+        // An IP literal / single label leaves registrable_of empty: nothing added.
+        assert_eq!(namespace_bases_for(vec!["e2e.local".to_string()], ""), vec!["e2e.local".to_string()]);
+        assert!(namespace_bases_for(vec![], "").is_empty());
+        // Both kept, in order.
+        assert_eq!(
+            namespace_bases_for(vec!["e2e.local".to_string()], "example.com"),
+            vec!["e2e.local".to_string(), "example.com".to_string()]
+        );
     }
 
     #[test]

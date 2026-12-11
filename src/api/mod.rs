@@ -90,6 +90,16 @@ pub(crate) fn base_url(headers: &HeaderMap, cfg: &Config) -> String {
     format!("{scheme}://{host}")
 }
 
+/// SEC-100 (#100 review): the PLATFORM host's canonical URL — where the
+/// panel shell and the credential surfaces live. `server.public_url` when
+/// set, else the apex fallback the magic links already use.
+pub(crate) fn platform_base(cfg: &Config) -> String {
+    if let Some(p) = cfg.server.public_url.as_ref().filter(|p| !p.is_empty()) {
+        return p.trim_end_matches('/').to_string();
+    }
+    auth_routes::apex_base(cfg)
+}
+
 /// Erreur 500 générique : le détail (souvent stderr SSH ou chemins internes)
 /// part dans les logs, jamais dans la réponse.
 pub(crate) fn internal_err(context: &str, e: anyhow::Error) -> (StatusCode, String) {
@@ -156,6 +166,8 @@ async fn index(headers: HeaderMap) -> impl IntoResponse {
 /// Namespace owner or admin only. ANONYMOUS: the page is still served
 /// (kind=user — it IS the subdomain's login shell; nginx serves /panel
 /// without auth_request); the UI falls back to its login screen (whoami 401).
+/// SEC-100 (#100 review): on a namespace host /panel never reaches this
+/// handler — the outer middleware redirects it to the platform host.
 async fn panel(
     identity: crate::authx::OptionalIdentity,
     axum::extract::Query(q): axum::extract::Query<crate::api::home::MeQuery>,

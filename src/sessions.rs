@@ -204,6 +204,47 @@ pub fn list_for(state: &AppState, user: &str) -> Vec<UserSession> {
     out
 }
 
+/// SEC-100 (issue #100): the session identifier the API may serialise. It is
+/// a one-way handle (see `authx::session_handle`), never the cookie value.
+/// None when no session secret is configured: fail CLOSED (the listing then
+/// carries no usable id at all and no session can be revoked by id).
+pub fn handle_for(state: &AppState, id: &str) -> Option<String> {
+    let secret = {
+        let cfg = state.cfg.read().expect("lock config");
+        crate::authx::session_secret(&cfg)?
+    };
+    Some(crate::authx::session_handle(&secret, id))
+}
+
+/// SEC-100: resolve a handle against THAT user's sessions only (constant-time
+/// comparison). A raw session id — the cookie value — is not a handle and
+/// resolves to None, so it can never be used as a credential here.
+pub fn resolve_handle(state: &AppState, user: &str, handle: &str) -> Option<String> {
+    if handle.is_empty() {
+        return None;
+    }
+    let secret = {
+        let cfg = state.cfg.read().expect("lock config");
+        crate::authx::session_secret(&cfg)?
+    };
+    let file = store(state).read().expect("lock sessions");
+    file.sessions
+        .iter()
+        .filter(|s| s.user == user)
+        .find(|s| {
+            crate::authx::ct_eq(&crate::authx::session_handle(&secret, &s.id), handle)
+        })
+        .map(|s| s.id.clone())
+}
+
+/// SEC-100: revoke one session of `user` by its opaque handle.
+pub fn revoke_handle(state: &AppState, user: &str, handle: &str) -> bool {
+    match resolve_handle(state, user, handle) {
+        Some(id) => revoke(state, user, &id),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod idle_tests {
     use super::*;

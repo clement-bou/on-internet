@@ -11,6 +11,7 @@ mod domain;
 mod git;
 mod mail;
 mod manifest;
+mod nsorigin;
 mod ops;
 mod mcp;
 mod oauth;
@@ -290,9 +291,15 @@ async fn main() -> Result<()> {
     // only when backup.enabled). Needs the full state (audit ring), so it
     // is armed after the state exists, before the serve loop.
     backup::spawn_nightly_task(state.clone());
-    let app = api::router(state)
+    let app = api::router(state.clone())
         .layer(axum::middleware::from_fn(security_headers))
-        .layer(axum::middleware::from_fn(csrf_guard));
+        .layer(axum::middleware::from_fn(csrf_guard))
+        // SEC-100: outermost, so a namespace host gets its opaque 404 before
+        // any credential parsing (and before the CSRF guard's own refusal).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            namespace_origin_guard,
+        ));
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!("on-internet écoute sur {listen} (UI : http://{listen}/)");
@@ -302,6 +309,46 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// SEC-100 (issue #100): credential, consent and CSRF-bearing-shell surfaces
+/// exist on the PLATFORM hosts only (apex, admin.<base>). On a user subdomain
+/// they answer an opaque 404 — no form, no Set-Cookie, no credential check at
+/// all (so no lockout either). The cookie identity gate for everything else
+/// lives in `authx::Identity`; the owner's own dashboard (/home) stays served
+/// there, while /panel redirects to the platform host (below).
+async fn namespace_origin_guard(
+    axum::extract::State(state): axum::extract::State<store::AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().as_str().to_ascii_uppercase();
+    if let Some(ns) = authx::request_namespace(&state, req.headers()).as_deref() {
+        if crate::nsorigin::is_credential_surface(&method, &path) {
+            tracing::warn!("SEC-100: {method} {path} refused on namespace host {ns}");
+            return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
+        }
+        // SEC-100 (#100 review): the panel shell embeds the session CSRF
+        // token and most of its account actions 404 here — /panel lives on
+        // the platform host, so EVERY request (owner, foreign session or
+        // anonymous) is redirected there, path and query preserved.
+        if path == "/panel" || path.starts_with("/panel/") {
+            let pq = req
+                .uri()
+                .path_and_query()
+                .map(|v| v.as_str().to_string())
+                .unwrap_or_default();
+            let cfg = state.cfg.read().expect("lock config");
+            let target = format!("{}{}", api::platform_base(&cfg), pq);
+            if let Ok(loc) = axum::http::HeaderValue::from_str(&target) {
+                let mut resp = axum::http::StatusCode::FOUND.into_response();
+                resp.headers_mut().insert(axum::http::header::LOCATION, loc);
+                return resp;
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
@@ -358,6 +405,58 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     res
 }
 
+/// True when the request carries no `Origin` (native clients) or one that
+/// designates the host being addressed. nginx always sets
+/// X-Forwarded-Proto in production; when it is present, Origin must match
+/// scheme://authority EXACTLY (ADR-0020), with both sides normalized:
+/// lowercase + the scheme default port stripped, so a proxy forwarding
+/// `Host: host:port` matches a browser Origin that omits it.
+fn origin_matches_host(req: &axum::extract::Request) -> bool {
+    let Some(o) = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    let xf_proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    let o_scheme = o.split("://").next().unwrap_or("");
+    let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    if let Some(proto) = xf_proto {
+        authx::ct_eq(&norm_origin(proto, host), &norm_origin(o_scheme, o_host))
+    } else {
+        authx::ct_eq(&o_host.to_ascii_lowercase(), &host.to_ascii_lowercase())
+    }
+}
+
+/// SEC-100: `/oauth/login` must be reachable from a client's popup, where
+/// the Origin is absent (native client) or `null` (observed on Firefox), and
+/// from our own consent page (the request host). Any other Origin — a page of
+/// a sibling host of the base above all — is refused. `null` is accepted
+/// HERE ONLY: the general guard keeps refusing it with the CSRF token check.
+fn oauth_login_origin_ok(req: &axum::extract::Request) -> bool {
+    match req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => true,
+        Some(o) if o.eq_ignore_ascii_case("null") => true,
+        Some(_) => origin_matches_host(req),
+    }
+}
+
 /// CSRF guard: any mutating request carrying a session cookie must be
 /// same-origin (ADR-0020 — exact Origin match; the registrable-domain
 /// fallback was the SEC-1 hole, closed 2026-11-18). Hosted pages live on the
@@ -384,15 +483,30 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         .map(|c| c.contains("on-internet_session="))
         .unwrap_or(false);
 
-    // Exemption du flow OAuth (/oauth/login + /oauth/approve) : il vit dans
-    // un popup ouvert par un client tiers — les en-têtes navigateurs y
-    // sont inutilisables pour le CSRF (Origin: null constaté sur Firefox
-    // en popup ; Sec-Fetch-Site trompeur). Protections effectives :
-    // - /oauth/login : les identifiants (argon2) font autorité, le cookie
-    //   ne joue aucun rôle ;
-    // - /oauth/approve : token de consentement SIGNÉ émis uniquement dans
-    //   la page de consentement (pattern synchronizer) — un site tiers ne
-    //   peut pas le lire, donc pas de CSRF possible (cf. src/oauth.rs).
+    // SEC-100: /oauth/login is a credential form the platform serves for a
+    // client's popup, and it must not be drivable by a page of another
+    // origin — the base's own user subdomains most of all: same site, so the
+    // visitor's Domain cookie rides along, and the result would be the
+    // visitor's browser bound to the attacker's account. The check applies
+    // whether or not a session cookie is present. Sec-Fetch-Site stays
+    // unusable here (a popup reports it unreliably), so the Origin decides;
+    // absent or `null` is the popup / native-client case and stays accepted.
+    if is_mutating && path == "/oauth/login" && !oauth_login_origin_ok(&req) {
+        tracing::warn!("SEC-100: /oauth/login refused from a foreign Origin");
+        return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+    }
+
+    // OAuth flow exemption (/oauth/login + /oauth/approve): the routes live in
+    // a popup opened by a third-party client, where the browser headers are
+    // unusable for CSRF (Origin: null observed on Firefox in a popup;
+    // Sec-Fetch-Site misleading) and the form carries no session CSRF token.
+    // What protects them:
+    // - /oauth/login: the Origin check above, which applies to EVERY caller
+    //   (cookie or not) and refuses a page served by a sibling host;
+    // - /oauth/approve: the SIGNED consent token, emitted only inside the
+    //   consent page (synchronizer pattern) AND bound to the account that
+    //   presents it (#114) — a token minted on the attacker's page does not
+    //   validate against the victim's session (src/oauth.rs, ac200).
     if is_mutating && has_session_cookie && (path == "/oauth/login" || path == "/oauth/approve") {
         return next.run(req).await;
     }
@@ -416,35 +530,7 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
             .get(axum::http::header::COOKIE)
             .and_then(|v| v.to_str().ok())
             .map(|c| c.to_string());
-        let origin = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
-        let origin_ok = match origin {
-            Some(o) => {
-                // nginx always sets X-Forwarded-Proto in production; when it
-                // is present, Origin must match scheme://authority EXACTLY
-                // (ADR-0020), with both sides normalized: lowercase + the
-                // scheme default port stripped, so a proxy forwarding
-                // `Host: host:port` matches a browser Origin that omits it.
-                let xf_proto = req
-                    .headers()
-                    .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok());
-                let host = req
-                    .headers()
-                    .get(axum::http::header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let o_scheme = o.split("://").next().unwrap_or("");
-                let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-                if host.is_empty() {
-                    false
-                } else if let Some(proto) = xf_proto {
-                    authx::ct_eq(&norm_origin(proto, host), &norm_origin(o_scheme, o_host))
-                } else {
-                    authx::ct_eq(&o_host.to_ascii_lowercase(), &host.to_ascii_lowercase())
-                }
-            }
-            None => true,
-        };
+        let origin_ok = origin_matches_host(&req);
 
         if !same_origin || !origin_ok {
             tracing::warn!(
