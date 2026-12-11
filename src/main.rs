@@ -483,17 +483,17 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
     }
 
-    // Exemption du flow OAuth (/oauth/login + /oauth/approve) : il vit dans
-    // un popup ouvert par un client tiers — les en-têtes navigateurs y sont
-    // inutilisables pour le CSRF (Origin: null constaté sur Firefox en popup ;
-    // Sec-Fetch-Site trompeur), et le formulaire ne porte pas le token de la
-    // session en cours. Protections effectives :
-    // - /oauth/login : le contrôle d'Origin ci-dessus, qui s'applique à TOUT
-    //   appelant (cookie ou pas) et refuse la page d'un host frère ;
-    // - /oauth/approve : token de consentement SIGNÉ émis uniquement dans la
-    //   page de consentement (pattern synchronizer) ET lié au compte qui le
-    //   présente (#114) — un token minté sur la page de l'attaquant ne valide
-    //   pas la session de la victime (cf. src/oauth.rs, ac200).
+    // OAuth flow exemption (/oauth/login + /oauth/approve): the routes live in
+    // a popup opened by a third-party client, where the browser headers are
+    // unusable for CSRF (Origin: null observed on Firefox in a popup;
+    // Sec-Fetch-Site misleading) and the form carries no session CSRF token.
+    // What protects them:
+    // - /oauth/login: the Origin check above, which applies to EVERY caller
+    //   (cookie or not) and refuses a page served by a sibling host;
+    // - /oauth/approve: the SIGNED consent token, emitted only inside the
+    //   consent page (synchronizer pattern) AND bound to the account that
+    //   presents it (#114) — a token minted on the attacker's page does not
+    //   validate against the victim's session (src/oauth.rs, ac200).
     if is_mutating && has_session_cookie && (path == "/oauth/login" || path == "/oauth/approve") {
         return next.run(req).await;
     }

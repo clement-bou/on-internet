@@ -10089,14 +10089,9 @@ async fn ac151b_planted_foreign_cookie_does_not_lock_out_the_owner() {
     let (_, _, alice_cookie) = invited_user(&i, "alice", "alice@test.local").await;
     let (_, _, bob_cookie) = invited_user(&i, "bob", "bob@test.local").await;
     for (what, jar) in [
-        (
-            "foreign cookie first",
-            format!("on-internet_session={alice_cookie}; on-internet_session={bob_cookie}"),
-        ),
-        (
-            "owner cookie first",
-            format!("on-internet_session={bob_cookie}; on-internet_session={alice_cookie}"),
-        ),
+        // `session_cookie` already yields the whole `name=value` pair.
+        ("foreign cookie first", format!("{alice_cookie}; {bob_cookie}")),
+        ("owner cookie first", format!("{bob_cookie}; {alice_cookie}")),
     ] {
         let (st, _, body) = raw_http(&i.base, RawReq {
             method: "GET", path: "/auth/whoami", host: Some(NS100),
@@ -10107,10 +10102,9 @@ async fn ac151b_planted_foreign_cookie_does_not_lock_out_the_owner() {
         assert!(!body.contains("alice"), "ac151b: {what}: no foreign identity: {body}");
     }
     // foreign-only jar: still refused.
-    let foreign = format!("on-internet_session={alice_cookie}");
     let (st, _, body) = raw_http(&i.base, RawReq {
         method: "GET", path: "/auth/whoami", host: Some(NS100),
-        cookie: Some(foreign.as_str()),
+        cookie: Some(alice_cookie.as_str()),
         ..Default::default()
     });
     assert_eq!(st, 403, "ac151b: a foreign-only jar is refused");
@@ -10190,21 +10184,16 @@ async fn ac155b_namespace_links_are_absolute_on_the_platform_host() {
     // 2) forced-change redirect for the FLAGGED owner: absolute Location.
     let bob_flagged = |dir: &std::path::Path| {
         let p = dir.join("config.yaml");
-        let raw = std::fs::read_to_string(&p).unwrap();
-        let mut out = String::new();
-        let mut done = false;
-        for line in raw.lines() {
-            out.push_str(line);
-            out.push('\n');
-            if !done && line.trim_end() == "- name: bob" {
-                let indent = " ".repeat(line.len() - line.trim_start().len() + 2);
-                out.push_str(&indent);
-                out.push_str("must_change_password: true\n");
-                done = true;
-            }
-        }
-        assert!(done, "ac155b: bob's user block found in config.yaml");
-        std::fs::write(&p, out).unwrap();
+        // Patch through serde_yaml: the serialised layout (sequence indent,
+        // key order) is not this test's business.
+        let mut cfg: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let users = cfg["auth"]["users"].as_sequence_mut().expect("auth.users");
+        let bob = users
+            .iter_mut()
+            .find(|u| u["name"].as_str() == Some("bob"))
+            .expect("ac155b: bob's user block in config.yaml");
+        bob["must_change_password"] = serde_yaml::Value::Bool(true);
+        std::fs::write(&p, serde_yaml::to_string(&cfg).unwrap()).unwrap();
     };
     restart_with(&mut i, bob_flagged).await;
     let (st, headers, _) = raw_http(&i.base, RawReq {
