@@ -8,6 +8,15 @@ on:
 permissions:
   contents: read
 
+# SPEC-120: one in-flight run per ref. A new push cancels the superseded run
+# of the same PR instead of queueing behind it on the single self-hosted
+# runner — 61% of runner-seconds on the last 13 PRs were spent on runs whose
+# verdict was thrown away (factory-opt audit, issue #120). cd.yml keeps its
+# own group WITHOUT cancel-in-progress: a deploy is never cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # F8: changes filter — docs-only PRs skip the heavy jobs (build/clippy/test,
   # audit). Pushes to main always run everything (job skipped -> result
