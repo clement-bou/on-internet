@@ -1,4 +1,4 @@
-# AGENTS.md — on-internet agent contract (v3, 2026-11-18)
+# AGENTS.md — on-internet agent contract (v3.1, 2026-12-11)
 
 One home per info type: RULES = this file · DECISIONS = docs/adr/ · QUEUE =
 ../on-internet-doc/ROADMAP.md · INTENT = ../on-internet-doc/specs/ · HISTORY =
@@ -51,12 +51,22 @@ discipline). External vuln reports: private channel only.
 4. Features: score = impact(1-5) x urgency(1-5) / effort(1-5)
 5. Tech debt / process
 
+Keep features moving: one feature always in progress, and at most one
+security or process story beside it. Only a P0, or a hole exploitable now,
+goes over that limit.
+
 ## 3. Development rules
 
 ### 3.0 Lanes (F8)
-- Default = full cycle (below).
+- Risk decides the lane, not the files touched. Full cycle (below) when the
+  change can alter who may access what, expose secrets or private data, lose
+  data, or change CI/deploy privileges. "Security surface" and
+  "security/auth/mcp touch" mean exactly that everywhere in these rules and
+  in the ADRs. Everything else is `lane:light`, even in a sensitive file.
 - `lane:light` — label set by the owner (always honored), or by the agent
-  ONLY IF the diff is small AND touches no security/auth/mcp surface:
+  ONLY IF the diff is small AND low-risk as above, with one line in the PR
+  saying why. The reviewer may refuse and send it to the full cycle; in
+  doubt, full. The CI `spec-review:` line then links the issue. Steps:
   claim -> tests+lints green -> PR -> ONE formal review -> owner merge ->
   CD -> ROADMAP/validated-by. Skipped: spec file, spec-review, second
   reviewer. NEVER skipped: claims table, DoD tests+lints, owner merge
@@ -181,8 +191,10 @@ set the claim state to "interrupted". New sessions read claims -> handoff first.
 ## 6. Decisions & discoveries
 - Architectural or security decision -> ADR in docs/adr/NNNN-*.md with
   front-matter `status: proposed|accepted` and `supersedes` when replacing.
-- In-session discovery -> `discovery` issue (data, never silent local notes).
-- Factory gaps: fix the rule in the same session or file it; periodically
+- In-session discovery -> `discovery` issue (data, never silent local notes),
+  then back to the current story: it waits in the queue unless it is
+  exploitable now or breaks prod.
+- Factory gaps: file them, and prefer removing a rule to adding one; periodically
   verify current factory/MCP/security best practices online and fold them in
   as data. Prefer ratchet lints over big-bang rewrites.
 
