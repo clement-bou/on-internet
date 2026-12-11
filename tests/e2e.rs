@@ -9563,6 +9563,12 @@ struct RawReq<'a> {
     csrf: Option<&'a str>,
     bearer: Option<&'a str>,
     body: Option<&'a str>,
+    /// SEC-100 ac160/ac162: what a browser sends for a page of another host.
+    origin: Option<&'a str>,
+    /// SEC-100 ac160: `same-site` for a sibling host, `same-origin` for the panel.
+    sec_fetch_site: Option<&'a str>,
+    /// Any other header (e.g. the nginx internal-auth one, ac161).
+    extra: Option<(&'a str, &'a str)>,
 }
 
 /// Decode a chunked body (the refusal bodies are small but the panic/log
@@ -9605,6 +9611,15 @@ fn raw_http(base: &str, r: RawReq) -> (u16, Vec<(String, String)>, String) {
     }
     if let Some(b) = r.bearer {
         req.push_str(&format!("Authorization: Bearer {b}\r\n"));
+    }
+    if let Some(o) = r.origin {
+        req.push_str(&format!("Origin: {o}\r\n"));
+    }
+    if let Some(sfs) = r.sec_fetch_site {
+        req.push_str(&format!("Sec-Fetch-Site: {sfs}\r\n"));
+    }
+    if let Some((k, v)) = r.extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     if !body.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
@@ -9886,6 +9901,27 @@ async fn ac155_credential_surfaces_are_platform_only() {
         );
     }
     // ...and no credential was verified: no lockout, no session created.
+    // glm finding 4: prove that on the ACCOUNT BUDGET, not by inferring it
+    // from one later success. LOGIN_MAX_FAILS (5) wrong passwords on the
+    // namespace host would spend it, and the next platform attempt would
+    // answer 429 (`too many attempts`) instead of the 401 of a wrong
+    // password. The refusals happen in the outer middleware, so they cannot
+    // reach login_core at all.
+    for _ in 0..5 {
+        let (st, headers, _) = raw_http(&i.base, RawReq {
+            method: "POST", path: "/auth/login", host: Some(NS100),
+            body: Some(r#"{"login":"admin","password":"wrong"}"#), ..Default::default()
+        });
+        assert_eq!(st, 404, "ac155: refused before any credential check");
+        assert!(!headers.iter().any(|(k, _)| k == "set-cookie"), "ac155: no cookie");
+    }
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": "wrong" }))
+        .send().await.unwrap();
+    assert_eq!(
+        res.status(), 401,
+        "ac155: 5 namespace refusals left the account budget untouched (401, not 429)"
+    );
     let before = i.req("GET", "/auth/sessions").await
         .bearer_auth(&i.admin_token).send().await.unwrap()
         .json::<Value>().await.unwrap().as_array().unwrap().len();
@@ -10222,6 +10258,160 @@ async fn ac155b_namespace_links_are_absolute_on_the_platform_host() {
         "ac155b: forced-change Location falls back to the apex base"
     );
 }
+
+/// SEC-100 (ac160) — the SIBLING-host class. The attacker page runs on
+/// `bob.<base>` but addresses `admin.<base>` / the apex: Control 1 does not
+/// gate that path (the Host is a platform host and must keep working), the
+/// cookie still rides along (same site), so the controls that hold are the
+/// CSRF guard (mutation) and the Same-Origin Policy (read).
+#[tokio::test]
+async fn ac160_sibling_host_cannot_drive_platform_mutations() {
+    let i = Instance::start("sec100-sibling").await;
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie = session_cookie(&res).expect("admin session cookie");
+    let csrf = csrf_for(&i, &cookie);
+    const BODY: &str = r#"{"default_public":true}"#;
+
+    // 1) What the hosted page submits: same-site, and either no Origin at all
+    //    or its own. No CSRF token is readable from there.
+    for (label, origin) in [
+        ("no Origin", None),
+        ("Origin: the hosted page", Some("http://bob.e2e.local")),
+    ] {
+        let (st, _, body) = raw_http(&i.base, RawReq {
+            method: "PUT", path: "/auth/preferences", host: Some("admin.e2e.local"),
+            cookie: Some(&cookie), origin, sec_fetch_site: Some("same-site"),
+            body: Some(BODY), ..Default::default()
+        });
+        assert_eq!(st, 403, "ac160: {label} must not mutate on a platform host: {body}");
+        assert!(body.contains("cross-site request blocked"), "ac160: {body}");
+    }
+
+    // 2) Nothing was written: the platform host still reads the old value.
+    let (st, _, body) = raw_http(&i.base, RawReq {
+        method: "GET", path: "/auth/whoami", host: Some("admin.e2e.local"),
+        cookie: Some(&cookie), ..Default::default()
+    });
+    assert_eq!(st, 200);
+    assert!(
+        !body.contains("\"default_public\":true"),
+        "ac160: the refused sibling mutations changed nothing: {body}"
+    );
+
+    // 3) The same mutation from the platform origin, with its token: accepted
+    //    (the refusal above is about the caller, not about the route).
+    let (st, _, body) = raw_http(&i.base, RawReq {
+        method: "PUT", path: "/auth/preferences", host: Some("admin.e2e.local"),
+        cookie: Some(&cookie), csrf: Some(&csrf), origin: Some("http://admin.e2e.local"),
+        sec_fetch_site: Some("same-origin"), body: Some(BODY), ..Default::default()
+    });
+    assert_eq!(st, 200, "ac160: the platform origin with its token still mutates: {body}");
+    assert!(body.contains("\"default_public\":true"), "ac160: {body}");
+
+    // 4) A cross-origin READ is answered with no CORS grant, so the hosted
+    //    script cannot read the body even though the cookie travelled.
+    let (st, headers, _) = raw_http(&i.base, RawReq {
+        method: "GET", path: "/auth/whoami", host: Some("admin.e2e.local"),
+        cookie: Some(&cookie), origin: Some("http://bob.e2e.local"),
+        sec_fetch_site: Some("same-site"), ..Default::default()
+    });
+    assert_eq!(st, 200, "ac160: the server answers; the browser is what blocks the read");
+    assert!(
+        !headers.iter().any(|(k, _)| k.starts_with("access-control-")),
+        "ac160: no CORS header may be emitted: {headers:?}"
+    );
+}
+
+/// SEC-100 (ac161) — the accepted admin policy: an admin who is not the
+/// namespace owner gets 403 on `bob.<base>/home`, and that is a decision, not
+/// a leak — the answer is the opaque refusal, and `/auth/ns-access` keeps its
+/// owner-or-admin answer so nginx keeps deciding at the namespace root.
+#[tokio::test]
+async fn ac161_admin_not_owner_is_refused_on_namespace_home() {
+    let i = Instance::start("sec100-adminhome").await;
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie = session_cookie(&res).expect("admin session cookie");
+
+    let (st, _, body) = raw_http(&i.base, RawReq {
+        method: "GET", path: "/home?user=bob", host: Some(NS100),
+        cookie: Some(&cookie), ..Default::default()
+    });
+    assert_eq!(st, 403, "ac161: the admin dashboard does not exist on bob's host");
+    assert!(body.contains(NS100_REFUSAL), "ac161: the opaque refusal: {body}");
+    assert!(!body.contains("id=\"home\""), "ac161: no dashboard body: {body}");
+
+    // The nginx decision is untouched: owner-or-admin still answers 200 there.
+    let (st, _, _) = raw_http(&i.base, RawReq {
+        method: "GET", path: "/auth/ns-access?user=bob", host: Some(NS100),
+        cookie: Some(&cookie),
+        ..Default::default()
+    });
+    // The internal-auth gate comes first: without the header this is 403 for
+    // everyone, so present it (nginx is the only caller in production).
+    assert_eq!(st, 403, "ac161: /auth/ns-access without the internal header");
+    let (st, _, _) = raw_http(&i.base, RawReq {
+        method: "GET", path: "/auth/ns-access?user=bob", host: Some(NS100),
+        cookie: Some(&cookie),
+        extra: Some(("X-OI-Internal-Auth", i.internal_secret.as_str())),
+        ..Default::default()
+    });
+    assert_eq!(st, 200, "ac161: an admin still passes the namespace root gate");
+}
+
+/// SEC-100 (ac162) — `POST /oauth/login` was wholly exempt from the CSRF
+/// guard, so a page on a sibling host could drive it (same site: the Domain
+/// cookie rides along) and bind the visitor's browser to the attacker's
+/// account. The Origin check now applies to every caller; the popup cases
+/// (absent / `null`) keep working, and /oauth/approve stays exempt because
+/// #114 binds its consent token to the presenting account.
+#[tokio::test]
+async fn ac162_oauth_login_refuses_a_sibling_origin() {
+    let i = Instance::start("sec100-oauthlogin").await;
+    let res = i.req("POST", "/auth/login").await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie = session_cookie(&res).expect("admin session cookie");
+    let form = r#"{"login":"admin","password":"x"}"#;
+
+    // 1) From the hosted page, with and without the visitor's cookie.
+    for label in ["with the visitor's cookie", "without any cookie"] {
+        let with_cookie = label.starts_with("with");
+        let (st, headers, body) = raw_http(&i.base, RawReq {
+            method: "POST", path: "/oauth/login",
+            cookie: if with_cookie { Some(cookie.as_str()) } else { None },
+            origin: Some("http://bob.e2e.local"), sec_fetch_site: Some("same-site"),
+            body: Some(form), ..Default::default()
+        });
+        assert_eq!(st, 403, "ac162: {label} must not drive /oauth/login: {body}");
+        assert!(body.contains("cross-site request blocked"), "ac162: {body}");
+        assert!(!headers.iter().any(|(k, _)| k == "set-cookie"), "ac162: no session minted");
+        assert!(!headers.iter().any(|(k, _)| k == "location"), "ac162: no redirect");
+    }
+
+    // 2) The popup cases still pass the guard (they are not the browser CSRF
+    //    the exemption exists for): absent Origin, `Origin: null`, and the
+    //    platform origin itself.
+    let platform = i.base.clone();
+    for (label, origin) in [
+        ("absent", None),
+        ("null", Some("null")),
+        ("the platform origin", Some(platform.as_str())),
+    ] {
+        let (st, _, body) = raw_http(&i.base, RawReq {
+            method: "POST", path: "/oauth/login", cookie: Some(&cookie),
+            origin, body: Some(form), ..Default::default()
+        });
+        assert_ne!(st, 403, "ac162: {label} Origin must not be the CSRF refusal: {body}");
+        assert!(!body.contains("cross-site request blocked"), "ac162: {label}: {body}");
+    }
+}
 // ---------- SEC-107 (#107): access is checked on the page that is served ----------
 
 /// Status of an nginx access subrequest for a page of `admin`.
@@ -10404,6 +10594,9 @@ async fn ac177_mcp_off_on_either_name_is_404() {
         if let Some(on) = base { sec107_app_meta(&i, site, on); }
         if let Some(on) = exact { sec107_app_meta(&i, &pv, on); }
         assert_eq!(sec107_check(&i, SEC107_MCP, &pv, Some(&i.admin_token)).await, want, "ac177 {pv}");
+    }
+}
+
 // ---------- BUG-101 a refused rename changes nothing (#101): ac180-ac186 ----------
 
 /// App A = s.site (linked bucket, S3 key, vault grant A_KEY), app B = s.site2

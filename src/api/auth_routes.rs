@@ -1150,7 +1150,7 @@ pub(crate) async fn forgot_password(
 
 /// Domaine registrable de l'URL publique ("on-internet.cloud") ; vide si
 /// l'hôte n'est pas un vrai domaine (tests en 127.0.0.1).
-fn registrable_of(cfg: &crate::store::Config) -> String {
+pub(crate) fn registrable_of(cfg: &crate::store::Config) -> String {
     let public = cfg.server.public_url.as_deref().unwrap_or("");
     let host = public
         .trim_start_matches("https://")

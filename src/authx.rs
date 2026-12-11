@@ -348,14 +348,41 @@ pub fn request_namespace(
     headers: &axum::http::HeaderMap,
 ) -> Option<String> {
     let host = headers.get(axum::http::header::HOST)?.to_str().ok()?;
-    let bases: Vec<String> = {
+    let bases = {
         let cfg = state.cfg.read().expect("lock config");
-        cfg.environments
-            .values()
-            .filter_map(|e| e.subdomain_base.clone())
-            .collect()
+        namespace_bases(&cfg)
     };
     crate::nsorigin::namespace_of_host(host, &bases)
+}
+
+/// SEC-100 (#100 review): the bases a namespace host can sit under — every
+/// configured `environments.*.subdomain_base`, PLUS the registrable form of
+/// `server.public_url`, the fallback SEC-88's `is_user_origin` already takes.
+/// Without it a deployment that never set `subdomain_base` has no namespace
+/// host at all, so the whole gate silently does not exist while nginx keeps
+/// serving the wildcard vhost.
+pub(crate) fn namespace_bases(cfg: &crate::store::Config) -> Vec<String> {
+    let configured: Vec<String> = cfg
+        .environments
+        .values()
+        .filter_map(|e| e.subdomain_base.clone())
+        .collect();
+    namespace_bases_for(configured, &crate::api::auth_routes::registrable_of(cfg))
+}
+
+/// The pure half of `namespace_bases`: the configured bases plus the
+/// registrable fallback, which is dropped when empty or already covered.
+fn namespace_bases_for(configured: Vec<String>, registrable: &str) -> Vec<String> {
+    let registrable = crate::nsorigin::normalize_host(registrable);
+    let mut bases = configured;
+    if !registrable.is_empty()
+        && !bases
+            .iter()
+            .any(|b| crate::nsorigin::normalize_host(b) == registrable)
+    {
+        bases.push(registrable);
+    }
+    bases
 }
 
 /// SEC-100: refusal of a cookie identity that is not the namespace owner.
@@ -941,6 +968,36 @@ mod tests {
             derived_handle_key(secret),
             derived_csrf_key(secret),
             "handle and CSRF keys are separated"
+        );
+    }
+
+    /// SEC-100 (#100 review, deepseek finding 5): a config that never set
+    /// `subdomain_base` must still be gated — the registrable form of
+    /// `server.public_url` is appended, as SEC-88's `is_user_origin` does,
+    /// and an empty/failing public_url appends nothing (fail-closed is the
+    /// configured base's job, not a bogus `""` host).
+    #[test]
+    fn namespace_bases_take_the_registrable_fallback() {
+        // Nothing configured: the fallback is the only base.
+        assert_eq!(
+            namespace_bases_for(vec![], "on-internet.cloud"),
+            vec!["on-internet.cloud".to_string()]
+        );
+        // Already covered, whatever the spelling of the configured base.
+        for same in [".on-internet.cloud", "ON-INTERNET.cloud", "on-internet.cloud."] {
+            assert_eq!(
+                namespace_bases_for(vec![same.to_string()], "on-internet.cloud"),
+                vec![same.to_string()],
+                "no duplicate for {same:?}"
+            );
+        }
+        // An IP literal / single label leaves registrable_of empty: nothing added.
+        assert_eq!(namespace_bases_for(vec!["e2e.local".to_string()], ""), vec!["e2e.local".to_string()]);
+        assert!(namespace_bases_for(vec![], "").is_empty());
+        // Both kept, in order.
+        assert_eq!(
+            namespace_bases_for(vec!["e2e.local".to_string()], "example.com"),
+            vec!["e2e.local".to_string(), "example.com".to_string()]
         );
     }
 

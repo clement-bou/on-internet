@@ -418,6 +418,45 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
 /// - if an Origin header is present it must match the request's
 ///   scheme://host exactly (scheme read from X-Forwarded-Proto since
 ///   nginx terminates TLS).
+///
+/// True when the request carries no `Origin` (native clients, `null` in a
+/// popup) or one that designates the host being addressed. nginx always sets
+/// X-Forwarded-Proto in production; when it is present, Origin must match
+/// scheme://authority EXACTLY (ADR-0020), with both sides normalized:
+/// lowercase + the scheme default port stripped, so a proxy forwarding
+/// `Host: host:port` matches a browser Origin that omits it.
+fn origin_matches_host(req: &axum::extract::Request) -> bool {
+    let Some(o) = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    if o.eq_ignore_ascii_case("null") {
+        return true;
+    }
+    let xf_proto = req
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    let o_scheme = o.split("://").next().unwrap_or("");
+    let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    if let Some(proto) = xf_proto {
+        authx::ct_eq(&norm_origin(proto, host), &norm_origin(o_scheme, o_host))
+    } else {
+        authx::ct_eq(&o_host.to_ascii_lowercase(), &host.to_ascii_lowercase())
+    }
+}
+
 async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::{Method, StatusCode};
 
@@ -431,15 +470,30 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
         .map(|c| c.contains("on-internet_session="))
         .unwrap_or(false);
 
+    // SEC-100: /oauth/login is a credential form the platform serves for a
+    // client's popup, and it must not be drivable by a page of another
+    // origin — the base's own user subdomains most of all: same site, so the
+    // visitor's Domain cookie rides along, and the result would be the
+    // visitor's browser bound to the attacker's account. The check applies
+    // whether or not a session cookie is present. Sec-Fetch-Site stays
+    // unusable here (a popup reports it unreliably), so the Origin decides;
+    // absent or `null` is the popup / native-client case and stays accepted.
+    if is_mutating && path == "/oauth/login" && !origin_matches_host(&req) {
+        tracing::warn!("SEC-100: /oauth/login refused from a foreign Origin");
+        return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+    }
+
     // Exemption du flow OAuth (/oauth/login + /oauth/approve) : il vit dans
-    // un popup ouvert par un client tiers — les en-têtes navigateurs y
-    // sont inutilisables pour le CSRF (Origin: null constaté sur Firefox
-    // en popup ; Sec-Fetch-Site trompeur). Protections effectives :
-    // - /oauth/login : les identifiants (argon2) font autorité, le cookie
-    //   ne joue aucun rôle ;
-    // - /oauth/approve : token de consentement SIGNÉ émis uniquement dans
-    //   la page de consentement (pattern synchronizer) — un site tiers ne
-    //   peut pas le lire, donc pas de CSRF possible (cf. src/oauth.rs).
+    // un popup ouvert par un client tiers — les en-têtes navigateurs y sont
+    // inutilisables pour le CSRF (Origin: null constaté sur Firefox en popup ;
+    // Sec-Fetch-Site trompeur), et le formulaire ne porte pas le token de la
+    // session en cours. Protections effectives :
+    // - /oauth/login : le contrôle d'Origin ci-dessus, qui s'applique à TOUT
+    //   appelant (cookie ou pas) et refuse la page d'un host frère ;
+    // - /oauth/approve : token de consentement SIGNÉ émis uniquement dans la
+    //   page de consentement (pattern synchronizer) ET lié au compte qui le
+    //   présente (#114) — un token minté sur la page de l'attaquant ne valide
+    //   pas la session de la victime (cf. src/oauth.rs, ac200).
     if is_mutating && has_session_cookie && (path == "/oauth/login" || path == "/oauth/approve") {
         return next.run(req).await;
     }
@@ -463,35 +517,7 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
             .get(axum::http::header::COOKIE)
             .and_then(|v| v.to_str().ok())
             .map(|c| c.to_string());
-        let origin = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
-        let origin_ok = match origin {
-            Some(o) => {
-                // nginx always sets X-Forwarded-Proto in production; when it
-                // is present, Origin must match scheme://authority EXACTLY
-                // (ADR-0020), with both sides normalized: lowercase + the
-                // scheme default port stripped, so a proxy forwarding
-                // `Host: host:port` matches a browser Origin that omits it.
-                let xf_proto = req
-                    .headers()
-                    .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok());
-                let host = req
-                    .headers()
-                    .get(axum::http::header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let o_scheme = o.split("://").next().unwrap_or("");
-                let o_host = o.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-                if host.is_empty() {
-                    false
-                } else if let Some(proto) = xf_proto {
-                    authx::ct_eq(&norm_origin(proto, host), &norm_origin(o_scheme, o_host))
-                } else {
-                    authx::ct_eq(&o_host.to_ascii_lowercase(), &host.to_ascii_lowercase())
-                }
-            }
-            None => true,
-        };
+        let origin_ok = origin_matches_host(&req);
 
         if !same_origin || !origin_ok {
             tracing::warn!(
