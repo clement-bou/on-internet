@@ -17,38 +17,118 @@ use crate::store::{Config, ENV_VPS};
 
 /// Cache mémoire des méta de sites (TTL court) : le auth_request nginx
 /// déclenche un appel API par page vue, on ne doit pas SSH à chaque fois.
-static META_CACHE: std::sync::Mutex<
-    Option<std::collections::HashMap<(String, String, String), (std::time::Instant, Option<crate::providers::vps::VpsMeta>)>>,
-> = std::sync::Mutex::new(None);
+///
+/// SEC-108 (#108, ac190–ac192): a cached "no metadata" answer used to keep a
+/// just-created PRIVATE site readable for up to 30 s. The cache is now
+/// generation-guarded: every invalidation bumps a per-key generation (and
+/// invalidate_all bumps a global one), and an answer is only stored or
+/// served while the generations it was read under still hold — an in-flight
+/// reader can never re-insert a stale answer after a create/delete/convert.
+/// A `MetaGuard` additionally marks a key BUSY for the whole mutation
+/// (create/delete/convert): busy keys are never served from the cache and
+/// never stored into it, and dropping the guard invalidates the key
+/// (cancellation included).
+type MetaKey = (String, String, String);
+
+#[derive(Default)]
+struct MetaCacheState {
+    /// Per-key generation, bumped by every invalidation of that key.
+    gen: std::collections::HashMap<MetaKey, u64>,
+    /// Keys currently being mutated (create/delete/convert): no cache use.
+    busy: std::collections::HashMap<MetaKey, ()>,
+    /// Cached answers, tagged with the (key gen, global gen) they were
+    /// stored under; an entry is only served while both still match.
+    cache: Option<std::collections::HashMap<MetaKey, (u64, u64, std::time::Instant, Option<crate::providers::vps::VpsMeta>)>>,
+}
+
+static META_CACHE: std::sync::LazyLock<std::sync::Mutex<MetaCacheState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(MetaCacheState::default()));
+/// Generation of invalidate_all (namespace rename): entries stored under an
+/// older global generation are never served nor re-stored.
+static META_GLOBAL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const META_TTL_SECS: u64 = 30;
 
-pub(crate) fn invalidate_meta(env_name: &str, user: &str, site: &str) {
-    let mut guard = META_CACHE.lock().expect("lock meta cache");
-    if let Some(map) = guard.as_mut() {
-        map.remove(&(env_name.to_string(), user.to_string(), site.to_string()));
+/// Snapshot of the generations a cache answer must match to be used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetaGen {
+    key: u64,
+    global: u64,
+}
+
+fn meta_current_gen(state: &MetaCacheState, key: &MetaKey) -> MetaGen {
+    MetaGen {
+        key: state.gen.get(key).copied().unwrap_or(0),
+        global: META_GLOBAL_GEN.load(std::sync::atomic::Ordering::Relaxed),
     }
+}
+
+pub(crate) fn invalidate_meta(env_name: &str, user: &str, site: &str) {
+    let key: MetaKey = (env_name.to_string(), user.to_string(), site.to_string());
+    let mut guard = META_CACHE.lock().expect("lock meta cache");
+    if let Some(map) = guard.cache.as_mut() {
+        map.remove(&key);
+    }
+    *guard.gen.entry(key).or_insert(0) += 1;
 }
 
 /// Invalide tout le cache (renommage de namespace : toutes les pages du
-/// user changent d'identifiant).
+/// user changent d'identifiant). Bumps the GLOBAL generation: in-flight
+/// readers of ANY key can never re-insert their pre-rename answer.
 pub(crate) fn invalidate_all() {
     let mut guard = META_CACHE.lock().expect("lock meta cache");
-    *guard = None;
+    guard.cache = None;
+    META_GLOBAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SEC-108: busy guard around a site mutation (create/delete/convert).
+/// While held, the key is neither served from nor stored into the cache;
+/// dropping it invalidates the key (bumping its generation), cancellation
+/// included. Hold it across the whole mutation, awaits included.
+pub(crate) struct MetaGuard {
+    key: MetaKey,
+}
+
+pub(crate) fn meta_guard(env_name: &str, user: &str, site: &str) -> MetaGuard {
+    let key: MetaKey = (env_name.to_string(), user.to_string(), site.to_string());
+    let mut guard = META_CACHE.lock().expect("lock meta cache");
+    guard.busy.insert(key.clone(), ());
+    MetaGuard { key }
+}
+
+impl Drop for MetaGuard {
+    fn drop(&mut self) {
+        let mut guard = META_CACHE.lock().expect("lock meta cache");
+        guard.busy.remove(&self.key);
+        if let Some(map) = guard.cache.as_mut() {
+            map.remove(&self.key);
+        }
+        *guard.gen.entry(std::mem::take(&mut self.key)).or_insert(0) += 1;
+    }
 }
 
 pub(crate) async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: &str) -> Result<Option<crate::providers::vps::VpsMeta>, String> {
-    let key = (env_name.to_string(), user.to_string(), site.to_string());
-    {
+    let key: MetaKey = (env_name.to_string(), user.to_string(), site.to_string());
+    // Busy (mutation in flight): no cache read — fetch fresh below, and
+    // remember never to store while busy.
+    let gen_before: Option<MetaGen> = {
         let guard = META_CACHE.lock().expect("lock meta cache");
-        if let Some(map) = guard.as_ref() {
-            if let Some((at, meta)) = map.get(&key) {
-                if at.elapsed().as_secs() < META_TTL_SECS {
+        if guard.busy.contains_key(&key) {
+            None
+        } else {
+            let gen = meta_current_gen(&guard, &key);
+            if let Some((kgen, ggen, at, meta)) = guard
+                .cache
+                .as_ref()
+                .and_then(|m| m.get(&key))
+            {
+                if *kgen == gen.key && *ggen == gen.global && at.elapsed().as_secs() < META_TTL_SECS {
                     return Ok(meta.clone());
                 }
             }
+            Some(gen)
         }
-    }
+    };
     let env = match cfg.environments.get(env_name) {
         Some(e) => e,
         None => return Ok(None),
@@ -65,9 +145,15 @@ pub(crate) async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: 
         None
     };
     let mut guard = META_CACHE.lock().expect("lock meta cache");
-    guard
-        .get_or_insert_with(Default::default)
-        .insert(key, (std::time::Instant::now(), meta.clone()));
+    // SEC-108: store only if the key is not busy and no invalidation
+    // (targeted or global) happened since before the read — an in-flight
+    // reader cannot resurrect a pre-mutation answer.
+    if !guard.busy.contains_key(&key) && Some(meta_current_gen(&guard, &key)) == gen_before {
+        guard
+            .cache
+            .get_or_insert_with(Default::default)
+            .insert(key, (gen_before.unwrap().key, gen_before.unwrap().global, std::time::Instant::now(), meta.clone()));
+    }
     Ok(meta)
 }
 
@@ -292,3 +378,116 @@ mod s6_tests {
     }
 }
 
+
+#[cfg(test)]
+mod sec108_tests {
+    use super::*;
+
+    /// The three tests below share the process-global META_CACHE: they are
+    /// serialized (and survive a poisoned lock from a failed sibling).
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cfg() -> Config {
+        // One kubernetes environment: cached_meta fetches no VPS meta (None)
+        // and the storage/serving logic is exercised without SSH.
+        serde_yaml::from_str(
+            "server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\nenvironments:\n  k:\n    type: kubernetes\n",
+        )
+        .unwrap()
+    }
+
+    fn reset() {
+        let mut st = META_CACHE.lock().expect("lock meta cache");
+        *st = MetaCacheState::default();
+        META_GLOBAL_GEN.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// SEC-108 (#108, ac190): an answer stored under an older generation is
+    /// never served again after an invalidation, and the fetch that follows
+    /// re-stores under the CURRENT generation only.
+    #[tokio::test]
+    async fn stale_generation_is_never_served() {
+        let _serial = test_lock();
+        reset();
+        let key: MetaKey = ("k".into(), "u".into(), "s".into());
+        {
+            let mut st = META_CACHE.lock().expect("lock meta cache");
+            st.cache.get_or_insert_with(Default::default).insert(
+                key.clone(),
+                (0, 0, std::time::Instant::now(), Some(crate::providers::vps::VpsMeta { public: true, ..Default::default() })),
+            );
+        }
+        invalidate_meta("k", "u", "s"); // bumps the key generation to 1
+        // The stale public:true answer must NOT be served: the fresh fetch
+        // (kubernetes env -> None) answers instead.
+        let got = cached_meta(&cfg(), "k", "u", "s").await.unwrap();
+        assert!(got.is_none(), "stale entry must not be served: {got:?}");
+        // And the cache now holds the fresh (generation-matching) answer.
+        {
+            let st = META_CACHE.lock().expect("lock meta cache");
+            let (_, _, _, meta) = st.cache.as_ref().unwrap().get(&key).unwrap();
+            assert!(meta.is_none());
+        }
+    }
+
+    /// SEC-108 (ac190/ac192): while a mutation holds the busy guard, the
+    /// key is neither served from nor stored into the cache; dropping the
+    /// guard invalidates it (cancellation included) and bumps the
+    /// generation, so a reader that started before the mutation cannot
+    /// re-insert its answer afterwards.
+    #[tokio::test]
+    async fn busy_guard_blocks_store_and_drop_invalidates() {
+        let _serial = test_lock();
+        reset();
+        let cfg = cfg();
+        {
+            let _g = meta_guard("k", "u", "s");
+            let got = cached_meta(&cfg, "k", "u", "s").await.unwrap();
+            assert!(got.is_none());
+            let st = META_CACHE.lock().expect("lock meta cache");
+            assert!(
+                st.cache.as_ref().map(|m| m.is_empty()).unwrap_or(true),
+                "busy key must not be stored"
+            );
+        } // guard dropped: invalidation
+        let gen_after = {
+            let st = META_CACHE.lock().expect("lock meta cache");
+            assert!(st.busy.is_empty(), "guard drop must clear busy");
+            st.gen.get(&("k".into(), "u".into(), "s".into())).copied().unwrap_or(0)
+        };
+        assert!(gen_after >= 1, "guard drop must bump the generation");
+        // A clean store still works after the mutation window (ac192).
+        let got = cached_meta(&cfg, "k", "u", "s").await.unwrap();
+        assert!(got.is_none());
+        let st = META_CACHE.lock().expect("lock meta cache");
+        assert_eq!(st.cache.as_ref().unwrap().len(), 1, "post-guard read is cached again");
+    }
+
+    /// SEC-108 (ac192): a fresh, generation-matching entry is served from
+    /// the cache (the 30 s read-once property survives the migration).
+    #[tokio::test]
+    async fn fresh_generation_is_served_without_refetch() {
+        let _serial = test_lock();
+        reset();
+        let cfg = cfg();
+        let first = cached_meta(&cfg, "k", "u", "s").await.unwrap();
+        assert!(first.is_none());
+        // Hand-craft a generation-matching Some(..) answer, as a VPS fetch
+        // would have produced it.
+        let key: MetaKey = ("k".into(), "u".into(), "s".into());
+        {
+            let mut st = META_CACHE.lock().expect("lock meta cache");
+            let gen = meta_current_gen(&st, &key);
+            st.cache.get_or_insert_with(Default::default).insert(
+                key.clone(),
+                (gen.key, gen.global, std::time::Instant::now(), Some(crate::providers::vps::VpsMeta { public: false, ..Default::default() })),
+            );
+        }
+        let second = cached_meta(&cfg, "k", "u", "s").await.unwrap();
+        assert!(second.is_some(), "generation-matching entry must be served from the cache");
+    }
+}

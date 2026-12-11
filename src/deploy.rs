@@ -159,6 +159,11 @@ async fn create_site_impl(
     // vhost admin.<domaine> est de toute façon shadowé par le panel admin.
     crate::domain::validate_name(ns_user)?;
     validate_site_name(name)?;
+    // SEC-108 (#108, ac190): busy guard for the whole creation — the
+    // metadata cache neither serves nor stores this key while its metadata
+    // is being written; dropping it invalidates the key (a failed create
+    // clears the window too, cancellation included).
+    let _meta_guard = crate::access::meta_guard(target.name, ns_user, name);
     // Kind d'artefact (ADR-0011) : le CONTRAT v1 est figé ici. `app`
     // valide son dossier projet (Dockerfile + sources + bornes) puis
     // refuse proprement tant que le runtime conteneur n'est pas livré —
@@ -355,6 +360,10 @@ pub async fn convert_site(
     crate::domain::validate_name(name)?;
     let env = resolve_site_env(cfg, requested_env, ns_user, name).await?;
     let status = site_status(cfg, ns_user, name).await?;
+    // SEC-108 (ac190/ac191): busy guard for the whole conversion (the kind
+    // changes, the metadata is rewritten): the cache neither serves nor
+    // stores this key while it is mutating; dropping it invalidates.
+    let _meta_guard = crate::access::meta_guard(&status.environment, ns_user, name);
     let public = status.public;
     let info = SiteInfo {
         name: name.to_string(),
@@ -807,16 +816,28 @@ pub async fn delete_site(
 ) -> Result<()> {
     validate_name(name)?;
     crate::domain::validate_name(user)?;
-    let env = match requested_env {
-        Some(_) => Target::resolve(cfg, requested_env)?.env,
+    let (env_name, env) = match requested_env {
+        Some(_) => {
+            let target = Target::resolve(cfg, requested_env)?;
+            (target.name.to_string(), target.env)
+        }
         None => match site_status(cfg, user, name).await {
-            Ok(status) => cfg
-                .environments
-                .get(&status.environment)
-                .ok_or_else(|| anyhow!("environnement inconnu: {}", status.environment))?,
+            Ok(status) => {
+                let env_name = status.environment.clone();
+                let env = cfg
+                    .environments
+                    .get(&env_name)
+                    .ok_or_else(|| anyhow!("environnement inconnu: {env_name}"))?;
+                (env_name, env)
+            }
             Err(_) => return Ok(()), // introuvable : idempotent
         },
     };
+    // SEC-108 (#108, ac191): busy guard for the whole deletion — the cache
+    // neither serves nor stores this key while the site is being removed;
+    // dropping it invalidates (a freed name cannot serve a stale answer to
+    // a recreated private site).
+    let _meta_guard = crate::access::meta_guard(&env_name, user, name);
     match env.type_.as_str() {
         ENV_KUBERNETES => {
             let client = kube_client_for(env).await?;

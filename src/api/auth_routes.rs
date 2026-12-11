@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use crate::authx::{self, AdminOnly, AuthUser, Identity, OptionalIdentity, ROLE_ADMIN, ROLE_USER};
 use crate::store::AppState;
 
-use super::{cookie_domain, persist, secure_request};
+use super::{cookie_domain, secure_request};
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
@@ -651,17 +651,31 @@ pub(crate) fn login_core(
             }
             return Err((StatusCode::UNAUTHORIZED, "totp_required".to_string()));
         }
-        let mut cfg2 = cfg.clone();
-        if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == user_name) {
-            if let Some(c) = totp_counter.filter(|_| totp_ok) {
-                u.totp_last_counter = Some(c);
-                u.totp_step_up = true;
-            }
-            if let Some(hash) = recovery_hash.filter(|_| recovery_ok) {
-                u.totp_recovery.retain(|r| !authx::ct_eq(r, &hash));
+        // SEC-batch-2 (#70): the TOTP counter / recovery-consumption write
+        // runs under the WRITE lock with persist_or_revert — the old
+        // read-clone/persist could write a stale whole config back and
+        // resurrect a concurrent demotion (role: admin).
+        {
+            let mut wcfg = state.cfg.write().expect("lock config");
+            if let Some(u) = wcfg.auth.users.iter_mut().find(|u| u.name == user_name) {
+                let (old_counter, old_step_up, old_recovery) =
+                    (u.totp_last_counter, u.totp_step_up, u.totp_recovery.clone());
+                if let Some(c) = totp_counter.filter(|_| totp_ok) {
+                    u.totp_last_counter = Some(c);
+                    u.totp_step_up = true;
+                }
+                if let Some(hash) = recovery_hash.filter(|_| recovery_ok) {
+                    u.totp_recovery.retain(|r| !authx::ct_eq(r, &hash));
+                }
+                super::persist_or_revert(state, &mut wcfg, |c| {
+                    if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user_name) {
+                        u.totp_last_counter = old_counter;
+                        u.totp_step_up = old_step_up;
+                        u.totp_recovery = old_recovery;
+                    }
+                })?;
             }
         }
-        persist(state, cfg2)?;
     }
     // Success: failure counters reset (password + TOTP, SEC-2) — the
     // password budget under BOTH keys of this account (F4): the raw
@@ -771,26 +785,38 @@ pub(crate) async fn set_email(
     }
     // SEC-88: reset links go to this address, so changing it takes the password.
     require_step_up(&state, &headers, &identity.name, &req.step_up, true)?;
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    if cfg
-        .auth
-        .users
-        .iter()
-        .any(|u| u.name != identity.name
-            && u.email.as_deref().map(|e| e.eq_ignore_ascii_case(&email)).unwrap_or(false))
+    // SEC-batch-2 (#70): the mutation + persist run under the WRITE lock with
+    // persist_or_revert (guards re-validated inside) — the old read-clone/
+    // persist could write a stale whole config back over a concurrent
+    // demotion. The grant re-point below (SSH) stays outside the lock.
     {
-        return Err((
-            StatusCode::CONFLICT,
-            "cette adresse email est déjà utilisée par un autre compte".into(),
-        ));
+        let mut cfg = state.cfg.write().expect("lock config");
+        if cfg
+            .auth
+            .users
+            .iter()
+            .any(|u| u.name != identity.name
+                && u.email.as_deref().map(|e| e.eq_ignore_ascii_case(&email)).unwrap_or(false))
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "this email address is already used by another account".into(),
+            ));
+        }
+        let user = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == identity.name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
+        let old_here = user.email.clone();
+        user.email = Some(email.clone());
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                u.email = old_here;
+            }
+        })?;
     }
-    cfg.auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == identity.name)
-        .expect("user vérifié ci-dessus")
-        .email = Some(email.clone());
-    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
 
     // Re-point des grants : chaque méta mentionnant l'ancienne adresse.
     // Les partages en attente (pending_shares) et les canaux suivent aussi.
@@ -873,35 +899,55 @@ pub(crate) async fn set_password(
     // an account without a password gets its first one by email only, which
     // also keeps a flagged account without a hash from clearing its flag (F3).
     check_password(&state, &identity.name, req.current_password.as_deref().unwrap_or(""))?;
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let user = cfg
-        .auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == identity.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    let was_flagged = user.must_change_password;
-    if let Some(existing) = &user.password_hash {
-        // G1 (#21): the flag must never be cleared without a REAL change —
-        // the new password must FAIL verification against the CURRENT hash.
-        // Same-password "changes" are rejected (also covers the voluntary
-        // flow, defense in depth).
-        if authx::verify_password(existing, &req.new_password) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "the new password must be different from the current one".into(),
-            ));
+    // SEC-batch-2 (#70): the password change + flag clear ride ONE
+    // write-locked persist with persist_or_revert (memory == disk on a
+    // failed write) — the old read-clone/persist could resurrect a stale
+    // whole config over a concurrent role change.
+    let was_flagged = {
+        let cfg = state.cfg.read().expect("lock config");
+        cfg.auth
+            .users
+            .iter()
+            .find(|u| u.name == identity.name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?
+            .must_change_password
+    };
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let user = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == identity.name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        let old_hash = user.password_hash.clone();
+        if let Some(existing) = &user.password_hash {
+            // G1 (#21): the flag must never be cleared without a REAL change —
+            // the new password must FAIL verification against the CURRENT hash.
+            // Same-password "changes" are rejected (also covers the voluntary
+            // flow, defense in depth).
+            if authx::verify_password(existing, &req.new_password) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "the new password must be different from the current one".into(),
+                ));
+            }
         }
+        user.password_hash = Some(
+            authx::hash_password(&req.new_password)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        );
+        // G1 atomicity: the flag clear and the re-hash ride the SAME config
+        // write below — no intermediate persisted state can keep the old
+        // password with the flag gone (or the reverse).
+        user.must_change_password = false;
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                u.password_hash = old_hash;
+                u.must_change_password = was_flagged;
+            }
+        })?;
     }
-    user.password_hash = Some(
-        authx::hash_password(&req.new_password)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
-    );
-    // G1 atomicity: the flag clear and the re-hash ride the SAME config
-    // write below — no intermediate persisted state can keep the old
-    // password with the flag gone (or the reverse).
-    user.must_change_password = false;
-    persist(&state, cfg)?;
     // G4 (#21): FORCED change (flagged account): the performing session
     // SURVIVES, every OTHER session of the account is revoked; existing
     // API tokens stay valid (RQ-3 approved deviation — an agent holding a
@@ -927,7 +973,7 @@ pub(crate) async fn create_invite(
 ) -> Result<(StatusCode, Json<InviteResponse>), (StatusCode, String)> {
     let role = req.role.unwrap_or_else(|| ROLE_USER.to_string());
     if role != ROLE_ADMIN && role != ROLE_USER {
-        return Err((StatusCode::BAD_REQUEST, format!("rôle inconnu: {role}")));
+        return Err((StatusCode::BAD_REQUEST, format!("unknown role: {role}")));
     }
     let name = req.name.trim().to_string();
     let email = req.email.trim().to_string();
@@ -941,61 +987,71 @@ pub(crate) async fn create_invite(
     if let Err(e) = crate::domain::validate_username(&name) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
-        ));
-    }
-    if cfg.auth.users.iter().any(|u| u.name == name) {
-        return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
-    }
-    if cfg
-        .auth
-        .users
-        .iter()
-        .any(|u| u.email.as_deref() == Some(email.as_str()))
-    {
-        return Err((StatusCode::CONFLICT, "cet email est déjà utilisé".into()));
-    }
-    cfg.auth.users.push(AuthUser {
-        name: name.clone(),
-        email: Some(email),
-        invited_by: Some(admin.0.name.clone()),
-        role: role.clone(),
-        password_hash: None,
-        tokens: vec![],
-        token_hash: None,
-        reset_token_hash: None,
-        mcp_login_hash: None,
-        max_sites: None, // le PROFIL décide (ADR-0012)
-        profile: None,
-        totp_secret: None,
-        totp_pending_secret: None,
-        totp_recovery: vec![],
-        required_totp: false,
-        must_change_password: false,
-        totp_last_counter: None,
-        totp_step_up: false,
-        default_public: false,
+    // SEC-batch-2 (#70 + #99): the invited account is registered under the
+    // WRITE lock with persist_or_revert (guards re-validated inside — the
+    // old read-clone/persist could resurrect a stale whole config), and a
+    // name that still owns a former account's resources is refused
+    // (ac202: a freed name is only reusable once clean).
+    let (invite_url, emailed_to) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "email delivery disabled — configure SMTP in the admin panel".into(),
+            ));
+        }
+        if cfg.auth.users.iter().any(|u| u.name == name) {
+            return Err((StatusCode::CONFLICT, "this user already exists".into()));
+        }
+        if cfg
+            .auth
+            .users
+            .iter()
+            .any(|u| u.email.as_deref() == Some(email.as_str()))
+        {
+            return Err((StatusCode::CONFLICT, "this email is already in use".into()));
+        }
+        if super::name_owns_leftovers(&cfg, &name) {
+            return Err((
+                StatusCode::CONFLICT,
+                "this name still owns resources (buckets, S3 keys or secrets) from a former account — delete them first".into(),
+            ));
+        }
+        cfg.auth.users.push(AuthUser {
+            name: name.clone(),
+            email: Some(email.clone()),
+            invited_by: Some(admin.0.name.clone()),
+            role: role.clone(),
+            password_hash: None,
+            tokens: vec![],
+            token_hash: None,
+            reset_token_hash: None,
+            mcp_login_hash: None,
+            max_sites: None, // the profile decides (ADR-0012)
+            profile: None,
+            totp_secret: None,
+            totp_pending_secret: None,
+            totp_recovery: vec![],
+            required_totp: false,
+            must_change_password: false,
+            totp_last_counter: None,
+            totp_step_up: false,
+            default_public: false,
 
-    });
-    let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
-    let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
-    let email = cfg
-        .auth
-        .users
-        .iter()
-        .find(|u| u.name == name)
-        .and_then(|u| u.email.clone());
-    let invite_url = format!("{}/auth/accept?token={token}", apex_base(&cfg));
-    persist(&state, cfg)?;
+        });
+        let secret = authx::session_secret(&cfg)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
+        let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
+        let invite_url = format!("{}/auth/accept?token={token}", apex_base(&cfg));
+        let emailed_to = email.clone();
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            c.auth.users.retain(|u| u.name != name);
+        })?;
+        (invite_url, emailed_to)
+    };
     // Magic link par email UNIQUEMENT : le lien n'est jamais retourné au
     // panel. L'envoi reste en tâche de fond, l'admin voit la confirmation.
-    let to = email.clone().unwrap_or_default();
-    let emailed_to = to.clone();
+    let to = emailed_to.clone();
     let cfg2 = state.cfg.read().expect("lock config").clone();
     tokio::spawn(async move {
         if let Err(e) = crate::mail::send_invite(&cfg2, &to, &invite_url).await {
@@ -1016,35 +1072,49 @@ pub(crate) async fn create_reset(
     headers: HeaderMap,
     Json(req): Json<ResetRequest>,
 ) -> Result<Json<ResetResponse>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "livraison email désactivée — configurez le SMTP dans le panel admin".into(),
-        ));
-    }
-    let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
-    let user = cfg
-        .auth
-        .users
-        .iter()
-        .find(|u| u.name == req.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    let to = user
-        .email
-        .clone()
-        .ok_or_else(|| (StatusCode::CONFLICT, "cet utilisateur n'a pas d'email".to_string()))?;
-    let reset_url = issue_reset_link(&mut cfg, &secret, &req.name);
-    persist(&state, cfg)?;
-    let emailed_to = to.clone();
+    // SEC-batch-2 (#70): the one-shot reset hash is minted under the WRITE
+    // lock with persist_or_revert — the old read-clone/persist could write a
+    // stale whole config back over a concurrent role change.
+    let (reset_url, emailed_to) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "email delivery disabled — configure SMTP in the admin panel".into(),
+            ));
+        }
+        let secret = authx::session_secret(&cfg)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
+        let (to, old_hash) = {
+            let user = cfg
+                .auth
+                .users
+                .iter()
+                .find(|u| u.name == req.name)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+            (
+                user.email
+                    .clone()
+                    .ok_or_else(|| (StatusCode::CONFLICT, "this user has no email".to_string()))?,
+                user.reset_token_hash.clone(),
+            )
+        };
+        let reset_url = issue_reset_link(&mut cfg, &secret, &req.name);
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == req.name) {
+                u.reset_token_hash = old_hash;
+            }
+        })?;
+        (reset_url, to)
+    };
+    let emailed_out = emailed_to.clone();
     let cfg2 = state.cfg.read().expect("lock config").clone();
     tokio::spawn(async move {
-        if let Err(e) = crate::mail::send_reset(&cfg2, &to, &reset_url).await {
+        if let Err(e) = crate::mail::send_reset(&cfg2, &emailed_to, &reset_url).await {
             tracing::warn!("reset email: {e}");
         }
     });
-    Ok(Json(ResetResponse { emailed_to }))
+    Ok(Json(ResetResponse { emailed_to: emailed_out }))
 }
 
 /// Signe le magic link de reset (one-shot, TTL 1 h), stocke son hash sur
@@ -1107,40 +1177,62 @@ pub(crate) async fn forgot_password(
     if login.is_empty() || login.len() > 254 {
         return Err((StatusCode::BAD_REQUEST, "identifiant invalide".into()));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
-        // État GLOBAL de la plateforme (rien à énumérer) : signal honnête.
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "livraison email désactivée".into(),
-        ));
-    }
+    // SEC-batch-2 (#70): the one-shot reset hash is minted under the WRITE
+    // lock with persist_or_revert (no read-clone/persist window); the
+    // anti-enumeration shape is unchanged — same generic answer everywhere.
     let generic = || Json(ForgotResponse { ok: true });
-    if !forgot_gate(&format!("login:{login}"), true)
-        || !forgot_gate(&format!("ip:{}", trusted_ip(&headers)), false)
+    let mut pending_mail: Option<(String, String)> = None;
     {
-        return Ok(generic());
-    }
-    if let Some(u) = cfg
-        .auth
-        .users
-        .iter()
-        .find(|u| {
-            u.email.as_deref().map(str::to_lowercase) == Some(login.clone())
-                || u.name.to_lowercase() == login
-        })
-        .cloned()
-    {
-        if let (Some(to), Some(secret)) = (u.email.clone(), authx::session_secret(&cfg)) {
-            let reset_url = issue_reset_link(&mut cfg, &secret, &u.name);
-            persist(&state, cfg)?;
-            let cfg2 = state.cfg.read().expect("lock config").clone();
-            tokio::spawn(async move {
-                if let Err(e) = crate::mail::send_reset(&cfg2, &to, &reset_url).await {
-                    tracing::warn!("forgot-password email: {e}");
-                }
-            });
+        let mut cfg = state.cfg.write().expect("lock config");
+        if !cfg.smtp.enabled || cfg.smtp.host.is_empty() {
+            // GLOBAL platform state (nothing to enumerate): honest signal.
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "email delivery disabled".into(),
+            ));
         }
+        if !forgot_gate(&format!("login:{login}"), true)
+            || !forgot_gate(&format!("ip:{}", trusted_ip(&headers)), false)
+        {
+            return Ok(generic());
+        }
+        let Some(u) = cfg
+            .auth
+            .users
+            .iter()
+            .find(|u| {
+                u.email.as_deref().map(str::to_lowercase) == Some(login.clone())
+                    || u.name.to_lowercase() == login
+            })
+            .cloned()
+        else {
+            return Ok(generic());
+        };
+        if let (Some(to), Some(secret)) = (u.email.clone(), authx::session_secret(&cfg)) {
+            let user_name = u.name.clone();
+            let old_hash = u.reset_token_hash.clone();
+            let reset_url = issue_reset_link(&mut cfg, &secret, &user_name);
+            if let Err(e) = super::persist_or_revert(&state, &mut cfg, |c| {
+                if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user_name) {
+                    u.reset_token_hash = old_hash;
+                }
+            }) {
+                tracing::warn!("forgot-password persist: {e:?}");
+            } else {
+                // The mail task inputs escape the locked block; the spawn
+                // happens AFTER the guard is released (reading the config
+                // under the write guard would deadlock).
+                pending_mail = Some((to, reset_url));
+            }
+        }
+    }
+    if let Some((to, reset_url)) = pending_mail {
+        let cfg2 = state.cfg.read().expect("lock config").clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::mail::send_reset(&cfg2, &to, &reset_url).await {
+                tracing::warn!("forgot-password email: {e}");
+            }
+        });
     }
     Ok(generic())
 }
@@ -1231,18 +1323,29 @@ pub(crate) async fn mcp_login_link(
             );
         }
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let secret = authx::session_secret(&cfg).ok_or("secret de session absent")?;
-    let token = authx::sign_token(&secret, "mcplogin", user, authx::MCP_LOGIN_TTL_SECS);
-    let u = cfg
-        .auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == user)
-        .ok_or("utilisateur introuvable")?;
-    u.mcp_login_hash = Some(authx::hash_token(&token));
-    let target = ui_next_target(&cfg, user, next);
-    crate::store::persist(state, cfg).map_err(|m| m)?;
+    // SEC-batch-2 (#70): the one-shot link hash is minted under the WRITE
+    // lock with persist_or_revert — no read-clone/persist window.
+    let (token, target) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let secret = authx::session_secret(&cfg).ok_or("missing session secret")?;
+        let token = authx::sign_token(&secret, "mcplogin", user, authx::MCP_LOGIN_TTL_SECS);
+        let u = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == user)
+            .ok_or("utilisateur introuvable")?;
+        let old_hash = u.mcp_login_hash.take();
+        u.mcp_login_hash = Some(authx::hash_token(&token));
+        let target = ui_next_target(&cfg, user, next);
+        super::persist_or_revert(state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user) {
+                u.mcp_login_hash = old_hash;
+            }
+        })
+        .map_err(|(_, m)| m)?;
+        (token, target)
+    };
     let base = apex_base(&state.cfg.read().expect("lock config").clone());
     Ok(format!(
         "{base}/auth/mcp-login?token={token}&next={}",
@@ -1263,30 +1366,39 @@ pub(crate) async fn mcp_login(
     headers: HeaderMap,
     Query(q): Query<McpLoginQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".into()))?;
-    let (purpose, user_name) = authx::verify_token(&secret, &q.token)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()))?;
-    if purpose != "mcplogin" {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide".into()));
-    }
-    // One-shot : le hash stocké est consommé (un replay -> 401).
-    {
-        let u = cfg
-            .auth
-            .users
-            .iter_mut()
-            .find(|u| u.name == user_name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".into()))?;
-        let expected = u.mcp_login_hash.take().unwrap_or_default();
+    // SEC-batch-2 (#70): the one-shot consumption runs under the WRITE
+    // lock with persist_or_revert — no read-clone/persist window.
+    let (user_name, target, domain) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let secret = authx::session_secret(&cfg)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".into()))?;
+        let (purpose, user_name) = authx::verify_token(&secret, &q.token)
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid or expired link".into()))?;
+        if purpose != "mcplogin" {
+            return Err((StatusCode::UNAUTHORIZED, "lien invalide".into()));
+        }
+        // One-shot: the stored hash is consumed (a replay -> 401).
+        let expected = {
+            let u = cfg
+                .auth
+                .users
+                .iter_mut()
+                .find(|u| u.name == user_name)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".into()))?;
+            u.mcp_login_hash.take().unwrap_or_default()
+        };
         if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&q.token)) {
             return Err((StatusCode::UNAUTHORIZED, "lien invalide ou déjà utilisé".into()));
         }
-    }
-    let target = ui_next_target(&cfg, &user_name, q.next.as_deref());
-    let domain = cookie_domain(&cfg);
-    crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+        let target = ui_next_target(&cfg, &user_name, q.next.as_deref());
+        let domain = cookie_domain(&cfg);
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user_name) {
+                u.mcp_login_hash = Some(expected);
+            }
+        })?;
+        (user_name, target, domain)
+    };
     let session = crate::sessions::create(
         &state,
         &user_name,
@@ -1319,47 +1431,62 @@ pub(crate) async fn accept_invite(
             "mot de passe trop court (8 caractères minimum)".into(),
         ));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
-    let (purpose, user_name) = authx::verify_token(&secret, &req.token)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()))?;
-    let role = {
+    // SEC-batch-2 (#70): the whole accept (hash consumption, password set,
+    // token revocation) runs under the WRITE lock with persist_or_revert —
+    // the old read-clone/persist could write a stale whole config back
+    // (and resurrect a concurrent demotion).
+    let (user_name, role, domain, max_tokens) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let secret = authx::session_secret(&cfg)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
+        let (purpose, user_name) = authx::verify_token(&secret, &req.token)
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid or expired link".into()))?;
         let user = cfg
             .auth
             .users
             .iter_mut()
             .find(|u| u.name == user_name)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-        match purpose.as_str() {
-            "invite" => {
-                if user.password_hash.is_some() {
-                    return Err((
-                        StatusCode::GONE,
-                        "ce lien d'invitation a déjà été utilisé".into(),
-                    ));
+        let (old_hash, old_reset, old_tokens) =
+            (user.password_hash.clone(), user.reset_token_hash.clone(), user.tokens.clone());
+        let role = {
+            match purpose.as_str() {
+                "invite" => {
+                    if user.password_hash.is_some() {
+                        return Err((
+                            StatusCode::GONE,
+                            "this invitation link has already been used".into(),
+                        ));
+                    }
                 }
-            }
-            "reset" => {
-                let expected = user.reset_token_hash.take().unwrap_or_default();
-                if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&req.token)) {
-                    return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+                "reset" => {
+                    let expected = user.reset_token_hash.take().unwrap_or_default();
+                    if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&req.token)) {
+                        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
+                    }
+                    // M2: a password reset also revokes the user's API tokens
+                    // (a token thief does not survive the reset).
+                    user.tokens.clear();
                 }
-                // M2 : un reset de mot de passe invalide aussi les tokens API
-                // de l'utilisateur (un voleur de token ne survit pas au reset).
-                user.tokens.clear();
+                _ => return Err((StatusCode::UNAUTHORIZED, "lien invalide".into())),
             }
-            _ => return Err((StatusCode::UNAUTHORIZED, "lien invalide".into())),
-        }
-        user.password_hash = Some(
-            authx::hash_password(&req.password)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
-        );
-        user.role.clone()
+            user.password_hash = Some(
+                authx::hash_password(&req.password)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            );
+            user.role.clone()
+        };
+        let domain = cookie_domain(&cfg);
+        let max_tokens = cfg.auth.max_tokens_per_user;
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user_name) {
+                u.password_hash = old_hash;
+                u.reset_token_hash = old_reset;
+                u.tokens = old_tokens;
+            }
+        })?;
+        (user_name, role, domain, max_tokens)
     };
-    let domain = cookie_domain(&cfg);
-    let max_tokens = cfg.auth.max_tokens_per_user;
-    persist(&state, cfg)?;
     // M2 : (re)définir le mot de passe révoque les sessions existantes.
     crate::sessions::revoke_all(&state, &user_name);
     let session = crate::sessions::create(
@@ -1475,20 +1602,29 @@ pub(crate) async fn totp_setup(
     State(state): State<AppState>,
     identity: Identity,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let user = cfg
-        .auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == identity.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    if user.totp_secret.is_some() {
-        return Err((StatusCode::CONFLICT, "la 2FA est déjà activée".to_string()));
-    }
-    let secret = authx::generate_totp_secret();
-    user.totp_pending_secret = Some(secret.clone());
-    let uri = authx::otpauth_uri(&identity.name, &secret);
-    persist(&state, cfg)?;
+    // SEC-batch-2 (#70): the pending secret is minted under the WRITE lock
+    // with persist_or_revert — no read-clone/persist window.
+    let (secret, uri) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let user = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == identity.name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        if user.totp_secret.is_some() {
+            return Err((StatusCode::CONFLICT, "2FA is already enabled".to_string()));
+        }
+        let secret = authx::generate_totp_secret();
+        let old_pending = user.totp_pending_secret.replace(secret.clone());
+        let uri = authx::otpauth_uri(&identity.name, &secret);
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                u.totp_pending_secret = old_pending;
+            }
+        })?;
+        (secret, uri)
+    };
     Ok(Json(serde_json::json!({ "secret": secret, "otpauth_uri": uri })))
 }
 
@@ -1502,28 +1638,48 @@ pub(crate) async fn totp_enable(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // SEC-88: whoever confirms the seed may later prove it, so it takes the password.
     require_step_up(&state, &headers, &identity.name, &req.step_up, true)?;
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let user = cfg
-        .auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == identity.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    let pending = user
-        .totp_pending_secret
-        .clone()
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "aucun setup en cours".to_string()))?;
-    let counter = authx::verify_totp(&pending, &req.code)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "code invalide".to_string()))?;
-    user.totp_secret = Some(pending);
-    user.totp_pending_secret = None;
-    // Le compteur accepté est mémorisé : pas de rejeu du même code (M1).
-    user.totp_last_counter = Some(counter);
-    user.totp_step_up = true;
-    claim_totp_counter(&identity.name, counter, None);
-    let codes = authx::generate_recovery_codes();
-    user.totp_recovery = codes.iter().map(|(_, h)| h.clone()).collect();
-    persist(&state, cfg)?;
+    // SEC-batch-2 (#70): the activation runs under the WRITE lock with
+    // persist_or_revert — no read-clone/persist window.
+    let codes = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let user = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == identity.name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        let pending = user
+            .totp_pending_secret
+            .clone()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "aucun setup en cours".to_string()))?;
+        let counter = authx::verify_totp(&pending, &req.code)
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "code invalide".to_string()))?;
+        let (old_secret, old_pending, old_counter, old_step_up, old_recovery) = (
+            user.totp_secret.clone(),
+            user.totp_pending_secret.clone(),
+            user.totp_last_counter,
+            user.totp_step_up,
+            user.totp_recovery.clone(),
+        );
+        user.totp_secret = Some(pending);
+        user.totp_pending_secret = None;
+        // The accepted counter is memorized: no replay of the same code (M1).
+        user.totp_last_counter = Some(counter);
+        user.totp_step_up = true;
+        claim_totp_counter(&identity.name, counter, None);
+        let codes = authx::generate_recovery_codes();
+        user.totp_recovery = codes.iter().map(|(_, h)| h.clone()).collect();
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                u.totp_secret = old_secret;
+                u.totp_pending_secret = old_pending;
+                u.totp_last_counter = old_counter;
+                u.totp_step_up = old_step_up;
+                u.totp_recovery = old_recovery;
+            }
+        })?;
+        codes
+    };
     Ok(Json(serde_json::json!({
         "enabled": true,
         "recovery_codes": codes.iter().map(|(d, _)| d).collect::<Vec<_>>(),
@@ -1539,18 +1695,35 @@ pub(crate) async fn totp_disable(
 ) -> Result<StatusCode, (StatusCode, String)> {
     refuse_user_origin(&state, &headers)?;
     check_password(&state, &identity.name, &req.password)?;
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let user = cfg
-        .auth
-        .users
-        .iter_mut()
-        .find(|u| u.name == identity.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
-    user.totp_secret = None;
-    user.totp_step_up = false;
-    user.totp_pending_secret = None;
-    user.totp_recovery = vec![];
-    persist(&state, cfg)?;
+    // SEC-batch-2 (#70): the deactivation runs under the WRITE lock with
+    // persist_or_revert — no read-clone/persist window.
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let user = cfg
+            .auth
+            .users
+            .iter_mut()
+            .find(|u| u.name == identity.name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        let (old_secret, old_step_up, old_pending, old_recovery) = (
+            user.totp_secret.clone(),
+            user.totp_step_up,
+            user.totp_pending_secret.clone(),
+            user.totp_recovery.clone(),
+        );
+        user.totp_secret = None;
+        user.totp_step_up = false;
+        user.totp_pending_secret = None;
+        user.totp_recovery = vec![];
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == identity.name) {
+                u.totp_secret = old_secret;
+                u.totp_step_up = old_step_up;
+                u.totp_pending_secret = old_pending;
+                u.totp_recovery = old_recovery;
+            }
+        })?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1569,9 +1742,9 @@ pub(crate) async fn accept_info(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config");
     let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
     let Some((purpose, name)) = authx::verify_token(&secret, &q.token) else {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".to_string()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".to_string()));
     };
     let user = cfg
         .auth
@@ -1644,9 +1817,9 @@ pub(crate) async fn share_info(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config");
     let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
     let Some((user, _site, email, _nonce)) = authx::verify_share(&secret, &q.token) else {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
     };
     let existing = cfg.auth.users.iter().any(|u| {
         u.email
@@ -1690,7 +1863,7 @@ pub(crate) async fn share_access_page(
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret absent".to_string()))?;
     let Some((user, site, email, _nonce)) = authx::verify_share(&secret, &q.token) else {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
     };
     let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
         .await
@@ -1738,7 +1911,7 @@ pub(crate) async fn share_access_rollout(
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret absent".to_string()))?;
     let Some((user, site, email, _nonce)) = authx::verify_share(&secret, &req.token) else {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
     };
     let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
         .await
@@ -1754,10 +1927,18 @@ pub(crate) async fn share_access_rollout(
     let mut out = serde_json::Map::new();
     {
         let prefix = format!("site#{user}#{site}#{email}#");
-        let mut cfg = state.cfg.read().expect("lock config").clone();
+        // SEC-batch-2 (#70): the scoped-share token renewal/mint runs under
+        // the WRITE lock with persist_or_revert — no read-clone/persist
+        // window; a failed write reverts the live tokens (the revealed
+        // values die with the error, never half-persisted).
+        let mut cfg = state.cfg.write().expect("lock config");
         let now = crate::authx::now_epoch();
         let ttl = cfg.auth.token_ttl_secs;
+        // Hoisted before the mutable borrow: reading max_tokens_per_user
+        // through the guard would conflict with the owner borrow below.
+        let max_tokens = cfg.auth.max_tokens_per_user;
         let owner = cfg.auth.users.iter_mut().find(|u| u.name == user).unwrap();
+        let old_tokens = owner.tokens.clone();
         let mut any = false;
         for t in owner.tokens.iter_mut() {
             if t.scope.as_deref().map(|s| s.starts_with(&prefix)).unwrap_or(false) {
@@ -1773,7 +1954,7 @@ pub(crate) async fn share_access_rollout(
             // Premier reveal : mint api + mcp.
             let short = &email[..email.len().min(12)];
             for ch in ["api", "mcp"] {
-                if owner.tokens.len() >= cfg.auth.max_tokens_per_user { break; }
+                if owner.tokens.len() >= max_tokens { break; }
                 let tok = crate::authx::generate_token();
                 owner.tokens.push(crate::authx::AuthToken {
                     name: format!("share-{site}-{short}-{ch}"),
@@ -1788,7 +1969,11 @@ pub(crate) async fn share_access_rollout(
                 out.insert(ch.to_string(), serde_json::Value::String(tok));
             }
         }
-        crate::store::persist(&state, cfg).map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user) {
+                u.tokens = old_tokens;
+            }
+        })?;
     }
     Ok(Json(serde_json::json!({ "tokens": out, "note": "shown once; previous values revoked" })))
 }
@@ -1805,9 +1990,9 @@ pub(crate) async fn share_accept(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let mut cfg = state.cfg.read().expect("lock config").clone();
     let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
     let Some((user, site, email, nonce)) = authx::verify_share(&secret, &req.token) else {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide ou expiré".into()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
     };
     // Fail-fast : le lien est-il encore en attente ? (avant de créer un compte)
     let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
@@ -1867,39 +2052,65 @@ pub(crate) async fn share_accept(
             let name = req.name.clone().unwrap_or_else(|| suggested_name(&cfg, &email));
             crate::domain::validate_username(&name)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            if cfg.auth.users.iter().any(|u| u.name == name) {
-                return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
+            // An admin sharing to an email without an account: the account
+            // is created by the link — trace = the page owner. The slow
+            // site_status lookup runs BEFORE the lock (never hold a guard
+            // across an .await).
+            let invited_by = crate::deploy::site_status(&cfg, &user, &site)
+                .await
+                .ok()
+                .and_then(|st| st.owner);
+            // SEC-batch-2 (#70 + #99): the account is registered under the
+            // WRITE lock with persist_or_revert (guards re-validated inside),
+            // and a name that still owns a former account's resources is
+            // refused (ac202).
+            {
+                let mut wcfg = state.cfg.write().expect("lock config");
+                if wcfg.auth.users.iter().any(|u| u.name == name) {
+                    return Err((StatusCode::CONFLICT, "this username already exists".into()));
+                }
+                if wcfg
+                    .auth
+                    .users
+                    .iter()
+                    .any(|u| u.email.as_deref().map(|e| e.eq_ignore_ascii_case(&email)).unwrap_or(false))
+                {
+                    return Err((StatusCode::CONFLICT, "this email is already in use".into()));
+                }
+                if super::name_owns_leftovers(&wcfg, &name) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "this name still owns resources (buckets, S3 keys or secrets) from a former account — delete them first".into(),
+                    ));
+                }
+                wcfg.auth.users.push(AuthUser {
+                    name: name.clone(),
+                    email: Some(email.clone()),
+                    invited_by,
+                    role: ROLE_USER.to_string(),
+                    password_hash: Some(
+                        authx::hash_password(password)
+                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+                    ),
+                    tokens: vec![],
+                    token_hash: None,
+                    reset_token_hash: None,
+            mcp_login_hash: None,
+                    max_sites: None, // the profile decides (ADR-0012)
+                    profile: None,
+                    totp_secret: None,
+                    totp_pending_secret: None,
+                    totp_recovery: vec![],
+                    required_totp: false,
+                    must_change_password: false,
+                    totp_last_counter: None,
+                    totp_step_up: false,
+                    default_public: false,
+                });
+                super::persist_or_revert(&state, &mut wcfg, |c| {
+                    c.auth.users.retain(|u| u.name != name);
+                })?;
             }
-            cfg.auth.users.push(AuthUser {
-                name: name.clone(),
-                email: Some(email.clone()),
-                // Partage d'un admin vers un email sans compte : le compte
-                // est créé par le lien — trace = le owner de la page.
-                invited_by: crate::deploy::site_status(&cfg, &user, &site)
-                    .await
-                    .ok()
-                    .and_then(|st| st.owner),
-                role: ROLE_USER.to_string(),
-                password_hash: Some(
-                    authx::hash_password(password)
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
-                ),
-                tokens: vec![],
-                token_hash: None,
-                reset_token_hash: None,
-        mcp_login_hash: None,
-                max_sites: None, // le PROFIL décide (ADR-0012)
-                profile: None,
-                totp_secret: None,
-                totp_pending_secret: None,
-                totp_recovery: vec![],
-                required_totp: false,
-                must_change_password: false,
-                totp_last_counter: None,
-                totp_step_up: false,
-                default_public: false,
-            });
-            persist(&state, cfg.clone())?;
             (name, None)
         }
         })
@@ -2053,28 +2264,36 @@ pub(crate) async fn create_invite_request_core(
     if !authx::validate_email(&email) {
         return Err((StatusCode::BAD_REQUEST, "email invalide".into()));
     }
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    if cfg.auth.users.iter().any(|u| {
-        u.email
-            .as_deref()
-            .map(|e| e.eq_ignore_ascii_case(&email))
-            .unwrap_or(false)
-    }) {
-        return Err((StatusCode::CONFLICT, "cet email a déjà un compte".into()));
-    }
-    if cfg.auth.invite_requests.iter().any(|r| r.email == email) {
-        return Err((StatusCode::CONFLICT, "une demande existe déjà pour cet email".into()));
-    }
-    let request = crate::store::InviteRequest {
-        id: authx::generate_token()[..12].to_string(),
-        email: email.clone(),
-        requested_by: requested_by.to_string(),
-        note: note.filter(|n| !n.trim().is_empty()),
-        created_at: authx::now_epoch(),
+    // SEC-batch-2 (#70): the request is registered under the WRITE lock with
+    // persist_or_revert (guards re-validated inside) — no read-clone/persist
+    // window.
+    let out = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        if cfg.auth.users.iter().any(|u| {
+            u.email
+                .as_deref()
+                .map(|e| e.eq_ignore_ascii_case(&email))
+                .unwrap_or(false)
+        }) {
+            return Err((StatusCode::CONFLICT, "this email already has an account".into()));
+        }
+        if cfg.auth.invite_requests.iter().any(|r| r.email == email) {
+            return Err((StatusCode::CONFLICT, "a request already exists for this email".into()));
+        }
+        let request = crate::store::InviteRequest {
+            id: authx::generate_token()[..12].to_string(),
+            email: email.clone(),
+            requested_by: requested_by.to_string(),
+            note: note.filter(|n| !n.trim().is_empty()),
+            created_at: authx::now_epoch(),
+        };
+        let out = request_out(&request);
+        cfg.auth.invite_requests.push(request);
+        super::persist_or_revert(state, &mut cfg, |c| {
+            c.auth.invite_requests.retain(|r| r.requested_by != requested_by || r.email != email);
+        })?;
+        out
     };
-    let out = request_out(&request);
-    cfg.auth.invite_requests.push(request);
-    persist(state, cfg)?;
     Ok(out)
 }
 
@@ -2115,71 +2334,92 @@ pub(crate) async fn approve_invite_core(
     role: Option<String>,
     public_base: &str,
 ) -> Result<InviteRequestOut, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let Some(pos) = cfg.auth.invite_requests.iter().position(|r| r.id == id) else {
-        return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+    // SEC-batch-2 (#70 + #99): the approval consumes the request and
+    // registers the account under the WRITE lock with persist_or_revert
+    // (guards re-validated inside) — no read-clone/persist window — and a
+    // name that still owns a former account's resources is refused (ac202).
+    let (out, email, invite_url) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let Some(pos) = cfg.auth.invite_requests.iter().position(|r| r.id == id) else {
+            return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+        };
+        let request = cfg.auth.invite_requests.remove(pos);
+        let role = role.unwrap_or_else(|| ROLE_USER.to_string());
+        if role != ROLE_ADMIN && role != ROLE_USER {
+            return Err((StatusCode::BAD_REQUEST, format!("unknown role: {role}")));
+        }
+        let email = request.email.clone();
+        if cfg.auth.users.iter().any(|u| {
+            u.email
+                .as_deref()
+                .map(|e| e.eq_ignore_ascii_case(&email))
+                .unwrap_or(false)
+        }) {
+            return Err((StatusCode::CONFLICT, "this email already has an account".into()));
+        }
+        let name = name
+            .clone()
+            .unwrap_or_else(|| suggested_name(&cfg, &email));
+        crate::domain::validate_username(&name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if cfg.auth.users.iter().any(|u| u.name == name) {
+            return Err((StatusCode::CONFLICT, "this username already exists".into()));
+        }
+        if super::name_owns_leftovers(&cfg, &name) {
+            return Err((
+                StatusCode::CONFLICT,
+                "this name still owns resources (buckets, S3 keys or secrets) from a former account — delete them first".into(),
+            ));
+        }
+        cfg.auth.users.push(AuthUser {
+            name: name.clone(),
+            email: Some(email.clone()),
+            // Trace: invited at the request of `request.requested_by`.
+            invited_by: Some(request.requested_by.clone()),
+            role,
+            password_hash: None,
+            tokens: vec![],
+            token_hash: None,
+            reset_token_hash: None,
+            mcp_login_hash: None,
+            max_sites: None, // the profile decides (ADR-0012)
+            profile: None,
+            totp_secret: None,
+            totp_pending_secret: None,
+            totp_recovery: vec![],
+            required_totp: false,
+            must_change_password: false,
+            totp_last_counter: None,
+            totp_step_up: false,
+            default_public: false,
+        });
+        let secret = authx::session_secret(&cfg)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
+        let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
+        let invite_url = format!("{}/auth/accept?token={token}", public_base.trim_end_matches('/'));
+        let removed = request.clone();
+        super::persist_or_revert(state, &mut cfg, |c| {
+            c.auth.users.retain(|u| u.name != name);
+            c.auth.invite_requests.push(removed.clone());
+        })?;
+        (
+            InviteRequestOut {
+                id: request.id,
+                email: request.email,
+                requested_by: request.requested_by,
+                note: request.note,
+                created_at: request.created_at,
+            },
+            email,
+            invite_url,
+        )
     };
-    let request = cfg.auth.invite_requests.remove(pos);
-    let role = role.unwrap_or_else(|| ROLE_USER.to_string());
-    if role != ROLE_ADMIN && role != ROLE_USER {
-        return Err((StatusCode::BAD_REQUEST, format!("rôle inconnu: {role}")));
-    }
-    let email = request.email.clone();
-    if cfg.auth.users.iter().any(|u| {
-        u.email
-            .as_deref()
-            .map(|e| e.eq_ignore_ascii_case(&email))
-            .unwrap_or(false)
-    }) {
-        return Err((StatusCode::CONFLICT, "cet email a déjà un compte".into()));
-    }
-    let name = name
-        .clone()
-        .unwrap_or_else(|| suggested_name(&cfg, &email));
-    crate::domain::validate_username(&name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    if cfg.auth.users.iter().any(|u| u.name == name) {
-        return Err((StatusCode::CONFLICT, "ce nom d'utilisateur existe déjà".into()));
-    }
-    cfg.auth.users.push(AuthUser {
-        name: name.clone(),
-        email: Some(email.clone()),
-        // Trace : invité à la demande de `request.requested_by`.
-        invited_by: Some(request.requested_by.clone()),
-        role,
-        password_hash: None,
-        tokens: vec![],
-        token_hash: None,
-        reset_token_hash: None,
-        mcp_login_hash: None,
-        max_sites: None, // le PROFIL décide (ADR-0012)
-        profile: None,
-        totp_secret: None,
-        totp_pending_secret: None,
-        totp_recovery: vec![],
-        required_totp: false,
-        must_change_password: false,
-        totp_last_counter: None,
-        totp_step_up: false,
-        default_public: false,
-    });
-    let secret = authx::session_secret(&cfg)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "secret de session absent".to_string()))?;
-    let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
-    let invite_url = format!("{}/auth/accept?token={token}", public_base.trim_end_matches('/'));
-    persist(state, cfg)?;
     let cfg2 = state.cfg.read().expect("lock config").clone();
     tokio::spawn(async move {
         if let Err(e) = crate::mail::send_invite(&cfg2, &email, &invite_url).await {
             tracing::warn!("invite email (approbation): {e}");
         }
     });
-    Ok(InviteRequestOut {
-        id: request.id,
-        email: request.email,
-        requested_by: request.requested_by,
-        note: request.note,
-        created_at: request.created_at,
-    })
+    Ok(out)
 }
 
 /// Wrapper REST de l'approbation (admin).
@@ -2208,13 +2448,28 @@ pub(crate) async fn reject_invite_request(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    let before = cfg.auth.invite_requests.len();
-    cfg.auth.invite_requests.retain(|r| r.id != id);
-    if cfg.auth.invite_requests.len() == before {
-        return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+    // SEC-batch-2 (#70): the rejection runs under the WRITE lock with
+    // persist_or_revert — no read-clone/persist window.
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        let before = cfg.auth.invite_requests.len();
+        let removed: Vec<_> = cfg
+            .auth
+            .invite_requests
+            .iter()
+            .filter(|r| r.id == id)
+            .cloned()
+            .collect();
+        cfg.auth.invite_requests.retain(|r| r.id != id);
+        if cfg.auth.invite_requests.len() == before {
+            return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+        }
+        super::persist_or_revert(&state, &mut cfg, |c| {
+            for r in removed {
+                c.auth.invite_requests.push(r);
+            }
+        })?;
     }
-    persist(&state, cfg)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

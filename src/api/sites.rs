@@ -483,35 +483,44 @@ pub(crate) async fn convert_site(
     } else {
         None
     };
-    match deploy::convert_site(
-        &cfg,
-        Some(&st.environment),
-        &user,
-        &name,
-        &req.kind,
-        req.html.as_deref().unwrap_or(""),
-        req.files.as_ref(),
-        s3_env.as_deref(),
+    // SEC-108 (ac196): the conversion, the per-app S3 key revocation on
+    // downgrade, the git sync and the audit run in a spawned task the
+    // handler awaits — a disconnecting client cannot stop them halfway.
+    let state2 = state.clone();
+    // SEC-108: the rollback inputs stay OUTSIDE the spawned task — it owns
+    // its own copies, this side keeps what the failure path needs.
+    let (s3_env_rollback, to_app) = (s3_env.clone(), req.kind == crate::domain::KIND_APP);
+    let (owner, site, kind, env, actor, html, files, s3_env, expose_mcp, expose_api) = (
+        user.clone(),
+        name.clone(),
+        req.kind.clone(),
+        st.environment.clone(),
+        identity.name.clone(),
+        req.html.clone().unwrap_or_default(),
+        req.files.clone(),
+        s3_env.clone(),
         req.expose_mcp,
         req.expose_api,
-    )
+    );
+    let cfg2 = cfg.clone();
+    let conv: Result<Json<SiteInfo>, (StatusCode, String)> = match tokio::spawn(async move {
+        let info = deploy::convert_site(
+            &cfg2, Some(&env), &owner, &site, &kind, &html, files.as_ref(),
+            s3_env.as_deref(), expose_mcp, expose_api,
+        ).await?;
+        crate::git::schedule_sync(&state2);
+        if kind == crate::domain::KIND_STATIC {
+            // F3: downgrade app -> static — the per-app key has no container
+            // left to serve: revoked (best effort, no-op otherwise).
+            let _ = crate::storage::delete_app_key(&state2, &owner, &site).await;
+        }
+        audit_site(&state2, "site_update", &actor, &format!("{}/{}", owner, site), None, None);
+        Ok::<_, anyhow::Error>(info)
+    })
     .await
     {
-        Ok(info) => {
-            crate::git::schedule_sync(&state);
-            // F3 : downgrade app -> static — la clé par app n'a plus de
-            // conteneur à servir : révoquée (best effort, no-op sinon).
-            if req.kind == crate::domain::KIND_STATIC {
-                let _ = crate::storage::delete_app_key(&state, &user, &name).await;
-            }
-            // E3-S6 (#68): audit after success (a conversion is a site update).
-            audit_site(&state, "site_update", &identity.name, &format!("{}/{}", user, name), None, None);
-            Ok(Json(info))
-        }
-        Err(e) => {
-            if req.kind == crate::domain::KIND_APP && !key_pre {
-                rollback_fresh_key(&state, &s3_env, &user, &name).await;
-            }
+        Ok(Ok(info)) => Ok(Json(info)),
+        Ok(Err(e)) => {
             let msg = e.to_string();
             if msg.contains("déjà une app") || msg.contains("déjà statique") {
                 Err((StatusCode::CONFLICT, msg))
@@ -530,7 +539,12 @@ pub(crate) async fn convert_site(
                 Err(super::internal_err("convert_site", e))
             }
         }
+        Err(e) => Err(super::internal_err("convert task", anyhow::anyhow!("{e}"))),
+    };
+    if conv.is_err() && to_app && !key_pre {
+        rollback_fresh_key(&state, &s3_env_rollback, &user, &name).await;
     }
+    conv
 }
 
 pub(crate) async fn publish_preview_site(
@@ -586,17 +600,31 @@ pub(crate) async fn delete_site(
             format!("environnement invalide : le site vit sur {}", st.environment),
         ));
     }
-    match deploy::delete_site(&cfg, Some(&st.environment), &user, &name).await {
-        Ok(()) => {
-            crate::git::schedule_sync(&state);
-            // F3 (ADR-0015) : la clé S3 par app meurt avec le site
-            // (no-op pour un statique — pas de clé). Best effort.
-            let _ = crate::storage::delete_app_key(&state, &user, &name).await;
-            // E3-S6 (#68): audit after success.
-            audit_site(&state, "site_delete", &identity.name, &format!("{}/{}", user, name), None, None);
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Err(e) => Err(super::internal_err("deploy", e)),
+    // SEC-108 (ac196): the deletion, the per-app S3 key revocation, the git
+    // sync and the audit run in a spawned task the handler awaits — a
+    // disconnecting client cannot stop the revocation halfway.
+    let state2 = state.clone();
+    let (owner, site, env, actor) = (
+        user.clone(),
+        name.clone(),
+        st.environment.clone(),
+        identity.name.clone(),
+    );
+    let cfg2 = cfg.clone();
+    match tokio::spawn(async move {
+        deploy::delete_site(&cfg2, Some(&env), &owner, &site).await?;
+        crate::git::schedule_sync(&state2);
+        // F3 (ADR-0015): the per-app S3 key dies with the site
+        // (no-op for a static site — no key). Best effort.
+        let _ = crate::storage::delete_app_key(&state2, &owner, &site).await;
+        audit_site(&state2, "site_delete", &actor, &format!("{}/{}", owner, site), None, None);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(StatusCode::NO_CONTENT),
+        Ok(Err(e)) => Err(super::internal_err("deploy", e)),
+        Err(e) => Err(super::internal_err("delete task", anyhow::anyhow!("{e}"))),
     }
 }
 

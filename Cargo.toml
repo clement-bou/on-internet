@@ -28,6 +28,12 @@ zeroize = "1"
 
 [dev-dependencies]
 
+# SEC-108 (#109, ac195): a Rust future that is never awaited never runs —
+# `let _ =` on a future silently drops the work (the MCP delete_site and
+# convert_site key revocations of #109). CI fails on any recurrence.
+[lints.clippy]
+let_underscore_future = "deny"
+
 [profile.release]
 strip = true
 lto = true

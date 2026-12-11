@@ -30,6 +30,19 @@ const I18N_JS_C: &str = include_str!("../../ui/i18n-c.js");
 
 // ---------- Helpers ----------
 
+/// SEC-99 (#99, ac202/ac203): a name freed by a former account is only
+/// reusable once it owns nothing — buckets, master S3 key, per-app S3 keys
+/// or vault secrets. A new account under such a name would otherwise
+/// inherit (or squat) the previous holder's resources. Pure predicate over
+/// the live config + vault — called under the WRITE lock by every account
+/// creation path and by the username rename.
+pub(crate) fn name_owns_leftovers(cfg: &Config, name: &str) -> bool {
+    cfg.storage.buckets.iter().any(|b| b.owner == name)
+        || cfg.storage.user_keys.iter().any(|k| k.owner == name)
+        || cfg.storage.app_keys.iter().any(|k| k.owner == name)
+        || crate::secrets::with(|s| s.count_owner(name)).unwrap_or(0) > 0
+}
+
 /// Sauvegarde la config sur disque puis remplace l'état en mémoire.
 pub(crate) fn persist(state: &AppState, cfg: Config) -> Result<(), (StatusCode, String)> {
     persist_cfg(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
@@ -617,5 +630,65 @@ mod tests {
         assert!(super::VITRINE_HTML.contains("/*__CSRF__*/"));
         // never the panel marker: the vitrine is not a panel shell
         assert!(!super::VITRINE_HTML.contains("/*__PANEL_KIND__*/"));
+    }
+}
+
+/// SEC-batch-2 (#70, ac205): the write-lock migration ratchet. After every
+/// handler in auth_routes.rs and oauth.rs moved to the WRITE lock with
+/// `persist_or_revert`, a whole-config `persist` call is BANNED in those
+/// two files: the read-clone/persist pattern can write a stale config back
+/// over a concurrent write and resurrect `role: admin` (issue #70). This
+/// test fails the build if a future writer reintroduces the pattern.
+#[cfg(test)]
+mod sec_batch2_ratchet {
+    const AUTH_ROUTES: &str = include_str!("auth_routes.rs");
+    const OAUTH: &str = include_str!("../oauth.rs");
+
+    #[test]
+    fn no_whole_config_persist_in_migrated_files() {
+        for (name, src) in [("auth_routes.rs", AUTH_ROUTES), ("oauth.rs", OAUTH)] {
+            assert!(
+                !src.contains("store::persist(") && !src.contains("persist(&state") && !src.contains("persist(state"),
+                "{name}: whole-config persist() is banned — hold the WRITE lock and use persist_or_revert"
+            );
+        }
+    }
+
+    /// SEC-99 (#99, ac202): the freed-name guard is a pure predicate over
+    /// the config — buckets, master key, app keys or vault secrets owned by
+    /// the name make it non-reusable.
+    #[test]
+    fn name_owns_leftovers_detects_each_registry() {
+        let mut cfg: crate::store::Config = serde_yaml::from_str(
+            "server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n",
+        )
+        .unwrap();
+        assert!(!super::name_owns_leftovers(&cfg, "mia"), "clean name");
+        cfg.storage.buckets.push(crate::store::BucketEntry {
+            full_name: "mia.data".into(),
+            name: "data".into(),
+            owner: "mia".into(),
+            created_at: 0,
+            site: None,
+        });
+        assert!(super::name_owns_leftovers(&cfg, "mia"), "bucket leftover");
+        cfg.storage.buckets.clear();
+        cfg.storage.app_keys.push(crate::store::AppS3KeyEntry {
+            owner: "mia".into(),
+            site: "todo".into(),
+            access_key: "GK".into(),
+            secret_key: None,
+            created_at: 0,
+        });
+        assert!(super::name_owns_leftovers(&cfg, "mia"), "app key leftover");
+        cfg.storage.app_keys.clear();
+        cfg.storage.user_keys.push(crate::store::S3KeyEntry {
+            owner: "mia".into(),
+            access_key: "GK".into(),
+            secret_key: None,
+            created_at: 0,
+        });
+        assert!(super::name_owns_leftovers(&cfg, "mia"), "master key leftover");
+        assert!(!super::name_owns_leftovers(&cfg, "other"), "other names clean");
     }
 }
