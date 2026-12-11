@@ -52,21 +52,22 @@ discipline). External vuln reports: private channel only.
 5. Tech debt / process
 
 Keep features moving: one feature always in progress, and at most one
-security or process story beside it. Only a P0, or a hole exploitable now,
-goes over that limit.
+security or process story beside it. Only an explicit `prio:` label, a P0, or
+a hole exploitable now overrides this.
 
 ## 3. Development rules
 
 ### 3.0 Lanes (F8)
 - Risk decides the lane, not the files touched. Full cycle (below) when the
-  change can alter who may access what, expose secrets or private data, lose
-  data, or change CI/deploy privileges. "Security surface" and
-  "security/auth/mcp touch" mean exactly that everywhere in these rules and
-  in the ADRs. Everything else is `lane:light`, even in a sensitive file.
+  change can, even by mistake, alter who may access what, expose secrets or
+  private data, lose data, or weaken CI/deploy checks or privileges.
+  "Security surface" and "security/auth/mcp touch" mean exactly that
+  everywhere in these rules and in the ADRs. Everything else may be
+  `lane:light` (conditions below), even in a sensitive file.
 - `lane:light` — label set by the owner (always honored), or by the agent
   ONLY IF the diff is small AND low-risk as above, with one line in the PR
   saying why. The reviewer may refuse and send it to the full cycle; in
-  doubt, full. The CI `spec-review:` line then links the issue. Steps:
+  doubt, full. The CI `spec-review:` line then links the issue (full URL). Steps:
   claim -> tests+lints green -> PR -> ONE formal review -> owner merge ->
   CD -> ROADMAP/validated-by. Skipped: spec file, spec-review, second
   reviewer. NEVER skipped: claims table, DoD tests+lints, owner merge
