@@ -10,6 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use std::process::Stdio;
 use tokio::process::Command;
 
+use crate::domain::RenameError;
 use crate::store::Environment;
 
 /// Exécute une commande SSH distante. `stdin` alimente le shell distant.
@@ -52,9 +53,31 @@ pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Op
     let output = child.wait_with_output().await?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("ssh {} : {} ({})", env.host, err.trim(), output.status));
+        return Err(anyhow::Error::new(SshExit {
+            code: output.status.code(),
+            msg: format!("ssh {} : {} ({})", env.host, err.trim(), output.status),
+        }));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// A remote command that exited non-zero (code None: killed by a signal).
+#[derive(Debug)]
+struct SshExit {
+    code: Option<i32>,
+    msg: String,
+}
+
+impl std::fmt::Display for SshExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for SshExit {}
+
+fn ssh_exit_code(e: &anyhow::Error) -> Option<i32> {
+    e.downcast_ref::<SshExit>().and_then(|x| x.code)
 }
 
 /// Échappe une valeur pour interpolation dans une commande shell distante
@@ -328,7 +351,9 @@ pub async fn site_exists(env: &Environment, user: &str, name: &str) -> Result<bo
     let remote = format!("test -f {}/index.html", shq(&dir));
     match run_ssh(env, &remote, None).await {
         Ok(_) => Ok(true),
-        Err(_) => Ok(false),
+        // `test` said no; any other failure says nothing about the site.
+        Err(e) if ssh_exit_code(&e) == Some(1) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -359,43 +384,136 @@ pub async fn delete_site(env: &Environment, user: &str, name: &str) -> Result<()
     Ok(())
 }
 
-/// Renomme une page DANS le namespace de son user. Erreur si la source
-/// est absente ou si la destination existe déjà.
-pub async fn rename_site(env: &Environment, user: &str, from: &str, to: &str) -> Result<()> {
-    check_ns(user, from)?;
-    check_ns(user, to)?;
-    let from_dir = site_dir(env, user, from);
-    let to_dir = site_dir(env, user, to);
-    let remote = format!(
-        "if [ ! -f {f}/index.html ]; then echo \"site {from} introuvable\" >&2; exit 1; fi; \
-         if [ -e {t} ]; then echo \"le nom {to} existe déjà\" >&2; exit 1; fi; \
-         mv {f} {t}",
-        f = shq(&from_dir),
-        t = shq(&to_dir)
-    );
-    run_ssh(env, &remote, None).await?;
-    Ok(())
+/// BUG-101: what exists on the host for a rename, as [site directory, app
+/// directory, preview app directory] of each name, and the source's meta.
+pub struct RenameProbe {
+    from: [bool; 3],
+    to: [bool; 3],
+    index: bool,
+    pub meta: VpsMeta,
 }
 
-/// Rename d'une APP (kind=app) : déplace webroot + sources (+pv), recrée
-/// le conteneur sous le nouveau nom sur un nouveau réseau interne (mêmes
-/// ports/caps), supprime l'ancien réseau. `s3_env` = env du NOUVEAU nom
-/// (clé par app mintée par l'appelant avant l'appel).
-pub async fn rename_app(
+impl RenameProbe {
+    pub fn is_app(&self) -> bool {
+        self.meta.kind.as_deref() == Some(crate::domain::KIND_APP)
+    }
+
+    /// Which of the three directories the rename moves.
+    fn moving(&self) -> Vec<usize> {
+        let n = if self.is_app() { 3 } else { 1 };
+        (0..n).filter(|k| self.from[*k]).collect()
+    }
+}
+
+/// The three directories of a site, shell-quoted.
+fn rename_dirs(env: &Environment, user: &str, name: &str) -> [String; 3] {
+    [site_dir(env, user, name), app_dir(env, user, name), pv_app_dir(env, user, name)].map(|d| shq(&d))
+}
+
+async fn rename_probe(env: &Environment, user: &str, from: &str, to: &str) -> Result<RenameProbe> {
+    check_ns(user, from)?;
+    check_ns(user, to)?;
+    let src = rename_dirs(env, user, from);
+    let mut remote = String::new();
+    for d in src.iter().chain(&rename_dirs(env, user, to)) {
+        remote.push_str(&format!("if [ -e {d} ] || [ -L {d} ]; then printf 1; else printf 0; fi; "));
+    }
+    remote.push_str(&format!(
+        "if [ -f {d}/index.html ]; then printf 1; else printf 0; fi; echo; \
+         if [ -e {d}/.on-internet.json ]; then cat {d}/.on-internet.json; fi",
+        d = src[0]
+    ));
+    let out = run_ssh(env, &remote, None).await?;
+    let (flags, meta) = out.split_once('\n').unwrap_or((&out, ""));
+    if flags.len() != 7 || flags.bytes().any(|b| b != b'0' && b != b'1') {
+        return Err(anyhow!("unreadable rename probe"));
+    }
+    let bit = |k: usize| flags.as_bytes()[k] == b'1';
+    let meta = match meta.trim() {
+        "" => VpsMeta::default(),
+        json => serde_json::from_str(json).context("unreadable site metadata")?,
+    };
+    Ok(RenameProbe {
+        from: [bit(0), bit(1), bit(2)],
+        to: [bit(3), bit(4), bit(5)],
+        index: bit(6),
+        meta,
+    })
+}
+
+/// BUG-101 step 1, read-only: may `from` be renamed to `to`?
+pub async fn rename_preflight(env: &Environment, user: &str, from: &str, to: &str) -> Result<RenameProbe, RenameError> {
+    let probe = rename_probe(env, user, from, to).await?;
+    if !probe.from[0] || !(probe.index || probe.is_app()) {
+        return Err(RenameError::Missing);
+    }
+    if probe.to.contains(&true) {
+        return Err(RenameError::Taken);
+    }
+    if probe.is_app() && (!probe.from[1] || probe.meta.app_port.is_none()) {
+        return Err(RenameError::Other(anyhow!("app {from} has no sources or no allocated port")));
+    }
+    Ok(probe)
+}
+
+/// Exit codes of the move script; both mean that nothing moved.
+const MOVE_TAKEN: i32 = 41;
+const MOVE_FAILED: i32 = 42;
+
+/// BUG-101 step 2: move the directories, all or none. No podman here.
+pub async fn rename_move(env: &Environment, user: &str, from: &str, to: &str, probe: &RenameProbe) -> Result<(), RenameError> {
+    let (src, dst) = (rename_dirs(env, user, from), rename_dirs(env, user, to));
+    let mut remote = format!(
+        "taken() {{ for t in {}; do if [ -e \"$t\" ] || [ -L \"$t\" ]; then exit {MOVE_TAKEN}; fi; done; }}; taken; ",
+        dst.join(" ")
+    );
+    let mut undo = String::new();
+    for k in probe.moving() {
+        let (f, t) = (&src[k], &dst[k]);
+        remote.push_str(&format!("mv -T {f} {t} || {{ {undo}taken; exit {MOVE_FAILED}; }}; "));
+        undo = format!("mv -T {t} {f} || exit 1; {undo}");
+    }
+    let Err(e) = run_ssh(env, &remote, None).await else {
+        return Ok(());
+    };
+    match ssh_exit_code(&e) {
+        Some(MOVE_TAKEN) => return Err(RenameError::Taken),
+        Some(MOVE_FAILED) => return Err(RenameError::Other(e.context("rename refused, nothing was moved"))),
+        _ => {}
+    }
+    tracing::warn!("rename {user}/{from} -> {to}: unknown outcome, checking: {e:#}");
+    let Ok(now) = rename_probe(env, user, from, to).await else {
+        return Err(RenameError::State(format!(
+            "the connection was lost during the rename and its outcome is unknown: check whether the site is now {from} or {to}"
+        )));
+    };
+    if probe.moving().iter().all(|&k| now.to[k] && !now.from[k]) {
+        return Ok(());
+    }
+    let place = |k: usize| match (now.from[k], now.to[k]) {
+        (true, false) => from.to_string(),
+        (false, true) => to.to_string(),
+        (true, true) => format!("both {from} and {to}"),
+        (false, false) => "neither name".to_string(),
+    };
+    let state: Vec<String> = probe
+        .moving()
+        .into_iter()
+        .map(|k| format!("{}: {}", ["site", "app sources", "preview sources"][k], place(k)))
+        .collect();
+    Err(RenameError::State(format!("the rename did not complete, nothing else was changed ({})", state.join(", "))))
+}
+
+/// BUG-101 step 4: replace the container of a moved app. `s3_env` holds the
+/// new name's credentials.
+pub async fn rename_container(
     env: &Environment,
     user: &str,
     from: &str,
     to: &str,
+    port: u16,
     s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
-    check_ns(user, from)?;
-    check_ns(user, to)?;
-    let from_dir = site_dir(env, user, from);
-    let to_dir = site_dir(env, user, to);
-    let from_app = app_dir(env, user, from);
-    let to_app = app_dir(env, user, to);
-    let from_pv = pv_app_dir(env, user, from);
-    let to_pv = pv_app_dir(env, user, to);
     let old_ctr = app_container_name(env, user, from);
     let new_ctr = app_container_name(env, user, to);
     let old_net = app_network_name(user, from);
@@ -403,9 +521,7 @@ pub async fn rename_app(
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
     let (s3_names, s3_flags) = materialize_s3_secrets(env, user, to, s3_env).await?;
-    // E5 (ac82): the rename carries the grants (the store was updated by the
-    // caller) - materialize them for the NEW site name before the re-run.
-    let mounts = materialize_app_secrets(env, user, to).await.unwrap_or_default();
+    let mounts = materialize_app_secrets(env, user, to).await?;
     let mut secret_flags = secret_mount_flags(&mounts);
     if !s3_flags.is_empty() {
         if !secret_flags.is_empty() {
@@ -419,22 +535,30 @@ pub async fn rename_app(
     }
     let pb = pb(env);
     let remote = format!(
-        "set -e;          [ -d {fa} ] || {{ echo 'app {from} not found' >&2; exit 1; }};          [ ! -e {td} ] || {{ echo 'name {to} already exists' >&2; exit 1; }};          port=$(grep -o '\\\"app_port\\\":[0-9]*' {fd}/.on-internet.json | cut -d: -f2);          [ -n \"$port\" ] || {{ echo 'no allocated port' >&2; exit 1; }};          mv {fd} {td} && mv {fa} {tap};          [ -d {fpv} ] && mv {fpv} {tpv} || true;          ({pb} network inspect {nn} >/dev/null 2>&1 || {pb} network create --internal {nn});          ({pb} ps --format '{{{{.Names}}}}' | grep -qx oi-garage && {pb} network connect {nn} oi-garage) 2>/dev/null || true;          img=$({pb} inspect -f '{{{{.ImageName}}}}' {oc} 2>/dev/null || echo {oc});          ({pb} rm -f {oc} 2>/dev/null || true); {pb} run -d --name {nc} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {nn} {env_flags} {secret_flags} -p {APP_LOOPBACK}:$port:{APP_CONTAINER_PORT} \"$img\";          {pb} tag \"$img\" {nc} 2>/dev/null || true;                    ({pb} network disconnect {on} oi-garage 2>/dev/null || true); ({pb} network rm -f {on} 2>/dev/null || true)",
-        fd = shq(&from_dir), td = shq(&to_dir), fa = shq(&from_app), tap = shq(&to_app),
-        fpv = shq(&from_pv), tpv = shq(&to_pv),
-        oc = old_ctr, nc = new_ctr, on = old_net, nn = new_net, env_flags = env_flags, secret_flags = secret_flags,
+        "{PODMAN_PREFIX}set -e; \
+         ({pb} network inspect {new_net} >/dev/null 2>&1 || {pb} network create --internal {new_net}); \
+         ({pb} ps --format '{{{{.Names}}}}' | grep -qx oi-garage && {pb} network connect {new_net} oi-garage) 2>/dev/null || true; \
+         img=$({pb} inspect -f '{{{{.ImageName}}}}' {old_ctr} 2>/dev/null || echo {old_ctr}); \
+         ({pb} rm -f {old_ctr} 2>/dev/null || true); \
+         {pb} run -d --name {new_ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {new_net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"; \
+         {pb} tag \"$img\" {new_ctr} 2>/dev/null || true; \
+         ({pb} network disconnect {old_net} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net} 2>/dev/null || true)"
     );
-    if let Err(e) = run_ssh(env, &remote, None).await {
-        // E5-S1b: fail-closed — the new-name S3 secrets must not linger.
-        for sn in &s3_names {
-            let _ = remove_podman_secret(env, sn).await;
-        }
-        return Err(e);
-    }
+    run_ssh(env, &remote, None).await?;
     // ac92: the S3 secrets moved to the new name — sweep the old-name ones.
     let _ = remove_s3_podman_secrets(env, user, from).await;
-    regen_app_map(env).await?;
-    Ok(())
+    regen_app_map(env).await
+}
+
+/// BUG-101: an app was moved but steps 3-4 failed. Free its port so that a
+/// redeploy can start, drop the secrets made for the new container and point
+/// nginx at the new name. Best effort.
+pub async fn rename_abandon(env: &Environment, user: &str, from: &str, to: &str) {
+    let ctr = app_container_name(env, user, from);
+    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} 2>/dev/null || true", pb = pb(env)), None).await;
+    let _ = remove_s3_podman_secrets(env, user, to).await;
+    let _ = remove_app_podman_secrets(env, user, to).await;
+    let _ = regen_app_map(env).await;
 }
 
 /// Ancien username : charset relâché (les comptes legacy peuvent avoir
@@ -993,7 +1117,8 @@ async fn build_run_app(
 pub async fn app_container_logs(env: &Environment, user: &str, name: &str, tail: usize) -> Result<String> {
     let ctr = app_container_name(env, user, name);
     let remote = format!(
-        "{PODMAN_PREFIX}podman logs --tail {tail} {ctr} 2>&1 || true"
+        "{PODMAN_PREFIX}{pb} logs --tail {tail} {ctr} 2>&1 || true",
+        pb = pb(env)
     );
     run_ssh(env, &remote, None).await
 }

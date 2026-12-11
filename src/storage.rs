@@ -814,6 +814,49 @@ pub async fn app_s3_env(
     s3_env_pairs(&cfg, &entry)
 }
 
+/// BUG-101: after a rename, re-link the site's buckets to the new name, then
+/// mint that name's key if the old one had a key. In this order: Garage allows
+/// a new key only on the buckets already linked. Returns the app's S3 env.
+pub async fn rename_site_storage(
+    state: &AppState,
+    owner: &str,
+    from: &str,
+    to: &str,
+) -> Result<Option<Vec<(String, String)>>> {
+    let mut linked: Vec<String> = Vec::new();
+    let (had_key, enabled) = {
+        let mut cfg = state.cfg.write().expect("lock config");
+        for b in cfg.storage.buckets.iter_mut() {
+            if b.owner == owner && b.site.as_deref() == Some(from) {
+                b.site = Some(to.to_string());
+                linked.push(b.full_name.clone());
+            }
+        }
+        if !linked.is_empty() {
+            crate::store::persist_or_revert(state, &mut cfg, |c| {
+                for b in c.storage.buckets.iter_mut().filter(|b| linked.contains(&b.full_name)) {
+                    b.site = Some(from.to_string());
+                }
+            })
+            .map_err(|e| anyhow!("saving the bucket links: {e}"))?;
+        }
+        (
+            cfg.storage.app_keys.iter().any(|k| k.owner == owner && k.site == from),
+            storage_env(&cfg).is_ok(),
+        )
+    };
+    if !had_key || !enabled {
+        return Ok(None);
+    }
+    ensure_app_key(state, owner, to).await?;
+    // A key that already existed for this name was never allowed on them.
+    for full_name in &linked {
+        allow_app_key_on_bucket(state, owner, to, full_name).await?;
+    }
+    let cfg = state.cfg.read().expect("lock config").clone();
+    existing_app_s3_env(&cfg, owner, to)
+}
+
 /// Read-only twin of `app_s3_env` (BUG-89, #89), over one config snapshot:
 /// same values, but no Garage call and no key minting. `Ok(None)` = storage
 /// off or the app holds no key; `Err` = its key has no stored secret.

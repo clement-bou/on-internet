@@ -406,10 +406,26 @@ struct Instance {
     salt: u32,
 }
 
+/// BUG-101: the fake podman's listeners must not outlive their test. The
+/// command line is checked so that a recycled pid is never killed.
+fn kill_fake_podman_listeners(dir: &std::path::Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !f.file_name().to_string_lossy().starts_with("podman.state.pid.") {
+            continue;
+        }
+        let pid = std::fs::read_to_string(f.path()).unwrap_or_default().trim().to_string();
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if String::from_utf8_lossy(&cmdline).contains("127.0.0.2") {
+            let _ = Command::new("kill").arg(&pid).status();
+        }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        kill_fake_podman_listeners(&self.dir);
         // #44 root cause: the server spawns oi-app-* containers on the host
         // over SSH and they SURVIVE the process (--restart=always) — remove
         // them here so every test (success, failure or panic) leaves no
@@ -6700,6 +6716,7 @@ case "$1" in
     exit 0 ;;
   build|image|network|tag) exit 0 ;;
   run)
+    if [ -f "$DIR/fail-run" ]; then echo "run refused" >&2; exit 125; fi
     ctr=""; port=""; prev=""
     for a in "$@"; do
       if [ "$prev" = "--name" ]; then ctr="$a"; fi
@@ -7270,10 +7287,11 @@ async fn ac78_podman_secret_stdin_only_file_injection() {
     assert!(!argv.contains(&canary), "ac78: canary in a podman argv:\n{argv}");
     assert!(stdinlog.contains(&canary), "ac78: canary on stdin of secret create");
     assert!(argv.contains("secret create") && argv.contains("oi-sec-"), "podman secret created: {argv}");
-    let run_lines: Vec<&str> = argv.lines().filter(|l| l.contains(" run ")).collect();
+    let run_lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ")).collect();
     assert!(run_lines.iter().any(|l| l.contains("--secret") && l.contains("target=/run/secrets/APP_TOKEN") && l.contains("mode=0400")),
         "mount flag on run: {argv}");
-    let build_lines: Vec<&str> = argv.lines().filter(|l| l.contains(" build ")).collect();
+    let build_lines: Vec<&str> = argv.lines().filter(|l| l.starts_with("build ")).collect();
+    assert!(!build_lines.is_empty(), "ac78: a build line exists: {argv}");
     assert!(build_lines.iter().all(|l| !l.contains("--secret")), "ac78: build never receives a secret");
     assert!(argv.contains("OI_SECRETS_DIR=/run/secrets"), "non-secret pointer env present");
     // the service log and the store never see the canary
@@ -7299,10 +7317,11 @@ async fn ac79_grant_scoping_live_preview_and_cross_owner_refused() {
     let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "SHARED_KEY", "site": "app-a" })).await;
     assert!(!mcp_is_error(&v), "link app-a: {}", mcp_text(&v));
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    let runs: Vec<&str> = argv.lines().filter(|l| l.contains(" run ")).collect();
+    let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ")).collect();
     // container names embed user+name: oi-app-<salt>-admin-app-a
-    let a_line = runs.iter().find(|l| l.contains("admin-app-a")).expect("run line for app-a");
-    let b_line = runs.iter().find(|l| l.contains("admin-app-b")).expect("run line for app-b");
+    // the LAST run: the one after the link
+    let a_line = runs.iter().rfind(|l| l.contains("admin-app-a")).expect("run line for app-a");
+    let b_line = runs.iter().rfind(|l| l.contains("admin-app-b")).expect("run line for app-b");
     assert!(a_line.contains("target=/run/secrets/SHARED_KEY"), "app-a mounts the secret: {a_line}");
     assert!(!b_line.contains("target=/run/secrets/SHARED_KEY"), "app-b must NOT mount it: {b_line}");
     // cross-owner: mar owns her own app; admin's secret cannot be linked to it
@@ -7388,14 +7407,15 @@ async fn ac81_rotation_is_rollout() {
     let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "ROT_KEY", "site": "rot-app" })).await;
     assert!(!mcp_is_error(&v));
     let argv_before = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    let builds_before = argv_before.lines().filter(|l| l.contains(" build ")).count();
+    let builds_before = argv_before.lines().filter(|l| l.starts_with("build ")).count();
+    assert!(builds_before > 0, "ac81: the build was logged: {argv_before}");
     let v = mcp_tool(&i, &i.admin_token, "rotate_secret", serde_json::json!({ "name": "ROT_KEY" })).await;
     assert!(!mcp_is_error(&v), "rotate: {}", mcp_text(&v));
     let m: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
     assert_eq!(m["secret"]["version"], 2, "version bumped: {m}");
     assert!(m["rollout"].as_array().unwrap().iter().any(|r| r["container"] == "live" && r["ok"] == true), "rollout outcome: {m}");
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    let builds_after = argv.lines().filter(|l| l.contains(" build ")).count();
+    let builds_after = argv.lines().filter(|l| l.starts_with("build ")).count();
     assert_eq!(builds_after, builds_before, "ac81: rollout re-runs WITHOUT rebuild");
     // previous podman secret removed before the new create
     let rm_pos = argv.find("secret rm oi-sec-");
@@ -7403,7 +7423,7 @@ async fn ac81_rotation_is_rollout() {
     assert!(rm_pos.is_some() && create_pos.is_some() && rm_pos.unwrap() < create_pos.unwrap(),
         "ac81: previous podman secret revoked (rm before create):\n{argv}");
     // the re-run still mounts the secret
-    let runs: Vec<&str> = argv.lines().filter(|l| l.contains(" run ") && l.contains("rot-app")).collect();
+    let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ") && l.contains("rot-app")).collect();
     assert!(runs.last().unwrap().contains("target=/run/secrets/ROT_KEY"), "re-run keeps the mount");
     // rotate on a filled secret over MCP is refused (panel fill is the path)
     mcp_tool(&i, &i.admin_token, "create_secret", serde_json::json!({ "name": "FILLED_ROT" })).await;
@@ -7431,7 +7451,7 @@ async fn ac82_revocation_on_unlink_and_app_lifecycle() {
     assert_eq!(m["secret"]["grants"].as_array().unwrap().len(), 0);
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
     assert!(argv.contains("secret rm oi-sec-"), "podman secret removed on unlink");
-    let runs: Vec<&str> = argv.lines().filter(|l| l.contains(" run ") && l.contains("life-app")).collect();
+    let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ") && l.contains("life-app")).collect();
     assert!(!runs.last().unwrap().contains("target=/run/secrets/LIFE_KEY"), "re-run without the mount");
     // re-link then rename the site: grants follow
     let v = mcp_tool(&i, &i.admin_token, "link_secret", serde_json::json!({ "name": "LIFE_KEY", "site": "life-app" })).await;
@@ -8262,15 +8282,14 @@ async fn ac92_s3_secret_lifecycle_rename_and_delete() {
         assert!(state(i).contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: created {k}: {}", state(i));
     }
     // rename site -> site2 (a key for site2 is pre-seeded, so the mint is
-    // a no-op; the bucket re-link happens AFTER the S3 env is computed, so
-    // the renamed app gets the 4 base keys, no S3_BUCKET)
+    // a no-op; the bucket is re-linked first, so S3_BUCKET follows)
     let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": s.site, "new_name": s.site2 })).await;
     assert!(!mcp_is_error(&v), "ac92 rename: {}", mcp_text(&v));
     let st = state(i);
     for k in S3_KEYS {
         assert!(!st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: old-name secret {k} swept: {st}");
     }
-    for k in S3_KEYS_BASE {
+    for k in S3_KEYS {
         assert!(st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site2)), "ac92: new-name secret {k}: {st}");
     }
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
@@ -9688,6 +9707,358 @@ async fn ac177_mcp_off_on_either_name_is_404() {
         if let Some(on) = base { sec107_app_meta(&i, site, on); }
         if let Some(on) = exact { sec107_app_meta(&i, &pv, on); }
         assert_eq!(sec107_check(&i, SEC107_MCP, &pv, Some(&i.admin_token)).await, want, "ac177 {pv}");
+// ---------- BUG-101 a refused rename changes nothing (#101): ac180-ac186 ----------
+
+/// App A = s.site (linked bucket, S3 key, vault grant A_KEY), app B = s.site2
+/// (grant B_KEY), on a garage that really mints.
+async fn bug101_apps(tag: &str) -> S3Inst {
+    let s = start_s3_instance(tag, true).await;
+    bug89_enable_storage(&s.i).await;
+    for (site, secret) in [(&s.site, "A_KEY"), (&s.site2, "B_KEY")] {
+        bug101_app(&s.i, site, secret).await;
+    }
+    s
+}
+
+async fn bug101_app(i: &Instance, site: &str, secret: &str) {
+    mcp_create_app(i, &i.admin_token, site).await;
+    let v = mcp_tool(i, &i.admin_token, "create_secret", serde_json::json!({
+        "name": secret, "generate": { "bytes": 16, "encoding": "hex" }
+    })).await;
+    assert!(!mcp_is_error(&v), "create_secret {secret}: {}", mcp_text(&v));
+    let v = mcp_tool(i, &i.admin_token, "link_secret", serde_json::json!({ "name": secret, "site": site })).await;
+    assert!(!mcp_is_error(&v), "link_secret {secret}: {}", mcp_text(&v));
+}
+
+async fn bug101_rename(i: &Instance, from: &str, to: &str) -> (u16, String) {
+    let res = i.admin("POST", &format!("/sites/{from}/rename")).await
+        .json(&serde_json::json!({ "new_name": to })).send().await.unwrap();
+    (res.status().as_u16(), res.text().await.unwrap())
+}
+
+fn bug101_storage(i: &Instance) -> serde_yaml::Value {
+    let cfg = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    serde_yaml::from_str::<serde_yaml::Value>(&cfg).unwrap()["storage"].clone()
+}
+
+async fn bug101_grants(i: &Instance, secret: &str) -> Value {
+    let list: Value = i.admin("GET", "/secrets").await.send().await.unwrap().json().await.unwrap();
+    list["secrets"].as_array().unwrap().iter().find(|r| r["name"] == secret).unwrap()["grants"].clone()
+}
+
+/// Site of the bucket pre-linked to s.site.
+fn bug101_bucket_site(s: &S3Inst) -> String {
+    let st = bug101_storage(&s.i);
+    let b = st["buckets"].as_sequence().unwrap().iter().find(|b| b["full_name"] == format!("admin-{}-data", s.site)).unwrap();
+    b["site"].as_str().unwrap_or_default().to_string()
+}
+
+fn bug101_has_key(i: &Instance, site: &str) -> bool {
+    bug101_storage(i)["app_keys"].as_sequence().unwrap().iter().any(|k| k["site"] == site)
+}
+
+/// Everything a refused rename must leave alone.
+async fn bug101_state(i: &Instance) -> String {
+    let tree = Command::new("sh").current_dir(&i.dir).args(["-c", "find www apps | sort"]).output().unwrap();
+    let st = bug101_storage(i);
+    format!(
+        "A {} B {}\nbuckets {:?}\nkeys {:?}\npodman {}\n{}\n{}",
+        bug101_grants(i, "A_KEY").await,
+        bug101_grants(i, "B_KEY").await,
+        st["buckets"],
+        st["app_keys"],
+        bug89_log(i, "podman.state.ctr"),
+        bug89_log(i, "podman.state.secrets"),
+        String::from_utf8_lossy(&tree.stdout),
+    )
+}
+
+/// State and log lengths taken just before a rename that must change nothing.
+struct Bug101Mark {
+    state: String,
+    argv: usize,
+    garage: usize,
+}
+
+async fn bug101_mark(i: &Instance) -> Bug101Mark {
+    Bug101Mark {
+        state: bug101_state(i).await,
+        argv: bug89_log(i, "podman.argv.log").len(),
+        garage: bug89_log(i, "garage.argv.log").len(),
+    }
+}
+
+async fn bug101_assert_unchanged(tag: &str, i: &Instance, m: &Bug101Mark) {
+    assert_eq!(bug101_state(i).await, m.state, "{tag}: state changed");
+    let argv = bug89_log(i, "podman.argv.log");
+    let calls: Vec<&str> = argv[m.argv..]
+        .lines()
+        .filter(|l| !["ps", "inspect", "logs"].contains(&l.split(' ').next().unwrap()))
+        .collect();
+    assert!(calls.is_empty(), "{tag}: mutating podman calls: {calls:?}");
+    assert_eq!(&bug89_log(i, "garage.argv.log")[m.garage..], "", "{tag}: garage calls");
+}
+
+/// Make the platform's ssh run `action` first for remote commands matching
+/// the shell `pattern` (empty pattern: back to normal).
+fn bug101_hook_ssh(i: &Instance, pattern: &str, action: &str) {
+    let hook = if pattern.is_empty() { String::new() } else { format!("case \"$last\" in {pattern}) {action} ;; esac\n") };
+    let tmp = i.dir.join("bin/ssh.new");
+    std::fs::write(&tmp, format!("#!/bin/sh\nfor last in \"$@\"; do :; done\n{hook}exec /usr/bin/ssh \"$@\"\n")).unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&tmp).status().unwrap().success());
+    std::fs::rename(&tmp, i.dir.join("bin/ssh")).unwrap();
+}
+
+const BUG101_MOVE: &str = "*'mv '*";
+
+/// ac180 — REST, taken names: 409 and nothing changes on either site.
+#[tokio::test]
+async fn ac180_refused_rename_rest_changes_nothing() {
+    if !e2e_ssh_gate_strict("ac180_refused_rename_rest_changes_nothing") { return; }
+    let s = bug101_apps("bug101-ac180").await;
+    let i = &s.i;
+    assert_eq!(create_site(i, &i.admin_token, "plain", "<h1>x</h1>", None).await.status(), 200);
+    // a name held by a leftover preview directory only
+    std::fs::create_dir_all(i.dir.join("apps/admin/leftover-pv")).unwrap();
+    let m = bug101_mark(i).await;
+    for (from, to) in [(&*s.site, &*s.site2), (&s.site, "plain"), (&s.site, &s.site), (&s.site, "leftover"), ("plain", &s.site2)] {
+        let (st, body) = bug101_rename(i, from, to).await;
+        assert_eq!(st, 409, "ac180 {from} -> {to}: {body}");
+        bug101_assert_unchanged(&format!("ac180 {from} -> {to}"), i, &m).await;
+    }
+}
+
+/// ac181 — the same over MCP: a tool error, nothing changes.
+#[tokio::test]
+async fn ac181_refused_rename_mcp_changes_nothing() {
+    if !e2e_ssh_gate_strict("ac181_refused_rename_mcp_changes_nothing") { return; }
+    let s = bug101_apps("bug101-ac181").await;
+    let i = &s.i;
+    assert_eq!(create_site(i, &i.admin_token, "plain", "<h1>x</h1>", None).await.status(), 200);
+    let m = bug101_mark(i).await;
+    for to in [&*s.site2, "plain", &s.site] {
+        let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": s.site, "new_name": to })).await;
+        assert!(mcp_is_error(&v) && mcp_text(&v).contains("already exists"), "ac181 -> {to}: {}", mcp_text(&v));
+        bug101_assert_unchanged(&format!("ac181 -> {to}"), i, &m).await;
+    }
+}
+
+/// ac182 — missing source 404, invalid name 400, unreachable host or
+/// unreadable meta neither; nothing changes, apps and static sites alike.
+#[tokio::test]
+async fn ac182_missing_invalid_or_unreachable_changes_nothing() {
+    if !e2e_ssh_gate_strict("ac182_missing_invalid_or_unreachable_changes_nothing") { return; }
+    let s = bug101_apps("bug101-ac182").await;
+    let i = &s.i;
+    assert_eq!(create_site(i, &i.admin_token, "plain", "<h1>x</h1>", None).await.status(), 200);
+    let m = bug101_mark(i).await;
+    let (st, body) = bug101_rename(i, "ghost", "free").await;
+    assert_eq!(st, 404, "ac182 missing: {body}");
+    let mut cases = vec![];
+    for from in [&*s.site, "plain"] {
+        for to in ["Bad_Name", "-x", ""] {
+            let (st, body) = bug101_rename(i, from, to).await;
+            assert_eq!(st, 400, "ac182 {from} -> '{to}': {body}");
+        }
+        // no ssh at all, then only the preflight probe fails
+        for pattern in ["*", "*'printf 1'*"] {
+            cases.push((from, pattern));
+        }
+    }
+    for (from, pattern) in cases {
+        bug101_hook_ssh(i, pattern, "exit 255");
+        let (st, body) = bug101_rename(i, from, "free").await;
+        bug101_hook_ssh(i, "", "");
+        assert_eq!(st, 500, "ac182 {from} unreachable ({pattern}): {body}");
+    }
+    bug101_assert_unchanged("ac182", i, &m).await;
+    for from in [&*s.site, "plain"] {
+        let meta = i.webroot(from).join(".on-internet.json");
+        let good = std::fs::read(&meta).unwrap();
+        // not JSON, yet still an app for the site_exists-style checks
+        std::fs::write(&meta, "{\"kind\":\"app\"").unwrap();
+        let (st, body) = bug101_rename(i, from, "free").await;
+        std::fs::write(&meta, good).unwrap();
+        assert_eq!(st, 500, "ac182 {from} unreadable meta: {body}");
+    }
+    bug101_assert_unchanged("ac182 meta", i, &m).await;
+}
+
+/// ac183 — the target appears after the preflight, or a move fails: refused,
+/// nothing nested or half-moved, nothing else changed.
+#[tokio::test]
+async fn ac183_target_appearing_after_preflight() {
+    if !e2e_ssh_gate_strict("ac183_target_appearing_after_preflight") { return; }
+    let s = bug101_apps("bug101-ac183").await;
+    let i = &s.i;
+    let m = bug101_mark(i).await;
+    for target in ["www/admin/free", "apps/admin/free", "apps/admin/free-pv"] {
+        let d = i.dir.join(target);
+        bug101_hook_ssh(i, BUG101_MOVE, &format!("mkdir -p {d} && touch {d}/foreign", d = d.display()));
+        let (st, body) = bug101_rename(i, &s.site, "free").await;
+        bug101_hook_ssh(i, "", "");
+        assert_eq!(st, 409, "ac183 {target}: {body}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "ac183: nothing nested in {target}");
+        std::fs::remove_dir_all(&d).unwrap();
+        bug101_assert_unchanged(&format!("ac183 {target}"), i, &m).await;
+    }
+    // the second move fails: the first one is undone
+    let apps = i.dir.join("apps/admin");
+    assert!(Command::new("chmod").arg("555").arg(&apps).status().unwrap().success());
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    assert!(Command::new("chmod").arg("755").arg(&apps).status().unwrap().success());
+    assert_eq!(st, 500, "ac183 failed move: {body}");
+    bug101_assert_unchanged("ac183 failed move", i, &m).await;
+    // connection lost before the move ran: re-probed, nothing moved
+    bug101_hook_ssh(i, BUG101_MOVE, "exit 255");
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    assert!(st == 500 && body.contains(&format!("site: {}", s.site)), "ac183 lost, not moved: {st} {body}");
+    bug101_assert_unchanged("ac183 lost, not moved", i, &m).await;
+    // and when the re-probe fails too, the outcome is unknown
+    let down = i.dir.join("down");
+    bug101_hook_ssh(i, "*", &format!("[ ! -f {d} ] || exit 255; case \"$last\" in {BUG101_MOVE}) touch {d}; exit 255 ;; esac", d = down.display()));
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    bug101_hook_ssh(i, "", "");
+    assert!(st == 500 && body.contains("unknown"), "ac183 unknown: {st} {body}");
+    bug101_assert_unchanged("ac183 unknown", i, &m).await;
+    // connection lost after the move ran: the re-probe lets it go on
+    bug101_hook_ssh(i, BUG101_MOVE, "/usr/bin/ssh \"$@\"; exit 255");
+    let (st, body) = bug101_rename(i, &s.site, "free").await;
+    bug101_hook_ssh(i, "", "");
+    assert_eq!(st, 200, "ac183 lost after the move: {body}");
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!(["free"]));
+}
+
+/// ac184 — a successful rename carries grants, bucket links and a working key.
+#[tokio::test]
+async fn ac184_successful_rename_carries_everything() {
+    if !e2e_ssh_gate_strict("ac184_successful_rename_carries_everything") { return; }
+    let s = start_s3_instance("bug101-ac184", true).await;
+    let i = &s.i;
+    bug89_enable_storage(i).await;
+    bug101_app(i, &s.site, "A_KEY").await;
+    let v = mcp_tool(i, &i.admin_token, "update_site", serde_json::json!({
+        "name": s.site, "preview": true,
+        "files": { "Dockerfile": "FROM scratch\nCOPY . .\n", "main.py": "print('pv')\n" },
+    })).await;
+    assert!(!mcp_is_error(&v), "preview: {}", mcp_text(&v));
+    let bucket = format!("admin-{}-data", s.site);
+    let fresh = format!("{}new", s.site);
+
+    // REST, to a name without a key: minted after the re-link
+    let m = bug89_mark(i);
+    let g = bug89_log(i, "garage.argv.log").len();
+    let (st, body) = bug101_rename(i, &s.site, &fresh).await;
+    assert_eq!(st, 200, "ac184 REST: {body}");
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!([fresh]));
+    assert_eq!(bug101_bucket_site(&s), fresh);
+    assert!(bug101_has_key(i, &fresh) && !bug101_has_key(i, &s.site), "ac184: key carried, old one revoked");
+    let garage = bug89_log(i, "garage.argv.log")[g..].to_string();
+    let key = format!("GK-oi-app-admin-{fresh}");
+    let allow = format!("bucket allow --read --write {bucket} --key {key}");
+    assert!(garage.lines().any(|l| l == allow), "ac184: {allow}\n{garage}");
+    assert!(garage.contains(&format!("key delete --yes {}", s.access)), "ac184: old key revoked\n{garage}");
+    let (run, stdin) = bug89_live_run(i, &m);
+    assert!(run.contains(&format!("admin-{fresh} ")), "ac184: {run}");
+    bug90_assert_s3_mounts("ac184", &run, &fresh);
+    assert!(run.contains("target=/run/secrets/A_KEY"), "ac184: vault mount: {run}");
+    assert!(stdin.contains(&key) && stdin.contains(&bucket), "ac184: key and bucket values: {stdin}");
+    assert!(i.dir.join(format!("apps/admin/{fresh}/main.py")).exists());
+    assert!(i.dir.join(format!("apps/admin/{fresh}-pv/main.py")).exists());
+
+    // MCP, to a name whose stale key was never allowed on the bucket
+    let m = bug89_mark(i);
+    let g = bug89_log(i, "garage.argv.log").len();
+    let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": fresh, "new_name": s.site2 })).await;
+    assert!(!mcp_is_error(&v), "ac184 MCP: {}", mcp_text(&v));
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!([s.site2]));
+    assert_eq!(bug101_bucket_site(&s), s.site2);
+    let garage = bug89_log(i, "garage.argv.log")[g..].to_string();
+    let allow = format!("bucket allow --read --write {bucket} --key {}", s.access);
+    assert!(garage.lines().any(|l| l == allow), "ac184: {allow}\n{garage}");
+    let (run, _) = bug89_live_run(i, &m);
+    bug90_assert_s3_mounts("ac184 MCP", &run, &s.site2);
+}
+
+/// ac184 — a client that gives up does not stop the rename halfway.
+#[tokio::test]
+async fn ac184_dropped_request_still_completes() {
+    if !e2e_ssh_gate_strict("ac184_dropped_request_still_completes") { return; }
+    let s = bug101_apps("bug101-drop").await;
+    let i = &s.i;
+    bug101_hook_ssh(i, BUG101_MOVE, &format!("touch {}; sleep 2", i.dir.join("moving").display()));
+    let req = i.admin("POST", &format!("/sites/{}/rename", s.site)).await.json(&serde_json::json!({ "new_name": "free" }));
+    let call = tokio::spawn(req.send());
+    for _ in 0..200 {
+        if i.dir.join("moving").exists() { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(i.dir.join("moving").exists(), "the move started");
+    call.abort();
+    let _ = call.await;
+    for _ in 0..200 {
+        if bug101_has_key(i, "free") && !bug101_has_key(i, &s.site) { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!bug101_has_key(i, &s.site), "the rename ran to its end");
+    assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!(["free"]));
+    assert_eq!(bug101_bucket_site(&s), "free");
+}
+
+/// ac185 — the fake podman's listeners die with their test.
+#[tokio::test]
+async fn ac185_fake_podman_listeners_die_with_their_test() {
+    if !e2e_ssh_gate_strict("ac185_fake_podman_listeners_die_with_their_test") { return; }
+    // a listener leaked by an older run may hold the port: try a few instances
+    let mut live = None;
+    for _ in 0..5 {
+        let i = start_secrets_instance("bug101-ac185", false, true).await;
+        mcp_create_app(&i, &i.admin_token, "listens").await;
+        let f = std::fs::read_dir(&i.dir).unwrap().flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with("podman.state.pid.")).expect("a listener");
+        let proc = format!("/proc/{}", std::fs::read_to_string(f.path()).unwrap().trim());
+        if std::path::Path::new(&proc).exists() {
+            live = Some((i, proc));
+            break;
+        }
+    }
+    let (i, proc) = live.expect("a live listener");
+    drop(i);
+    for _ in 0..50 {
+        if !std::path::Path::new(&proc).exists() { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("listener {proc} outlived its test");
+}
+
+/// ac186 — the container does not start after the move: grants, links and the
+/// new key stay on the new name, and the error says so.
+#[tokio::test]
+async fn ac186_container_failure_after_the_move() {
+    if !e2e_ssh_gate_strict("ac186_container_failure_after_the_move") { return; }
+    let s = bug101_apps("bug101-ac186").await;
+    let i = &s.i;
+    for (mcp, from, to) in [(false, &*s.site, "free1"), (true, "free1", "free2")] {
+        std::fs::write(i.dir.join("fail-run"), "").unwrap();
+        let (st, body) = if mcp {
+            let v = mcp_tool(i, &i.admin_token, "rename_site", serde_json::json!({ "name": from, "new_name": to })).await;
+            (if mcp_is_error(&v) { 500 } else { 200 }, mcp_text(&v))
+        } else {
+            bug101_rename(i, from, to).await
+        };
+        std::fs::remove_file(i.dir.join("fail-run")).unwrap();
+        assert_eq!(st, 500, "ac186: {body}");
+        assert!(body.contains(&format!("renamed to {to}")) && body.contains("redeploy"), "ac186: {body}");
+        assert_eq!(bug101_grants(i, "A_KEY").await, serde_json::json!([to]));
+        assert_eq!(bug101_bucket_site(&s), to);
+        assert!(bug101_has_key(i, to), "ac186: the new key stays");
+        // and a redeploy of the new name repairs it
+        let m = bug89_mark(i);
+        let res = i.admin("POST", &format!("/sites/{to}/redeploy")).await.send().await.unwrap();
+        assert_eq!(res.status(), 204, "ac186 redeploy: {}", res.text().await.unwrap());
+        let (run, _) = bug89_live_run(i, &m);
+        bug90_assert_s3_mounts("ac186", &run, to);
+        assert!(run.contains("target=/run/secrets/A_KEY"), "ac186: {run}");
     }
 }
 
