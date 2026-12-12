@@ -51,9 +51,12 @@ Do not spend on:
   get the diff, the ACs and the test command — not a repo tour.
 - One review round. A second round needs a new fact (a regression, a new attack)
   or the owner's word.
-- Tests: only the suites the change touches plus `cargo test --bin`. The full e2e
-  (`E2E_REQUIRE_SSH=1 E2E_SKIP_QUARANTINED=1 cargo test --test e2e`) belongs to
-  the nightly job. Known sandbox failures here: ac68/78/79/81/82/85, plus
+- Tests: only the suites the change touches plus `cargo test --bin`, and your
+  own new e2e pins. The full blocking pass belongs to the nightly
+  `.github/workflows/e2e-nightly.yml` (02:40 UTC, skipped when main has not
+  moved, flakes separated from real failures by an isolation rerun, one
+  tracking issue on red — SPEC-122): the story that last merged on main owns
+  a red night. Known sandbox failures here: ac68/78/79/81/82/85, plus
   podman-contention flakes ac15/ac23/ac24/ac36 — always compare against `main`.
 
 ### 3.4 Validation lane
