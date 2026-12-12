@@ -1,7 +1,8 @@
 ---
 date: 2026-11-26
 author: claude:/e5-spec (spec subagent) — owner arbitration pending (clement-bou)
-status: proposed
+status: accepted (access model arbitrated by the owner 2026-12-12; the open
+        point below is the only one left)
 supersedes: []
 links: [issue #28, issue #19, ../on-internet-doc/specs/E5-secrets-db.md, ../on-internet-doc/handoffs/2026-11-26-e5-secrets-spec.md, 0003-auth-backends-seam.md, 0007-self-hosted-first.md, 0011-stateful-artifacts.md, 0012-quota-profiles.md, 0013-apps-expose-api-mcp.md, 0015-per-app-internal-networks.md, 0020-same-origin-trust-boundary.md]
 ---
@@ -251,3 +252,23 @@ needs no change for them.
 - Suggested split: E5-S1 store + crypto + surfaces + quotas + audit +
   manifest; E5-S2 injection + rollout + lifecycle + redaction. Both touch
   the security surface: two APPROVE reviews each (AGENTS.md §3.3).
+
+## Owner arbitration (2026-12-12) — the access model
+
+Two invariants, stated by the owner as non-negotiable; both verified
+against the shipped code the same day:
+
+1. **Only the user consults their vault.** Values are write-only for
+   everyone — no read path exists, the owner included; a secret is
+   created, filled, rotated, linked, never read back. Metadata is visible
+   to its owner alone; a cross-owner probe is a silent 404 for a user
+   plus an audit line. The one existing operator carve-out — an admin may
+   LIST another user's secret metadata and DELETE it, never
+   fill/link/rotate/toggle — stays until the owner settles it: it is
+   the single open point of this model.
+2. **A shared or public app exposes the app, never the vault.** Access to
+   the app is the owner's decision; grants never cross owners (enforced
+   by construction, pinned ac79). The container holds exactly what its
+   owner linked to it; the platform's only duty on that surface is to
+   keep the app's own credentials out of the operational artifacts it
+   returns — see issue #130 (app logs), queued.
