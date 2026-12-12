@@ -118,7 +118,10 @@ pub async fn create_bucket(
             cfg0.storage.max_buckets_per_user
         ));
     }
-    let full_name = format!("{owner}-{name}");
+    // SEC-99 (#99, ac199): `.` join — the garage bucket name is unambiguous
+    // across accounts (a pre-SEC-99 bucket name contains no dot, so a new
+    // name can never collide with an existing one either).
+    let full_name = format!("{owner}.{name}");
     if cfg0.storage.buckets.iter().any(|b| b.full_name == full_name) {
         return Err(anyhow!("ce bucket existe déjà"));
     }
@@ -235,12 +238,14 @@ pub async fn link_bucket_site(
     if let Some(s) = site {
         crate::domain::validate_name(s)?;
     }
-    let full_name = format!("{owner}-{name}");
+    // SEC-99 (#99): buckets are looked up by (owner, name), never by a
+    // derived full_name — pre-SEC-99 buckets wear the `-` join, new ones
+    // the `.` join; the registry pair is the identity either way.
     let Some(entry) = cfg0
         .storage
         .buckets
         .iter()
-        .find(|b| b.full_name == full_name)
+        .find(|b| b.owner == owner && b.name == name)
         .cloned()
     else {
         return Err(anyhow!("bucket introuvable"));
@@ -248,6 +253,7 @@ pub async fn link_bucket_site(
     if entry.owner != owner {
         return Err(anyhow!("accès refusé : bucket d'un autre utilisateur"));
     }
+    let full_name = entry.full_name.clone();
     let old_site = entry.site.clone();
     // #34 — un agent qui « emprunte » un bucket déjà lié casse l'app
     // propriétaire sans s'en rendre compte : refus sans force explicite.
@@ -326,12 +332,12 @@ pub async fn link_bucket_site(
 pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<()> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let env = storage_env(&cfg0)?;
-    let full_name = format!("{owner}-{name}");
+    // SEC-99 (#99): lookup by (owner, name) — see link_bucket_site.
     let Some(entry) = cfg0
         .storage
         .buckets
         .iter()
-        .find(|b| b.full_name == full_name)
+        .find(|b| b.owner == owner && b.name == name)
         .cloned()
     else {
         return Err(anyhow!("bucket introuvable"));
@@ -339,6 +345,7 @@ pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<
     if entry.owner != owner {
         return Err(anyhow!("accès refusé : bucket d'un autre utilisateur"));
     }
+    let full_name = entry.full_name.clone();
     garage(
         env,
         &cfg0,
@@ -417,8 +424,12 @@ mod tests {
     }
 
     #[test]
-    fn app_key_names_are_deterministic_and_dnn_safe() {
-        assert_eq!(app_key_name("clement", "todo"), "oi-app-clement-todo");
+    fn app_key_names_are_deterministic_dnn_safe_and_unambiguous() {
+        assert_eq!(app_key_name("clement", "todo"), "oi-app-clement.todo");
+        // SEC-99 (#99, ac199): two accounts whose `-` joins collide get
+        // DISTINCT garage key aliases (and can never grant through or
+        // revoke each other's key).
+        assert_ne!(app_key_name("mia", "blog-x"), app_key_name("mia-blog", "x"));
         // owner/site sont validés DNS-safe avant l'appel : un nom hostile
         // ne peut pas injecter d'arguments CLI garage.
         assert!(crate::domain::validate_name("bad name").is_err());
@@ -667,8 +678,13 @@ pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str)
 // - bucket créé APRÈS la clé : grant dans create_bucket.
 
 /// Nom garage de la clé d'une app.
+/// SEC-99 (#99, ac199): `.` join — owner and site are both `[a-z0-9-]`, so
+/// the `.` separator makes the name unambiguous: two accounts whose
+/// (owner, site) pairs join to the same `-` string can never mint the same
+/// garage key alias. Existing registry entries keep their stored access
+/// keys — the alias is only derived at creation.
 pub fn app_key_name(owner: &str, site: &str) -> String {
-    format!("oi-app-{owner}-{site}")
+    format!("oi-app-{owner}.{site}")
 }
 
 /// La clé S3 d'une app (réutilisée), créée à la première demande.

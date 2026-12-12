@@ -215,6 +215,14 @@ pub(crate) async fn create_user(
     if cfg.auth.users.iter().any(|u| u.name == user.name) {
         return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
     }
+    // SEC-99 (#99, ac202): a name freed by a deleted account is only
+    // reusable once it owns nothing — buckets, S3 keys or vault secrets.
+    if super::name_owns_leftovers(&cfg, &user.name) {
+        return Err((
+            StatusCode::CONFLICT,
+            "this name still owns resources (buckets, S3 keys or secrets) from a former account — delete them first".into(),
+        ));
+    }
     cfg.auth.users.push(user.clone());
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.
     super::persist_or_revert(&state, &mut cfg, |c| {
@@ -267,6 +275,9 @@ pub(crate) async fn delete_user(
             }
         })?;
     }
+    // #115 (ac197): every session of the deleted name dies with the account —
+    // a session cookie must never open a recreated account of the same name.
+    crate::sessions::revoke_all(&state, &name);
     // #14 : la clé S3 du compte supprimé est révoquée côté store (les
     // buckets restent, administrables par l'admin).
     let _ = crate::storage::delete_user_key(&state, &name).await;
@@ -581,10 +592,14 @@ pub(crate) async fn apply_username_rename(
             return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
         }
     }
-    // SEC-88 (ac141): records left by a former account of that name must not
-    // be merged into this one.
-    if crate::secrets::with(|s| s.count_owner(new)).unwrap_or(0) > 0 {
-        return Err((StatusCode::CONFLICT, "this name still owns secrets, choose another one".into()));
+    // SEC-88 (ac141) + SEC-99 (#99, ac203): records left by a former account
+    // of that name must not be merged into this one — vault secrets, S3 keys
+    // or buckets. A freed name is only reusable once clean.
+    {
+        let cfg = state.cfg.read().expect("lock config");
+        if super::name_owns_leftovers(&cfg, new) {
+            return Err((StatusCode::CONFLICT, "this name still owns resources (buckets, S3 keys or secrets), choose another one".into()));
+        }
     }
     // Disk namespace (webroot/<old> -> webroot/<new>) + owner metadata.
     // No lock held here: the SSH step can be slow.
@@ -616,6 +631,26 @@ pub(crate) async fn apply_username_rename(
                 .find(|u| u.name == old)
                 .expect("checked above");
             user.name = new.to_string();
+            // SEC-99 (#99, ac201): the S3 registries follow the account in
+            // the SAME persisted write — the renamed user keeps their master
+            // key, app keys and buckets, and the freed name inherits
+            // nothing. Bucket full_names stay as-is: they name the Garage
+            // buckets (no store-side rename exists) and remain unique.
+            let mut moved_keys = Vec::new();
+            for k in cfg.storage.user_keys.iter_mut().filter(|k| k.owner == old) {
+                k.owner = new.to_string();
+                moved_keys.push(k.access_key.clone());
+            }
+            let mut moved_apps = Vec::new();
+            for k in cfg.storage.app_keys.iter_mut().filter(|k| k.owner == old) {
+                k.owner = new.to_string();
+                moved_apps.push(k.access_key.clone());
+            }
+            let mut moved_buckets = Vec::new();
+            for b in cfg.storage.buckets.iter_mut().filter(|b| b.owner == old) {
+                b.owner = new.to_string();
+                moved_buckets.push(b.full_name.clone());
+            }
             // SEC-88 (ac141): the vault moves last, once the account has.
             let moved = super::persist_locked(state, &cfg).and_then(|_| {
                 crate::secrets::with_mut(|s| s.rename_owner(old, new))
@@ -626,6 +661,15 @@ pub(crate) async fn apply_username_rename(
                 // roll the live change back, memory == disk
                 if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == new) {
                     u.name = old.to_string();
+                }
+                for k in cfg.storage.user_keys.iter_mut().filter(|k| moved_keys.contains(&k.access_key)) {
+                    k.owner = old.to_string();
+                }
+                for k in cfg.storage.app_keys.iter_mut().filter(|k| moved_apps.contains(&k.access_key)) {
+                    k.owner = old.to_string();
+                }
+                for b in cfg.storage.buckets.iter_mut().filter(|b| moved_buckets.contains(&b.full_name)) {
+                    b.owner = old.to_string();
                 }
                 if let Err((_, m)) = super::persist_locked(state, &cfg) {
                     tracing::warn!("rename rollback: {m}");

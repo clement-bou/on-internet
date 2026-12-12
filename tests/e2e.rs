@@ -88,7 +88,7 @@ fn podman_ready() -> bool {
 
 /// #44 root cause — environment salt, an exact mirror of
 /// `src/providers/vps.rs::env_salt` (FNV-1a 32 over the trimmed webroot):
-/// container/image names are `oi-app-<salt8hex>-<user>-<name>`, so the salt
+/// container/image names are `oi-app-<salt8hex>-<user>.<name>` (SEC-99), so the salt
 /// computed here tags EXACTLY the podman artifacts one e2e instance spawned
 /// (each instance gets a unique webroot under target/e2e).
 fn env_salt(webroot: &str) -> u32 {
@@ -102,7 +102,7 @@ fn env_salt(webroot: &str) -> u32 {
 /// #44 root cause: remove on the host the podman artifacts this instance
 /// spawned (containers survive the server process: --restart=always).
 /// Containers/images are matched by the salt tag (exact, instance-unique).
-/// Networks `oi-net-<user>-<app>` are NOT salted — they are shared by name
+/// Networks `oi-net-<user>.<app>` are NOT salted — they are shared by name
 /// across instances — so only the networks of THIS instance's own apps
 /// (read from its apps_root) are removed, and never with --force: podman
 /// refuses while a container is attached, so a parallel instance's network
@@ -121,7 +121,7 @@ fn prune_instance_podman(salt: u32, apps_root: &std::path::Path) {
             let user = u.file_name().to_string_lossy().to_string();
             if let Ok(apps) = std::fs::read_dir(u.path()) {
                 for a in apps.flatten() {
-                    nets.push(format!("oi-net-{user}-{}", a.file_name().to_string_lossy()));
+                    nets.push(format!("oi-net-{user}.{}", a.file_name().to_string_lossy()));
                 }
             }
         }
@@ -5282,7 +5282,7 @@ async fn ac52_bucket_rest_roundtrip_and_quota() {
         .send().await.unwrap();
     assert_eq!(res.status(), 201, "create bucket");
     let b: Value = res.json().await.unwrap();
-    assert_eq!(b["full_name"], "admin-data-one");
+    assert_eq!(b["full_name"], "admin.data-one");
     assert_eq!(b["owner"], "admin");
     assert_eq!(b["quota_mb"], 1, "per-bucket quota in MB");
     assert_eq!(b["used_bytes"], 0);
@@ -5291,7 +5291,7 @@ async fn ac52_bucket_rest_roundtrip_and_quota() {
     let body: Value = res.json().await.unwrap();
     let arr = body["buckets"].as_array().unwrap();
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["full_name"], "admin-data-one");
+    assert_eq!(arr[0]["full_name"], "admin.data-one");
     assert!(arr[0]["used_bytes"].is_u64(), "per-bucket usage present");
     // invalid name -> 400, duplicate -> 400
     let res = i.admin("POST", "/buckets").await
@@ -5313,14 +5313,14 @@ async fn ac52_bucket_rest_roundtrip_and_quota() {
         .send().await.unwrap();
     assert_eq!(res.status(), 429, "over-quota create answered 429");
     // delete by full name (admin path) -> 204, then absent from the list
-    let res = i.admin("DELETE", "/buckets/admin-data-one").await.send().await.unwrap();
+    let res = i.admin("DELETE", "/buckets/admin.data-one").await.send().await.unwrap();
     assert_eq!(res.status(), 204);
     let res = i.admin("GET", "/buckets").await.send().await.unwrap();
     let body: Value = res.json().await.unwrap();
     let arr = body["buckets"].as_array().unwrap();
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["full_name"], "admin-data-two");
-    let res = i.admin("DELETE", "/buckets/admin-data-one").await.send().await.unwrap();
+    assert_eq!(arr[0]["full_name"], "admin.data-two");
+    let res = i.admin("DELETE", "/buckets/admin.data-one").await.send().await.unwrap();
     assert_eq!(res.status(), 404, "deleting a gone bucket is 404");
 }
 
@@ -6427,7 +6427,7 @@ async fn ac69_backup_snapshot_manifest_storage_and_admin_status() {
     // manifest storage section in the git workdir: bucket name + size + snapshot id
     let manifest = std::fs::read_to_string(i.dir.join("repo-work/sites.yaml")).unwrap();
     assert!(manifest.contains("storage:"), "storage section in the manifest: {manifest}");
-    assert!(manifest.contains("admin-data"), "bucket full_name in the manifest: {manifest}");
+    assert!(manifest.contains("admin.data"), "bucket full_name in the manifest: {manifest}");
     assert!(manifest.contains("size_bytes: 12300000"), "size at snapshot time (fake garage 12.3 MB = 12.3e6 B): {manifest}");
     assert!(manifest.contains(&snap_id), "snapshot id in the manifest: {manifest}");
     // ... and pushed to the bare mirror repo
@@ -6458,7 +6458,7 @@ async fn ac69_backup_snapshot_manifest_storage_and_admin_status() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let m = std::fs::read_to_string(i.dir.join("repo-work/sites.yaml")).unwrap();
-    assert!(m.contains("name: e4site") && m.contains("admin-data"), "sites + storage coexist in the manifest: {m}");
+    assert!(m.contains("name: e4site") && m.contains("admin.data"), "sites + storage coexist in the manifest: {m}");
 }
 
 /// ac70 — WHEN the snapshot job fails THE SYSTEM SHALL surface the failure in
@@ -7013,6 +7013,21 @@ async fn mcp_create_app(i: &Instance, tok: &str, name: &str) -> Value {
     v
 }
 
+/// Create a kind=app site over MCP that REALLY runs under rootless podman
+/// (alpine sleep — scratch has no CMD and fails under crun on this host).
+async fn mcp_create_app_real(i: &Instance, tok: &str, name: &str) -> Value {
+    let mut files = serde_json::Map::new();
+    files.insert("Dockerfile".to_string(), serde_json::json!("FROM alpine\nCMD [\"sleep\", \"infinity\"]\n"));
+    files.insert("main.py".to_string(), serde_json::json!("print('sec99 real app')\n"));
+    let v = mcp_tool(i, tok, "create_site", serde_json::json!({
+        "name": name, "kind": "app",
+        "files": serde_json::Value::Object(files),
+        "public": false,
+    })).await;
+    assert!(!mcp_is_error(&v), "create_site real app {name}: {}", mcp_text(&v));
+    v
+}
+
 /// ac73 — generated secret via MCP: metadata only, no value/length/hash
 /// field; version 1, kind generated, state set, agent_linkable true.
 #[tokio::test]
@@ -7318,10 +7333,10 @@ async fn ac79_grant_scoping_live_preview_and_cross_owner_refused() {
     assert!(!mcp_is_error(&v), "link app-a: {}", mcp_text(&v));
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
     let runs: Vec<&str> = argv.lines().filter(|l| l.starts_with("run ")).collect();
-    // container names embed user+name: oi-app-<salt>-admin-app-a
+    // container names embed user+name: oi-app-<salt>-admin.app-a
     // the LAST run: the one after the link
-    let a_line = runs.iter().rfind(|l| l.contains("admin-app-a")).expect("run line for app-a");
-    let b_line = runs.iter().rfind(|l| l.contains("admin-app-b")).expect("run line for app-b");
+    let a_line = runs.iter().rfind(|l| l.contains("admin.app-a")).expect("run line for app-a");
+    let b_line = runs.iter().rfind(|l| l.contains("admin.app-b")).expect("run line for app-b");
     assert!(a_line.contains("target=/run/secrets/SHARED_KEY"), "app-a mounts the secret: {a_line}");
     assert!(!b_line.contains("target=/run/secrets/SHARED_KEY"), "app-b must NOT mount it: {b_line}");
     // cross-owner: mar owns her own app; admin's secret cannot be linked to it
@@ -7976,7 +7991,7 @@ async fn start_s3_instance(tag: &str, fake_podman: bool) -> S3Inst {
     let canary_access = format!("AKIAE5S3{}", rand_hex(10).to_uppercase());
     let canary_secret = format!("s3secret-{}", rand_hex(24));
     let endpoint = format!("http://e5s3-endpoint-{tag}.invalid:3900");
-    // unique site names per tag: the podman network name oi-net-<user>-<site>
+    // unique site names per tag: the podman network name oi-net-<user>.<site>
     // is NOT salted, parallel tests must not share a user/site pair
     let site = format!("s3{}", tag.trim_start_matches("e5-").replace('-', ""));
     let site2 = format!("{site}x");
@@ -8017,7 +8032,7 @@ storage:
   garage_bin: /bin/true
   app_s3_endpoint: {endpoint}
   buckets:
-    - full_name: admin-{site}-data
+    - full_name: admin.{site}-data
       name: {site}-data
       owner: admin
       created_at: 0
@@ -8163,7 +8178,7 @@ async fn ac89_s3_values_never_in_argv_stdin_only_mounts() {
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
     let stdinlog = std::fs::read_to_string(i.dir.join("podman.stdin.log")).unwrap_or_default();
     let sshlog = std::fs::read_to_string(i.dir.join("ssh.argv.log")).unwrap_or_default();
-    let bucket = format!("admin-{}-data", s.site);
+    let bucket = format!("admin.{}-data", s.site);
     for v in [access, secret, endpoint, &bucket] {
         assert!(!argv.contains(v), "ac89: S3 value in podman argv:\n{argv}");
         assert!(!sshlog.contains(v), "ac89: S3 value in local ssh argv:\n{sshlog}");
@@ -8172,7 +8187,7 @@ async fn ac89_s3_values_never_in_argv_stdin_only_mounts() {
     assert!(!sshlog.contains("--env S3"), "ac89: --env S3_* in an ssh command line:\n{sshlog}");
     assert!(stdinlog.contains(secret) && stdinlog.contains(access), "ac89: canaries on stdin of secret create");
     for k in S3_KEYS {
-        assert!(argv.contains(&format!("secret create oi-s3-admin-{}-{k} -", s.site)), "ac89: secret create for {k}:\n{argv}");
+        assert!(argv.contains(&format!("secret create oi-s3-admin.{}.{k} -", s.site)), "ac89: secret create for {k}:\n{argv}");
     }
     let run_lines: Vec<&str> = argv.lines().filter(|l| l.contains("run -d")).collect();
     assert!(!run_lines.is_empty(), "ac89: a run line exists:\n{argv}");
@@ -8180,7 +8195,7 @@ async fn ac89_s3_values_never_in_argv_stdin_only_mounts() {
         assert!(!l.contains("--env S3"), "ac89: --env S3 on run: {l}");
         for k in S3_KEYS {
             assert!(
-                l.contains(&format!("--secret oi-s3-admin-{}-{k},type=mount,target=/run/secrets/{k},mode=0400", s.site)),
+                l.contains(&format!("--secret oi-s3-admin.{}.{k},type=mount,target=/run/secrets/{k},mode=0400", s.site)),
                 "ac89: ro mount for {k}: {l}"
             );
         }
@@ -8279,7 +8294,7 @@ async fn ac92_s3_secret_lifecycle_rename_and_delete() {
     mcp_create_app(i, &i.admin_token, &s.site).await;
     let state = |i: &Instance| std::fs::read_to_string(i.dir.join("podman.state.secrets")).unwrap_or_default();
     for k in S3_KEYS {
-        assert!(state(i).contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: created {k}: {}", state(i));
+        assert!(state(i).contains(&format!("secret oi-s3-admin.{}.{k}", s.site)), "ac92: created {k}: {}", state(i));
     }
     // rename site -> site2 (a key for site2 is pre-seeded, so the mint is
     // a no-op; the bucket is re-linked first, so S3_BUCKET follows)
@@ -8287,18 +8302,18 @@ async fn ac92_s3_secret_lifecycle_rename_and_delete() {
     assert!(!mcp_is_error(&v), "ac92 rename: {}", mcp_text(&v));
     let st = state(i);
     for k in S3_KEYS {
-        assert!(!st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site)), "ac92: old-name secret {k} swept: {st}");
+        assert!(!st.contains(&format!("secret oi-s3-admin.{}.{k}", s.site)), "ac92: old-name secret {k} swept: {st}");
     }
     for k in S3_KEYS {
-        assert!(st.contains(&format!("secret oi-s3-admin-{}-{k}", s.site2)), "ac92: new-name secret {k}: {st}");
+        assert!(st.contains(&format!("secret oi-s3-admin.{}.{k}", s.site2)), "ac92: new-name secret {k}: {st}");
     }
     let argv = std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default();
-    assert!(argv.contains(&format!("oi-s3-admin-{}-S3_SECRET_KEY", s.site2)), "ac92: new-name mount on the re-run: {argv}");
+    assert!(argv.contains(&format!("oi-s3-admin.{}.S3_SECRET_KEY", s.site2)), "ac92: new-name mount on the re-run: {argv}");
     let v = mcp_tool(i, &i.admin_token, "delete_site", serde_json::json!({ "name": s.site2 })).await;
     assert!(!mcp_is_error(&v), "ac92 delete: {}", mcp_text(&v));
     let st = state(i);
     for k in S3_KEYS {
-        assert!(!st.contains(&format!("oi-s3-admin-{}-{k}", s.site2)), "ac92: deleted app's secret {k} removed: {st}");
+        assert!(!st.contains(&format!("oi-s3-admin.{}.{k}", s.site2)), "ac92: deleted app's secret {k} removed: {st}");
     }
     assert!(!argv.contains(secret) && !argv.contains(access), "ac92: canary in argv:\n{argv}");
     // the garage key-delete on site delete also goes through stdin
@@ -8381,7 +8396,7 @@ async fn bug89_enable_storage(i: &Instance) {
 async fn bug89_publish_keeps_s3(tag: &str, mcp: bool) {
     let s = start_s3_instance(tag, true).await;
     let i = &s.i;
-    let bucket = format!("admin-{}-data", s.site);
+    let bucket = format!("admin.{}-data", s.site);
     let base = format!("{}{}{}on-internet", s.endpoint, s.access, s.secret);
     for (site, keys, values) in [
         (&s.site, &S3_KEYS[..], format!("{base}{bucket}")),
@@ -8399,7 +8414,7 @@ async fn bug89_publish_keeps_s3(tag: &str, mcp: bool) {
         }
         let (run, stdin) = bug89_live_run(i, &m);
         for k in S3_KEYS {
-            let mount = format!("--secret oi-s3-admin-{site}-{k},type=mount,target=/run/secrets/{k},mode=0400");
+            let mount = format!("--secret oi-s3-admin.{site}.{k},type=mount,target=/run/secrets/{k},mode=0400");
             assert_eq!(run.contains(&mount), keys.contains(&k), "{tag}: {k} mount on the published {site}: {run}");
         }
         assert_eq!(stdin, values, "{tag}: values of the published {site}");
@@ -8458,7 +8473,7 @@ async fn ac108_publish_preview_real_podman_mounted_values() {
     let ctr = names.lines().find(|l| l.contains(&s.site) && !l.ends_with("-pv")).expect("live container running").to_string();
     let exec = |cmd: &str| ssh_host_out(&format!("podman exec {ctr} {cmd}")).unwrap_or_default();
     assert_eq!(exec("cat version.txt"), "preview-v2", "the published sources run");
-    let bucket = format!("admin-{}-data", s.site);
+    let bucket = format!("admin.{}-data", s.site);
     for (k, want) in [
         ("S3_ENDPOINT", s.endpoint.as_str()),
         ("S3_ACCESS_KEY", s.access.as_str()),
@@ -8556,19 +8571,19 @@ async fn ac112_publish_preview_admin_cross_user_mounts_owner_values() {
     bug89_app_with_preview(&i, &bob_tok, site).await;
     let garage = bug89_log(&i, "garage.argv.log");
     for u in ["admin", "bob"] {
-        assert!(garage.contains(&format!("key create oi-app-{u}-{site}")), "ac112 setup: {u} holds a key: {garage}");
+        assert!(garage.contains(&format!("key create oi-app-{u}.{site}")), "ac112 setup: {u} holds a key: {garage}");
     }
 
     let m = bug89_mark(&i);
     let res = i.admin("POST", &format!("/sites/{site}/publish-preview?user=bob")).await.send().await.unwrap();
     assert_eq!(res.status(), 204, "ac112 publish: {res:?}");
     let (run, stdin) = bug89_live_run(&i, &m);
-    assert!(run.contains(&format!("-bob-{site} ")), "ac112: bob's container: {run}");
+    assert!(run.contains(&format!("-bob.{site} ")), "ac112: bob's container: {run}");
     for k in S3_KEYS_BASE {
-        assert!(run.contains(&format!("--secret oi-s3-bob-{site}-{k},type=mount,target=/run/secrets/{k},mode=0400")), "ac112: {k}: {run}");
+        assert!(run.contains(&format!("--secret oi-s3-bob.{site}.{k},type=mount,target=/run/secrets/{k},mode=0400")), "ac112: {k}: {run}");
     }
-    assert!(stdin.contains(&format!("GK-oi-app-bob-{site}")) && stdin.contains(&format!("sec-oi-app-bob-{site}")), "ac112: bob's values: {stdin}");
-    assert!(!stdin.contains(&format!("oi-app-admin-{site}")), "ac112: never the admin's values: {stdin}");
+    assert!(stdin.contains(&format!("GK-oi-app-bob.{site}")) && stdin.contains(&format!("sec-oi-app-bob.{site}")), "ac112: bob's values: {stdin}");
+    assert!(!stdin.contains(&format!("oi-app-admin.{site}")), "ac112: never the admin's values: {stdin}");
 }
 
 // ---------- SEC-88 vault step-up (#88): ac113-ac122, ac124, ac140-ac143 ----------
@@ -9277,12 +9292,12 @@ async fn ac143_stale_fill_form_is_refused() {
 /// Expected S3 stdin tail of a re-run of s.site (bucket linked): the pairs in
 /// s3_env_pairs order — endpoint, access, secret, region, bucket.
 fn bug90_s3_stdin(s: &S3Inst) -> String {
-    format!("{}{}{}on-internetadmin-{}-data", s.endpoint, s.access, s.secret, s.site)
+    format!("{}{}{}on-internetadmin.{}-data", s.endpoint, s.access, s.secret, s.site)
 }
 
 fn bug90_assert_s3_mounts(tag: &str, run: &str, site: &str) {
     for k in S3_KEYS {
-        let mount = format!("--secret oi-s3-admin-{site}-{k},type=mount,target=/run/secrets/{k},mode=0400");
+        let mount = format!("--secret oi-s3-admin.{site}.{k},type=mount,target=/run/secrets/{k},mode=0400");
         assert!(run.contains(&mount), "{tag}: {k} mount missing on the re-run: {run}");
     }
 }
@@ -9491,7 +9506,7 @@ async fn ac149_rotate_real_podman_live_container_still_mounts_s3() {
     let names = ssh_host_out("podman ps --format '{{.Names}}'").unwrap_or_default();
     let ctr = names.lines().find(|l| l.contains(&s.site) && !l.ends_with("-pv")).expect("ac149: live container running").to_string();
     let exec = |cmd: &str| ssh_host_out(&format!("podman exec {ctr} {cmd}")).unwrap_or_default();
-    let bucket = format!("admin-{}-data", s.site);
+    let bucket = format!("admin.{}-data", s.site);
     for (k, want) in [
         ("S3_ENDPOINT", s.endpoint.as_str()),
         ("S3_ACCESS_KEY", s.access.as_str()),
@@ -10644,7 +10659,7 @@ async fn bug101_grants(i: &Instance, secret: &str) -> Value {
 /// Site of the bucket pre-linked to s.site.
 fn bug101_bucket_site(s: &S3Inst) -> String {
     let st = bug101_storage(&s.i);
-    let b = st["buckets"].as_sequence().unwrap().iter().find(|b| b["full_name"] == format!("admin-{}-data", s.site)).unwrap();
+    let b = st["buckets"].as_sequence().unwrap().iter().find(|b| b["full_name"] == format!("admin.{}-data", s.site)).unwrap();
     b["site"].as_str().unwrap_or_default().to_string()
 }
 
@@ -10837,7 +10852,7 @@ async fn ac184_successful_rename_carries_everything() {
         "files": { "Dockerfile": "FROM scratch\nCOPY . .\n", "main.py": "print('pv')\n" },
     })).await;
     assert!(!mcp_is_error(&v), "preview: {}", mcp_text(&v));
-    let bucket = format!("admin-{}-data", s.site);
+    let bucket = format!("admin.{}-data", s.site);
     let fresh = format!("{}new", s.site);
 
     // REST, to a name without a key: minted after the re-link
@@ -10849,12 +10864,12 @@ async fn ac184_successful_rename_carries_everything() {
     assert_eq!(bug101_bucket_site(&s), fresh);
     assert!(bug101_has_key(i, &fresh) && !bug101_has_key(i, &s.site), "ac184: key carried, old one revoked");
     let garage = bug89_log(i, "garage.argv.log")[g..].to_string();
-    let key = format!("GK-oi-app-admin-{fresh}");
+    let key = format!("GK-oi-app-admin.{fresh}");
     let allow = format!("bucket allow --read --write {bucket} --key {key}");
     assert!(garage.lines().any(|l| l == allow), "ac184: {allow}\n{garage}");
     assert!(garage.contains(&format!("key delete --yes {}", s.access)), "ac184: old key revoked\n{garage}");
     let (run, stdin) = bug89_live_run(i, &m);
-    assert!(run.contains(&format!("admin-{fresh} ")), "ac184: {run}");
+    assert!(run.contains(&format!("admin.{fresh} ")), "ac184: {run}");
     bug90_assert_s3_mounts("ac184", &run, &fresh);
     assert!(run.contains("target=/run/secrets/A_KEY"), "ac184: vault mount: {run}");
     assert!(stdin.contains(&key) && stdin.contains(&bucket), "ac184: key and bucket values: {stdin}");
@@ -11202,4 +11217,484 @@ async fn ac202_oauth_pages_refused_on_user_subdomains() {
     assert_eq!(res.status(), 303, "the same approve on the normal host must succeed");
     let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
     assert!(location.starts_with(&redirect_uri) && location.contains("code="), "callback with a code expected: {location}");
+}
+
+// ---------- SEC-batch-2: #108 #109 #115 #99 #70 (spec SEC-batch-2.md + SEC-108) ----------
+
+/// Anonymous page-endpoint probe (nginx auth_request semantics) with the
+/// instance's internal secret — the ac190/ac191 pin helper.
+async fn sec108_page_access(i: &Instance, site: &str) -> reqwest::Response {
+    i.req("GET", &format!("/auth/site-access?site={site}&user=admin"))
+        .await
+        .header("x-oi-internal-auth", &i.internal_secret)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// ac190 (#108): a PRIVATE site created under a name requested just before
+/// is refused to anonymous page-access visitors AT ONCE — the 30 s stale
+/// negative-cache window is closed by the generation-guarded cache with a
+/// busy guard around the creation.
+#[tokio::test]
+async fn ac190_private_site_refused_at_once() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec108-ac190").await;
+    // Prime the answer for the unknown name (the negative-cache entry that
+    // used to keep the site readable for 30 s after creation).
+    assert_eq!(sec108_page_access(&i, "fresh-priv").await.status(), 200, "unknown name: default public (nginx 404s)");
+    assert_eq!(sec108_page_access(&i, "fresh-priv").await.status(), 200, "the negative answer is served from the cache (ac192)");
+    // Create the PRIVATE site under the just-requested name.
+    let res = create_site(&i, &i.admin_token, "fresh-priv", "<h1>private</h1>", Some(false)).await;
+    assert_eq!(res.status(), 200, "create the private site");
+    // ac190: refused AT ONCE — anonymous, no grant, page endpoint.
+    let res = sec108_page_access(&i, "fresh-priv").await;
+    assert_eq!(res.status(), 403, "a just-created private site must be refused immediately, not for 30 s");
+}
+
+/// ac191 (#108): a public site deleted then recreated as private is
+/// refused at once, including when a read of the old metadata was in
+/// flight — the delete guard invalidates and bumps the generation.
+#[tokio::test]
+async fn ac191_delete_recreate_private_refused_at_once() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec108-ac191").await;
+    let res = create_site(&i, &i.admin_token, "recyc", "<h1>public</h1>", Some(true)).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(sec108_page_access(&i, "recyc").await.status(), 200, "public site readable");
+    // Delete it (the guard invalidates the cached public answer).
+    let res = i.req("DELETE", "/sites/recyc").await.bearer_auth(&i.admin_token).send().await.unwrap();
+    assert_eq!(res.status(), 204, "delete the public site");
+    // Recreate as PRIVATE under the same name.
+    let res = create_site(&i, &i.admin_token, "recyc", "<h1>now private</h1>", Some(false)).await;
+    assert_eq!(res.status(), 200, "recreate private");
+    let res = sec108_page_access(&i, "recyc").await;
+    assert_eq!(res.status(), 403, "recreated private site refused at once (no stale public answer)");
+}
+
+/// ac193 (#109): deleting an app over MCP revokes its S3 key in Garage —
+/// the `delete_app_key` future is AWAITED now (it never ran before), and the
+/// deletion runs in a spawned task a disconnect cannot stop (ac196).
+/// ac194: the app->static conversion does the same.
+#[tokio::test]
+async fn ac193_ac194_mcp_delete_and_convert_revoke_the_s3_key() {
+    if !e2e_ssh_gate_strict("ac193_ac194_mcp_delete_and_convert_revoke_the_s3_key") { return; }
+    let i = start_secrets_instance("sec109-ac193", false, true).await;
+    bug89_enable_storage(&i).await;
+    // Two apps, one per revocation path.
+    mcp_create_app(&i, &i.admin_token, "app193").await;
+    mcp_create_app(&i, &i.admin_token, "app194").await;
+    let garage = bug89_log(&i, "garage.argv.log");
+    for site in ["app193", "app194"] {
+        // SEC-99: the minted key alias joins owner and site with a dot.
+        assert!(
+            garage.contains(&format!("key create oi-app-admin.{site}")),
+            "setup: the per-app key was minted for {site}: {garage}"
+        );
+        assert!(
+            !garage.contains(&format!("key delete --yes GK-oi-app-admin.{site}")),
+            "setup: the key of {site} is still alive"
+        );
+    }
+    // ac193: MCP delete_site -> the revocation reaches Garage.
+    let mark = bug89_log(&i, "garage.argv.log").len();
+    let v = mcp_tool(&i, &i.admin_token, "delete_site", serde_json::json!({ "name": "app193" })).await;
+    assert!(!mcp_is_error(&v), "ac193 delete: {}", mcp_text(&v));
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(
+        garage[mark..].contains("key delete --yes GK-oi-app-admin.app193"),
+        "ac193: the S3 key of the deleted app is revoked in Garage: {}",
+        &garage[mark..]
+    );
+    assert!(!garage[mark..].contains("GK-oi-app-admin.app194"), "ac194's key untouched");
+    // ac194: MCP convert to static -> same revocation.
+    let mark = bug89_log(&i, "garage.argv.log").len();
+    let v = mcp_tool(&i, &i.admin_token, "convert_site", serde_json::json!({ "name": "app194", "kind": "static", "html": "<h1>static</h1>" })).await;
+    assert!(!mcp_is_error(&v), "ac194 convert: {}", mcp_text(&v));
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(
+        garage[mark..].contains("key delete --yes GK-oi-app-admin.app194"),
+        "ac194: the S3 key of the converted app is revoked in Garage: {}",
+        &garage[mark..]
+    );
+}
+
+/// ac197/ac198 (#115): deleting a user revokes their sessions (REST and
+/// MCP), and a session cookie minted for the deleted account never opens a
+/// recreated account of the same name.
+#[tokio::test]
+async fn ac197_ac198_deleted_user_sessions_die_with_the_account() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec115-ac197").await;
+    let (_name, _pw, cookie) = invited_user(&i, "zoe", "zoe115@example.com").await;
+    // The session works before the deletion.
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "the invited user's session works");
+    // REST delete: 204, and the session dies with it (ac197).
+    let res = i.admin("DELETE", "/users/zoe").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "delete zoe");
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "ac197: the session of the deleted user is revoked at once");
+    // Recreate an account under the freed name.
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "zoe" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "the freed name is reusable (zoe owns no resources)");
+    // ac198: the OLD cookie must NOT open the new account.
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "ac198: the recreated account is not opened by the deleted account's cookie");
+    // The MCP delete path revokes too: invite, accept, delete over MCP.
+    let (_name, _pw, cookie2) = invited_user(&i, "yan", "yan115@example.com").await;
+    let v = mcp_tool(&i, &i.admin_token, "delete_user", serde_json::json!({ "name": "yan" })).await;
+    assert!(!mcp_is_error(&v), "MCP delete_user: {}", mcp_text(&v));
+    let res = i.req("GET", "/auth/sessions").await
+        .header(reqwest::header::COOKIE, &cookie2)
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "ac197 (MCP): the MCP-deleted user's session is revoked");
+}
+
+/// ac199 (#99): two accounts whose (user, site) pairs join to the same `-`
+/// string deploy apps with DISTINCT containers and networks — the second
+/// deploy must not remove or overwrite the first app's container (the
+/// pre-fix `podman rm -f` clobbered it under the shared legacy name).
+#[tokio::test]
+async fn ac199_colliding_joins_get_distinct_containers() {
+    if !e2e_ssh_gate_strict("ac199_colliding_joins_get_distinct_containers") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac199: no rootless podman — skipping"); return; }
+    let i = start_secrets_instance("sec99-ac199", false, false).await;
+    // Two accounts: (mia, blog-x) and (mia-blog, x) both join to "mia-blog-x".
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia");
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia-blog" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia-blog");
+    let miablog_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // Deploy both apps over MCP (real podman: alpine sleep, never scratch).
+    let v = mcp_create_app_real(&i, &mia_tok, "blog-x").await;
+    assert!(!mcp_is_error(&v), "mia/blog-x deploy: {}", mcp_text(&v));
+    let v = mcp_create_app_real(&i, &miablog_tok, "x").await;
+    assert!(!mcp_is_error(&v), "mia-blog/x deploy: {}", mcp_text(&v));
+    // Both containers are alive after the second deploy (running only).
+    let names = ssh_host_out("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps --format '{{.Names}}'").unwrap_or_default();
+    let a = names.lines().find(|l| l.ends_with("mia.blog-x"));
+    let b = names.lines().find(|l| l.ends_with("mia-blog.x"));
+    assert!(a.is_some(), "ac199: mia's container survived the colliding deploy: {names}");
+    assert!(b.is_some(), "ac199: mia-blog's container runs under its own name: {names}");
+    assert_ne!(a.unwrap(), b.unwrap(), "ac199: the two accounts never share one container name");
+    // The networks are distinct too.
+    let nets = ssh_host_out("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman network ls --format '{{.Name}}'").unwrap_or_default();
+    assert!(nets.lines().any(|l| l.ends_with("mia.blog-x")), "ac199: mia's network: {nets}");
+    assert!(nets.lines().any(|l| l.ends_with("mia-blog.x")), "ac199: mia-blog's network: {nets}");
+}
+
+/// ac200 (#99): a legacy-named app (created before SEC-99) is fully removed
+/// by a delete — the legacy container and network go with it, no zombie.
+#[tokio::test]
+async fn ac200_legacy_app_delete_removes_the_legacy_container() {
+    if !e2e_ssh_gate_strict("ac200_legacy_app_delete_removes_the_legacy_container") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac200: no rootless podman — skipping"); return; }
+    let i = start_secrets_instance("sec99-ac200", false, false).await;
+    let site = "app200";
+    let v = mcp_create_app_real(&i, &i.admin_token, site).await;
+    assert!(!mcp_is_error(&v), "deploy {site}: {}", mcp_text(&v));
+    // Simulate the pre-SEC-99 world: an extra container+network wearing the
+    // LEGACY `-`-joined name of the same app.
+    let legacy_ctr = format!("oi-app-{:08x}-admin-{site}", i.salt);
+    let legacy_net = format!("oi-net-admin-{site}");
+    assert!(ssh_host(&format!(
+        "export XDG_RUNTIME_DIR=/run/user/$(id -u); podman create --name {legacy_ctr} alpine sleep infinity 2>/dev/null; podman network create --internal {legacy_net} >/dev/null 2>&1; true"
+    )), "legacy artifacts planted");
+    let all = ssh_host_out("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps -a --format '{{.Names}}'").unwrap_or_default();
+    assert!(all.lines().any(|l| l == legacy_ctr), "the legacy container exists before the delete: {all}");
+    // Delete the site over MCP: BOTH name generations go.
+    let v = mcp_tool(&i, &i.admin_token, "delete_site", serde_json::json!({ "name": site })).await;
+    assert!(!mcp_is_error(&v), "delete {site}: {}", mcp_text(&v));
+    let all = ssh_host_out("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps -a --format '{{.Names}}'").unwrap_or_default();
+    assert!(!all.lines().any(|l| l == legacy_ctr), "ac200: the legacy container is removed with the app: {all}");
+    assert!(!all.lines().any(|l| l.ends_with(&format!("admin.{site}"))), "ac200: the new-named container is removed too: {all}");
+    let nets = ssh_host_out("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman network ls --format '{{.Name}}'").unwrap_or_default();
+    assert!(!nets.lines().any(|l| l == legacy_net), "ac200: the legacy network is removed: {nets}");
+    assert!(!nets.lines().any(|l| l.ends_with(&format!("admin.{site}"))), "ac200: the new-named network is removed: {nets}");
+}
+
+/// ac202 (#99): a name freed by a deleted account is only reusable once it
+/// owns nothing — a leftover bucket blocks the re-creation with a conflict.
+#[tokio::test]
+async fn ac202_freed_name_with_bucket_cannot_be_recreated() {
+    e2e_skip_if_no_ssh!();
+    let i = start_storage_instance("sec99-ac202").await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia202" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia202");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/buckets").await.bearer_auth(&tok)
+        .json(&serde_json::json!({ "name": "data" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "mia202 creates a bucket");
+    // Delete the account: the bucket stays (admin-manageable, #14).
+    let res = i.admin("DELETE", "/users/mia202").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "delete mia202 (the bucket remains)");
+    // ac202: the freed name is refused while the bucket remains.
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia202" })).send().await.unwrap();
+    assert_eq!(res.status(), 409, "the name still owns a bucket — a new account must not inherit it");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("former account"), "an actionable refusal: {body}");
+    // Clean the leftover (admin), then the name is reusable again.
+    let res = i.admin("DELETE", "/buckets/data").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "admin deletes the leftover bucket");
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia202" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "once clean, the name is reusable");
+}
+
+/// ac201 (#99): a username rename carries the account's S3 registries in
+/// the same write-locked persist — bucket ownership and app keys follow the
+/// new name (a redeploy REUSES the moved key, nothing is reminted), and the
+/// freed name owns nothing: a fresh account under it inherits no bucket.
+#[tokio::test]
+async fn ac201_rename_carries_keys_and_buckets_in_the_same_write() {
+    if !e2e_ssh_gate_strict("ac201_rename_carries_keys_and_buckets_in_the_same_write") { return; }
+    let i = start_secrets_instance("sec99-ac201", false, true).await;
+    bug89_enable_storage(&i).await;
+    // sam owns: one bucket, one app (garage-minted app key).
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "sam" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create sam");
+    let sam_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/buckets").await.bearer_auth(&sam_tok)
+        .json(&serde_json::json!({ "name": "data" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "sam creates a bucket");
+    mcp_create_app(&i, &sam_tok, "renapp").await;
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(garage.contains("key create oi-app-sam.renapp"), "the app key is minted under sam: {garage}");
+    // Admin rename — the caller's password is the step-up proof.
+    let res = i.admin("PUT", "/users/sam/username").await
+        .json(&serde_json::json!({ "new_name": "sam2", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "rename sam -> sam2");
+    // The move is a pure registry change: garage is untouched (no remint).
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(!garage.contains("oi-app-sam2"), "the moved key is not reminted: {garage}");
+    // The bucket follows: same full_name (it names the Garage bucket),
+    // owner is now the new name.
+    let res = i.admin("GET", "/buckets").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let b = body["buckets"].as_array().unwrap().iter()
+        .find(|b| b["full_name"] == "sam.data").expect("the bucket survives the rename");
+    assert_eq!(b["owner"], "sam2", "bucket ownership follows the rename");
+    // The app key follows: deleting the site under the NEW name finds the
+    // MOVED key and revokes it in Garage — a registry left under the old
+    // name would revoke nothing (delete_app_key finds no entry, no garage
+    // call at all).
+    let res = i.admin("POST", "/users/sam2/tokens").await
+        .json(&serde_json::json!({ "name": "sam2-agent" })).send().await.unwrap();
+    let sam2_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let v = mcp_tool(&i, &sam2_tok, "delete_site", serde_json::json!({ "name": "renapp" })).await;
+    assert!(!mcp_is_error(&v), "delete renapp as sam2: {}", mcp_text(&v));
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(garage.contains("key delete"), "the moved key is revoked under the new name: {garage}");
+    // The freed name owns NOTHING: a fresh account under it inherits no
+    // bucket — the registry moved, the old name is clean.
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "sam" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "the freed name is immediately reusable");
+    let new_sam_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("GET", "/buckets").await.bearer_auth(&new_sam_tok).send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["buckets"].as_array().unwrap().len(), 0, "the new sam inherits nothing: {body}");
+}
+
+/// ac203 (#99): renaming an account TO a name that still owns resources
+/// (a deleted account's leftover bucket) is refused — the former owner's
+/// records must not be merged into the renamer.
+#[tokio::test]
+async fn ac203_rename_to_a_name_owning_resources_is_refused() {
+    e2e_skip_if_no_ssh!();
+    let i = start_storage_instance("sec99-ac203").await;
+    // mia203 is deleted with her bucket still registered (#14: the bucket
+    // stays admin-manageable — and the name stays non-reusable, ac202).
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia203" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia203");
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/buckets").await.bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "name": "data" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "mia203 creates a bucket");
+    let res = i.admin("DELETE", "/users/mia203").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "mia203 is deleted, the bucket remains");
+    // zoe is a different, clean account.
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "zoe" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create zoe");
+    // ac203: renaming zoe TO the resource-owning name is a conflict.
+    let res = i.admin("PUT", "/users/zoe/username").await
+        .json(&serde_json::json!({ "new_name": "mia203", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "the target name still owns resources");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("still owns resources"), "an actionable refusal: {body}");
+    // The refusal changed nothing: the same rename works once the target
+    // owns nothing (zoe survives, and moves to a clean name).
+    let res = i.admin("PUT", "/users/zoe/username").await
+        .json(&serde_json::json!({ "new_name": "zoey", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "rename to a clean name still works");
+}
+
+/// ac204 (#70): a self-service config write racing an admin demotion can
+/// no longer resurrect `role: admin` — the write-locked persist_or_revert
+/// migration closes the read-clone/persist window in auth_routes.rs and
+/// oauth.rs (the E3-S3 qualification is lifted).
+#[tokio::test]
+async fn ac204_self_service_writes_cannot_resurrect_a_demotion() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec70-ac204").await;
+    // A second principal, promoted then demoted while it writes.
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "race70" })).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.admin("PUT", "/admin/users/race70/role").await
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "promote race70");
+    // Race 1: MCP ui_link (auth_routes.rs) vs the demotion.
+    let b1 = i.admin("PUT", "/admin/users/race70/role").await
+        .json(&serde_json::json!({ "role": "user" }));
+    let b2 = i.req("POST", "/mcp").await
+        .bearer_auth(&tok)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "ui_link", "arguments": {} } }));
+    let (r1, r2) = tokio::join!(b1.send(), b2.send());
+    assert_eq!(r1.unwrap().status(), 204, "demote race70");
+    assert_eq!(r2.unwrap().status(), 200, "the ui_link write lands");
+    let users = i.admin("GET", "/users").await.send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(
+        users.as_array().unwrap().iter().find(|u| u["name"] == "race70").unwrap()["role"],
+        "user",
+        "ac204: ui_link cannot resurrect role: admin"
+    );
+    // Race 2: promote again, then the OAuth client registration (oauth.rs)
+    // races the demotion — same invariant.
+    let res = i.admin("PUT", "/admin/users/race70/role").await
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "promote race70 again");
+    let b1 = i.admin("PUT", "/admin/users/race70/role").await
+        .json(&serde_json::json!({ "role": "user" }));
+    let b2 = i.req("POST", "/oauth/register").await
+        .json(&serde_json::json!({ "client_name": "race", "redirect_uris": ["https://race.example.test/cb"] }));
+    let (r1, r2) = tokio::join!(b1.send(), b2.send());
+    assert_eq!(r1.unwrap().status(), 204, "demote race70 (2nd race)");
+    assert_eq!(r2.unwrap().status(), 201, "the registration lands");
+    let users = i.admin("GET", "/users").await.send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(
+        users.as_array().unwrap().iter().find(|u| u["name"] == "race70").unwrap()["role"],
+        "user",
+        "ac204: the oauth registration cannot resurrect role: admin"
+    );
+}
+
+// ---------- SEC-batch-2 redteam round: ac207 (#70 error paths) ----------
+
+/// ac207 (#70): a failed one-shot MCP login link consumes nothing — the
+/// take is rolled back (memory == disk) and the newest link still logs
+/// the account in; pre-fix, a wrong link ate the stored hash in memory
+/// until a restart resurrected it from disk.
+#[tokio::test]
+async fn ac207_failed_mcp_login_link_consumes_nothing() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec70-ac207a").await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia207a" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia207a");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // Two links: the second mint supersedes the first (one link per user).
+    let mint = async {
+        let v = mcp_tool(&i, &tok, "ui_link", serde_json::json!({})).await;
+        assert!(!mcp_is_error(&v), "ui_link: {}", mcp_text(&v));
+        let txt = mcp_text(&v);
+        serde_json::from_str::<Value>(&txt).unwrap()["url"].as_str().unwrap().to_string()
+    };
+    let l1 = mint.await;
+    // Signed tokens carry no nonce (payload purpose:user:exp) — two mints
+    // within the same second would be the SAME token, so cross the second
+    // boundary: the second mint genuinely supersedes the first.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let v = mcp_tool(&i, &tok, "ui_link", serde_json::json!({})).await;
+    assert!(!mcp_is_error(&v), "ui_link 2: {}", mcp_text(&v));
+    let l2 = serde_json::from_str::<Value>(&mcp_text(&v)).unwrap()["url"].as_str().unwrap().to_string();
+    // The SUPERSEDED link is refused (one active hash per user)...
+    let noredir = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let res = noredir.get(&l1).send().await.unwrap();
+    assert_eq!(res.status(), 401, "the superseded link is refused");
+    // ...and it consumed NOTHING: the newest link still logs in.
+    let res = noredir.get(&l2).send().await.unwrap();
+    assert_eq!(res.status(), 303, "ac207: the newest link still works: {}", res.status());
+    assert!(res.headers().contains_key("set-cookie"), "a fresh session cookie is minted");
+}
+
+/// ac207 (#70): a failed one-shot reset link consumes nothing — the take
+/// is rolled back and the newest reset still sets the password; pre-fix,
+/// a wrong link ate the stored hash in memory until a restart.
+#[tokio::test]
+async fn ac207_failed_reset_link_consumes_nothing() {
+    e2e_skip_if_no_ssh!();
+    let i = start_secrets_instance("sec70-ac207b", false, false).await;
+    let (name, _pw, _cookie) = invited_user(&i, "mia207b", "mia207b@example.test").await;
+    // Two reset links over the ADMIN route (the self-service route has an
+    // anti-spam gate that swallows a second request in the same window):
+    // the second supersedes the first. The signed token carries no nonce
+    // (payload purpose:user:exp), so cross the second boundary.
+    let res = i.admin("POST", "/auth/resets").await.json(&serde_json::json!({ "name": name })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "mint reset 1");
+    let r1 = i.smtp.wait_link("/auth/accept?token=").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let res = i.admin("POST", "/auth/resets").await.json(&serde_json::json!({ "name": name })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "mint reset 2");
+    let r2 = i.smtp.wait_link("/auth/accept?token=").await;
+    let t1 = r1.split("token=").nth(1).unwrap().to_string();
+    let t2 = r2.split("token=").nth(1).unwrap().to_string();
+    assert_ne!(t1, t2);
+    // The SUPERSEDED reset is refused and consumes nothing...
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": t1, "password": "Fresh-Passw0rd-2" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "the superseded reset is refused");
+    // ...the newest reset still sets the password and opens a session.
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": t2, "password": "Fresh-Passw0rd-2" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac207: the newest reset still works: {}", res.status());
+    let cookie = session_cookie(&res).expect("a session cookie is minted");
+    let res = i.req("GET", "/auth/whoami").await.header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains(&name), "the reset account is logged in");
+}
+
+/// ac207 (#70): a failed approval consumes nothing — an invitation request
+/// refused (unknown role) stays pending and approves right after; pre-fix,
+/// the request vanished from memory until a restart resurrected it.
+#[tokio::test]
+async fn ac207_failed_approval_keeps_the_request() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec70-ac207c").await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia207c" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia207c");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/auth/invite-requests").await.bearer_auth(&tok)
+        .json(&serde_json::json!({ "email": "friend207@example.test" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "mia207c asks for an invitation");
+    let res = i.admin("GET", "/auth/invite-requests").await.send().await.unwrap();
+    let reqs: Value = res.json().await.unwrap();
+    let id = reqs.as_array().unwrap().iter()
+        .find(|r| r["email"] == "friend207@example.test").expect("the request is pending")["id"]
+        .as_str().unwrap().to_string();
+    // An unknown role is refused...
+    let res = i.admin("POST", &format!("/auth/invite-requests/{id}/approve")).await
+        .json(&serde_json::json!({ "role": "bogus" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "the unknown role is refused");
+    // ...and consumes nothing: the same request approves right after.
+    let res = i.admin("POST", &format!("/auth/invite-requests/{id}/approve")).await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac207: the request survived the refusal: {}", res.status());
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["email"], "friend207@example.test");
 }

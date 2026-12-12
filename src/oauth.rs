@@ -23,7 +23,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::api::auth_routes::{login_core, urlencoding_compat, LoginRequest};
-use crate::api::persist;
 use crate::authx::{self, OptionalIdentity};
 use crate::store::{AppState, Config, OAuthClient};
 
@@ -192,13 +191,22 @@ pub(crate) async fn register(
         redirect_uris: req.redirect_uris.clone(),
         created_at: authx::now_epoch(),
     };
-    let mut cfg = state.cfg.read().expect("lock config").clone();
-    cfg.auth.oauth_clients.push(client.clone());
-    // Bornage : on garde les 50 derniers clients (les agents se
-    // réenregistrent, les entrées mortes ne s'accumulent pas).
-    let excess = cfg.auth.oauth_clients.len().saturating_sub(50);
-    cfg.auth.oauth_clients.drain(0..excess);
-    persist(&state, cfg)?;
+    // SEC-batch-2 (#70): the registration runs under the WRITE lock with
+    // persist_or_revert — no read-clone/persist window.
+    {
+        let mut cfg = state.cfg.write().expect("lock config");
+        cfg.auth.oauth_clients.push(client.clone());
+        // Bound: the last 50 clients are kept (agents re-register,
+        // dead entries do not accumulate).
+        let excess = cfg.auth.oauth_clients.len().saturating_sub(50);
+        let dropped: Vec<_> = cfg.auth.oauth_clients.drain(0..excess).collect();
+        crate::api::persist_or_revert(&state, &mut cfg, |c| {
+            c.auth.oauth_clients.pop();
+            for d in dropped.iter().rev() {
+                c.auth.oauth_clients.insert(0, d.clone());
+            }
+        })?;
+    }
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -792,7 +800,13 @@ fn mint_agent_token(
     base_name: &str,
     client_id: &str,
 ) -> Result<(String, String), (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    // SEC-batch-2 (#70): the mint runs under the WRITE lock with
+    // persist_or_revert — no read-clone/persist window. Sync fn, no guard
+    // crosses an .await.
+    let mut cfg = state.cfg.write().expect("lock config");
+    // Hoisted: reading these through the guard would conflict with the
+    // mutable user borrow below.
+    let (max_tokens, token_ttl) = (cfg.auth.max_tokens_per_user, cfg.auth.token_ttl_secs);
     let user = cfg
         .auth
         .users
@@ -802,7 +816,7 @@ fn mint_agent_token(
     // Quota de tokens (auth.max_tokens_per_user) : le flow OAuth en minte
     // un par connexion — sans borne, un client qui se reconnecte en boucle
     // sature le compte de tokens révocables.
-    if user.tokens.len() >= cfg.auth.max_tokens_per_user {
+    if user.tokens.len() >= max_tokens {
         return Err((StatusCode::TOO_MANY_REQUESTS, "quota de tokens atteint".to_string()));
     }
     let mut name = base_name.to_string();
@@ -813,17 +827,22 @@ fn mint_agent_token(
     }
     let access = authx::generate_token();
     let refresh = authx::generate_token();
+    let minted = name.clone();
     user.tokens.push(crate::authx::AuthToken {
         name,
         token_hash: authx::hash_token(&access),
         created_at: Some(authx::now_epoch()),
         last_used_at: None,
         refresh_hash: Some(authx::hash_token(&refresh)),
-        expires_at: Some(authx::now_epoch() + cfg.auth.token_ttl_secs),
+        expires_at: Some(authx::now_epoch() + token_ttl),
         scope: None,
         client_id: Some(client_id.to_string()),
     });
-    persist(state, cfg)?;
+    crate::api::persist_or_revert(state, &mut cfg, |c| {
+        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == user_name) {
+            u.tokens.retain(|t| t.name != minted);
+        }
+    })?;
     Ok((access, refresh))
 }
 
@@ -851,11 +870,21 @@ pub(crate) async fn token(
             // incident 2026-11-02). On révoque les tokens de ce client
             // AVANT de minter : le nouveau est émis juste après, donc
             // aucun trou même si la révocation échoue.
+            // SEC-batch-2 (#70): the reconnection revocation runs under the
+            // WRITE lock with persist_or_revert (a failed write reverts the
+            // revocation — memory == disk; the mint below still proceeds,
+            // the old tokens merely stay valid as before the request).
             {
-                let mut cfg2 = state.cfg.read().expect("lock config").clone();
+                let mut cfg2 = state.cfg.write().expect("lock config");
                 if let Some(u) = cfg2.auth.users.iter_mut().find(|u| u.name == rec.user) {
                     let before = u.tokens.len();
                     let prefix = format!("{base_name}-");
+                    let removed_tokens: Vec<_> = u
+                        .tokens
+                        .iter()
+                        .filter(|t| t.name != base_name && !t.name.starts_with(&prefix))
+                        .cloned()
+                        .collect();
                     u.tokens
                         .retain(|t| t.name != base_name && !t.name.starts_with(&prefix));
                     let removed = before - u.tokens.len();
@@ -864,7 +893,13 @@ pub(crate) async fn token(
                             "oauth: {removed} ancien(s) token(s) du client « {base_name} » révoqués (reconnexion de {})",
                             rec.user
                         );
-                        let _ = persist(&state, cfg2);
+                        if let Err(e) = crate::api::persist_or_revert(&state, &mut cfg2, |c| {
+                            if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == rec.user) {
+                                u.tokens.extend(removed_tokens.iter().cloned());
+                            }
+                        }) {
+                            tracing::warn!("oauth revocation persist: {e:?}");
+                        }
                     }
                 }
             }
@@ -892,43 +927,62 @@ pub(crate) async fn token(
                 return Err(token_err(StatusCode::BAD_REQUEST, "invalid_request"));
             }
             let rhash = authx::hash_token(&req.refresh_token);
-            let mut cfg2 = cfg.clone();
-            let mut found: Option<String> = None;
-            for user in cfg2.auth.users.iter_mut() {
-                for t in user.tokens.iter_mut() {
-                    if t.refresh_hash.as_deref() == Some(rhash.as_str()) {
-                        if t.client_id.as_deref() != Some(req.client_id.as_str()) {
-                            // Fail closed on mismatch OR legacy token with no
-                            // binding: one documented re-auth, no rotation for
-                            // the attacker.
-                            tracing::warn!(
-                                "oauth refresh: client_id mismatch or unbound token, rejected"
-                            );
-                            return Err(token_err(StatusCode::BAD_REQUEST, "invalid_grant"));
+            // SEC-batch-2 (#70): the rotation runs under the WRITE lock with
+            // persist_or_revert — no read-clone/persist window. On a failed
+            // disk write the OLD couple is restored (memory == disk; the
+            // fresh one dies with the error).
+            let (parts, rotated) = {
+                let mut cfg2 = state.cfg.write().expect("lock config");
+                let token_ttl = cfg2.auth.token_ttl_secs;
+                let mut found: Option<String> = None;
+                let mut old_token: Option<(String, crate::authx::AuthToken)> = None;
+                for user in cfg2.auth.users.iter_mut() {
+                    for t in user.tokens.iter_mut() {
+                        if t.refresh_hash.as_deref() == Some(rhash.as_str()) {
+                            if t.client_id.as_deref() != Some(req.client_id.as_str()) {
+                                // Fail closed on mismatch OR legacy token with no
+                                // binding: one documented re-auth, no rotation for
+                                // the attacker.
+                                tracing::warn!(
+                                    "oauth refresh: client_id mismatch or unbound token, rejected"
+                                );
+                                return Err(token_err(StatusCode::BAD_REQUEST, "invalid_grant"));
+                            }
+                            // Rotation: fresh access + refresh, the old
+                            // pair is invalidated (a stolen refresh
+                            // is detectable by the legitimate holder at the next refresh).
+                            // The refresh RENEWS the lifetime (#11): the
+                            // active client never dies, the abandoned token does.
+                            let access = authx::generate_token();
+                            let refresh = authx::generate_token();
+                            old_token = Some((user.name.clone(), t.clone()));
+                            t.token_hash = authx::hash_token(&access);
+                            t.refresh_hash = Some(authx::hash_token(&refresh));
+                            t.expires_at = Some(authx::now_epoch() + token_ttl);
+                            found = Some(format!("{}|{access}|{refresh}", user.name));
+                            break;
                         }
-                        // Rotation : nouveaux access + refresh, l'ancien
-                        // couple est invalidé (détention d'un refresh volé
-                        // détectable côté légitime au prochain refresh).
-                        // Le refresh RENOUVELLE la fin de vie (#11) : le
-                        // client actif ne meurt pas, le token abandonné si.
-                        let access = authx::generate_token();
-                        let refresh = authx::generate_token();
-                        t.token_hash = authx::hash_token(&access);
-                        t.refresh_hash = Some(authx::hash_token(&refresh));
-                        t.expires_at =
-                            Some(authx::now_epoch() + cfg.auth.token_ttl_secs);
-                        found = Some(format!("{}|{access}|{refresh}", user.name));
+                    }
+                    if found.is_some() {
                         break;
                     }
                 }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let Some(parts) = found else {
-                return Err(token_err(StatusCode::BAD_REQUEST, "invalid_grant"));
+                let Some(parts) = found else {
+                    return Err(token_err(StatusCode::BAD_REQUEST, "invalid_grant"));
+                };
+                crate::api::persist_or_revert(&state, &mut cfg2, |c| {
+                    if let Some((owner, old)) = &old_token {
+                        if let Some(u) = c.auth.users.iter_mut().find(|u| u.name.as_str() == owner.as_str()) {
+                            if let Some(t) = u.tokens.iter_mut().find(|t| t.name == old.name) {
+                                *t = old.clone();
+                            }
+                        }
+                    }
+                })
+                .map_err(|(s, m)| token_err(s, &m))?;
+                (parts, old_token)
             };
-            persist(&state, cfg2).map_err(|(s, m)| token_err(s, &m))?;
+            let _ = &rotated;
             let mut it = parts.splitn(3, '|');
             let user = it.next().unwrap_or_default();
             let access = it.next().unwrap_or_default();

@@ -515,8 +515,13 @@ pub async fn rename_container(
     s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
     let old_ctr = app_container_name(env, user, from);
+    // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
+    // resolve both so the rename migrates it (image + removal), not just
+    // the fresh name nobody wears.
+    let old_ctr_legacy = legacy_app_container_name(env, user, from);
     let new_ctr = app_container_name(env, user, to);
     let old_net = app_network_name(user, from);
+    let old_net_legacy = legacy_app_network_name(user, from);
     let new_net = app_network_name(user, to);
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
@@ -538,11 +543,12 @@ pub async fn rename_container(
         "{PODMAN_PREFIX}set -e; \
          ({pb} network inspect {new_net} >/dev/null 2>&1 || {pb} network create --internal {new_net}); \
          ({pb} ps --format '{{{{.Names}}}}' | grep -qx oi-garage && {pb} network connect {new_net} oi-garage) 2>/dev/null || true; \
-         img=$({pb} inspect -f '{{{{.ImageName}}}}' {old_ctr} 2>/dev/null || echo {old_ctr}); \
-         ({pb} rm -f {old_ctr} 2>/dev/null || true); \
+         img=$({pb} inspect -f '{{{{.ImageName}}}}' {old_ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_ctr_legacy} 2>/dev/null || echo {old_ctr}); \
+         ({pb} rm -f {old_ctr} 2>/dev/null || true); ({pb} rm -f {old_ctr_legacy} 2>/dev/null || true); \
          {pb} run -d --name {new_ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {new_net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"; \
          {pb} tag \"$img\" {new_ctr} 2>/dev/null || true; \
-         ({pb} network disconnect {old_net} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net} 2>/dev/null || true)"
+         ({pb} network disconnect {old_net} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net} 2>/dev/null || true); \
+         ({pb} network disconnect {old_net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net_legacy} 2>/dev/null || true)"
     );
     run_ssh(env, &remote, None).await?;
     // ac92: the S3 secrets moved to the new name — sweep the old-name ones.
@@ -555,7 +561,9 @@ pub async fn rename_container(
 /// nginx at the new name. Best effort.
 pub async fn rename_abandon(env: &Environment, user: &str, from: &str, to: &str) {
     let ctr = app_container_name(env, user, from);
-    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} 2>/dev/null || true", pb = pb(env)), None).await;
+    // SEC-99 (#99, ac200): the abandoned app may wear its legacy name.
+    let ctr_legacy = legacy_app_container_name(env, user, from);
+    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true", pb = pb(env)), None).await;
     let _ = remove_s3_podman_secrets(env, user, to).await;
     let _ = remove_app_podman_secrets(env, user, to).await;
     let _ = regen_app_map(env).await;
@@ -648,9 +656,21 @@ fn app_dir(env: &Environment, user: &str, name: &str) -> String {
     format!("{}/{user}/{name}", env.apps_root.trim_end_matches('/'))
 }
 
-/// Nom d'image/conteneur : oi-app-<sel>-<user>-<name> (labels DNS, sans
-/// injection ; le sel isole les instances partageant l'hôte).
+/// Container/image name: oi-app-<salt>-<user>.<name> (DNS labels,
+/// no injection; the salt isolates instances sharing the host).
+///
+/// SEC-99 (#99, ac199): user and site are joined with `.` — a character
+/// `validate_name` forbids in BOTH — so two accounts can never compute the
+/// same resource name and one deploy can never clobber another's container
+/// (`podman rm -f` before `run`) or mount its credentials. Apps created
+/// before SEC-99 carry the legacy `-` join (no dot); every operation
+/// resolves both names (ac200).
 fn app_container_name(env: &Environment, user: &str, name: &str) -> String {
+    format!("oi-app-{:08x}-{user}.{name}", env_salt(env))
+}
+
+/// SEC-99: the pre-SEC-99 `-` join, still worn by existing apps.
+fn legacy_app_container_name(env: &Environment, user: &str, name: &str) -> String {
     format!("oi-app-{:08x}-{user}-{name}", env_salt(env))
 }
 
@@ -662,7 +682,13 @@ fn app_container_name(env: &Environment, user: &str, name: &str) -> String {
 /// l'hôte (plus de `pasta --map-host-loopback`). Le conteneur de
 /// stockage `oi-garage` est connecté au réseau de chaque app : S3
 /// joignable via `http://oi-garage.dns.podman:3900`.
+/// SEC-99 (#99): `.` join — see app_container_name.
 fn app_network_name(user: &str, name: &str) -> String {
+    format!("oi-net-{user}.{name}")
+}
+
+/// SEC-99: the legacy `-` network join of pre-SEC-99 apps.
+fn legacy_app_network_name(user: &str, name: &str) -> String {
     format!("oi-net-{user}-{name}")
 }
 
@@ -674,6 +700,10 @@ fn pv_app_dir(env: &Environment, user: &str, name: &str) -> String {
 }
 fn pv_container(env: &Environment, user: &str, name: &str) -> String {
     format!("{}-pv", app_container_name(env, user, name))
+}
+/// SEC-99 (#99, ac200): the legacy `-pv` container of a pre-SEC-99 preview.
+fn legacy_pv_container(env: &Environment, user: &str, name: &str) -> String {
+    format!("{}-pv", legacy_app_container_name(env, user, name))
 }
 
 /// Préfixe podman : SSH non interactif n'a pas XDG_RUNTIME_DIR, requis
@@ -775,10 +805,18 @@ pub async fn remove_app_podman_secrets(env: &Environment, user: &str, name: &str
 
 /// E5-S1b (#83, ac89/ac90): the S3_* values of an app NEVER cross an argv
 /// (ssh command line, podman argv, `podman inspect`, /proc/*/environ). Each
-/// one becomes a podman secret `oi-s3-<user>-<site>-<S3_KEY>` created from
+/// one becomes a podman secret `oi-s3-<user>.<site>.<S3_KEY>` created from
 /// SSH stdin (ac78 pattern) and mounted read-only at /run/secrets/<S3_KEY>.
 /// user/site are check_ns-validated upstream, so the name charset is safe.
+/// SEC-99 (#99, ac199): `.` join — a pre-SEC-99 `-`-joined secret of
+/// another account can never be overwritten nor mounted again.
 pub fn s3_secret_name(user: &str, site: &str, key: &str) -> String {
+    format!("oi-s3-{user}.{site}.{key}")
+}
+
+/// SEC-99 (#99, ac200): the legacy `-` join, still worn by the S3 secrets
+/// of pre-SEC-99 apps — swept wherever the new-name sweep runs.
+pub fn legacy_s3_secret_name(user: &str, site: &str, key: &str) -> String {
     format!("oi-s3-{user}-{site}-{key}")
 }
 
@@ -827,9 +865,24 @@ pub async fn materialize_s3_secrets(
 
 /// E5-S1b (ac92): remove every `oi-s3-*` podman secret of a site (app
 /// deleted, converted to static, or renamed away). Best effort, idempotent.
+/// SEC-99 (#99, ac200): the LEGACY `-`-joined names are swept together
+/// with the new ones, so a pre-SEC-99 app never leaves a credential file
+/// behind on the host.
 pub async fn remove_s3_podman_secrets(env: &Environment, user: &str, site: &str) -> Result<()> {
     for k in S3_ENV_KEYS {
         remove_podman_secret(env, &s3_secret_name(user, site, k)).await?;
+        remove_podman_secret(env, &legacy_s3_secret_name(user, site, k)).await?;
+    }
+    Ok(())
+}
+
+/// SEC-99 (#99, ac200): sweep ONLY the legacy S3 secret names of a site —
+/// used right after a rebuild/re-run replaced the container: the new-name
+/// secrets are LIVE (bind-mounted into the running container) and must
+/// stay, the legacy ones of the pre-SEC-99 app are dead weight on the host.
+pub async fn sweep_legacy_s3_podman_secrets(env: &Environment, user: &str, site: &str) -> Result<()> {
+    for k in S3_ENV_KEYS {
+        remove_podman_secret(env, &legacy_s3_secret_name(user, site, k)).await?;
     }
     Ok(())
 }
@@ -848,7 +901,12 @@ pub async fn rerun_app_container(
 ) -> Result<()> {
     check_ns(user, name)?;
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
+    // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
+    // resolve both so the re-run replaces the legacy container instead of
+    // leaving a zombie on the old port.
+    let ctr_legacy = if preview { legacy_pv_container(env, user, name) } else { legacy_app_container_name(env, user, name) };
     let net = app_network_name(user, name);
+    let net_legacy = legacy_app_network_name(user, name);
     let mounts = materialize_app_secrets(env, user, name).await?;
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
@@ -867,7 +925,7 @@ pub async fn rerun_app_container(
     }
     let pb = pb(env);
     let remote = format!(
-        "{PODMAN_PREFIX}img=$({pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || echo {ctr}); ({pb} rm -f {ctr} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\""
+        "{PODMAN_PREFIX}img=$({pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}); ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"; ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
     );
     if let Err(e) = run_ssh(env, &remote, None).await {
         for m in &mounts {
@@ -878,6 +936,9 @@ pub async fn rerun_app_container(
         }
         return Err(e);
     }
+    // SEC-99 (ac200): the replaced legacy container's S3 secret files must
+    // not linger on the host (the new-name ones are live: keep them).
+    let _ = sweep_legacy_s3_podman_secrets(env, user, name).await;
     Ok(())
 }
 
@@ -1056,6 +1117,11 @@ async fn build_run_app(
 ) -> Result<()> {
     let d = shq(&if preview { pv_app_dir(env, user, name) } else { app_dir(env, user, name) });
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
+    // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
+    // remove it too on rebuild, or it would keep serving on its port
+    // forever (a zombie twin of the freshly built container).
+    let ctr_legacy = if preview { legacy_pv_container(env, user, name) } else { legacy_app_container_name(env, user, name) };
+    let net_legacy = legacy_app_network_name(user, name);
     // E5-S1b (#83, ac89/ac90): the per-app S3 credentials are NO longer
     // injected as `--env` (they leaked through ssh/podman argv, podman
     // inspect and /proc/*/environ). Each S3_* value becomes a podman
@@ -1094,7 +1160,7 @@ async fn build_run_app(
     );
     let pb = pb(env);
     let remote = format!(
-        "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f"
+        "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && ({pb} rm -f {ctr_legacy} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f && ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true) && ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
     );
     if let Err(e) = run_ssh(env, &remote, None).await {
         // E5: fail-closed — the podman secrets created for this run are
@@ -1108,6 +1174,9 @@ async fn build_run_app(
         }
         return Err(e);
     }
+    // SEC-99 (ac200): sweep the replaced legacy app's S3 secret files (the
+    // new-name ones are live mounts of the running container: keep them).
+    let _ = sweep_legacy_s3_podman_secrets(env, user, name).await;
     Ok(())
 }
 
@@ -1116,8 +1185,10 @@ async fn build_run_app(
 /// incluse) — l'outil de debug des crashs de démarrage.
 pub async fn app_container_logs(env: &Environment, user: &str, name: &str, tail: usize) -> Result<String> {
     let ctr = app_container_name(env, user, name);
+    // SEC-99 (#99, ac200): a pre-SEC-99 app answers under its legacy name.
+    let ctr_legacy = legacy_app_container_name(env, user, name);
     let remote = format!(
-        "{PODMAN_PREFIX}{pb} logs --tail {tail} {ctr} 2>&1 || true",
+        "{PODMAN_PREFIX}({pb} logs --tail {tail} {ctr} 2>&1 || {pb} logs --tail {tail} {ctr_legacy} 2>&1) || true",
         pb = pb(env)
     );
     run_ssh(env, &remote, None).await
@@ -1136,11 +1207,14 @@ pub async fn app_port_open(env: &Environment, port: u16) -> Result<bool> {
 
 pub async fn app_running(env: &Environment, user: &str, name: &str) -> Result<bool> {
     let ctr = app_container_name(env, user, name);
+    // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
+    // either name means the app is up.
+    let ctr_legacy = legacy_app_container_name(env, user, name);
     let remote = format!(
-        "{PODMAN_PREFIX}podman ps --filter name={ctr} --format '{{{{.Names}}}}'"
+        "{PODMAN_PREFIX}podman ps --format '{{{{.Names}}}}'"
     );
     let out = run_ssh(env, &remote, None).await?;
-    Ok(out.lines().any(|l| l.trim() == ctr))
+    Ok(out.lines().any(|l| l.trim() == ctr || l.trim() == ctr_legacy))
 }
 
 /// Crée une app : méta webroot (kind=app + port), sources, build+run,
@@ -1291,7 +1365,7 @@ pub async fn update_app_preview(
 /// conteneur live depuis les sources preview), puis le slot est vidé.
 pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
     check_ns(user, name)?;
-    let mut meta = site_meta(env, user, name)
+    let meta = site_meta(env, user, name)
         .await?
         .ok_or_else(|| anyhow!("site {name} introuvable"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
@@ -1324,10 +1398,12 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: 
 pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Result<()> {
     check_ns(user, name)?;
     let ctr = pv_container(env, user, name);
+    // SEC-99 (#99, ac200): a pre-SEC-99 preview wears its legacy name.
+    let ctr_legacy = legacy_pv_container(env, user, name);
     let pd = shq(&pv_app_dir(env, user, name));
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {pd}"),
+        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {pd}"),
         None,
     )
     .await?;
@@ -1379,7 +1455,8 @@ pub async fn convert_static_to_app(
     if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
         // Rollback : retour au site statique à l'identique.
         let cleanup = format!(
-            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {ad}"
+            "{PODMAN_PREFIX}(podman rm -f {ctr} {} 2>/dev/null || true); rm -rf {ad}",
+            legacy_app_container_name(env, user, name)
         );
         let _ = run_ssh(env, &cleanup, None).await;
         let restore = format!("printf '%s' {h} > {d}/index.html", h = shq(&old_html));
@@ -1410,7 +1487,10 @@ pub async fn convert_app_to_static(
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
     let ctr = app_container_name(env, user, name);
+    // SEC-99 (#99, ac200): a pre-SEC-99 app wears legacy names — remove both.
+    let ctr_legacy = legacy_app_container_name(env, user, name);
     let net = app_network_name(user, name);
+    let net_legacy = legacy_app_network_name(user, name);
     let mut meta = site_meta(env, user, name)
         .await?
         .ok_or_else(|| anyhow!("site {name} introuvable"))?;
@@ -1426,7 +1506,7 @@ pub async fn convert_app_to_static(
     let pb = pb(env);
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rmi -f {ctr} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); rm -rf {ad}"),
+        &format!("{PODMAN_PREFIX}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} rmi -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true); rm -rf {ad}"),
         None,
     )
     .await?;
@@ -1508,7 +1588,10 @@ pub async fn redeploy_app(
 pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()> {
     check_ns(user, name)?;
     let ctr = app_container_name(env, user, name);
+    // SEC-99 (#99, ac200): a pre-SEC-99 app wears legacy names — remove both.
+    let ctr_legacy = legacy_app_container_name(env, user, name);
     let net = app_network_name(user, name);
+    let net_legacy = legacy_app_network_name(user, name);
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
     let pb = pb(env);
@@ -1523,6 +1606,8 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
             .collect();
         // E5-S1b (ac92): the app's S3 podman secrets are removed with it too.
         names.extend(S3_ENV_KEYS.iter().map(|k| s3_secret_name(user, name, k)));
+        // SEC-99 (ac200): the legacy S3 secret names go with the app too.
+        names.extend(S3_ENV_KEYS.iter().map(|k| legacy_s3_secret_name(user, name, k)));
         if names.is_empty() {
             String::new()
         } else {
@@ -1531,7 +1616,7 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
         }
     };
     let remote = format!(
-        "{PODMAN_PREFIX}{sec_cleanup}({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rmi -f {ctr} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}"
+        "{PODMAN_PREFIX}{sec_cleanup}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} rmi -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true); rm -rf {d} {ad}"
     );
     run_ssh(env, &remote, None).await?;
     regen_app_map(env).await?;
@@ -1668,5 +1753,51 @@ mod tests {
         assert!(check_ns("x", "A").is_err());
         assert!(check_ns("", "x").is_err());
         assert!(check_ns(&"a".repeat(41), "x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sec99_tests {
+    use super::*;
+
+    fn env() -> Environment {
+        serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-sec99\n",
+        )
+        .unwrap()
+    }
+
+    /// SEC-99 (#99, ac199): the `.` join makes app resource names
+    /// unambiguous — two accounts whose (user, site) pairs join to the same
+    /// `-` string never share a container, a network or an S3 secret, and
+    /// no new name can equal a legacy one (legacy names contain no dot).
+    #[test]
+    fn app_resource_names_are_unambiguous_across_accounts() {
+        let e = env();
+        // The pairs (mia, blog-x) and (mia-blog, x) join to "mia-blog-x".
+        assert_ne!(
+            app_container_name(&e, "mia", "blog-x"),
+            app_container_name(&e, "mia-blog", "x")
+        );
+        assert_ne!(
+            app_network_name("mia", "blog-x"),
+            app_network_name("mia-blog", "x")
+        );
+        assert_ne!(
+            s3_secret_name("mia", "blog-x", "S3_SECRET_KEY"),
+            s3_secret_name("mia-blog", "x", "S3_SECRET_KEY")
+        );
+        // New names never collide with legacy ones: legacy joins have no dot.
+        for (u, s) in [("mia", "blog-x"), ("mia-blog", "x")] {
+            let joined_dot = format!("{u}.{s}");
+            assert!(app_container_name(&e, u, s).ends_with(&joined_dot));
+            assert!(app_network_name(u, s).ends_with(&joined_dot));
+            assert!(!legacy_app_container_name(&e, u, s).contains('.'));
+            assert_ne!(app_container_name(&e, u, s), legacy_app_container_name(&e, u, s));
+            assert_ne!(app_network_name(u, s), legacy_app_network_name(u, s));
+            assert_ne!(s3_secret_name(u, s, "S3_ACCESS_KEY"), legacy_s3_secret_name(u, s, "S3_ACCESS_KEY"));
+        }
+        // The preview slot follows the same join.
+        assert_ne!(pv_container(&e, "mia", "blog-x"), legacy_pv_container(&e, "mia", "blog-x"));
     }
 }

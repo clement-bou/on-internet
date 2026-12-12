@@ -793,7 +793,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     // conditional rollback of THIS call's fresh key only.
                     if kind == crate::domain::KIND_APP && !key_pre {
                         if let Some(ak) = minted_ak(&s3_env) {
-                            crate::storage::delete_app_key_if_minted(state, &identity.name, &name, &ak).await;
+                            crate::storage::delete_app_key_if_minted(&state, &identity.name, &name, &ak).await;
                         }
                     }
                     Err(e.to_string())
@@ -885,7 +885,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             Err(e) => {
                                 if files.is_some() && !key_pre {
                                     if let Some(ak) = minted_ak(&s3_env) {
-                                        crate::storage::delete_app_key_if_minted(state, &identity.name, &name, &ak).await;
+                                        crate::storage::delete_app_key_if_minted(&state, &identity.name, &name, &ak).await;
                                     }
                                 }
                                 Err(e.to_string())
@@ -970,6 +970,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .and_then(|v| v.as_object())
                 .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect());
             let environment = env_arg();
+            let expose_mcp = args.get("expose_mcp").and_then(|v| v.as_bool());
+            let expose_api = args.get("expose_api").and_then(|v| v.as_bool());
             match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                 Ok(st) => {
                     if environment.map_or(false, |e| e != st.environment) {
@@ -977,27 +979,49 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     } else {
                         // PR #73 round-1 MED-1: mint only when converting TO
                         // an app or the key exists; roll back a fresh key on
-                        // failure.
+                        // failure. SEC-108 (#109, ac194/ac196): the
+                        // conversion, the per-app S3 key revocation on
+                        // downgrade (AWAITED — see #109) and the git sync
+                        // run in a spawned task the handler awaits, so a
+                        // disconnecting client cannot stop the revocation
+                        // halfway.
                         let key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
                         let s3_env = if kind == crate::domain::KIND_APP || key_pre {
                             crate::storage::app_s3_env(state, &identity.name, &name).await
                         } else {
                             None
                         };
-                        let conv_res = crate::deploy::convert_site(&cfg, Some(&st.environment), &identity.name, &name, &kind, html, files.as_ref(), s3_env.as_deref(), args.get("expose_mcp").and_then(|v| v.as_bool()), args.get("expose_api").and_then(|v| v.as_bool()))
-                            .await;
-                        match conv_res {
-                            Ok(info) => {
-                                crate::git::schedule_sync(state);
-                                if kind == crate::domain::KIND_STATIC {
-                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name);
-                                }
-                                Ok(serde_json::to_value(info).unwrap())
+                        let task_state = state.clone();
+                        let (owner, site, kind2, env) = (
+                            identity.name.clone(),
+                            name.clone(),
+                            kind.clone(),
+                            st.environment.clone(),
+                        );
+                        let cfg2 = cfg.clone();
+                        let s3_env_task = s3_env.clone();
+                        let html_owned = html.to_string();
+                        let conv_res = tokio::spawn(async move {
+                            let info = crate::deploy::convert_site(
+                                &cfg2, Some(&env), &owner, &site, &kind2, &html_owned, files.as_ref(),
+                                s3_env_task.as_deref(),
+                                expose_mcp, expose_api,
+                            ).await?;
+                            crate::git::schedule_sync(&task_state);
+                            if kind2 == crate::domain::KIND_STATIC {
+                                let _ = crate::storage::delete_app_key(&task_state, &owner, &site).await;
                             }
+                            Ok::<_, anyhow::Error>(info)
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("convert task: {e}"))
+                        .and_then(|r| r);
+                        match conv_res {
+                            Ok(info) => Ok(serde_json::to_value(info).unwrap()),
                             Err(e) => {
                                 if kind == crate::domain::KIND_APP && !key_pre {
                                     if let Some(ak) = minted_ak(&s3_env) {
-                                        crate::storage::delete_app_key_if_minted(state, &identity.name, &name, &ak).await;
+                                        crate::storage::delete_app_key_if_minted(&state, &identity.name, &name, &ak).await;
                                     }
                                 }
                                 Err(e.to_string())
@@ -1259,15 +1283,28 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         if environment.map_or(false, |e| e != st.environment) {
                             Err(format!("invalid environment: the site lives on {}", st.environment))
                         } else {
-                            crate::deploy::delete_site(&cfg, Some(&st.environment), &identity.name, &name)
-                                .await
-                                .map(|_| {
-                                    crate::git::schedule_sync(state);
-                                    // F3 : la clé S3 par app meurt avec le site.
-                                    let _ = crate::storage::delete_app_key(state, &identity.name, &name);
-                                    json!({ "deleted": name })
-                                })
-                                .map_err(|e| e.to_string())
+                            // SEC-108 (#109, ac193/ac196): the deletion, the
+                            // per-app S3 key revocation (AWAITED — the dropped
+                            // future of #109 never revoked anything) and the
+                            // git sync run in a spawned task the handler
+                            // awaits: a disconnecting client cannot stop the
+                            // revocation halfway.
+                            let state = state.clone();
+                            let (owner, site, env) =
+                                (identity.name.clone(), name.clone(), st.environment.clone());
+                            let cfg2 = cfg.clone();
+                            match tokio::spawn(async move {
+                                crate::deploy::delete_site(&cfg2, Some(&env), &owner, &site).await?;
+                                crate::git::schedule_sync(&state);
+                                let _ = crate::storage::delete_app_key(&state, &owner, &site).await;
+                                Ok::<_, anyhow::Error>(())
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => Ok(json!({ "deleted": name })),
+                                Ok(Err(e)) => Err(e.to_string()),
+                                Err(e) => Err(format!("delete task: {e}")),
+                            }
                         }
                     }
                     Err(e) => Err(e.to_string()),
@@ -1556,6 +1593,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     if wcfg.auth.users.iter().any(|u| u.email.as_deref() == Some(email.as_str())) {
                         return tool_error("email already in use".to_string());
                     }
+                    // SEC-99 (#99, ac202): a freed name is only reusable
+                    // once it owns nothing.
+                    if crate::api::name_owns_leftovers(&wcfg, &name) {
+                        return tool_error("this name still owns resources (buckets, S3 keys or secrets) from a former account — delete them first".to_string());
+                    }
                     let default_max_sites = wcfg.auth.default_max_sites;
                     wcfg.auth.users.push(crate::authx::AuthUser {
                         name: name.clone(),
@@ -1638,6 +1680,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         return tool_error(e);
                     }
                 }
+                // #115 (ac197): every session of the deleted name dies with
+                // the account — a session cookie must never open a recreated
+                // account of the same name (REST and MCP behave the same).
+                crate::sessions::revoke_all(state, &name);
                 // SEC-88 (ac122): purge the vault as REST does, so that a new
                 // account of that name inherits nothing.
                 let cfg = state.cfg.read().expect("lock config").clone();

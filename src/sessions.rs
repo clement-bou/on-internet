@@ -79,7 +79,28 @@ fn idle_ttl_of(state: &AppState) -> i64 {
 }
 
 /// Ouvre une session pour un user, la persiste, la retourne.
-pub fn create(state: &AppState, user: &str, user_agent: Option<String>) -> UserSession {
+///
+/// SEC-batch-2 (#115, ac206): refuse to mint for a name that no longer
+/// exists — a login whose TOTP was validated just before a delete_user
+/// resumes AFTER revoke_all; without this check it minted a zombie
+/// session that opened the account recreated under that name. The config
+/// is read BEFORE the sessions lock and released: delete_user holds cfg
+/// (write) THEN sessions — the reverse nesting would deadlock.
+pub fn create(state: &AppState, user: &str, user_agent: Option<String>) -> Option<UserSession> {
+    {
+        let exists = state
+            .cfg
+            .read()
+            .expect("lock config")
+            .auth
+            .users
+            .iter()
+            .any(|u| u.name == user);
+        if !exists {
+            tracing::warn!("sessions: mint refused for a name that no longer exists ({user})");
+            return None;
+        }
+    }
     let now = now_epoch();
     let session = UserSession {
         id: generate_token(),
@@ -95,7 +116,7 @@ pub fn create(state: &AppState, user: &str, user_agent: Option<String>) -> UserS
     file.sessions.retain(|s| session_alive(s, now, idle)); // purge expirées (idle + absolu)
     persist(state, &file);
     drop(file);
-    session
+    Some(session)
 }
 
 /// Résout un cookie en session valide (None si inconnue, expirée en idle
@@ -272,5 +293,69 @@ mod idle_tests {
         assert!(!session_alive(&sess(now - 60, now - 60, now - 1), now, idle));
         // pile à la limite idle -> vivante
         assert!(session_alive(&sess(now - idle, now - idle, now + 3600), now, idle));
+    }
+}
+
+#[cfg(test)]
+mod sec115_tests {
+    use super::*;
+
+    /// Minimal AppState: a config with the given users and a scratch
+    /// sessions file under target/ (never /tmp), like the boot builder.
+    fn state_with(users: &[&str]) -> AppState {
+        let yaml_users: String = users
+            .iter()
+            .map(|u| format!("  - name: {u}\n"))
+            .collect();
+        let cfg: crate::store::Config = serde_yaml::from_str(&format!(
+            "server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users:\n{yaml_users}kubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n"
+        ))
+        .unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/sec115-tests")
+            .join(generate_token());
+        std::fs::create_dir_all(&dir).unwrap();
+        AppState {
+            cfg: Arc::new(RwLock::new(cfg)),
+            config_path: dir.join("config.yaml").display().to_string(),
+            sessions: Arc::new(RwLock::new(SessionFile::default())),
+            audit: Arc::new(crate::audit::AuditLog::default()),
+        }
+    }
+
+    /// SEC-115 (#115, ac206): the mint refuses a name with no account.
+    #[test]
+    fn create_refuses_a_name_without_an_account() {
+        let st = state_with(&["mia"]);
+        assert!(create(&st, "mia", None).is_some(), "a live account mints");
+        assert!(create(&st, "ghost", None).is_none(), "a name with no account never mints");
+    }
+
+    /// SEC-115 (#115, ac206): the redteam interleave, deterministic — a
+    /// login validated before the deletion resumes AFTER revoke_all; the
+    /// mint is refused and a recreated account stays closed to the zombie
+    /// cookie (ac198).
+    #[test]
+    fn no_zombie_session_after_revoke_all_and_delete() {
+        let st = state_with(&["mia"]);
+        let s = create(&st, "mia", None).expect("the account exists, the mint works");
+        // delete_user's order: the account leaves the config FIRST...
+        {
+            let mut cfg = st.cfg.write().expect("lock config");
+            cfg.auth.users.retain(|u| u.name != "mia");
+        }
+        // ...then every session of the name is swept.
+        revoke_all(&st, "mia");
+        // The in-flight login resumes AFTER the sweep: no zombie mint.
+        assert!(create(&st, "mia", None).is_none(), "ac206: no session for a deleted name");
+        // The account is recreated under the same name: the old cookie
+        // opens nothing.
+        {
+            let mut cfg = st.cfg.write().expect("lock config");
+            let mia: crate::authx::AuthUser =
+                serde_yaml::from_str("name: mia\nrole: user\n").unwrap();
+            cfg.auth.users.push(mia);
+        }
+        assert!(lookup(&st, &s.id).is_none(), "the swept cookie stays dead on the recreated account");
     }
 }
