@@ -1,0 +1,118 @@
+# SPEC-122: the full blocking e2e pass runs nightly on main — not per story.
+# The suite is local-only by design (ssh 127.0.0.1, rootless podman on the
+# same machine, fake SMTP, temp webroots): no VPS, no deploy, no secret.
+# validation.yml (F10 drift) runs 03:17 UTC; this one 02:40 so the single
+# runner does not queue one behind the other.
+name: e2e-nightly
+
+on:
+  schedule:
+    - cron: '40 2 * * *'   # nightly 02:40 UTC
+  workflow_dispatch:         # manual, for debugging only
+
+permissions:
+  contents: read
+  issues: write              # tracking issue on red (github.token only)
+
+concurrency:
+  group: e2e-nightly
+  cancel-in-progress: false  # a nightly never cancels a deploy or a CI run
+
+jobs:
+  e2e:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # ac122-1: skip when main has not moved since the last green run.
+      - name: Skip when main has not moved (ac122-1)
+        id: skipcheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST_GREEN="$(gh run list --workflow e2e-nightly.yml --status success --limit 1 --json headSha -q '.[0].headSha // empty')"
+          HEAD="$(git rev-parse HEAD)"
+          echo "last green: ${LAST_GREEN:-none}  head: ${HEAD}"
+          if [ -n "$LAST_GREEN" ] && [ "$LAST_GREEN" = "$HEAD" ]; then
+            echo "::notice::no commits on main since the last green e2e run — skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ac122-2/3/4: full blocking pass, isolation rerun, red only on real.
+      - name: Full blocking e2e pass
+        if: steps.skipcheck.outputs.skip != 'true'
+        id: run
+        env:
+          # persistent, outside the repo: warm builds night after night
+          CARGO_TARGET_DIR: ${{ env.HOME }}/.oi-nightly-target
+          E2E_REQUIRE_SSH: '1'
+          E2E_SKIP_QUARANTINED: '1'
+        run: |
+          set +e   # capture the suite's rc: a red pass must reach the rerun below
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          # fresh podman: no leftover oi-app-* from a previous story or night
+          podman ps -aq --filter name=oi-app- 2>/dev/null | xargs -r podman rm -f >/dev/null 2>&1 || true
+          LOG="$RUNNER_TEMP/e2e-full.log"
+          cargo test --locked --test e2e -- --test-threads=2 > "$LOG" 2>&1
+          RC=$?
+          echo "full pass rc=$RC"
+          tail -40 "$LOG"
+          # failing names, straight from libtest's per-test lines ("test acX ... FAILED")
+          FAILED="$(grep '^test .* FAILED' "$LOG" | awk '{print $2}' || true)"
+          echo "failed in full pass: $(printf '%s' "$FAILED" | tr '\n' ' ')"
+          FLAKES=""
+          REAL=""
+          # ac122-3: rerun each failure in isolation — pass => flake, fail => real
+          for t in $FAILED; do
+            if cargo test --locked --test e2e -- --exact "$t" --test-threads=1 >/dev/null 2>&1; then
+              FLAKES="$FLAKES $t"
+            else
+              REAL="$REAL $t"
+            fi
+          done
+          {
+            echo "### e2e-nightly — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- head: \`$(git rev-parse HEAD)\`"
+            echo "- full pass rc: $RC"
+            echo "- flakes (pass in isolation): ${FLAKES:-none}"
+            echo "- REAL FAILURES: ${REAL:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "flakes=${FLAKES:-none}" >> "$GITHUB_OUTPUT"
+          echo "real=${REAL:-none}" >> "$GITHUB_OUTPUT"
+          cp "$LOG" "$RUNNER_TEMP/e2e-full.log.copy" 2>/dev/null || true
+          # ac122-4: red only on real failures
+          [ -z "$REAL" ] || exit 1
+          exit 0
+
+      # ac122-4: one tracking issue, opened once, updated on every red night.
+      - name: Open or update the tracking issue on red
+        if: failure() && steps.skipcheck.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REAL="$(printf '%s' "${{ steps.run.outputs.real }}" | xargs)"
+          SHA="$(git rev-parse HEAD)"
+          TITLE="e2e-nightly: red on main"
+          NUM="$(gh issue list --state open --search "$TITLE" --json number -q '.[0].number // empty')"
+          URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          BODY="Real failures (fail in isolation too): **$REAL**
+          sha: \`$SHA\`
+          run: $URL
+          The last story merged on main owns the fix (AGENTS.md §3, SPEC-122 ac122-6)."
+          if [ -n "$NUM" ]; then
+            gh issue comment "$NUM" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
+
+      - name: Upload the full log
+        if: always() && steps.skipcheck.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-nightly-log
+          path: ${{ runner.temp }}/e2e-full.log
+          if-no-files-found: ignore
