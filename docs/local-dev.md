@@ -67,11 +67,48 @@ survives a restart and is kept after `stop`; only `clean` wipes it. Deployed
 app containers are removed by `stop` — after a restart, bring one back with
 `POST /sites/<name>/redeploy`.
 
+## Iterate an app (#30)
+
+`scripts/dev-app.sh` closes the iteration loop on the running stack —
+deploy a local project folder, verify the result, repeat after every edit:
+seconds per cycle, zero production contact.
+
+```console
+$ scripts/dev-app.sh deploy todo-app ~/code/todo-app   # folder -> kind=app site
+dev-app: site exists — replacing its sources (full replacement)
+dev-app: deploy ok (HTTP 204) in 4.2s
+dev-app: container: oi-app-65081f7f-admin.todo-app Up 2 seconds
+dev-app: check: HTTP 200 on http://127.0.0.2:22167/todo-app/ — first bytes of the body:
+...edit the sources, then...
+$ scripts/dev-app.sh deploy todo-app ~/code/todo-app   # replaces, same port
+$ scripts/dev-app.sh logs todo-app                      # crash? platform-redacted tail
+$ scripts/dev-app.sh promote todo-app                   # prints the manual prod path
+```
+
+- The deploy drives the platform's real seams — the REST contract
+  (`POST /sites` / `PUT /sites/<name>`), the stack's bootstrap token, the
+  podman build+run pipeline — the same contract the panel, the MCP tools
+  and the e2e harness drive. No parallel deploy path exists.
+- A redeploy REPLACES: one container per app on the same allocated port,
+  previous image tag overwritten, idempotent across repetitions.
+- The check is honest: the platform URL is not served locally (no nginx
+  layer), so it probes the direct container URL
+  `http://127.0.0.2:<port>/<name>/` — byte-for-byte the request production
+  nginx forwards (site path prefix included).
+- `promote` automates nothing toward production: it prints the owner-gated
+  path (deploy the same folder through the normal prod seams; `cd.yml` is
+  workflow_dispatch). The stack holds no production credential, so nothing
+  here can reach the VPS.
+- Warm redeploys are seconds to tens of seconds; the first deploy of a
+  project pulls its base image (a one-off cost).
+
 ## Limits
 
 - Static sites deploy to the webroot but are not served by the platform —
-  serving is nginx's job in production; the optional local nginx layer is
-  future work (#30).
+  serving is nginx's job in production; the local nginx layer (and with it
+  the browser-based visual check of an iterated app) remains future work,
+  deferred again after #30 — apps are checked via the direct container
+  URL (`scripts/dev-app.sh check`).
 - The e2e suite does not run against this stack; it keeps its own throwaway
   instances.
 - Do not run an e2e pass with `OI_E2E_PRUNE_ORPHANS=1` while this stack holds
