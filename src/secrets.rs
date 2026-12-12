@@ -969,8 +969,19 @@ impl SecretsStore {
     // ----- redaction (ac85) -----
 
     /// Replace every current granted value of `owner`/`site` — raw and
-    /// base64 — with `[redacted:NAME]` in relayed app output.
-    pub fn redact_for_site(&self, owner: &str, site: &str, text: &str) -> String {
+    /// base64 — with `[redacted:NAME]` in relayed app output. Since SEC-130
+    /// (#130) the source of truth extends past the vault: the caller also
+    /// hands in the S3_* credential pairs the platform injected into THIS
+    /// app (its own grant — the vault does not hold them), and their values
+    /// are redacted by the same mechanism, so an app echoing its own key
+    /// material cannot leave it behind in an operational artifact.
+    pub fn redact_for_site(
+        &self,
+        owner: &str,
+        site: &str,
+        text: &str,
+        s3_env: &[(String, String)],
+    ) -> String {
         let mut out = text.to_string();
         for r in &self.file.records {
             if r.owner != owner || r.state != "set" {
@@ -989,6 +1000,21 @@ impl SecretsStore {
                         }
                     }
                 }
+            }
+        }
+        // SEC-130 (#130): the app's own injected S3 credentials — values
+        // only (never the /run/secrets/S3_* file names, which are not
+        // values and must stay readable), raw + base64 like the vault.
+        // Only the pairs granted to THIS site are handed in, so the key of
+        // another app never matches.
+        for (name, value) in s3_env {
+            if value.is_empty() {
+                continue;
+            }
+            out = out.replace(value, &format!("[redacted:{name}]"));
+            let b64 = b64_encode(value.as_bytes());
+            if !b64.is_empty() {
+                out = out.replace(&b64, &format!("[redacted:{name}]"));
             }
         }
         out
@@ -1166,7 +1192,7 @@ mod tests {
         assert_eq!(gid.len(), 16);
         // redaction raw + base64 (ac85)
         let text = format!("leak {} and {}", "canary-value-123", b64_encode(b"canary-value-123"));
-        let r = store2.redact_for_site("alice", "app2", &text);
+        let r = store2.redact_for_site("alice", "app2", &text, &[]);
         assert!(r.contains("[redacted:TOKEN]"), "redacted: {r}");
         assert!(!r.contains("canary-value-123"));
         // delete
@@ -1179,6 +1205,51 @@ mod tests {
         assert_eq!(metas.len(), 1);
         assert!(gids.is_empty());
         assert!(store2.get("bob", "X").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// SEC-130 (#130, ac208/ac210): the redaction filter also covers the
+    /// S3 credential pairs the platform injected into THIS app. The caller
+    /// hands in key material only (deploy.rs filters); values raw + base64
+    /// are replaced with [redacted:NAME], the /run/secrets/S3_* file names
+    /// are not values and stay readable, and the key of another app (not
+    /// in the pairs) never matches.
+    #[test]
+    fn redact_for_site_covers_injected_s3_credentials_sec130() {
+        let d = tempdir("sec130");
+        let mut store = boot(&test_cfg(&d)).unwrap();
+        // a granted vault secret: the ac85 path composes with the extension
+        store.create("alice", "TOKEN", None, None).unwrap();
+        store.fill("alice", "TOKEN", b"canary-value-123").unwrap();
+        store.link("alice", "TOKEN", "app2", false).unwrap();
+        let access = "GKsec1300000000000000aa";
+        let secret = "sec130-secret-0123456789abcdef";
+        let s3_env = vec![
+            ("S3_ACCESS_KEY".to_string(), access.to_string()),
+            ("S3_SECRET_KEY".to_string(), secret.to_string()),
+        ];
+        // multi-line relayed output: the mounted file path, an error
+        // message carrying the value, a bare echo, the base64 twin, and a
+        // granted vault value on the same pass
+        let text = format!(
+            "reading /run/secrets/S3_SECRET_KEY\nerror: S3 auth failed with {access}\nS3_SECRET_KEY={secret}\nb64={}\ntoken=canary-value-123\n",
+            b64_encode(secret.as_bytes())
+        );
+        let r = store.redact_for_site("alice", "app2", &text, &s3_env);
+        assert!(r.contains("/run/secrets/S3_SECRET_KEY"), "file path stays readable: {r}");
+        assert!(!r.contains(secret), "secret value leaked: {r}");
+        assert!(!r.contains(access), "access key leaked: {r}");
+        assert!(r.contains("[redacted:S3_SECRET_KEY]"), "secret marker: {r}");
+        assert!(r.contains("[redacted:S3_ACCESS_KEY]"), "access marker: {r}");
+        assert!(!r.contains(&b64_encode(secret.as_bytes())), "base64 twin leaked: {r}");
+        assert!(r.contains("[redacted:TOKEN]"), "vault redaction unchanged: {r}");
+        // the key of ANOTHER app is not in this site's pairs: never matches
+        let other = "GKotherapp00000000000bb";
+        let r2 = store.redact_for_site("alice", "app2", &format!("other app key: {other}"), &s3_env);
+        assert!(r2.contains(other), "another app's key must not match: {r2}");
+        // an empty value redacts (and mangles) nothing
+        let r3 = store.redact_for_site("alice", "app2", "plain line", &[("S3_SECRET_KEY".to_string(), String::new())]);
+        assert_eq!(r3, "plain line");
         let _ = std::fs::remove_dir_all(&d);
     }
 

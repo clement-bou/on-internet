@@ -8238,6 +8238,47 @@ async fn ac90_s3_file_contract_no_env_shim_and_doc_text() {
     assert!(!all.contains("in its environment: use any S3 client"), "ac90: env-var wording gone from the tool descriptions");
 }
 
+/// ac208 (SEC-130, #130) — WHEN an app that holds platform-injected S3
+/// credentials echoes them in its stdout (bare echo, error message,
+/// multi-line), the logs endpoint (REST + MCP) SHALL answer
+/// [redacted:S3_SECRET_KEY] / [redacted:S3_ACCESS_KEY], never the values,
+/// WHILE the /run/secrets file path and the non-credential injected values
+/// (endpoint, bucket) stay readable.
+#[tokio::test]
+async fn ac208_app_logs_redact_the_injected_s3_credentials() {
+    if !e2e_ssh_gate_strict("ac208_app_logs_redact_the_injected_s3_credentials") { return; }
+    let s = start_s3_instance("sec130-ac208", true).await;
+    let i = &s.i;
+    mcp_create_app(i, &i.admin_token, &s.site).await;
+    // the app "echoes" its injected credentials and its secret file path
+    // (canned podman logs): the values this platform instance really
+    // injected into this app's podman secrets.
+    std::fs::write(
+        i.dir.join("canned-logs.txt"),
+        format!(
+            "starting\nreading /run/secrets/S3_SECRET_KEY\nS3_SECRET_KEY={}\nerror: S3 auth failed for key {}\nendpoint {} bucket admin.{}-data\n",
+            s.secret, s.access, s.endpoint, s.site
+        ),
+    ).unwrap();
+    let res = i.admin("GET", &format!("/sites/{}/logs", s.site)).await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let logs = body["logs"].as_str().unwrap();
+    assert!(!logs.contains(&s.secret), "ac208: S3 secret value in REST logs:\n{logs}");
+    assert!(!logs.contains(&s.access), "ac208: S3 access key in REST logs:\n{logs}");
+    assert!(logs.contains("[redacted:S3_SECRET_KEY]"), "ac208: secret marker:\n{logs}");
+    assert!(logs.contains("[redacted:S3_ACCESS_KEY]"), "ac208: access marker:\n{logs}");
+    assert!(logs.contains("/run/secrets/S3_SECRET_KEY"), "ac208: file path stays readable:\n{logs}");
+    assert!(logs.contains(&s.endpoint), "ac208: endpoint value stays readable:\n{logs}");
+    assert!(logs.contains(&format!("admin.{}-data", s.site)), "ac208: bucket name stays readable:\n{logs}");
+    // same filter behind the MCP tool
+    let v = mcp_tool(i, &i.admin_token, "app_logs", serde_json::json!({ "name": s.site, "tail": 50 })).await;
+    let txt = mcp_text(&v);
+    assert!(!txt.contains(&s.secret), "ac208: S3 secret value in MCP app_logs:\n{txt}");
+    assert!(!txt.contains(&s.access), "ac208: S3 access key in MCP app_logs:\n{txt}");
+    assert!(txt.contains("[redacted:S3_SECRET_KEY]"), "ac208: MCP secret marker:\n{txt}");
+    assert!(txt.contains("/run/secrets/S3_SECRET_KEY"), "ac208: MCP file path readable:\n{txt}");
+}
+
 /// ac91 — real-podman pin: `podman inspect`, the container env and
 /// /proc/<pid>/environ carry no S3 value; /run/secrets/S3_SECRET_KEY inside
 /// the container holds the canary; the local ssh argv sweep is clean too.
