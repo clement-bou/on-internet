@@ -82,7 +82,7 @@ jobs:
           done
           # a red suite with no extracted names (compile error, harness crash)
           # is a REAL failure — never a silent green (goldfish R1)
-          if [ "$RC" -ne 0 ] && [ -z "$FAILED" ]; then
+          if (( RC != 0 )) && [ -z "$FAILED" ]; then
             REAL="$REAL suite-failed-rc$RC-no-names (see the log artifact)"
           fi
           {
