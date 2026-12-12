@@ -11451,6 +11451,96 @@ async fn ac202_freed_name_with_bucket_cannot_be_recreated() {
     assert_eq!(res.status(), 201, "once clean, the name is reusable");
 }
 
+/// ac201 (#99): a username rename carries the account's S3 registries in
+/// the same write-locked persist — bucket ownership and app keys follow the
+/// new name (a redeploy REUSES the moved key, nothing is reminted), and the
+/// freed name owns nothing: a fresh account under it inherits no bucket.
+#[tokio::test]
+async fn ac201_rename_carries_keys_and_buckets_in_the_same_write() {
+    if !e2e_ssh_gate_strict("ac201_rename_carries_keys_and_buckets_in_the_same_write") { return; }
+    let i = start_secrets_instance("sec99-ac201", false, true).await;
+    bug89_enable_storage(&i).await;
+    // sam owns: one bucket, one app (garage-minted app key).
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "sam" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create sam");
+    let sam_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/buckets").await.bearer_auth(&sam_tok)
+        .json(&serde_json::json!({ "name": "data" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "sam creates a bucket");
+    mcp_create_app(&i, &sam_tok, "renapp").await;
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(garage.contains("key create oi-app-sam.renapp"), "the app key is minted under sam: {garage}");
+    // Admin rename — the caller's password is the step-up proof.
+    let res = i.admin("PUT", "/users/sam/username").await
+        .json(&serde_json::json!({ "new_name": "sam2", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "rename sam -> sam2");
+    // The move is a pure registry change: garage is untouched (no remint).
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(!garage.contains("oi-app-sam2"), "the moved key is not reminted: {garage}");
+    // The bucket follows: same full_name (it names the Garage bucket),
+    // owner is now the new name.
+    let res = i.admin("GET", "/buckets").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let b = body["buckets"].as_array().unwrap().iter()
+        .find(|b| b["full_name"] == "sam.data").expect("the bucket survives the rename");
+    assert_eq!(b["owner"], "sam2", "bucket ownership follows the rename");
+    // The app key follows: deleting the site under the NEW name finds the
+    // MOVED key and revokes it in Garage — a registry left under the old
+    // name would revoke nothing (delete_app_key finds no entry, no garage
+    // call at all).
+    let res = i.admin("POST", "/users/sam2/tokens").await
+        .json(&serde_json::json!({ "name": "sam2-agent" })).send().await.unwrap();
+    let sam2_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let v = mcp_tool(&i, &sam2_tok, "delete_site", serde_json::json!({ "name": "renapp" })).await;
+    assert!(!mcp_is_error(&v), "delete renapp as sam2: {}", mcp_text(&v));
+    let garage = bug89_log(&i, "garage.argv.log");
+    assert!(garage.contains("key delete"), "the moved key is revoked under the new name: {garage}");
+    // The freed name owns NOTHING: a fresh account under it inherits no
+    // bucket — the registry moved, the old name is clean.
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "sam" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "the freed name is immediately reusable");
+    let new_sam_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("GET", "/buckets").await.bearer_auth(&new_sam_tok).send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["buckets"].as_array().unwrap().len(), 0, "the new sam inherits nothing: {body}");
+}
+
+/// ac203 (#99): renaming an account TO a name that still owns resources
+/// (a deleted account's leftover bucket) is refused — the former owner's
+/// records must not be merged into the renamer.
+#[tokio::test]
+async fn ac203_rename_to_a_name_owning_resources_is_refused() {
+    e2e_skip_if_no_ssh!();
+    let i = start_storage_instance("sec99-ac203").await;
+    // mia203 is deleted with her bucket still registered (#14: the bucket
+    // stays admin-manageable — and the name stays non-reusable, ac202).
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia203" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia203");
+    let mia_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/buckets").await.bearer_auth(&mia_tok)
+        .json(&serde_json::json!({ "name": "data" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "mia203 creates a bucket");
+    let res = i.admin("DELETE", "/users/mia203").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "mia203 is deleted, the bucket remains");
+    // zoe is a different, clean account.
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "zoe" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create zoe");
+    // ac203: renaming zoe TO the resource-owning name is a conflict.
+    let res = i.admin("PUT", "/users/zoe/username").await
+        .json(&serde_json::json!({ "new_name": "mia203", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "the target name still owns resources");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("still owns resources"), "an actionable refusal: {body}");
+    // The refusal changed nothing: the same rename works once the target
+    // owns nothing (zoe survives, and moves to a clean name).
+    let res = i.admin("PUT", "/users/zoe/username").await
+        .json(&serde_json::json!({ "new_name": "zoey", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "rename to a clean name still works");
+}
+
 /// ac204 (#70): a self-service config write racing an admin demotion can
 /// no longer resurrect `role: admin` — the write-locked persist_or_revert
 /// migration closes the read-clone/persist window in auth_routes.rs and
@@ -11501,4 +11591,110 @@ async fn ac204_self_service_writes_cannot_resurrect_a_demotion() {
         "user",
         "ac204: the oauth registration cannot resurrect role: admin"
     );
+}
+
+// ---------- SEC-batch-2 redteam round: ac207 (#70 error paths) ----------
+
+/// ac207 (#70): a failed one-shot MCP login link consumes nothing — the
+/// take is rolled back (memory == disk) and the newest link still logs
+/// the account in; pre-fix, a wrong link ate the stored hash in memory
+/// until a restart resurrected it from disk.
+#[tokio::test]
+async fn ac207_failed_mcp_login_link_consumes_nothing() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec70-ac207a").await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia207a" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia207a");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // Two links: the second mint supersedes the first (one link per user).
+    let mint = async {
+        let v = mcp_tool(&i, &tok, "ui_link", serde_json::json!({})).await;
+        assert!(!mcp_is_error(&v), "ui_link: {}", mcp_text(&v));
+        let txt = mcp_text(&v);
+        serde_json::from_str::<Value>(&txt).unwrap()["url"].as_str().unwrap().to_string()
+    };
+    let l1 = mint.await;
+    // Signed tokens carry no nonce (payload purpose:user:exp) — two mints
+    // within the same second would be the SAME token, so cross the second
+    // boundary: the second mint genuinely supersedes the first.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let v = mcp_tool(&i, &tok, "ui_link", serde_json::json!({})).await;
+    assert!(!mcp_is_error(&v), "ui_link 2: {}", mcp_text(&v));
+    let l2 = serde_json::from_str::<Value>(&mcp_text(&v)).unwrap()["url"].as_str().unwrap().to_string();
+    // The SUPERSEDED link is refused (one active hash per user)...
+    let noredir = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let res = noredir.get(&l1).send().await.unwrap();
+    assert_eq!(res.status(), 401, "the superseded link is refused");
+    // ...and it consumed NOTHING: the newest link still logs in.
+    let res = noredir.get(&l2).send().await.unwrap();
+    assert_eq!(res.status(), 303, "ac207: the newest link still works: {}", res.status());
+    assert!(res.headers().contains_key("set-cookie"), "a fresh session cookie is minted");
+}
+
+/// ac207 (#70): a failed one-shot reset link consumes nothing — the take
+/// is rolled back and the newest reset still sets the password; pre-fix,
+/// a wrong link ate the stored hash in memory until a restart.
+#[tokio::test]
+async fn ac207_failed_reset_link_consumes_nothing() {
+    e2e_skip_if_no_ssh!();
+    let i = start_secrets_instance("sec70-ac207b", false, false).await;
+    let (name, _pw, _cookie) = invited_user(&i, "mia207b", "mia207b@example.test").await;
+    // Two reset links over the ADMIN route (the self-service route has an
+    // anti-spam gate that swallows a second request in the same window):
+    // the second supersedes the first. The signed token carries no nonce
+    // (payload purpose:user:exp), so cross the second boundary.
+    let res = i.admin("POST", "/auth/resets").await.json(&serde_json::json!({ "name": name })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "mint reset 1");
+    let r1 = i.smtp.wait_link("/auth/accept?token=").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let res = i.admin("POST", "/auth/resets").await.json(&serde_json::json!({ "name": name })).send().await.unwrap();
+    assert_eq!(res.status(), 200, "mint reset 2");
+    let r2 = i.smtp.wait_link("/auth/accept?token=").await;
+    let t1 = r1.split("token=").nth(1).unwrap().to_string();
+    let t2 = r2.split("token=").nth(1).unwrap().to_string();
+    assert_ne!(t1, t2);
+    // The SUPERSEDED reset is refused and consumes nothing...
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": t1, "password": "Fresh-Passw0rd-2" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 401, "the superseded reset is refused");
+    // ...the newest reset still sets the password and opens a session.
+    let res = i.req("POST", "/auth/accept").await
+        .json(&serde_json::json!({ "token": t2, "password": "Fresh-Passw0rd-2" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac207: the newest reset still works: {}", res.status());
+    let cookie = session_cookie(&res).expect("a session cookie is minted");
+    let res = i.req("GET", "/auth/whoami").await.header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains(&name), "the reset account is logged in");
+}
+
+/// ac207 (#70): a failed approval consumes nothing — an invitation request
+/// refused (unknown role) stays pending and approves right after; pre-fix,
+/// the request vanished from memory until a restart resurrected it.
+#[tokio::test]
+async fn ac207_failed_approval_keeps_the_request() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("sec70-ac207c").await;
+    let res = i.admin("POST", "/users").await.json(&serde_json::json!({ "name": "mia207c" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "create mia207c");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.req("POST", "/auth/invite-requests").await.bearer_auth(&tok)
+        .json(&serde_json::json!({ "email": "friend207@example.test" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "mia207c asks for an invitation");
+    let res = i.admin("GET", "/auth/invite-requests").await.send().await.unwrap();
+    let reqs: Value = res.json().await.unwrap();
+    let id = reqs.as_array().unwrap().iter()
+        .find(|r| r["email"] == "friend207@example.test").expect("the request is pending")["id"]
+        .as_str().unwrap().to_string();
+    // An unknown role is refused...
+    let res = i.admin("POST", &format!("/auth/invite-requests/{id}/approve")).await
+        .json(&serde_json::json!({ "role": "bogus" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "the unknown role is refused");
+    // ...and consumes nothing: the same request approves right after.
+    let res = i.admin("POST", &format!("/auth/invite-requests/{id}/approve")).await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac207: the request survived the refusal: {}", res.status());
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["email"], "friend207@example.test");
 }

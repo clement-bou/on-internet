@@ -1365,7 +1365,7 @@ pub async fn update_app_preview(
 /// conteneur live depuis les sources preview), puis le slot est vidé.
 pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
     check_ns(user, name)?;
-    let mut meta = site_meta(env, user, name)
+    let meta = site_meta(env, user, name)
         .await?
         .ok_or_else(|| anyhow!("site {name} introuvable"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {

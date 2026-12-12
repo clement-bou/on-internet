@@ -694,14 +694,17 @@ pub(crate) fn login_core(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&ip);
-    let session = crate::sessions::create(
+    // ac206: refuse the mint if the account vanished mid-flow.
+    let Some(session) = crate::sessions::create(
         state,
         &user_name,
         headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
-    );
+    ) else {
+        return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
+    };
     let secure = secure_request(headers);
     let domain = cookie_domain(&cfg);
     Ok(LoginSuccess {
@@ -1388,6 +1391,14 @@ pub(crate) async fn mcp_login(
             u.mcp_login_hash.take().unwrap_or_default()
         };
         if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&q.token)) {
+            // SEC-batch-2 (#70, ac207): the take() above is rolled back —
+            // a failed check must not leave memory != disk (the one-shot
+            // hash survives, nothing is consumed by a wrong link).
+            if !expected.is_empty() {
+                if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user_name) {
+                    u.mcp_login_hash = Some(expected);
+                }
+            }
             return Err((StatusCode::UNAUTHORIZED, "lien invalide ou déjà utilisé".into()));
         }
         let target = ui_next_target(&cfg, &user_name, q.next.as_deref());
@@ -1399,14 +1410,17 @@ pub(crate) async fn mcp_login(
         })?;
         (user_name, target, domain)
     };
-    let session = crate::sessions::create(
+    // ac206: refuse the mint if the account vanished mid-flow.
+    let Some(session) = crate::sessions::create(
         &state,
         &user_name,
         headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
-    );
+    ) else {
+        return Err((StatusCode::UNAUTHORIZED, "lien invalide".to_string()));
+    };
     let secure = secure_request(&headers);
     let cookie = authx::session_cookie(&session.id, secure, domain.as_deref());
     Ok((
@@ -1462,6 +1476,10 @@ pub(crate) async fn accept_invite(
                 "reset" => {
                     let expected = user.reset_token_hash.take().unwrap_or_default();
                     if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&req.token)) {
+                        // SEC-batch-2 (#70, ac207): the take() above is
+                        // rolled back — a failed check must not leave
+                        // memory != disk (the one-shot reset survives).
+                        user.reset_token_hash = old_reset;
                         return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
                     }
                     // M2: a password reset also revokes the user's API tokens
@@ -1470,10 +1488,19 @@ pub(crate) async fn accept_invite(
                 }
                 _ => return Err((StatusCode::UNAUTHORIZED, "lien invalide".into())),
             }
-            user.password_hash = Some(
-                authx::hash_password(&req.password)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
-            );
+            // SEC-batch-2 (#70, ac207): the hash is computed BEFORE the
+            // write; on failure the consumption above (reset take, tokens
+            // cleared) is rolled back — memory stays equal to disk.
+            let pw_hash = match authx::hash_password(&req.password) {
+                Ok(h) => h,
+                Err(e) => {
+                    user.password_hash = old_hash;
+                    user.reset_token_hash = old_reset;
+                    user.tokens = old_tokens;
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                }
+            };
+            user.password_hash = Some(pw_hash);
             user.role.clone()
         };
         let domain = cookie_domain(&cfg);
@@ -1489,14 +1516,17 @@ pub(crate) async fn accept_invite(
     };
     // M2 : (re)définir le mot de passe révoque les sessions existantes.
     crate::sessions::revoke_all(&state, &user_name);
-    let session = crate::sessions::create(
+    // ac206: refuse the mint if the account vanished mid-flow.
+    let Some(session) = crate::sessions::create(
         &state,
         &user_name,
         headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
-    );
+    ) else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".to_string()));
+    };
     let secure = secure_request(&headers);
     Ok((
         StatusCode::OK,
@@ -1988,7 +2018,7 @@ pub(crate) async fn share_accept(
     headers: HeaderMap,
     Json(req): Json<ShareAcceptRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let mut cfg = state.cfg.read().expect("lock config").clone();
+    let cfg = state.cfg.read().expect("lock config").clone();
     let secret = authx::session_secret(&cfg)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
     let Some((user, site, email, nonce)) = authx::verify_share(&secret, &req.token) else {
@@ -2124,14 +2154,17 @@ pub(crate) async fn share_accept(
     crate::git::schedule_sync(&state);
     // Session pour le destinataire : le lien fait office de magic login.
     let domain = cookie_domain(&state.cfg.read().expect("lock config"));
-    let session = crate::sessions::create(
+    // ac206: refuse the mint if the account vanished mid-flow.
+    let Some(session) = crate::sessions::create(
         &state,
         &user_name,
         headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
-    );
+    ) else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid or already used link".to_string()));
+    };
     let secure = secure_request(&headers);
     Ok((
         StatusCode::OK,
@@ -2343,7 +2376,11 @@ pub(crate) async fn approve_invite_core(
         let Some(pos) = cfg.auth.invite_requests.iter().position(|r| r.id == id) else {
             return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
         };
-        let request = cfg.auth.invite_requests.remove(pos);
+        // SEC-batch-2 (#70, ac207): the request is CLONED here and removed
+        // only on the success path — every error return below leaves the
+        // config untouched (the previous remove()-then-Err lost the pending
+        // invitation in memory until a restart resurrected it from disk).
+        let request = cfg.auth.invite_requests[pos].clone();
         let role = role.unwrap_or_else(|| ROLE_USER.to_string());
         if role != ROLE_ADMIN && role != ROLE_USER {
             return Err((StatusCode::BAD_REQUEST, format!("unknown role: {role}")));
@@ -2370,6 +2407,13 @@ pub(crate) async fn approve_invite_core(
                 "this name still owns resources (buckets, S3 keys or secrets) from a former account — delete them first".into(),
             ));
         }
+        let secret = authx::session_secret(&cfg)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
+        let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
+        let invite_url = format!("{}/auth/accept?token={token}", public_base.trim_end_matches('/'));
+        // Every guard passed: consume the request NOW — nothing fallible
+        // remains between this and the persist (whose revert re-pushes it).
+        cfg.auth.invite_requests.remove(pos);
         cfg.auth.users.push(AuthUser {
             name: name.clone(),
             email: Some(email.clone()),
@@ -2392,10 +2436,6 @@ pub(crate) async fn approve_invite_core(
             totp_step_up: false,
             default_public: false,
         });
-        let secret = authx::session_secret(&cfg)
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "missing session secret".to_string()))?;
-        let token = authx::sign_token(&secret, "invite", &name, authx::INVITE_TTL_SECS);
-        let invite_url = format!("{}/auth/accept?token={token}", public_base.trim_end_matches('/'));
         let removed = request.clone();
         super::persist_or_revert(state, &mut cfg, |c| {
             c.auth.users.retain(|u| u.name != name);
