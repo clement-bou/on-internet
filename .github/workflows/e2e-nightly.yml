@@ -13,6 +13,9 @@ on:
 permissions:
   contents: read
   issues: write              # tracking issue on red (github.token only)
+  actions: read              # gh run list in the skip check (goldfish R1: a
+                             # scope not listed is NONE — 403, step dead, suite
+                             # never runs)
 
 concurrency:
   group: e2e-nightly
@@ -47,12 +50,14 @@ jobs:
         if: steps.skipcheck.outputs.skip != 'true'
         id: run
         env:
-          # persistent, outside the repo: warm builds night after night
-          CARGO_TARGET_DIR: ${{ env.HOME }}/.oi-nightly-target
           E2E_REQUIRE_SSH: '1'
           E2E_SKIP_QUARANTINED: '1'
         run: |
           set +e   # capture the suite's rc: a red pass must reach the rerun below
+          # persistent, outside the repo: warm builds night after night.
+          # NOT env.HOME in YAML (goldfish R1: the env context holds only
+          # YAML-declared vars — it resolved empty and cargo would fail).
+          export CARGO_TARGET_DIR="$HOME/.oi-nightly-target"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           # fresh podman: no leftover oi-app-* from a previous story or night
           podman ps -aq --filter name=oi-app- 2>/dev/null | xargs -r podman rm -f >/dev/null 2>&1 || true
@@ -61,8 +66,9 @@ jobs:
           RC=$?
           echo "full pass rc=$RC"
           tail -40 "$LOG"
-          # failing names, straight from libtest's per-test lines ("test acX ... FAILED")
-          FAILED="$(grep '^test .* FAILED' "$LOG" | awk '{print $2}' || true)"
+          # failing names from libtest's per-test lines ("test acX ... FAILED");
+          # FAILED$ excludes the summary line "test result: FAILED."
+          FAILED="$(grep -E '^test .* FAILED$' "$LOG" | awk '{print $2}' || true)"
           echo "failed in full pass: $(printf '%s' "$FAILED" | tr '\n' ' ')"
           FLAKES=""
           REAL=""
@@ -74,6 +80,11 @@ jobs:
               REAL="$REAL $t"
             fi
           done
+          # a red suite with no extracted names (compile error, harness crash)
+          # is a REAL failure — never a silent green (goldfish R1)
+          if [ "$RC" -ne 0 ] && [ -z "$FAILED" ]; then
+            REAL="$REAL suite-failed-rc$RC-no-names (see the log artifact)"
+          fi
           {
             echo "### e2e-nightly — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "- head: \`$(git rev-parse HEAD)\`"
