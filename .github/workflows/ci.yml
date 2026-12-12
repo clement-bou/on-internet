@@ -309,17 +309,12 @@ jobs:
           test -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" \
             || { echo "::error::doc-repo sibling missing after clone (redteam F5)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
-      # SPEC-117 ac117-6: one cache key for every ci job (the first job to
-      # compile feeds the others) and cache-on-failure, so an iteration that
-      # ends red still pays for its build only once.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: cargo
-          cache-on-failure: true
-          # redteam R5 on #118: cache-bin defaults to true, which caches
-          # ~/.cargo/bin — a build script could drop a `cargo` shim there and
-          # have it restored on the next run of the same branch.
-          cache-bin: false
+      # SPEC-121 ac121-1: no cache save/restore on a persistent single-machine
+      # runner — a target dir that stays on disk makes every job warm with
+      # zero transfer (rust-cache paid 40-49 s/job for a hit that saved ~44 s).
+      # GITHUB_ENV so every later step of the job inherits it.
+      - name: Persistent build dir (SPEC-121)
+        run: echo "CARGO_TARGET_DIR=$HOME/.oi-ci-target" >> "$GITHUB_ENV"
       - run: cargo test --locked --test doc_lint -- --nocapture
 
   build:
@@ -355,11 +350,10 @@ jobs:
           test -d "${GITHUB_WORKSPACE}/../on-internet-doc/.git" \
             || { echo "::error::doc-repo sibling missing while doc_lint expected (redteam F5)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: cargo
-          cache-on-failure: true
-          cache-bin: false
+      # SPEC-121 ac121-1: same persistent dir as the doc_lint job — the runner
+      # executes one job at a time, so both jobs share the warm artifacts.
+      - name: Persistent build dir (SPEC-121)
+        run: echo "CARGO_TARGET_DIR=$HOME/.oi-ci-target" >> "$GITHUB_ENV"
       - run: cargo build --locked
       - run: cargo clippy
       # e2e is EXCLUDED from CI on purpose: on the self-hosted runner the
