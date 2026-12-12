@@ -34,6 +34,11 @@ zeroize = "1"
 [lints.clippy]
 let_underscore_future = "deny"
 
+# SPEC-121 ac121-3: full debug info (the default, debug=2) makes every dev
+# build heavy for backtraces nobody reads here; line tables keep file:line.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 strip = true
 lto = true
