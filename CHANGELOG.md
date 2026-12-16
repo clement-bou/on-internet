@@ -22,6 +22,9 @@ versioning follows [SemVer](https://semver.org/).
 - Sign-in keeps the exact previous behavior (CSRF header, 2FA, 429, redirect).
 - English copy for now; other languages come in a follow-up story.
 
+### Changed — going public (PUB-2, #140)
+- Dual license MIT OR Apache-2.0; CONTRIBUTING.md; vulnerability reports via GitHub private reporting (#140).
+
 ### Security — OAuth consent token is now bound to the user (#112)
 - The signed consent token of the authorization flow covers the signed-in
   account, not only the client and request parameters: a consent page

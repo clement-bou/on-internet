@@ -14,7 +14,7 @@ kubernetes:
   # Image servant les fichiers statiques
   site_image: "nginx:alpine"
   # IP du node k3s exposant les NodePorts (base des URLs retournées)
-  node_ip: "192.168.68.114"
+  node_ip: "192.0.2.10"   # your k8s node IP (RFC 5737 example address)
   # Taille max du HTML soumis (octets)
   max_html_bytes: 900000
 

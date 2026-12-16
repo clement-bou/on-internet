@@ -2813,7 +2813,7 @@ $('btn-smtp-save').onclick = () => busy('btn-smtp-save', async () => {
 });
 $('btn-smtp-test').onclick = async () => {
   $('smtp-err').textContent = '';
-  const to = prompt(t('smtp_test_prompt'), ME.email || 'clementboulanger@icloud.com');
+  const to = prompt(t('smtp_test_prompt'), ME.email || '');
   if (!to) return;
   await busy('btn-smtp-test', async () => {
     try { await api('POST', '/admin/smtp/test', { to: to.trim() }); toast(t('smtp_test_sent', to), 'ok'); }

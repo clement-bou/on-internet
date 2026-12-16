@@ -40,6 +40,12 @@ fn is_ui_language_version(path: &str) -> bool {
     path.starts_with("ui/i18n-") && path.ends_with(".js")
 }
 
+/// License files carry the copyright holder's legal name verbatim (#140):
+/// an accented proper noun there is not French prose.
+fn is_license_file(path: &str) -> bool {
+    path.starts_with("LICENSE")
+}
+
 fn contains_french(line: &str) -> bool {
     if line.chars().any(|c| ACCENTS.contains(c)) {
         return true;
@@ -99,7 +105,7 @@ fn no_french_outside_ui_language_versions() {
         if !p.exists() || p.is_dir() {
             continue;
         }
-        if f.starts_with("target/") || f.starts_with(".git/") || is_ui_language_version(&f) {
+        if f.starts_with("target/") || f.starts_with(".git/") || is_ui_language_version(&f) || is_license_file(&f) {
             continue;
         }
         if f == "tests/no_french.rs" {

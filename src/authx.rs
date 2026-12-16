@@ -1057,7 +1057,7 @@ mod tests {
 
     #[test]
     fn validate_email_rejects_dangerous_input() {
-        assert!(validate_email("clement.boulanger@icloud.com"));
+        assert!(validate_email("first.last@example.com"));
         assert!(validate_email("a@b.co"));
         // CRLF (injection d'en-tête), HTML, espaces, sans @, trop long.
         assert!(!validate_email("a@b.co\r\nBcc: x@y.z"));

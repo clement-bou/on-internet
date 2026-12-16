@@ -3,9 +3,9 @@
 ## Responsible disclosure
 
 If you discover a vulnerability in on-internet, please **do not open a public
-issue**. Prefer reporting via the repo's **GitHub Security Advisories**
-(`Security` tab → `Report a vulnerability`), or by email to
-**clementboulanger@icloud.com**.
+issue**. Report it through **GitHub private vulnerability reporting**:
+<https://github.com/clement-bou/on-internet/security/advisories/new>
+(`Security` tab → `Report a vulnerability`).
 
 Please include:
 
