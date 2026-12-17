@@ -173,6 +173,7 @@ const APEX_CONF: &str = include_str!("../deploy/nginx/on-internet-apex.conf");
 fn apex_vitrine_and_panel_phase3_structure() {
     assert!(APEX_CONF.contains("proxy_pass http://127.0.0.1:8180/vitrine;"), "apex / must proxy to /vitrine");
     assert!(APEX_CONF.contains("^/i18n-[abc]"), "i18n assets proxied same-origin on the apex");
+    assert!(APEX_CONF.contains("^/fonts/"), "vitrine webfonts proxied same-origin on the apex (PUB-4 #144)");
     for id in ["id=\"vitrine\"", "id=\"vitrine-hero\"", "id=\"use-cases\"", "id=\"signin\""] {
         assert!(VITRINE_HTML.contains(id), "missing in vitrine.html: {id}");
     }
