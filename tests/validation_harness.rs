@@ -10,7 +10,7 @@
 //!   this repo, so there is no workflow shape left to pin here any more.
 //! - AGENTS.md carries the section 3.4 validation lane.
 //! - doc-repo sibling artifacts (when ../on-internet-doc is present, as in
-//!   the local DoD; CI clones it via DOC_REPO_READ_PAT): spec EARS ACs,
+//!   the local DoD; the public CI never has the sibling, acP3): spec EARS ACs,
 //!   runbook, validations/TEMPLATE.md front-matter. doc_lint covers the
 //!   front-matter ratchet too; this test pins the F10-specific content.
 

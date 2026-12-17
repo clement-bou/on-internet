@@ -388,7 +388,7 @@ mod tests {
 
     /// NOTIFY_STATE is process-global: the stateful tests below must not
     /// run concurrently or one test's reset wipes another's entries (a
-    /// parallel-run race caught by the self-hosted CI).
+    /// parallel-run race caught by CI).
     static STATEFUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]

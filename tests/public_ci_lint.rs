@@ -26,6 +26,9 @@ use std::path::{Path, PathBuf};
 /// acP5 trigger allowlist.
 const ALLOWED_TRIGGERS: [&str; 4] = ["push", "pull_request", "workflow_dispatch", "schedule"];
 /// Scopes a job may add on top of the top-level `contents: read`, read-only.
+/// acP5 lists pull-requests/issues/actions; `contents` is allowed too because a
+/// job-level mapping REPLACES the top-level one, so a job that needs any extra
+/// scope must restate `contents: read` (only `read` values pass anyway).
 const ALLOWED_JOB_PERMISSIONS: [&str; 4] = ["pull-requests", "issues", "actions", "contents"];
 
 /// Lint one workflow file's YAML text. Pure function: returns one message per
@@ -49,18 +52,39 @@ fn lint(yaml_text: &str) -> Vec<String> {
         }
     };
     find_merge_keys(&doc, &mut out);
+    // PR-B review F1: GitHub ignores unknown YAML tags, serde_yaml keeps them
+    // as Value::Tagged and the walks below would skip them -> reject outright.
+    if has_tag(&doc) {
+        out.push(msg("tagged YAML values (`!tag`) are not allowed in a public workflow"));
+        return out;
+    }
     let Value::Mapping(root) = &doc else {
         return out;
     };
     lint_triggers(root, &mut out);
     lint_top_permissions(root, &mut out);
-    if let Some(Value::Mapping(jobs)) = root.get("jobs") {
+    let jobs = match root.get("jobs") {
+        None => None,
+        Some(Value::Mapping(jobs)) => Some(jobs),
+        Some(other) => {
+            out.push(msg(&format!("`jobs` must be a mapping, got {}", type_name(other))));
+            None
+        }
+    };
+    if let Some(jobs) = jobs {
         for (name, job) in jobs {
             let name = scalar_key(name);
             let Some(job) = job.as_mapping() else {
                 out.push(msg(&format!("job `{name}` is not a mapping")));
                 continue;
             };
+            // PR-B review F2: a reusable-workflow call lets the callee pick the
+            // runner; a job without runs-on is never checked -> both rejected.
+            if job.get("uses").is_some() {
+                out.push(msg(&format!("job `{name}`: job-level `uses:` (reusable workflow) is not allowed in a public workflow")));
+            } else if job.get("runs-on").is_none() {
+                out.push(msg(&format!("job `{name}`: missing `runs-on`")));
+            }
             lint_runs_on(&name, job.get("runs-on"), &mut out);
             lint_job_permissions(&name, job.get("permissions"), &mut out);
         }
@@ -231,6 +255,15 @@ fn collect_strings(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn has_tag(v: &Value) -> bool {
+    match v {
+        Value::Tagged(_) => true,
+        Value::Mapping(m) => m.iter().any(|(k, val)| has_tag(k) || has_tag(val)),
+        Value::Sequence(seq) => seq.iter().any(has_tag),
+        _ => false,
+    }
+}
+
 fn find_merge_keys(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Mapping(m) => {
@@ -340,7 +373,7 @@ fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             collect_yaml_files(&path, out);
         } else if matches!(
-            path.extension().and_then(|e| e.to_str()),
+            path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
             Some("yml") | Some("yaml")
         ) {
             out.push(path);
@@ -406,17 +439,53 @@ fn fixture_disallowed_triggers_fail() {
         "discussion_comment",
     ] {
         // `on` as a plain string
-        fails(&with_on(&format!("on: {t}")));
+        assert_any(&fails(&with_on(&format!("on: {t}"))), "allowlist");
         // `on` as a mapping
-        fails(&with_on(&format!("on:\n  {t}:")));
+        assert_any(&fails(&with_on(&format!("on:\n  {t}:"))), "allowlist");
     }
     // `on` as a list containing one bad trigger
-    fails(&with_on("on: [push, workflow_run]"));
+    assert_any(&fails(&with_on("on: [push, workflow_run]")), "allowlist");
 }
 
 #[test]
 fn fixture_write_all_top_level_fails() {
-    fails(&BASE.replace("permissions:\n  contents: read", "permissions: write-all"));
+    let p = fails(&BASE.replace("permissions:\n  contents: read", "permissions: write-all"));
+    assert_any(&p, "write-all");
+}
+
+fn assert_any(problems: &[String], needle: &str) {
+    assert!(problems.iter().any(|p| p.contains(needle)),
+        "expected a message containing `{needle}`, got {problems:?}");
+}
+
+#[test]
+fn fixture_tagged_values_fail() {
+    assert_any(&fails("name: x\non: push\npermissions:\n  contents: read\njobs: !x { build: { runs-on: [self-hosted, framework], steps: [{ run: echo ok }] } }\n"), "tagged");
+    assert_any(&fails(&with_runs_on("!x [self-hosted, framework]")), "tagged");
+}
+
+#[test]
+fn fixture_reusable_workflow_job_fails() {
+    let y = "name: x\non: push\npermissions:\n  contents: read\njobs:\n  call:\n    uses: someone/repo/.github/workflows/w.yml@main\n";
+    assert_any(&fails(y), "reusable workflow");
+}
+
+#[test]
+fn fixture_job_without_runs_on_fails() {
+    let y = "name: x\non: push\npermissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - run: echo ok\n";
+    assert_any(&fails(y), "missing `runs-on`");
+}
+
+#[test]
+fn fixture_duplicate_runs_on_fails() {
+    // GitHub keeps the last value, the lint must never read a different one
+    let y = BASE.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-24.04\n    runs-on: [self-hosted]");
+    fails(&y);
+}
+
+#[test]
+fn fixture_multiple_documents_fail() {
+    fails(&format!("{BASE}---\n{}", with_runs_on("self-hosted")));
 }
 
 #[test]
