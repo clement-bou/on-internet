@@ -199,7 +199,7 @@ committed.
 
 ```yaml
 server:
-  listen: "0.0.0.0:8180"
+  listen: "127.0.0.1:8180"
 kubernetes:
   namespace: "mssf"         # namespace hosting the sites
   site_image: "nginx:alpine"

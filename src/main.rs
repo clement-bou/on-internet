@@ -352,8 +352,8 @@ async fn namespace_origin_guard(
 }
 
 /// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
-/// Vrai si l'origin partage le domaine registrable de l'URL publique
-/// (ex. https://clement.on-internet.cloud partage on-internet.cloud avec
+/// True when the origin shares the registrable domain of the public URL
+/// (e.g. https://site.on-internet.cloud shares on-internet.cloud with
 /// https://api.on-internet.cloud).
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let path = req.uri().path().to_string();

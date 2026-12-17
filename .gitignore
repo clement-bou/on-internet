@@ -1,5 +1,5 @@
 /target
 config.yaml
-config.yaml.bootstrap-token
-config.yaml.bootstrap-password
-config.yaml.sessions.json
+# Sidecar files the server writes next to its config (sessions, bootstrap token/password)
+config.yaml.*
+!config.yaml.example
