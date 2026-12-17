@@ -6,6 +6,8 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+- PUB-1 (#139, PR-B): the deploy (`cd`), validation-drift and e2e-nightly workflows are deleted from this public repo and now live in the private `clement-bou/on-internet-ops` on its own runner (deploys = Run workflow on `cd` there, owner-triggered only — agents never trigger it); new ratchet `tests/public_ci_lint.rs` (acP7) keeps this repo's workflows on GitHub-hosted runners with the acP5 trigger allowlist, read-only permissions and no YAML merge keys; `tests/validation_harness.rs` drops its `validation.yml` pins (acP7b).
+
 ### Changed — landing page in five languages (PUB-5)
 - The landing page copy is translated into French, Spanish, German and
   Portuguese (browser language, or the new language menu in the nav;

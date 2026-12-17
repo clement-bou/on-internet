@@ -1,0 +1,462 @@
+//! PUB-1 (#139) acP7 ratchet over this public repo's GitHub workflows.
+//!
+//! The control that keeps a fork PR's workflow off the owner's self-hosted
+//! runner `framework` is that NO runner is registered on this repo; this lint
+//! is the ratchet that stops us from re-adding one (or any other unsafe shape)
+//! by mistake. It parses every `*.yml`/`*.yaml` under `.github/workflows/`
+//! (comments are ignored by the YAML parser) and fails when:
+//! - any job's `runs-on` (string, list, or mapping with `labels`/`group`)
+//!   contains `self-hosted` or the label `framework`, or contains `${{` at all
+//!   (no dynamic runner selection on the public repo);
+//! - any trigger key under `on:` is outside the acP5 allowlist
+//!   (push, pull_request, workflow_dispatch, schedule) — `on` may be a
+//!   string, a list or a mapping; serde_yaml may parse the bare key `on` as
+//!   the string "on" or, under YAML 1.1 boolean rules, as the boolean `true`;
+//!   both are handled;
+//! - the top-level `permissions` is anything but exactly `contents: read`, or
+//!   any permission value is `write`/`write-all` (a job may only add
+//!   pull-requests/issues/actions/contents, each `read`);
+//! - any mapping uses the YAML merge key `<<`.
+//!
+//! Every message cites "PUB-1 acP7".
+
+use serde_yaml::{Mapping, Value};
+use std::path::{Path, PathBuf};
+
+/// acP5 trigger allowlist.
+const ALLOWED_TRIGGERS: [&str; 4] = ["push", "pull_request", "workflow_dispatch", "schedule"];
+/// Scopes a job may add on top of the top-level `contents: read`, read-only.
+const ALLOWED_JOB_PERMISSIONS: [&str; 4] = ["pull-requests", "issues", "actions", "contents"];
+
+/// Lint one workflow file's YAML text. Pure function: returns one message per
+/// violation (empty = clean), each citing "PUB-1 acP7". A document that is not
+/// a mapping (an empty file) has nothing executable and is clean.
+fn lint(yaml_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Merge keys are caught twice: in the parsed tree (serde_yaml keeps `<<`
+    // as a plain key) and in a comment-stripped raw scan, so a parser that
+    // resolves merges cannot hide them.
+    for line in yaml_text.lines() {
+        if strip_comment(line).contains("<<:") {
+            out.push(msg("YAML merge key `<<` is not allowed in a public workflow"));
+        }
+    }
+    let doc: Value = match serde_yaml::from_str(yaml_text) {
+        Ok(v) => v,
+        Err(e) => {
+            out.push(msg(&format!("workflow YAML does not parse: {e}")));
+            return out;
+        }
+    };
+    find_merge_keys(&doc, &mut out);
+    let Value::Mapping(root) = &doc else {
+        return out;
+    };
+    lint_triggers(root, &mut out);
+    lint_top_permissions(root, &mut out);
+    if let Some(Value::Mapping(jobs)) = root.get("jobs") {
+        for (name, job) in jobs {
+            let name = scalar_key(name);
+            let Some(job) = job.as_mapping() else {
+                out.push(msg(&format!("job `{name}` is not a mapping")));
+                continue;
+            };
+            lint_runs_on(&name, job.get("runs-on"), &mut out);
+            lint_job_permissions(&name, job.get("permissions"), &mut out);
+        }
+    }
+    out
+}
+
+fn msg(m: &str) -> String {
+    format!("PUB-1 acP7: {m}")
+}
+
+fn lint_triggers(root: &Mapping, out: &mut Vec<String>) {
+    for (key, val) in root {
+        // serde_yaml may parse the bare key `on` as the string "on" or, under
+        // YAML 1.1 boolean rules, as the boolean `true` — accept both.
+        let is_on = match key {
+            Value::String(s) => s.eq_ignore_ascii_case("on"),
+            Value::Bool(b) => *b,
+            _ => false,
+        };
+        if !is_on {
+            continue;
+        }
+        match val {
+            Value::String(s) => check_trigger(s, out),
+            Value::Sequence(list) => {
+                for t in list {
+                    check_trigger(&scalar_key(t), out);
+                }
+            }
+            Value::Mapping(m) => {
+                for (t, _) in m {
+                    check_trigger(&scalar_key(t), out);
+                }
+            }
+            Value::Null => {}
+            other => out.push(msg(&format!(
+                "`on:` must be a string, a list or a mapping, got {}",
+                type_name(other)
+            ))),
+        }
+    }
+}
+
+fn check_trigger(trigger: &str, out: &mut Vec<String>) {
+    let t = trigger.trim();
+    if !ALLOWED_TRIGGERS.contains(&t) {
+        out.push(msg(&format!(
+            "trigger `{t}` is outside the acP5 allowlist (push, pull_request, workflow_dispatch, schedule)"
+        )));
+    }
+}
+
+fn lint_top_permissions(root: &Mapping, out: &mut Vec<String>) {
+    match root.get("permissions") {
+        None => out.push(msg(
+            "top-level `permissions` is missing: it must be exactly `contents: read`",
+        )),
+        Some(Value::String(s)) => {
+            if s == "write-all" {
+                out.push(msg("top-level `permissions: write-all` is forbidden"));
+            } else {
+                out.push(msg(&format!(
+                    "top-level `permissions` must be exactly `contents: read`, got `{s}`"
+                )));
+            }
+        }
+        Some(Value::Mapping(m)) => {
+            let ok = m.len() == 1
+                && m.get("contents")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.eq_ignore_ascii_case("read"))
+                    .unwrap_or(false);
+            if !ok {
+                out.push(msg("top-level `permissions` must be exactly `contents: read`"));
+            }
+        }
+        Some(other) => out.push(msg(&format!(
+            "top-level `permissions` must be exactly `contents: read`, got {}",
+            type_name(other)
+        ))),
+    }
+}
+
+fn lint_runs_on(job: &str, runs_on: Option<&Value>, out: &mut Vec<String>) {
+    let Some(r) = runs_on else { return };
+    // string, list, or mapping (labels/group): check every scalar in it
+    let mut scalars = Vec::new();
+    collect_strings(r, &mut scalars);
+    for s in scalars {
+        if s.contains("${{") {
+            out.push(msg(&format!(
+                "job `{job}`: runs-on `{s}` is a `${{ }}` expression — dynamic runner selection is forbidden on the public repo"
+            )));
+        }
+        if s.to_lowercase().contains("self-hosted") {
+            out.push(msg(&format!(
+                "job `{job}`: runs-on `{s}` references `self-hosted` — no self-hosted runner may be used on the public repo"
+            )));
+        }
+        for label in s.split(',') {
+            let label = label.trim().to_lowercase();
+            if label.contains("framework") {
+                out.push(msg(&format!(
+                    "job `{job}`: runs-on label `{label}` is the owner's self-hosted runner `framework` — forbidden on the public repo"
+                )));
+            }
+        }
+    }
+}
+
+fn lint_job_permissions(job: &str, perms: Option<&Value>, out: &mut Vec<String>) {
+    let Some(p) = perms else { return };
+    match p {
+        Value::Null => {}
+        Value::String(s) => {
+            if s == "write-all" {
+                out.push(msg(&format!(
+                    "job `{job}`: `permissions: write-all` is forbidden"
+                )));
+            } else {
+                out.push(msg(&format!(
+                    "job `{job}`: string `permissions: {s}` is not allowed — a job may only add pull-requests/issues/actions/contents: read"
+                )));
+            }
+        }
+        Value::Mapping(m) => {
+            for (k, v) in m {
+                let scope = scalar_key(k);
+                let val = v.as_str().unwrap_or("");
+                if !ALLOWED_JOB_PERMISSIONS.contains(&scope.as_str()) {
+                    out.push(msg(&format!(
+                        "job `{job}`: permission scope `{scope}` is not one of pull-requests/issues/actions/contents"
+                    )));
+                }
+                if val == "write" || val == "write-all" {
+                    out.push(msg(&format!(
+                        "job `{job}`: `permissions: {scope}: {val}` — write access is forbidden on the public repo"
+                    )));
+                } else if !val.eq_ignore_ascii_case("read") {
+                    out.push(msg(&format!(
+                        "job `{job}`: `permissions: {scope}: {val}` — only `read` is allowed"
+                    )));
+                }
+            }
+        }
+        other => out.push(msg(&format!(
+            "job `{job}`: `permissions` must be a mapping, got {}",
+            type_name(other)
+        ))),
+    }
+}
+
+fn collect_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Sequence(seq) => {
+            for item in seq {
+                collect_strings(item, out);
+            }
+        }
+        Value::Mapping(m) => {
+            for (_, val) in m {
+                collect_strings(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_merge_keys(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Mapping(m) => {
+            for (k, val) in m {
+                if k.as_str() == Some("<<") {
+                    out.push(msg("YAML merge key `<<` is not allowed in a public workflow"));
+                }
+                find_merge_keys(val, out);
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq {
+                find_merge_keys(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scalar_key(k: &Value) -> String {
+    match k {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Strip a trailing YAML comment (`#` at line start or preceded by
+/// whitespace, outside quotes) so raw scans never match comment text.
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') =>
+            {
+                return &line[..i];
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Sequence(_) => "a list",
+        Value::Mapping(_) => "a mapping",
+        _ => "a tagged value",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+const BASE: &str = "name: fixture\non: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n";
+
+/// Assert the fixture is rejected, and that every message cites the spec.
+fn fails(yaml: &str) -> Vec<String> {
+    let problems = lint(yaml);
+    assert!(!problems.is_empty(), "fixture must be rejected by the lint:\n{yaml}");
+    for p in &problems {
+        assert!(p.contains("PUB-1 acP7"), "message must cite PUB-1 acP7: {p}");
+    }
+    problems
+}
+
+fn with_runs_on(runs_on: &str) -> String {
+    BASE.replace("runs-on: ubuntu-24.04", &format!("runs-on: {runs_on}"))
+}
+
+fn with_on(on: &str) -> String {
+    BASE.replace("on: [push, pull_request]", on)
+}
+
+#[test]
+fn real_workflow_files_are_clean() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut files = Vec::new();
+    collect_yaml_files(&dir, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "no workflow files found under {}", dir.display());
+    for f in &files {
+        let text =
+            std::fs::read_to_string(f).unwrap_or_else(|e| panic!("cannot read {}: {e}", f.display()));
+        let problems = lint(&text);
+        assert!(problems.is_empty(), "{}: {}", f.display(), problems.join(" | "));
+    }
+}
+
+fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot read dir {}: {e}", dir.display()));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_yaml_files(&path, out);
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml") | Some("yaml")
+        ) {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn baseline_fixture_is_clean() {
+    assert!(lint(BASE).is_empty(), "{:?}", lint(BASE));
+    // `on` as a plain string
+    assert!(lint(&with_on("on: push")).is_empty());
+    // `on` as a mapping, schedule + dispatch with config
+    let m = with_on("on:\n  schedule:\n    - cron: '0 2 * * *'\n  workflow_dispatch:");
+    assert!(lint(&m).is_empty(), "{:?}", lint(&m));
+}
+
+#[test]
+fn on_key_parsed_as_boolean_true_is_handled() {
+    // serde_yaml may resolve the bare key `on` under YAML 1.1 boolean rules
+    // to `true`; the lint must treat it as the trigger section either way.
+    let mut root = Mapping::new();
+    root.insert(Value::Bool(true), Value::String("pull_request_target".into()));
+    let mut out = Vec::new();
+    lint_triggers(&root, &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("PUB-1 acP7"), "{out:?}");
+}
+
+#[test]
+fn fixture_self_hosted_string_fails() {
+    fails(&with_runs_on("self-hosted"));
+}
+
+#[test]
+fn fixture_self_hosted_list_fails() {
+    fails(&with_runs_on("[self-hosted, linux, x64]"));
+}
+
+#[test]
+fn fixture_framework_label_fails() {
+    fails(&with_runs_on("[ubuntu-24.04, framework]"));
+    // mapping form with labels
+    fails(&with_runs_on("{labels: [ubuntu-24.04, framework]}"));
+    // mapping form with a self-hosted group
+    fails(&with_runs_on("{group: self-hosted-pool, labels: ubuntu-24.04}"));
+}
+
+#[test]
+fn fixture_runs_on_expression_fails() {
+    fails(&with_runs_on("${{ matrix.os }}"));
+}
+
+#[test]
+fn fixture_disallowed_triggers_fail() {
+    for t in [
+        "pull_request_target",
+        "workflow_run",
+        "issue_comment",
+        "issues",
+        "pull_request_review",
+        "pull_request_review_comment",
+        "discussion_comment",
+    ] {
+        // `on` as a plain string
+        fails(&with_on(&format!("on: {t}")));
+        // `on` as a mapping
+        fails(&with_on(&format!("on:\n  {t}:")));
+    }
+    // `on` as a list containing one bad trigger
+    fails(&with_on("on: [push, workflow_run]"));
+}
+
+#[test]
+fn fixture_write_all_top_level_fails() {
+    fails(&BASE.replace("permissions:\n  contents: read", "permissions: write-all"));
+}
+
+#[test]
+fn fixture_job_contents_write_fails() {
+    let y = BASE.replace(
+        "    steps:",
+        "    permissions:\n      contents: write\n    steps:",
+    );
+    let p = fails(&y);
+    assert!(p.iter().any(|m| m.contains("contents: write")), "{p:?}");
+}
+
+#[test]
+fn fixture_job_write_all_fails() {
+    let y = BASE.replace(
+        "    steps:",
+        "    permissions:\n      pull-requests: write-all\n    steps:",
+    );
+    let p = fails(&y);
+    assert!(p.iter().any(|m| m.contains("write-all")), "{p:?}");
+}
+
+#[test]
+fn fixture_merge_key_fails() {
+    let y = "name: fixture\non: push\npermissions:\n  contents: read\nbase: &base\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    permissions:\n      <<: *base\n    steps:\n      - run: echo ok\n";
+    let p = fails(y);
+    assert!(p.iter().any(|m| m.contains("<<")), "{p:?}");
+}
+
+#[test]
+fn job_may_add_read_only_scopes() {
+    let y = BASE.replace(
+        "    steps:",
+        "    permissions:\n      pull-requests: read\n      issues: read\n      actions: read\n      contents: read\n    steps:",
+    );
+    assert!(lint(&y).is_empty(), "{:?}", lint(&y));
+}
+
+#[test]
+fn comment_mentioning_self_hosted_does_not_fail() {
+    let y = "# runs-on: [self-hosted, framework] — a comment must NOT fail the lint\n# neither does a comment quoting PUB-1 acP7 or <<:\nname: fixture\non: push\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      # self-hosted in a step comment\n      - run: echo 'self-hosted'\n";
+    assert!(lint(y).is_empty(), "{:?}", lint(y));
+}

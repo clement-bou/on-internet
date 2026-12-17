@@ -53,7 +53,8 @@ Do not spend on:
   or the owner's word.
 - Tests: only the suites the change touches plus `cargo test --bin`, and your
   own new e2e pins. The full blocking pass belongs to the nightly
-  `.github/workflows/e2e-nightly.yml` (02:40 UTC, skipped when main has not
+  `e2e-nightly.yml` in the private `clement-bou/on-internet-ops` repo (its own
+  runner instance on the owner's laptop; 02:40 UTC, skipped when main has not
   moved, flakes separated from real failures by an isolation rerun, one
   tracking issue on red — SPEC-122): the story that last merged on main owns
   a red night. Known sandbox failures here: ac68/78/79/81/82/85, plus
@@ -74,8 +75,11 @@ layers, verdict as a FORMAL review on the PR.
   `val-*` data only. Deterministic asserts only (URL, named node in the
   accessibility tree, zero console errors, screenshots); the LLM drives and
   **never judges** pass/fail.
-- Reports land in `validations/<run-id>/` in the doc repo; the nightly
-  `validation.yml` drift check stays `continue-on-error` and carries no secret.
+- Reports land in `validations/<run-id>/` in the doc repo; the nightly drift
+  check and the e2e nightly now live in the private `clement-bou/on-internet-ops`
+  repo (`validation.yml` / `e2e-nightly.yml` there, on its own runner
+  instance) — this repo's CI never runs them. That ops `validation.yml` stays
+  `continue-on-error` and carries no secret.
 - The validator account and its token lifecycle are an owner action (runbook
   `ops/validation-harness.md`): agents **NEVER create the prod validator account**.
 
@@ -84,9 +88,10 @@ layers, verdict as a FORMAL review on the PR.
   are posted, and (full cycle) the spec-review order holds.
 - Formal APPROVE is impossible from the PR-author identity: the reviewer posts a
   COMMENT whose first line is `VERDICT: APPROVE` / `REQUEST CHANGES`.
-- `cd.yml` is `workflow_dispatch` only: a merge NEVER deploys. The owner triggers
-  it or says "deploy"/"go". Watch the run, then smoke
-  `https://admin.on-internet.cloud/healthz` = 200.
+- Deploy = Run workflow on `cd` in the private `clement-bou/on-internet-ops`
+  repo (`workflow_dispatch` only): a merge NEVER deploys and agents never
+  trigger it — the owner does, or says "deploy"/"go". Watch the run, then
+  smoke `https://admin.on-internet.cloud/healthz` = 200.
 
 ## 5. Registry, cheap by design
 `../on-internet-doc/ROADMAP.md` is a queue: one line per open story. The claims

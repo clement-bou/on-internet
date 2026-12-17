@@ -399,7 +399,7 @@ jobs:
       # on a public hosted runner. nginx_app_headers (SEC-98) also uses
       # podman, but only a local nginx and local stubs: no VPS, no SSH, no
       # secret — safe on a hosted runner.
-      - run: cargo test --bin on-internet --test conf_lint --test no_french --test validation_harness --test nginx_app_headers
+      - run: cargo test --bin on-internet --test conf_lint --test no_french --test validation_harness --test public_ci_lint --test nginx_app_headers
       # SPEC-117 ac117-7 (goldfish R1 on #118): libtest captures stdout and
       # stderr of a PASSING test, so the advisory check-6 findings were printed
       # into the void. Run that suite on its own with --nocapture so a claims
