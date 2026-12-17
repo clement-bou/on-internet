@@ -19,9 +19,9 @@ or a Kubernetes cluster); your users' agents connect to your instance.
   (ConfigMap + Deployment + NodePort Service). Callers pass only an
   environment name (ADR-0001).
 - **Per-user namespaces.** Sites live at `https://<user>.<domain>/<site>/`
-  or on the apex as `https://<domain>/<user>/<site>/` (path style, the
-  default — one certificate; ADR-0002/0009). Usernames are editable; a
-  rename moves the whole namespace.
+  when the environment sets `subdomain_base` (it takes precedence when set),
+  otherwise on the apex as `https://<domain>/<user>/<site>/` via `path_base`
+  (ADR-0002/0009). Usernames are editable; a rename moves the whole namespace.
 - **Private by default.** Sites are private unless published
   (`public: true`). Sharing emails a one-shot, replay-proof link that
   doubles as the invite for recipients without an account (ADR-0008); on
@@ -52,19 +52,21 @@ or a Kubernetes cluster); your users' agents connect to your instance.
   project files.
 - **Secrets vault.** Per-user secrets, AEAD-encrypted at rest
   (XChaCha20-Poly1305), injected into app containers as read-only files at
-  `/run/secrets/<NAME>` (ADR-0024). Values never cross the API/MCP surface:
-  write-only tools, humans fill them in the panel.
+  `/run/secrets/<NAME>` (ADR-0024). No read path: values never leave the vault
+  over the API/MCP surface — they enter only through the panel fill endpoint
+  (`POST /secrets/{name}/fill`, session + CSRF + step-up; bearer refused).
 - **Quotas.** Named profiles bound per user: max static sites, max apps,
   aggregate storage MB, max secrets; admin-managed and enforced at creation
   (ADR-0012).
 - **Ops visibility.** `app_logs`, `app_tools`, `get_site_files` (secrets
   redacted), an audit ring (`GET /admin/audit`), host/site metrics, nightly
-  object-store backups, ops alerts by email.
+  object-store backups, ops alerts by email (shipped; ADR-0021).
 
 ### Identity and security
 
 - **Humans:** argon2-hashed passwords; server-side, individually revocable
-  sessions (opaque `HttpOnly` cookie); optional TOTP 2FA with hashed
+  sessions (opaque `HttpOnly` cookie; pre-v3 signed session cookies are still
+  accepted and expire only by TTL); optional TOTP 2FA with hashed
   recovery codes (an admin can require it per user); invite-only accounts
   via one-shot email magic links; reset links; forced password change on
   first login (ADR-0022).
@@ -76,7 +78,7 @@ or a Kubernetes cluster); your users' agents connect to your instance.
   tokens), so hosted MCP clients such as claude.ai can connect without a
   static header (ADR-0010).
 - **Roles** `admin` / `user`; a same-origin trust boundary with a per-session
-  CSRF token on every cookie-authenticated mutation (ADR-0020); private
+  CSRF token on cookie-authenticated mutations (shipped; ADR-0020); private
   sites enforced fail-closed by nginx `auth_request`; security headers on
   every response.
 
@@ -85,8 +87,8 @@ or a Kubernetes cluster); your users' agents connect to your instance.
 - One binary serves the REST API, the MCP server (`POST /mcp`, streamable
   HTTP) and the embedded web UI (admin panel, per-user panel, public landing
   page), behind nginx (TLS termination, rate limits, vhosts).
-- Fully config-driven: `config.yaml` (sanitized template:
-  `config.yaml.example`), plus an IaC mode:
+- Fully config-driven: `config.yaml` (template with example values:
+  `config.yaml.example` — see PR #142), plus an IaC mode:
   `on-internet apply -f sites.yaml [--dry-run] [--prune]`.
 - Production assets in `deploy/` (nginx vhosts, hardened systemd unit,
   `install.sh`); `scripts/provision-vps.sh` provisions a VPS.
@@ -114,7 +116,7 @@ flowchart LR
     oi -- "kube API" --> k8s["Kubernetes provider: ConfigMap / Deployment / Service"]
     oi -- "git push, scoped deploy key" --> git["Git mirror (your repository)"]
     oi -- "S3 API, loopback" --> s3["Garage object storage, per-user buckets"]
-    oi --- vault["Secrets vault: AEAD store, local 0600 files"]
+    oi --- vault["Secrets vault: AEAD store (store 0600, key 0400)"]
 ```
 
 ## Connect an agent
@@ -164,21 +166,36 @@ curl -X POST https://<your-domain>/mcp \
 
 ## Quickstart
 
+The supported local boot is the disposable dev stack — it generates its own
+config, so there is nothing to copy or edit first:
+
 ```bash
 git clone <this-repository> && cd on-internet
-cp config.yaml.example config.yaml   # set at least one environment
-cargo run                            # reads ./config.yaml (or $ON_INTERNET_CONFIG)
+scripts/dev-stack.sh start   # platform + Garage S3 + SMTP sink, loopback only
 ```
 
-On first boot an `admin` account is created; its token and generated
-password are written once to `config.yaml.bootstrap-token` /
-`config.yaml.bootstrap-password` (0600), and the first login forces a
-password change. The panel is at `http://127.0.0.1:8180` with the example
-config. Create an agent token in the panel, plug it into the snippet
-above, and call `create_site`.
+It needs rootless podman (with a working user session), `python3`, `curl`,
+`openssl`, `cargo` (the first start builds the binary from this checkout),
+and `ssh 127.0.0.1` working in BatchMode (a local sshd with your key
+authorized), with loopback ports 8181/1025/3900 free; the first start also
+pulls the Garage image from a public registry. Everything stays on loopback
+and all data lives under `/tmp/oi-dev-stack`.
 
-For a full local stack with object storage and SMTP on loopback only:
-`scripts/dev-stack.sh start` — see [docs/local-dev.md](docs/local-dev.md).
+On first boot an `admin` account is created; its token and generated
+password are written once to `/tmp/oi-dev-stack/config.yaml.bootstrap-token`
+/ `config.yaml.bootstrap-password` (0600), and the first login forces a
+password change. The panel is at `http://127.0.0.1:8181`. Create an agent
+token in the panel, plug it into the snippet above, and call `create_site`.
+
+Teardown: `scripts/dev-stack.sh stop` (`clean` also wipes the data); `status`
+and `--help` list the rest — see [docs/local-dev.md](docs/local-dev.md).
+
+For a production boot, write a real `config.yaml` (start from the template
+`config.yaml.example`) and run `cargo run`, which reads `./config.yaml` (or
+`$ON_INTERNET_CONFIG`). A bare `cp config.yaml.example config.yaml && cargo
+run` does not boot on a fresh machine: the example defaults to a
+`kubernetes` environment, which requires a reachable cluster at boot, and
+the default vault paths under `/var/lib/on-internet` must already exist.
 
 ## How it's built
 
@@ -214,7 +231,8 @@ written down in [AGENTS.md](AGENTS.md):
 
 - Passwords are hashed with argon2; only SHA-256 hashes of tokens (and hashed
   recovery codes) are persisted; sessions live server-side and can be
-  revoked individually or all at once.
+  revoked individually or all at once (pre-v3 signed session cookies are the
+  exception: they expire only by their TTL and cannot be revoked).
 - Agent tokens are named, per-user, never permanent (mandatory TTL) and
   individually revocable or rotatable; scoped tokens for shared apps never
   yield a full identity.
@@ -227,9 +245,13 @@ written down in [AGENTS.md](AGENTS.md):
   AEAD-encrypted vault; platform credentials are stripped before proxying to
   an app.
 - Every cookie-authenticated mutation requires a per-session CSRF token and
-  an exact origin match (ADR-0020); private sites are enforced fail-closed.
-- To report a vulnerability, see [SECURITY.md](SECURITY.md) (GitHub Security
-  Advisories).
+  an exact origin match (ADR-0020, shipped) — except `/oauth/login` and
+  `/oauth/approve`, which skip the CSRF header because they run in a
+  third-party popup: `/oauth/login` is protected by an Origin check that
+  applies to every caller, `/oauth/approve` by a signed consent token bound
+  to the presenting account. Private sites are enforced fail-closed.
+- To report a vulnerability, use GitHub private vulnerability reporting
+  (see [SECURITY.md](SECURITY.md)).
 
 ## Documentation
 

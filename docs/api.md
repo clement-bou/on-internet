@@ -16,9 +16,13 @@ the `config.yaml` file. See [README.md](../README.md) for an overview and
   OAuth 2.1 access token).
 - **CSRF.** Any mutating request (POST/PUT/DELETE/PATCH) that carries a
   session cookie must also send an exact same-origin `Origin` and the
-  per-session header `X-OI-CSRF` (ADR-0020). The guard fails closed when the
-  header is missing. Bearer-only agent calls carry no cookie and are not
-  affected.
+  per-session header `X-OI-CSRF` (ADR-0020, shipped). The guard fails closed when
+  the header is missing. Bearer-only agent calls carry no cookie and are not
+  affected. Two exemptions: `/oauth/login` and `/oauth/approve` skip the
+  `X-OI-CSRF` header (they run in a third-party popup, where browser headers
+  are unusable) — `/oauth/login` is protected by an Origin check that applies
+  to every caller, `/oauth/approve` by a signed consent token bound to the
+  account presenting it.
 - **Errors.** JSON `{"error": "..."}` with a 4xx/5xx status. 500 bodies are
   generic; details stay in the server logs.
 
@@ -43,7 +47,7 @@ Auth column: **none** = public, **session/Bearer** = any authenticated caller,
 | GET | `/auth/private-landing` | Interstitial shown to anonymous visitors of a private site |
 | GET | `/share/access`, POST `/share/access/rollout` | Share access page; one-shot scoped-token reveal |
 | GET | `/auth/ns-access` | Internal: namespace-ownership check used by nginx `auth_request` |
-| GET | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | OAuth 2.1 discovery (RFC 8414) |
+| GET | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | OAuth 2.1 discovery: protected-resource metadata (RFC 9728) / authorization-server metadata (RFC 8414) |
 | POST | `/oauth/register` | Dynamic client registration (RFC 7591) |
 | GET | `/oauth/authorize` | Authorization endpoint (login + consent pages) |
 | POST | `/oauth/login`, `/oauth/approve`, `/oauth/deny`, `/oauth/token` | OAuth flow |
@@ -55,10 +59,10 @@ Auth column: **none** = public, **session/Bearer** = any authenticated caller,
 | GET | `/auth/whoami` | Identity of the caller (`{name, role, totp_enabled, ...}`) |
 | POST | `/auth/logout` | Close the current session |
 | GET | `/auth/sessions` | List own sessions (user-agent, created/last-seen) |
-| DELETE | `/auth/sessions/{id}`, POST `/auth/sessions/logout-all` | Revoke one / all sessions |
+| DELETE | `/auth/sessions/{id}`, POST `/auth/sessions/logout-all` | Revoke one / all server-side sessions (pre-v3 signed cookies expire only by TTL) |
 | POST | `/auth/totp/setup`, `/auth/totp/enable`, `/auth/totp/disable` | TOTP 2FA enrollment (RFC 6238) |
 | POST | `/auth/set-password` | Set/change own password (argon2) |
-| GET | `/auth/change-password` | Forced-change form for flagged accounts (ADR-0022) |
+| GET | `/auth/change-password` | Forced-change form for flagged accounts (ADR-0022); identity-free on purpose — a flagged session cannot resolve an identity anywhere else |
 | PUT | `/auth/email` | Change email (step-up password required) |
 | PUT | `/auth/preferences` | Default visibility for future sites |
 | PUT | `/auth/rename-username` | Rename own account/namespace (ADR-0009) |
@@ -68,7 +72,7 @@ Auth column: **none** = public, **session/Bearer** = any authenticated caller,
 | GET/POST | `/auth/invite-requests` | List / request an invitation (admin approves) |
 | POST | `/auth/invite-requests/{id}/approve`, `/auth/invite-requests/{id}/reject` | Admin decisions |
 | POST | `/api/feedback` | Post a GitHub issue (feature/bug) on behalf of the user |
-| GET | `/api/me/overview` | Aggregated read-only overview for the user dashboard (ADR-0016) |
+| GET | `/api/me/overview` | Aggregated read-only overview for the user dashboard (shipped; ADR-0016) |
 
 ### Sites and apps (session/Bearer)
 
@@ -114,8 +118,8 @@ Auth column: **none** = public, **session/Bearer** = any authenticated caller,
 |---|---|---|
 | GET/POST | `/users` | List users / create a user (+ principal token, shown once) |
 | DELETE | `/users/{name}` | Delete a user |
-| GET/POST | `/users/{name}/tokens` | List / create named agent tokens |
-| DELETE | `/users/{name}/tokens/{token_name}`, POST `.../rotate` | Revoke / rotate a token |
+| GET/POST | `/users/{name}/tokens` | List / create named agent tokens — self-service on your own `{name}`, admin required for another user's |
+| DELETE | `/users/{name}/tokens/{token_name}`, POST `.../rotate` | Revoke / rotate a token (same rule: own name, or admin) |
 | PUT | `/users/{name}/max-sites`, `/username`, `/require-totp` | Per-user quota, rename, required 2FA |
 | GET/DELETE | `/users/{name}/sessions`, `/users/{name}/sessions/{id}` | View / revoke another user's sessions |
 | GET/POST | `/admin/profiles`, PUT/DELETE `/admin/profiles/{name}` | Quota profiles (ADR-0012) |
@@ -123,7 +127,8 @@ Auth column: **none** = public, **session/Bearer** = any authenticated caller,
 | GET | `/admin/audit` | Query the audit ring (`?type=`, pagination) |
 | GET/PUT | `/admin/git`, POST `/admin/git/sync`, POST `/admin/git/test` | Git mirror settings |
 | GET/PUT | `/admin/smtp`, POST `/admin/smtp/test` | SMTP settings (magic links) |
-| GET/PUT | `/admin/environments`, `/admin/environments/{name}` | Environment settings |
+| GET | `/admin/environments` | List environments |
+| PUT | `/admin/environments/{name}` | Update one environment |
 | GET/PUT | `/admin/storage` | Storage and limits settings |
 | GET/PUT | `/admin/backups`, POST `/admin/backups/snapshot` | Backup status / manual snapshot |
 | DELETE | `/admin/secrets/{owner}/{name}` | Incident response on a vault secret |
@@ -143,8 +148,11 @@ Two surfaces, one core (`src/authx.rs`):
   Sessions are server-side and revocable: the cookie carries only an opaque
   random id (`HttpOnly`, `SameSite=Lax`, `Secure` behind HTTPS), state lives in
   `<config>.sessions.json` (0600), with an absolute 7-day expiry and an idle
-  timeout (`auth.session_idle_ttl_secs`, default 5 h). Invitations and
-  password resets use one-shot magic links emailed by the admin (24 h / 1 h).
+  timeout (`auth.session_idle_ttl_secs`, default 5 h). Legacy pre-v3 signed
+  cookies (`<purpose>:<user>:<exp>:<hmac>`) are still accepted until their
+  natural expiry — they expire only by TTL, and revoking sessions does not
+  kill them. Invitations and password resets use one-shot magic links emailed
+  by the admin (24 h / 1 h).
   TOTP 2FA (RFC 6238) is optional per user, with hashed recovery codes; an
   admin can require it (`PUT /users/{name}/require-totp`). Sensitive account
   actions (email change, 2FA enrollment, rename, admin SMTP/environment
@@ -186,7 +194,7 @@ The API embeds a stateless MCP server reachable over the network:
 
 | Group | Tools |
 |---|---|
-| Sites and apps | `create_site` (name, kind, html/files, environment, public, icon, expose_mcp/api), `list_sites`, `get_site_status`, `update_site` (html/files, partial, preview, icon), `convert_site`, `redeploy_site`, `rename_site`, `delete_site`, `get_site_files` |
+| Sites and apps | `create_site` (name, kind, html/files, environment, public, icon; `expose_mcp`/`expose_api` optional — auto-detected from the project files when omitted), `list_sites`, `get_site_status`, `update_site` (html/files, partial, preview, icon), `convert_site`, `redeploy_site`, `rename_site`, `delete_site`, `get_site_files` |
 | Preview slot | `publish_preview`, `discard_preview` |
 | Sharing | `share_site`, `update_share`, `unshare_site`, `set_site_visibility`, `set_default_visibility` |
 | Buckets | `create_bucket`, `list_buckets`, `link_bucket`, `delete_bucket` |
@@ -216,7 +224,7 @@ environments:
     host: "203.0.113.10"     # VPS/VM/bare-metal target (documentation IP)
     user: deploy
     webroot: /var/www/on-internet
-    # URL style: path_base wins over subdomain_base (ADR-0002)
+    # URL style: subdomain_base wins when set, path_base otherwise (ADR-0002)
     path_base: "https://example.com"        # -> https://example.com/<user>/<site>/
     # subdomain_base: "example.com"         # -> https://<user>.example.com/<site>/
     identity_file: ~/.ssh/id_on-internet    # dedicated key, no passphrase (BatchMode)
@@ -230,9 +238,10 @@ environments:
 ```
 
 - The API merges sites from all environments (`environment` in each response).
-- `path_base` (apex routes, single Let's Encrypt certificate via HTTP-01) is
-  the default style; `subdomain_base` (per-user wildcard subdomain) remains
-  supported as an opt-in.
+- URL precedence (`url_for_user` in `src/store.rs`): `subdomain_base` wins when
+  set (per-user subdomain, wildcard certificate); otherwise `path_base` is
+  used (apex routes, single Let's Encrypt certificate via HTTP-01). With
+  neither set, URLs fall back to the environment host in path form.
 - The VPS adapter is the production target: static HTML is pushed over SSH
   (`ssh ... "mkdir -p && cat > index.html"`) into `webroot/<user>/<site>/`;
   apps are built and run as rootless podman containers. Provisioning:
@@ -254,7 +263,7 @@ enforced by an `auth_request` subrequest against `/auth/site-access` (shared
 secret header). Apps (`kind=app`) are built from `apps_root/<user>/<site>/`
 into a rootless podman container published on `127.0.0.2:<port>`; a generated
 nginx map proxies the site prefix to it. Each app runs on its own internal
-network `oi-net-<user>-<site>` (no egress, no host access, no app-to-app
+network `oi-net-<user>.<site>` (no egress, no host access, no app-to-app
 traffic) with the `oi-garage` storage container attached (ADR-0015).
 
 ## IaC mode — declarative manifest
@@ -288,11 +297,13 @@ never runs pipelines).
 
 ## Configuration (`config.yaml`)
 
-Loaded from `./config.yaml` or `$ON_INTERNET_CONFIG`. Sanitized template:
-`config.yaml.example`. The file contains token/password hashes and registry
-state: it is listed in `.gitignore` and never committed. In production the
-binary listens on loopback (`127.0.0.1:8180`); nginx fronts it and sets
-`X-Real-IP`.
+Loaded from `./config.yaml` or `$ON_INTERNET_CONFIG`. Template with example
+values: `config.yaml.example` (see PR #142). The config and the runtime files
+beside it are git-ignored and never committed: `config.yaml`,
+`config.yaml.bootstrap-token`, `config.yaml.bootstrap-password` and
+`config.yaml.sessions.json` (PR #142 adds the last three to `.gitignore`). In
+production the binary listens on loopback (`127.0.0.1:8180`); nginx fronts it
+and sets `X-Real-IP`.
 
 ```yaml
 server:
@@ -333,12 +344,12 @@ git:                        # ADR-0005/0006: attached-mode mirror
   enabled: true
   remote: "git@github.com:org/on-internet-mirror.git"
   branch: main
-  workdir: /var/lib/on-internet/git
+  workdir: /var/lib/on-internet/repo   # default
   identity_file: /var/lib/on-internet/deploy_key   # scoped to this one repo
 
 smtp:                       # magic links (invites, resets, shares)
   enabled: true
-  host: "ssl0.ovh.net"
+  host: "smtp.example.com"
   port: 465
   encryption: "tls"         # or "starttls"
   username: "..."
@@ -366,7 +377,7 @@ backup:                     # nightly snapshot of the Garage data dir beside the
   min_free_disk_mb: 1024
   hour_utc: 3
 
-ops:                        # email alerts to the admin (deploy failures, cert expiry, storage)
+ops:                        # email alerts to the admin (deploy failures, cert expiry, storage) — shipped, ADR-0021
   enabled: true
   notify_email: "ops@example.com"
   interval_secs: 600
