@@ -6,6 +6,14 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — new landing page (PUB-4, #144)
+- The apex landing page is the owner-approved "Your sysadmin, as an MCP"
+  design: chat opening, sysadmin room, use-case monitors, easter eggs.
+- Its webfonts are served same-origin from `/fonts/*.woff2` (OFL, seven
+  fixed routes, cached immutable); no external font CDN.
+- Sign-in keeps the exact previous behavior (CSRF header, 2FA, 429, redirect).
+- English copy for now; other languages come in a follow-up story.
+
 ### Security — OAuth consent token is now bound to the user (#112)
 - The signed consent token of the authorization flow covers the signed-in
   account, not only the client and request parameters: a consent page
