@@ -39,6 +39,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: f
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,6 +102,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       # No clone of on-internet-doc any more (acP3): doc-repo targets are
       # resolved through the GitHub API only, with the read-only PAT scoped
       # contents:read on on-internet-doc (owner action O1: repo secret
@@ -269,6 +271,15 @@ jobs:
                 API="repos/clement-bou/on-internet-doc/contents/${FP}?ref=main"
                 ;;
             esac
+            # PR-A red-team F1: the PAT-backed call only ever hits a strict
+            # allowlist of API shapes — no %, ?, #, backslash, empty, . or ..
+            # segment can reach gh api; ids are digits only.
+            SEG='[A-Za-z0-9_][A-Za-z0-9._-]*'
+            if ! printf '%s' "$API" | grep -qxE "repos/clement-bou/on-internet-doc/(contents/${SEG}(/${SEG})*[?]ref=main|issues/comments/[0-9]+|pulls/comments/[0-9]+|pulls/[0-9]+|issues/[0-9]+)" \
+               || printf '%s' "$API" | grep -qE '(^|/)\.\.?(/|[?]|$)'; then
+              echo "doc-repo target does not resolve"
+              exit 1
+            fi
             if [ -n "$API" ] && GH_TOKEN="$DOC_PAT" gh api "$API" > /dev/null 2>&1; then
               echo "doc-repo target resolves"
               exit 0
@@ -329,7 +340,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       # acP2b: Swatinem/rust-cache replaces the SPEC-121 persistent target
       # dir. PR runs restore but never save (PR caches are
       # attacker-influenced); only pushes to main save.
@@ -349,7 +363,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       # acP2b: same cache as the docs job (shared-key cargo-ci); save only on
       # push to main.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -393,7 +410,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit
