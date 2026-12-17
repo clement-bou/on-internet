@@ -1,2 +1,5 @@
 /target
 config.yaml
+config.yaml.bootstrap-token
+config.yaml.bootstrap-password
+config.yaml.sessions.json

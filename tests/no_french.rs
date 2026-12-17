@@ -43,7 +43,7 @@ fn is_ui_language_version(path: &str) -> bool {
 /// License files carry the copyright holder's legal name verbatim (#140):
 /// an accented proper noun there is not French prose.
 fn is_license_file(path: &str) -> bool {
-    path.starts_with("LICENSE")
+    matches!(path, "LICENSE" | "LICENSE-MIT" | "LICENSE-APACHE")
 }
 
 fn contains_french(line: &str) -> bool {

@@ -29,14 +29,14 @@ environments:
     # context: ""                  # optionnel, pour cibler un contexte précis
   vps-ovh:
     type: vps
-    host: "148.113.150.159"        # VPS/VM/bare-metal cible
+    host: "203.0.113.10"        # target VPS/VM/bare-metal host (RFC 5737)
     user: deploy
     webroot: /var/www/on-internet
     identity_file: "~/.ssh/id_on-internet"   # clé SSH dédiée, SANS passphrase (BatchMode)
-    subdomain_base: "on-internet.cloud"    # -> URL finale https://<site>.on-internet.cloud
+    subdomain_base: "example.com"    # -> final URL https://<site>.example.com
     # Alternative sans certificat wildcard : les sites en routes du domaine
     # principal (https://<domaine>/<site>/), prioritaire sur subdomain_base.
-    # path_base: "https://on-internet.cloud"
+    # path_base: "https://example.com"
     # Capacité (contrôle d'admission : le déploiement est refusé si dépassé)
     # max_sites_per_host: 50
     # min_free_disk_mb: 1024        # défaut : 1024
@@ -73,7 +73,7 @@ auth:
 # or environment variable OI_GITHUB_TOKEN.
 # feedback:
 #   enabled: true
-#   github_repo: clement-bou/on-internet
+#   github_repo: owner/on-internet
 #   github_token: <PAT>
 
 # Ops notifications (#24, E2 spec): level-1 alerting — one email to the
@@ -83,10 +83,10 @@ auth:
 # admin user with an email. SMTP must be enabled (see above).
 # ops:
 #   enabled: true
-#   notify_email: ops@on-internet.cloud
+#   notify_email: ops@example.com
 #   interval_secs: 600        # periodic cert/storage checks (0 = off)
 #   cert_warn_days: 14        # alert when the TLS cert expires within N days
-#   cert_path: /etc/letsencrypt/live/on-internet-wildcard/fullchain.pem
+#   cert_path: /etc/letsencrypt/live/example.com/fullchain.pem
 #   storage_threshold_mb: 5120  # alert when webroot+apps usage exceeds N MB (0 = off)
 #   cooldown_secs: 900        # at most one email per condition per window
 
