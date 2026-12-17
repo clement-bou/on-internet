@@ -86,6 +86,10 @@ layers, verdict as a FORMAL review on the PR.
 ## 4. Merge & deploy gates (owner policy)
 - PRs only, never push `main`. Agents merge when CI is green, the lane's reviews
   are posted, and (full cycle) the spec-review order holds.
+- External PRs (author is not the owner): agents NEVER merge them. Only the
+  owner merges, after reading the diff for malicious code (build.rs,
+  proc-macros, tests, new or bumped dependencies): the owner's laptop runner
+  later compiles `main` for the deploy (PUB-1, accepted risk).
 - Formal APPROVE is impossible from the PR-author identity: the reviewer posts a
   COMMENT whose first line is `VERDICT: APPROVE` / `REQUEST CHANGES`.
 - Deploy = Run workflow on `cd` in the private `clement-bou/on-internet-ops`
