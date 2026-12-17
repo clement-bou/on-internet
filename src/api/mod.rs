@@ -28,6 +28,25 @@ const I18N_JS_A: &str = include_str!("../../ui/i18n-a.js");
 const I18N_JS_B: &str = include_str!("../../ui/i18n-b.js");
 const I18N_JS_C: &str = include_str!("../../ui/i18n-c.js");
 
+// PUB-4 vitrine port (#144): the landing page is self-contained — its webfonts
+// are served same-origin from ui/fonts/ (OFL-licensed, the OFL-*.txt sit next
+// to the woff2 files) instead of the Google Fonts CDN. Seven FIXED paths, no
+// path parameter: anything else under /fonts/ 404s like any unknown route.
+const FONT_CAVEAT_700: &[u8] = include_bytes!("../../ui/fonts/caveat-700.woff2");
+const FONT_INTER_VAR: &[u8] = include_bytes!("../../ui/fonts/inter-var.woff2");
+const FONT_MICHROMA_400: &[u8] = include_bytes!("../../ui/fonts/michroma-400.woff2");
+const FONT_PLEX_MONO_400: &[u8] = include_bytes!("../../ui/fonts/plex-mono-400.woff2");
+const FONT_PLEX_MONO_500: &[u8] = include_bytes!("../../ui/fonts/plex-mono-500.woff2");
+const FONT_PLEX_MONO_700: &[u8] = include_bytes!("../../ui/fonts/plex-mono-700.woff2");
+const FONT_VT323_400: &[u8] = include_bytes!("../../ui/fonts/vt323-400.woff2");
+
+// Fonts are content-hashed by name and never change: cache them for a year,
+// immutable — unlike the HTML/i18n which stay no-store.
+const FONT_HEADERS: [(header::HeaderName, &'static str); 2] = [
+    (header::CONTENT_TYPE, "font/woff2"),
+    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+];
+
 // ---------- Helpers ----------
 
 /// SEC-99 (#99, ac202/ac203): a name freed by a former account is only
@@ -282,6 +301,30 @@ async fn i18n_c() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, must-revalidate")], I18N_JS_C)
 }
 
+// PUB-4 (#144): one handler per fixed font path, same style as the i18n-*.js
+// handlers above.
+async fn font_caveat_700() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_CAVEAT_700)
+}
+async fn font_inter_var() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_INTER_VAR)
+}
+async fn font_michroma_400() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_MICHROMA_400)
+}
+async fn font_plex_mono_400() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_PLEX_MONO_400)
+}
+async fn font_plex_mono_500() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_PLEX_MONO_500)
+}
+async fn font_plex_mono_700() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_PLEX_MONO_700)
+}
+async fn font_vt323_400() -> impl IntoResponse {
+    (FONT_HEADERS, FONT_VT323_400)
+}
+
 async fn whoami(
     State(state): State<AppState>,
     identity: Identity,
@@ -429,6 +472,13 @@ pub fn router(state: AppState) -> Router {
         .route("/i18n-a.js", get(i18n_a))
         .route("/i18n-b.js", get(i18n_b))
         .route("/i18n-c.js", get(i18n_c))
+        .route("/fonts/caveat-700.woff2", get(font_caveat_700))
+        .route("/fonts/inter-var.woff2", get(font_inter_var))
+        .route("/fonts/michroma-400.woff2", get(font_michroma_400))
+        .route("/fonts/plex-mono-400.woff2", get(font_plex_mono_400))
+        .route("/fonts/plex-mono-500.woff2", get(font_plex_mono_500))
+        .route("/fonts/plex-mono-700.woff2", get(font_plex_mono_700))
+        .route("/fonts/vt323-400.woff2", get(font_vt323_400))
         .route("/healthz", get(healthz))
         // OAuth 2.1 (clients MCP type claude.ai — cf. src/oauth.rs)
         .route(
@@ -630,6 +680,53 @@ mod tests {
         assert!(super::VITRINE_HTML.contains("/*__CSRF__*/"));
         // never the panel marker: the vitrine is not a panel shell
         assert!(!super::VITRINE_HTML.contains("/*__PANEL_KIND__*/"));
+    }
+
+    /// PUB-4 (#144): each fixed /fonts/<file> route answers 200 with
+    /// Content-Type font/woff2, the immutable cache header, and exactly the
+    /// embedded woff2 bytes; the router registers the seven fixed paths.
+    #[tokio::test]
+    async fn font_routes_serve_woff2() {
+        use super::{header, StatusCode};
+        use axum::response::IntoResponse;
+        async fn check<R: IntoResponse>(r: R, expected: &'static [u8]) {
+            let resp = r.into_response();
+            assert_eq!(resp.status(), StatusCode::OK, "font route must be 200");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "font/woff2"
+            );
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "public, max-age=31536000, immutable"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], expected, "served bytes must be the embedded woff2");
+        }
+        check(super::font_caveat_700().await, super::FONT_CAVEAT_700).await;
+        check(super::font_inter_var().await, super::FONT_INTER_VAR).await;
+        check(super::font_michroma_400().await, super::FONT_MICHROMA_400).await;
+        check(super::font_plex_mono_400().await, super::FONT_PLEX_MONO_400).await;
+        check(super::font_plex_mono_500().await, super::FONT_PLEX_MONO_500).await;
+        check(super::font_plex_mono_700().await, super::FONT_PLEX_MONO_700).await;
+        check(super::font_vt323_400().await, super::FONT_VT323_400).await;
+        // wiring: the router registers exactly these seven fixed paths (no
+        // /fonts/{param} wildcard)
+        const SRC: &str = include_str!("mod.rs");
+        for f in [
+            "caveat-700.woff2",
+            "inter-var.woff2",
+            "michroma-400.woff2",
+            "plex-mono-400.woff2",
+            "plex-mono-500.woff2",
+            "plex-mono-700.woff2",
+            "vt323-400.woff2",
+        ] {
+            assert!(
+                SRC.contains(&format!(".route(\"/fonts/{f}\", get(")),
+                "missing fixed route for /fonts/{f}"
+            );
+        }
     }
 }
 
