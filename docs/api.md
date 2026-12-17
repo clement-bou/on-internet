@@ -23,8 +23,8 @@ the `config.yaml` file. See [README.md](../README.md) for an overview and
   are unusable) — `/oauth/login` is protected by an Origin check that applies
   to every caller, `/oauth/approve` by a signed consent token bound to the
   account presenting it.
-- **Errors.** JSON `{"error": "..."}` with a 4xx/5xx status. 500 bodies are
-  generic; details stay in the server logs.
+- **Errors.** A 4xx/5xx status with a short `text/plain` message. 500 bodies
+  are generic; details stay in the server logs.
 
 ## REST endpoints
 
@@ -66,7 +66,7 @@ Auth column: **none** = public, **session/Bearer** = any authenticated caller,
 | PUT | `/auth/email` | Change email (step-up password required) |
 | PUT | `/auth/preferences` | Default visibility for future sites |
 | PUT | `/auth/rename-username` | Rename own account/namespace (ADR-0009) |
-| GET | `/auth/mcp-login` | One-shot magic login from an MCP session (ADR-0018) |
+| GET | `/auth/mcp-login` | One-shot magic login from an MCP session (ADR-0018; shipped) |
 | POST | `/auth/invites` | Admin: invite a user by email (24 h magic link) |
 | POST | `/auth/resets` | Admin: 1 h one-shot password reset link |
 | GET/POST | `/auth/invite-requests` | List / request an invitation (admin approves) |
@@ -224,7 +224,7 @@ environments:
     host: "203.0.113.10"     # VPS/VM/bare-metal target (documentation IP)
     user: deploy
     webroot: /var/www/on-internet
-    # URL style: subdomain_base wins when set, path_base otherwise (ADR-0002)
+    # URL style: subdomain_base wins when set, path_base otherwise
     path_base: "https://example.com"        # -> https://example.com/<user>/<site>/
     # subdomain_base: "example.com"         # -> https://<user>.example.com/<site>/
     identity_file: ~/.ssh/id_on-internet    # dedicated key, no passphrase (BatchMode)
@@ -250,9 +250,9 @@ environments:
 ## How it works
 
 **Kubernetes environment.** `POST /sites` creates, in the configured
-namespace (default `mssf`): a ConfigMap `<name>-html` holding `index.html`,
-a Deployment `<name>` (image `kubernetes.site_image`, default
-`nginx:alpine`) mounting it, and a NodePort Service `<name>`. The returned URL
+namespace (`kubernetes.namespace`; the template uses `mssf`): a ConfigMap `<name>-html` holding `index.html`,
+a Deployment `<name>` (image `kubernetes.site_image`; the
+template uses `nginx:alpine`) mounting it, and a NodePort Service `<name>`. The returned URL
 is `http://<kubernetes.node_ip>:<node_port>/`. All created resources carry
 the labels `on-internet.cloud/managed-by=on-internet` and
 `on-internet.cloud/site=<name>`.
@@ -298,10 +298,10 @@ never runs pipelines).
 ## Configuration (`config.yaml`)
 
 Loaded from `./config.yaml` or `$ON_INTERNET_CONFIG`. Template with example
-values: `config.yaml.example` (see PR #142). The config and the runtime files
+values: `config.yaml.example`. The config and the runtime files
 beside it are git-ignored and never committed: `config.yaml`,
 `config.yaml.bootstrap-token`, `config.yaml.bootstrap-password` and
-`config.yaml.sessions.json` (PR #142 adds the last three to `.gitignore`). In
+`config.yaml.sessions.json` (`.gitignore` covers `config.yaml.*`). In
 production the binary listens on loopback (`127.0.0.1:8180`); nginx fronts it
 and sets `X-Real-IP`.
 

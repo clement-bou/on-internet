@@ -21,13 +21,13 @@ or a Kubernetes cluster); your users' agents connect to your instance.
 - **Per-user namespaces.** Sites live at `https://<user>.<domain>/<site>/`
   when the environment sets `subdomain_base` (it takes precedence when set),
   otherwise on the apex as `https://<domain>/<user>/<site>/` via `path_base`
-  (ADR-0002/0009). Usernames are editable; a rename moves the whole namespace.
+  (ADR-0009). Usernames are editable; a rename moves the whole namespace.
 - **Private by default.** Sites are private unless published
   (`public: true`). Sharing emails a one-shot, replay-proof link that
   doubles as the invite for recipients without an account (ADR-0008); on
   apps, shares can expose `ui`/`api`/`mcp` channels via site-scoped
   tokens (ADR-0013).
-- **Preview slot.** Every app has a second container at `/<site>-pv/`
+- **Preview slot.** An app can be built into a second slot at `/<site>-pv/`
   (ADR-0014): iterate with `update_site(preview: true)`, then
   `publish_preview` — the live site is never touched meanwhile.
 - **Git versioning.** Every change is pushed to a Git repository you attach
@@ -88,7 +88,7 @@ or a Kubernetes cluster); your users' agents connect to your instance.
   HTTP) and the embedded web UI (admin panel, per-user panel, public landing
   page), behind nginx (TLS termination, rate limits, vhosts).
 - Fully config-driven: `config.yaml` (template with example values:
-  `config.yaml.example` — see PR #142), plus an IaC mode:
+  `config.yaml.example`), plus an IaC mode:
   `on-internet apply -f sites.yaml [--dry-run] [--prune]`.
 - Production assets in `deploy/` (nginx vhosts, hardened systemd unit,
   `install.sh`); `scripts/provision-vps.sh` provisions a VPS.
