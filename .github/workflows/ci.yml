@@ -275,6 +275,9 @@ jobs:
             # allowlist of API shapes — no %, ?, #, backslash, empty, . or ..
             # segment can reach gh api; ids are digits only.
             SEG='[A-Za-z0-9_][A-Za-z0-9._-]*'
+            case "$API" in
+              *$'\n'*|*$'\r'*) echo "doc-repo target does not resolve"; exit 1 ;;
+            esac
             if ! printf '%s' "$API" | grep -qxE "repos/clement-bou/on-internet-doc/(contents/${SEG}(/${SEG})*[?]ref=main|issues/comments/[0-9]+|pulls/comments/[0-9]+|pulls/[0-9]+|issues/[0-9]+)" \
                || printf '%s' "$API" | grep -qE '(^|/)\.\.?(/|[?]|$)'; then
               echo "doc-repo target does not resolve"
