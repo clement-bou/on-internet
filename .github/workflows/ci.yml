@@ -36,7 +36,7 @@ jobs:
       docs_only: ${{ steps.f.outputs.docs_only }}
       docs_touched: ${{ steps.f.outputs.docs_touched }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: f
@@ -98,7 +98,7 @@ jobs:
       pull-requests: read
       issues: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       # No clone of on-internet-doc any more (acP3): doc-repo targets are
@@ -144,6 +144,7 @@ jobs:
           # closed; the maintainer runs the spec-review at merge time.
           if [ -z "${DOC_PAT:-}" ]; then
             echo "::error::security surface touched from a fork: the maintainer will run the spec-review"
+            echo "note: DOC_REPO_READ_PAT is not available to this run (fork PR, or the secret is missing/expired)"
             exit 1
           fi
           echo "security surface touched — spec-review required (AGENTS.md §2, #42; link must resolve per #60)"
@@ -193,6 +194,10 @@ jobs:
               # #discussion_rN). Repo root or bare repo URL FAILS.
               case "$P" in
                 */blob/*/*|*/issues/[0-9]*|*/issues/comments/[0-9]*|*/pull/[0-9]*) ;;
+                clement-bou/on-internet-doc/*)
+                  # acP4: doc targets print fixed strings only
+                  echo "::error::doc-repo target does not resolve"
+                  exit 1 ;;
                 *)
                   echo "::error::spec-review URL must point at a blob path (blob/<ref>/<file>) or an issue/PR/comment id — got '$(esc "$TARGET")'. Expected exactly: ${EXPECTED} (redteam R3-F2)"
                   exit 1 ;;
@@ -257,6 +262,10 @@ jobs:
                     *) break ;;
                   esac
                 done
+                if [ -z "$FP" ]; then
+                  echo "::error::doc-repo target does not resolve"
+                  exit 1
+                fi
                 API="repos/clement-bou/on-internet-doc/contents/${FP}?ref=main"
                 ;;
             esac
@@ -317,14 +326,14 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # acP2b: Swatinem/rust-cache replaces the SPEC-121 persistent target
       # dir. PR runs restore but never save (PR caches are
       # attacker-influenced); only pushes to main save.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: cargo-ci
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -337,24 +346,29 @@ jobs:
     steps:
       # fetch-depth: 0 — the no_french and doc_lint ratchets diff against
       # origin/main (acP2).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # acP2b: same cache as the docs job (shared-key cargo-ci); save only on
       # push to main.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: cargo-ci
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # acP2d: nginx_app_headers runs a real rootless podman (host network,
       # local nginx + local stubs only — no VPS, no SSH, no secret).
-      # podman ships with the ubuntu-24.04 hosted image; install it explicitly
-      # if it is ever missing — the test FAILS, never skips, without it.
+      # installed by this step when missing (the hosted image ships Docker);
+      # the test fails, never skips, if podman or its rootless setup is missing.
       - name: Ensure podman for nginx_app_headers (never skip the test)
         run: |
           if ! command -v podman >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y podman uidmap
+          fi
+          # rootless podman needs a subordinate id range for the runner user
+          if ! grep -q "^$USER:" /etc/subuid 2>/dev/null; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
+            podman system migrate
           fi
           podman --version
       - run: cargo build --locked
@@ -378,9 +392,9 @@ jobs:
     if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.docs_only == 'false') }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit
       - run: cargo audit

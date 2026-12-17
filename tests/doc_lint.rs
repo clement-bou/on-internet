@@ -5,7 +5,7 @@
 //! 1. Added .md artifacts in ../on-internet-doc (specs/, handoffs/, audits/,
 //!    journal/, postmortems/, README, ROADMAP, HISTORY) must start with a
 //!    YAML front-matter block containing date, author, status, links.
-//! 2. ADR files under docs/adr/ must contain `status:` and a date.
+//! 2. ADR files under docs/adr/ must contain `status:`.
 //! 3. handoffs/*.md must contain the 5 mandatory sections.
 //! 4. specs/*.md must contain "## Acceptance criteria" and "WHEN".
 //! 5. ROADMAP.md must NOT regrow history/ADR-list content (F6 guard).
