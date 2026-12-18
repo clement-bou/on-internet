@@ -27,6 +27,8 @@ const VITRINE_HTML: &str = include_str!("../../ui/vitrine.html");
 const I18N_JS_A: &str = include_str!("../../ui/i18n-a.js");
 const I18N_JS_B: &str = include_str!("../../ui/i18n-b.js");
 const I18N_JS_C: &str = include_str!("../../ui/i18n-c.js");
+// PUB-5: translations of the vitrine copy (loaded by ui/vitrine.html only).
+const I18N_JS_V: &str = include_str!("../../ui/i18n-v.js");
 
 // PUB-4 vitrine port (#144): the landing page is self-contained — its webfonts
 // are served same-origin from ui/fonts/ (OFL-licensed, the OFL-*.txt sit next
@@ -300,6 +302,9 @@ async fn i18n_b() -> impl IntoResponse {
 async fn i18n_c() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, must-revalidate")], I18N_JS_C)
 }
+async fn i18n_v() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, must-revalidate")], I18N_JS_V)
+}
 
 // PUB-4 (#144): one handler per fixed font path, same style as the i18n-*.js
 // handlers above.
@@ -472,6 +477,7 @@ pub fn router(state: AppState) -> Router {
         .route("/i18n-a.js", get(i18n_a))
         .route("/i18n-b.js", get(i18n_b))
         .route("/i18n-c.js", get(i18n_c))
+        .route("/i18n-v.js", get(i18n_v))
         .route("/fonts/caveat-700.woff2", get(font_caveat_700))
         .route("/fonts/inter-var.woff2", get(font_inter_var))
         .route("/fonts/michroma-400.woff2", get(font_michroma_400))

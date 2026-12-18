@@ -53,7 +53,7 @@ nav a.l.mut{color:var(--mut)}
 .comp{flex:none;padding:14px 0 6px}
 .box{background:var(--me);border:1px solid var(--line);border-radius:22px;padding:8px 8px 8px 18px;min-height:58px;display:flex;align-items:center;gap:12px;font-size:18px}
 #draft{flex:1}
-#draft:empty::before{content:'Message your assistant';color:var(--mut)}
+#draft:empty::before{content:attr(data-ph);color:var(--mut)}
 #replay{flex:none;min-height:44px;border:0;border-radius:999px;padding:0 16px;background:var(--ink);color:var(--bg);font:600 15px Inter,system-ui,Arial;cursor:pointer}
 .more{flex:none;display:flex;justify-content:center;padding:2px 0 10px;opacity:0;transition:opacity .8s}
 .more.on{opacity:1}
@@ -780,6 +780,8 @@ button.x:focus-visible{outline:3px solid var(--amber);outline-offset:4px;border-
 
 /* production adjustments */
 .hidden{display:none!important}
+.note{overflow-wrap:break-word}
+#vlang{background:transparent;border:0;color:inherit;font:inherit;cursor:pointer;padding:0 2px}
 .l.soon{opacity:.6;cursor:default;display:inline-flex;align-items:center;gap:6px}
 .btn.off{cursor:default;opacity:.85}
 .plat form #login-2fa{display:grid;gap:4px}
@@ -795,6 +797,7 @@ button.x:focus-visible{outline:3px solid var(--amber);outline-offset:4px;border-
   <a class="l mut" href="#diy">Self-host</a>
   <span class="l soon" title="The repository goes public soon"><svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub · soon</span>
   <a class="l" href="#signin">Sign in</a>
+  <select id="vlang" class="l mut" aria-label="Language"></select>
 </nav>
 
 <main class="chat" id="vitrine-hero">
@@ -1000,10 +1003,43 @@ $ cargo run --release</pre>
 <div id="stamp" aria-hidden="true"><b>DO NOT<br>FEED THE<br>SERVERS</b><small>— the management</small></div>
 <div id="bot" aria-live="polite"><div class="say"><b>REPAIR UNIT · NOT HAPPY</b><span id="botsay"></span></div>
 <svg width="92" height="128" viewBox="0 0 92 128" aria-hidden="true"><g transform="translate(0 8)"><path class="fume" d="M10 14c-4-4 4-6 0-10" stroke="#bbb" stroke-width="3" fill="none" stroke-linecap="round"/><path class="fume" d="M82 14c-4-4 4-6 0-10" stroke="#bbb" stroke-width="3" fill="none" stroke-linecap="round"/><line x1="46" y1="4" x2="46" y2="18" stroke="#2a2926" stroke-width="3"/><circle cx="46" cy="6" r="5" fill="#ff4b3a"/><rect x="16" y="18" width="60" height="42" rx="8" fill="#e6dec9" stroke="#2a2926" stroke-width="3"/><rect x="24" y="26" width="44" height="26" rx="4" fill="#0c1510"/><circle cx="36" cy="38" r="4" fill="#ff7b6b"/><circle cx="56" cy="38" r="4" fill="#ff7b6b"/><rect x="30" y="31" width="12" height="5" fill="#0c1510"/><rect x="50" y="31" width="12" height="5" fill="#0c1510"/><path d="M28 28l14 6M64 28l-14 6" stroke="#ff7b6b" stroke-width="3" stroke-linecap="round"/><path d="M38 48q8-5 16 0" stroke="#ff7b6b" stroke-width="2.5" fill="none" stroke-linecap="round"/><rect x="22" y="64" width="48" height="36" rx="6" fill="#c8bd9f" stroke="#2a2926" stroke-width="3"/><circle cx="34" cy="78" r="3.5" fill="#d9442f"/><circle cx="46" cy="78" r="3.5" fill="#d9442f"/><circle cx="58" cy="78" r="3.5" fill="#ffb21e"/><g class="arm" style="transform-origin:72px 72px"><path d="M70 72l16-8" stroke="#2a2926" stroke-width="4" stroke-linecap="round"/><path d="M84 58l6 4-4 6-6-2z" fill="#9a9a9a" stroke="#2a2926" stroke-width="2"/></g><rect x="26" y="102" width="40" height="10" rx="5" fill="#2a2926"/><circle cx="32" cy="114" r="5" fill="#2a2926"/><circle cx="60" cy="114" r="5" fill="#2a2926"/></g></svg></div>
+<script src="/*__API_BASE__*//i18n-a.js"></script>
+<script src="/*__API_BASE__*//i18n-b.js"></script>
+<script src="/*__API_BASE__*//i18n-c.js"></script>
+<script src="/*__API_BASE__*//i18n-v.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
+// ---------- language (PUB-5): English source strings, translated through
+// VITRINE_TR (ui/i18n-v.js). Unknown strings stay in English.
+// languages = English + every language present in the dictionary file
+const VLANGS = ['en'].concat(typeof VITRINE_TR === 'undefined' ? [] : Object.keys(VITRINE_TR).filter(k => k !== 'keys'));
+const VLANG = (() => {
+  const saved = localStorage.getItem('on-internet_lang');
+  if (VLANGS.includes(saved)) return saved;
+  for (const l of navigator.languages || [navigator.language || 'en']) { const c = String(l).slice(0, 2).toLowerCase(); if (VLANGS.includes(c)) return c; }
+  return 'en';
+})();
+const TR = (() => {
+  if (typeof VITRINE_TR === 'undefined' || !VITRINE_TR[VLANG]) return {};
+  const m = {}; VITRINE_TR.keys.forEach((k, i) => { const v = VITRINE_TR[VLANG][i]; if (v) m[k] = v; }); return m;
+})();
+const tx = (src, ...a) => { let r = TR[src] || src; a.forEach((v, i) => { r = r.split('{' + i + '}').join(v); }); return r; };
+// static text nodes and labels: trimmed, whitespace-collapsed text is the key
+const trDom = root => {
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n; (n = w.nextNode());) {
+    if (n.parentElement && n.parentElement.closest('script,style')) continue;
+    const k = n.nodeValue.replace(/\s+/g, ' ').trim();
+    if (k && TR[k]) { const lead = n.nodeValue.match(/^\s*/)[0], tail = n.nodeValue.match(/\s*$/)[0]; n.nodeValue = lead + TR[k] + tail; }
+  }
+  root.querySelectorAll('[aria-label],[title],[placeholder]').forEach(el => ['aria-label', 'title', 'placeholder'].forEach(a => { const v = el.getAttribute(a); if (v && TR[v]) el.setAttribute(a, TR[v]); }));
+};
+document.documentElement.lang = VLANG;
+const vsel = $('vlang');
+if (vsel) { vsel.innerHTML = VLANGS.map(c => '<option value="' + c + '">' + c.toUpperCase() + '</option>').join(''); vsel.value = VLANG; vsel.onchange = () => { localStorage.setItem('on-internet_lang', vsel.value); location.reload(); }; }
 const log = $('log'), draft = $('draft');
+draft.dataset.ph = tx('Message your assistant');
 const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const site = c => `<div class="site ${c}"><div class="top"><svg class="cat" width="46" height="40" viewBox="0 0 46 40" aria-hidden="true"><path d="M6 4l9 9h16l9-9v20c0 9-7 15-17 15S6 33 6 24z" fill="currentColor"/><circle cx="17" cy="22" r="2.6" fill="#fff"/><circle cx="29" cy="22" r="2.6" fill="#fff"/><path d="M21 28h4l-2 2.5z" fill="#ff9db0"/></svg><b>Mittens</b><span>The cat. The legend. 4.2 kg of attitude.</span></div><div class="cta">Join the fan club</div></div>`;
 
@@ -1028,6 +1064,7 @@ function add(who, html, cls) {
   const d = document.createElement('div');
   d.className = who + ' in' + (cls ? ' ' + cls : '');
   d.innerHTML = html;
+  trDom(d);
   log.appendChild(d);
   down();
   return d;
@@ -1036,11 +1073,11 @@ function add(who, html, cls) {
 function play() {
   timers.forEach(clearTimeout); timers = [];
   log.innerHTML = ''; draft.textContent = ''; $('more').classList.remove('on');
-  if (reduce) { script.forEach(([w, h, c]) => add(w, h, c)); $('more').classList.add('on'); return; }
+  if (reduce) { script.forEach(([w, h, c]) => add(w, tx(h), c)); $('more').classList.add('on'); return; }
   let i = 0;
   const next = () => {
     if (i >= script.length) return;
-    const [who, html, cls] = script[i++];
+    const [who, html0, cls] = script[i++], html = tx(html0);
     if (who === 'u') {
       let n = 0;
       const type = () => {
@@ -1052,7 +1089,7 @@ function play() {
       later(900, type);
     } else {
       const t = add('b', '<span class="typing"><i></i><i></i><i></i></span>');
-      later(cls === 'cold' ? 700 : 1900, () => { t.innerHTML = html; if (cls) t.classList.add(cls); down(); if (i >= script.length) $('more').classList.add('on'); later(cls === 'cold' ? 2600 : read(html), next); });
+      later(cls === 'cold' ? 700 : 1900, () => { t.innerHTML = html; trDom(t); if (cls) t.classList.add(cls); down(); if (i >= script.length) $('more').classList.add('on'); later(cls === 'cold' ? 2600 : read(html), next); });
     }
   };
   next();
@@ -1083,7 +1120,7 @@ const cards = [
 const rnd = seed => () => (seed = (seed * 9301 + 49297) % 233280) / 233280;
 const loopy = (r, x0, y0, len, sway) => { let d = `M${x0} ${y0}`, x = x0, y = y0; while (y < len) { const nx = x0 + (r() - .3) * sway, ny = y + 26 + r() * 40, back = r() > .5; d += ` C${x + (back ? -1 : 1) * (14 + r() * 30)} ${y + 34} ${nx + (back ? 1 : -1) * (18 + r() * 26)} ${ny - 36} ${nx} ${ny}`; x = nx; y = ny; } return d; };
 const tangle = k => { const r = rnd(k * 7 + 3); const cols = [['#3a8bff', 4], ['#1d1d1b', 6], ['#b9ad8b', 7], ['#ffcf3a', 3]]; return `<svg class="tangle ${k % 2 ? 'l' : 'r'}" viewBox="0 0 90 420" preserveAspectRatio="xMinYMin meet" aria-hidden="true">${cols.slice(0, 2 + (k % 3)).map(([c, w], i) => `<path d="${loopy(r, 6 + i * 6, 10 + i * 14, 300 + r() * 100, 70)}" stroke="${c}" stroke-width="${w}"/>`).join('')}</svg>`; };
-$('cards').innerHTML = cards.map(([lab, title, q, a, t, app], k) => `<article class="course"><div class="monitor" id="monitor${k}"><div class="crt"><div class="scr fit"><div class="tube">${apps[app]}</div><span class="nl">NO CARRIER</span><span class="glass"></span><span class="beam"></span></div><div class="ctrl"><span class="badge">ON-TRON 9 · #${k + 1}</span><span class="grille"></span><i class="knob"></i><i class="knob"></i><span class="led"></span><button class="x pwr" type="button" aria-label="Monitor ${k + 1} power"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v7M4.2 3.6a6 6 0 1 0 7.6 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button></div></div><div class="foot"></div>${tangle(k)}</div><div><p><span class="n">${lab}</span></p><h3>${title}</h3><p class="q">${q}</p><p class="a">${a}</p><p class="t">${t.join(' · ')}</p></div></article>`).join('');
+$('cards').innerHTML = cards.map(c => [tx(c[0]), tx(c[1]), tx(c[2]), tx(c[3]), c[4], c[5]]).map(([lab, title, q, a, t, app], k) => `<article class="course"><div class="monitor" id="monitor${k}"><div class="crt"><div class="scr fit"><div class="tube">${apps[app]}</div><span class="nl">NO CARRIER</span><span class="glass"></span><span class="beam"></span></div><div class="ctrl"><span class="badge">ON-TRON 9 · #${k + 1}</span><span class="grille"></span><i class="knob"></i><i class="knob"></i><span class="led"></span><button class="x pwr" type="button" aria-label="Monitor ${k + 1} power"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v7M4.2 3.6a6 6 0 1 0 7.6 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button></div></div><div class="foot"></div>${tangle(k)}</div><div><p><span class="n">${lab}</span></p><h3>${title}</h3><p class="q">${q}</p><p class="a">${a}</p><p class="t">${t.join(' · ')}</p></div></article>`).join('');
 // each app fills its CRT
 const fitRO = new ResizeObserver(es => es.forEach(e => { const r = e.contentRect; const z = r.height / 200; e.target.style.setProperty('--z', z.toFixed(3)); e.target.style.setProperty('--w', (r.width / z).toFixed(1) + 'px'); }));
 document.querySelectorAll('.fit').forEach(f => fitRO.observe(f));
@@ -1138,7 +1175,8 @@ const bot = $('bot'), botsay = $('botsay'), desk = $('deskbox');
 let incidents = 0, busy = false, px = innerWidth - 120, py = innerHeight - 40;
 document.addEventListener('click', e => { if (e.detail) { px = e.clientX; py = e.clientY; } else { const r = e.target.getBoundingClientRect(); px = r.left + r.width / 2; py = r.top + r.height / 2; } }, true);
 function incident(lines, fix) {
-  incidents++; $('inc').textContent = 'tonight: ' + incidents;
+  lines = lines.map(l => tx(l));
+  incidents++; $('inc').textContent = tx('tonight: {0}', incidents);
   if (busy) { setTimeout(fix, reduce ? 300 : 2500); return; }
   busy = true;
   const right = px > innerWidth / 2;
@@ -1160,12 +1198,12 @@ $('mug').onclick = () => { if ($('mug').classList.contains('spilled')) return; $
   incident(['*sigh*', 'Coffee. On the keyboard. Of course.', 'Cleaned. Get a lid. Or a life.'], () => { $('mug').classList.remove('spilled'); desk.classList.remove('wet'); say('', '03:18 INFO keyboard dried. mostly.'); }); };
 // router / red cable: network down
 const netDown = what => { if (desk.classList.contains('down')) return; desk.classList.add('down'); $('redcable').classList.add('out'); say('e', '03:18 ERR  uplink down (' + what + ')');
-  incident(['Unbelievable.', 'Who unplugged the ' + what + '. It says DO NOT TOUCH.', 'In capitals. Plugged back. Go away.'], () => { desk.classList.remove('down'); $('redcable').classList.remove('out'); say('', '03:18 INFO uplink restored'); }); };
+  incident(['Unbelievable.', tx('Who unplugged the {0}. It says DO NOT TOUCH.', tx(what)), 'In capitals. Plugged back. Go away.'], () => { desk.classList.remove('down'); $('redcable').classList.remove('out'); say('', '03:18 INFO uplink restored'); }); };
 $('router').onclick = () => netDown('router');
 $('redcable').addEventListener('click', () => netDown('red cable'));
 // rack units: fan on fire
 $('units').addEventListener('click', e => { const u = e.target.closest('.unit'); if (!u || u.classList.contains('smoke')) return; u.classList.add('smoke'); say('w', '03:18 WARN fan ' + u.dataset.u + ' smells funny');
-  incident(['Fan ' + u.dataset.u + '. Smoking. Great.', 'Replaced. Stop poking my servers.'], () => { u.classList.remove('smoke'); }); });
+  incident([tx('Fan {0}. Smoking. Great.', u.dataset.u), 'Replaced. Stop poking my servers.'], () => { u.classList.remove('smoke'); }); });
 // emergency stop
 $('panicbtn').onclick = () => { $('panic').classList.add('on');
   incident(['Kernel panic. You pressed the button.', 'It says DO NOT PRESS. It\'s not a suggestion.', 'Rebooted. I\'m adding you to the incident report.'], () => { $('panic').classList.remove('on'); }); };
@@ -1176,7 +1214,7 @@ $('reboot').onclick = () => { logs.innerHTML = ''; ['BIOS 1969 rev.2', 'memory t
 const QUACKS = ['quack.', 'have you tried explaining it to me?', 'quack. it was DNS.', 'I\'m a duck. I don\'t do support.'];
 const DUCK = [['Don\'t touch the duck.', 'The duck is load-bearing.'], ['I SAID don\'t touch the duck.', 'Half of prod runs on that duck.'], ['…', 'Fine. Touch the duck. See if I care.']];
 let qi = 0, dk = 0;
-$('duck').onclick = () => { $('ducksay').textContent = QUACKS[qi++ % QUACKS.length]; $('duck').classList.add('talk'); clearTimeout($('duck')._t); $('duck')._t = setTimeout(() => $('duck').classList.remove('talk'), 2200); incident(DUCK[Math.min(dk++, DUCK.length - 1)], () => {}); };
+$('duck').onclick = () => { $('ducksay').textContent = tx(QUACKS[qi++ % QUACKS.length]); $('duck').classList.add('talk'); clearTimeout($('duck')._t); $('duck')._t = setTimeout(() => $('duck').classList.remove('talk'), 2200); incident(DUCK[Math.min(dk++, DUCK.length - 1)], () => {}); };
 // the clock
 $('clock').onclick = () => { $('clock').classList.toggle('spin'); say('', '03:17 INFO it\'s always 03:17 in here'); };
 // panel switches
@@ -1202,7 +1240,7 @@ mons.forEach((m, k) => {
   m.querySelector('.fit').onclick = e => { if (e.target.closest('a')) return; if (m.classList.contains('off')) return; const c = m.querySelector('.crt'); c.classList.remove('degauss'); void c.offsetWidth; c.classList.add('degauss'); incident(['Stop degaussing my monitors.', 'They\'re older than you.'], () => {}); };
 });
 const strip = $('strip');
-$('socks').innerHTML = mons.map((_, k) => `<button class="x sock" type="button" data-k="${k}" aria-label="Network cable of monitor ${k + 1}"><i class="l1"></i><i class="l2" style="animation-duration:${.15 + (k % 4) * .09}s"></i><span class="plg"></span><small>${k + 1}</small></button>`).join('');
+$('socks').innerHTML = mons.map((_, k) => `<button class="x sock" type="button" data-k="${k}" aria-label="${tx('Network cable of monitor {0}', k + 1)}"><i class="l1"></i><i class="l2" style="animation-duration:${.15 + (k % 4) * .09}s"></i><span class="plg"></span><small>${k + 1}</small></button>`).join('');
 // cable spaghetti from the monitors down into the switch
 const SPC = ['#3a8bff', '#ffcf3a', '#3a8bff', '#e8e2cf', '#ff3b2f', '#3a8bff', '#9a9a9a', '#43d35b'];
 document.querySelectorAll('.nsw .sock').forEach((sk, k) => sk.style.setProperty('--c', SPC[k]));
@@ -1228,7 +1266,7 @@ function drawPwire() { const ps = $('pstrip'), sv = $('pwire'); if (!ps || !sv) 
 drawSpag(); addEventListener('resize', drawSpag);
 const sparks = (el, n, host = strip) => { const r = el.getBoundingClientRect(), pr = host.getBoundingClientRect(); for (let i = 0; i < n; i++) { const sp = document.createElement('span'); sp.className = 'spark'; sp.style.left = (r.left - pr.left + r.width / 2) + 'px'; sp.style.top = (r.top - pr.top + r.height / 2) + 'px'; sp.style.setProperty('--dx', (Math.random() * 120 - 60) + 'px'); sp.style.setProperty('--dy', (Math.random() * -90 - 10) + 'px'); host.appendChild(sp); setTimeout(() => sp.remove(), 800); } };
 $('socks').addEventListener('click', e => { const sk = e.target.closest('.sock'); if (!sk || sk.classList.contains('out')) return; const k = +sk.dataset.k, m = mons[k]; sk.classList.add('out'); m.classList.add('nolink'); setTimeout(drawSpag, 300); sparks(sk, 5);
-  incident(['Who unplugged port ' + (k + 1) + '.', 'Monitor #' + (k + 1) + ' says NO CARRIER. Plugged back. Hands off.'], () => { sk.classList.remove('out'); if (!strip.classList.contains('dead')) m.classList.remove('nolink'); setTimeout(drawSpag, 300); }); });
+  incident([tx('Who unplugged port {0}.', k + 1), tx('Monitor #{0} says NO CARRIER. Plugged back. Hands off.', k + 1)], () => { sk.classList.remove('out'); if (!strip.classList.contains('dead')) m.classList.remove('nolink'); setTimeout(drawSpag, 300); }); });
 $('rocker').onclick = () => { if (strip.classList.contains('dead')) return;
   strip.classList.add('dead'); mons.forEach(m => m.classList.add('nolink')); sparks($('rocker'), 24); const plat = document.querySelector('.plat'); plat.classList.remove('blackout'); void plat.offsetWidth; plat.classList.add('blackout');
   const lines = strip.classList.contains('taped') ? ['You peeled the tape off.', 'You peeled. The tape. Off.', 'More tape. Go away.'] : ['You turned off the switch.', 'The WHOLE switch. Every monitor on this floor.', 'Back up. The sites never noticed, they don\'t live on this thing. Taping it ON.'];
@@ -1289,12 +1327,12 @@ $('ppwr').onclick = () => { const off = !power.classList.contains('scroff'); pow
 let nopeT;
 const nopeClose = () => { clearTimeout(nopeT); $('nope').hidden = true; document.documentElement.style.overflow = ''; };
 document.addEventListener('click', e => { const a = e.target.closest('a.billy'); if (!a) return; e.preventDefault(); e.stopPropagation(); $('nurl').textContent = a.dataset.u; $('nope').hidden = false; document.documentElement.style.overflow = 'hidden'; $('nback').focus();
-  let n = 4; const t = () => { $('ncount').textContent = 'taking you back in ' + n + '…'; if (n-- <= 0) nopeClose(); else nopeT = setTimeout(t, 1000); }; t(); }, true);
+  let n = 4; const t = () => { $('ncount').textContent = tx('taking you back in {0}…', n); if (n-- <= 0) nopeClose(); else nopeT = setTimeout(t, 1000); }; t(); }, true);
 $('nback').onclick = nopeClose;
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('nope').hidden) nopeClose(); });
 
 // sticky-note tips
-function tip(text) { const t = document.createElement('div'); t.className = 'tip'; t.textContent = text; document.body.appendChild(t); const w = Math.min(230, innerWidth - 16); t.style.left = Math.max(8, Math.min(innerWidth - w - 8, px - w / 2)) + 'px'; t.style.top = Math.max(8, py - 70) + 'px'; setTimeout(() => t.remove(), 3000); }
+function tip(text) { text = tx(text); const t = document.createElement('div'); t.className = 'tip'; t.textContent = text; document.body.appendChild(t); const w = Math.min(230, innerWidth - 16); t.style.left = Math.max(8, Math.min(innerWidth - w - 8, px - w / 2)) + 'px'; t.style.top = Math.max(8, py - 70) + 'px'; setTimeout(() => t.remove(), 3000); }
 
 // fire
 const FLAME = '<svg class="flame" viewBox="0 0 60 70" aria-hidden="true"><path d="M30 2c6 14 22 20 22 40a22 22 0 0 1-44 0c0-10 6-16 8-22 2 8 6 10 8 10-2-10 2-20 6-28z" fill="#ff7a1a"/><path d="M30 26c4 8 12 12 12 24a12 12 0 0 1-24 0c0-6 4-10 6-14 1 4 3 6 4 6-1-6 0-12 2-16z" fill="#ffd23a"/></svg>';
@@ -1346,24 +1384,23 @@ const STEPS = ['DIALING UPLINK...', 'KSSSHHHH-EEEEE-DING (56k)', 'UPLOADING mitt
 const flip = () => { if (flipped) return; flipped = true; power.classList.add('loading'); $('flip').querySelector('.sw').classList.add('on'); $('plamp').classList.add('on', 'blink');
   let n = 0; const total = reduce ? 1 : 24;
   const tick = () => { n++; const pct = Math.round(n / total * 100), f = Math.round(n / total * 20);
-    $('pload').innerHTML = STEPS[Math.min(STEPS.length - 1, Math.floor(n / total * STEPS.length))] + '<br><span class="bar">[' + '#'.repeat(f) + '.'.repeat(20 - f) + '] ' + pct + '%</span>';
+    $('pload').innerHTML = tx(STEPS[Math.min(STEPS.length - 1, Math.floor(n / total * STEPS.length))]) + '<br><span class="bar">[' + '#'.repeat(f) + '.'.repeat(20 - f) + '] ' + pct + '%</span>';
     if (n < total) setTimeout(tick, 170 + (n % 5 === 3 ? 500 : 0)); else setTimeout(done, reduce ? 0 : 500); };
   const done = () => { $('livesign').classList.add('lit'); power.classList.remove('loading'); power.classList.add('on'); $('plamp').classList.remove('blink'); $('plamp').classList.add('grn');
-    setTimeout(() => { const b = document.createElement('div'); b.className = 'b late'; b.innerHTML = 'Done. <a class="billy" href="#" data-u="billy.on-internet.cloud/mittens">billy.on-internet.cloud/mittens</a>. Works on any phone. You\'re welcome.'; $('mini').appendChild(b); }, reduce ? 0 : 500); };
+    setTimeout(() => { const b = document.createElement('div'); b.className = 'b late'; b.innerHTML = tx('Done. <a class="billy" href="#" data-u="billy.on-internet.cloud/mittens">billy.on-internet.cloud/mittens</a>. Works on any phone. You\'re welcome.'); $('mini').appendChild(b); }, reduce ? 0 : 500); };
   tick(); };
 $('flip').onclick = flip;
 if (reduce) flip();
-else { const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { io.disconnect(); setTimeout(() => { if (!flipped) { const b = document.createElement('div'); b.className = 'b late'; b.textContent = '…well? The switch. On the left. I\'ll wait.'; $('mini').appendChild(b); } }, 7000); } }, { threshold: .7 }); io.observe(power); }
+else { const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { io.disconnect(); setTimeout(() => { if (!flipped) { const b = document.createElement('div'); b.className = 'b late'; b.textContent = tx('…well? The switch. On the left. I\'ll wait.'); $('mini').appendChild(b); } }, 7000); } }, { threshold: .7 }); io.observe(power); }
 
 
+trDom(document.body);
+document.title = tx(document.title);
 $('replay').onclick = play;
 play();
 }
 </script>
 
-<script src="/*__API_BASE__*//i18n-a.js"></script>
-<script src="/*__API_BASE__*//i18n-b.js"></script>
-<script src="/*__API_BASE__*//i18n-c.js"></script>
 <script>
 // ---------- sign in (behavior unchanged from the previous vitrine) ----------
 {
