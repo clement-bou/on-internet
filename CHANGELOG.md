@@ -6,6 +6,14 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — landing page in five languages (PUB-5)
+- The landing page copy is translated into French, Spanish, German and
+  Portuguese (browser language, or the new language menu in the nav;
+  the choice is shared with the panel). Logs, kernel messages and stickers
+  stay in English on purpose.
+- Translations live in `ui/i18n-v.js` (served same-origin at `/i18n-v.js`,
+  loaded by the landing page only), keyed by the English source string.
+
 ### Changed — new landing page (PUB-4, #144)
 - The apex landing page is the owner-approved "Your sysadmin, as an MCP"
   design: chat opening, sysadmin room, use-case monitors, easter eggs.
