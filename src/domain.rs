@@ -152,7 +152,7 @@ pub struct SiteActivity {
 pub const RESERVED_SITE_PREFIXES: &[&str] = &[
     "auth", "api", "admin", "users", "sites", "archive", "share", "share-access",
     "buckets", "home", "panel", "oauth", "mcp", "metrics", "healthz", "i18n-a",
-    "i18n-b", "i18n-c", "favicon", "well-known",
+    "i18n-b", "i18n-c", "favicon", "well-known", "fonts",
 ];
 
 /// Full validation for a site name: DNS form + no reserved prefix.
@@ -307,7 +307,7 @@ pub fn redact_secrets_in_source(path: &str, content: &str) -> (String, Vec<Strin
 mod tests {
     #[test]
     fn reserved_site_prefixes_rejected() {
-        for name in ["auth", "api", "home", "panel", "share", "sites", "archive", "buckets", "mcp", "oauth", "admin", "users", "favicon"] {
+        for name in ["auth", "api", "home", "panel", "share", "sites", "archive", "buckets", "mcp", "oauth", "admin", "users", "favicon", "fonts"] {
             assert!(crate::domain::validate_site_name(name).is_err(), "{name} must be reserved");
         }
         for name in ["todo", "portfolio", "a", "about", "my-auth-page"] {

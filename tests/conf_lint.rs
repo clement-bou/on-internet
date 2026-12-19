@@ -174,6 +174,7 @@ fn apex_vitrine_and_panel_phase3_structure() {
     assert!(APEX_CONF.contains("proxy_pass http://127.0.0.1:8180/vitrine;"), "apex / must proxy to /vitrine");
     assert!(APEX_CONF.contains("^/i18n-[abcv]"), "i18n assets (incl. the vitrine dictionary i18n-v.js) proxied same-origin on the apex");
     assert!(APEX_CONF.contains("^/fonts/"), "vitrine webfonts proxied same-origin on the apex (PUB-4 #144)");
+    assert!(CONF.contains("location ~ ^/fonts/"), "webfonts proxied same-origin on user subdomains: panel, home and vault share the vitrine look (PUB-6)");
     for id in ["id=\"vitrine\"", "id=\"vitrine-hero\"", "id=\"use-cases\"", "id=\"signin\""] {
         assert!(VITRINE_HTML.contains(id), "missing in vitrine.html: {id}");
     }

@@ -6,6 +6,18 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed — panel, home and vault share the landing look (PUB-6)
+- The panel, the user home, the secrets vault and the forced password
+  change now use the landing page style, kept sober: Inter text, Michroma
+  titles, IBM Plex Mono for site names and code, status lamps for badges.
+  Light theme = the landing desk by day (grey, white cards, ink buttons);
+  dark theme = the server room (warm dark, amber accent). No more glass or
+  colour blobs.
+- The vault and password pages follow the panel theme (cookie, then local
+  choice, then the system).
+- `/fonts/` is proxied same-origin on user subdomains too; `fonts` is now a
+  reserved site name.
+
 ### Changed — landing page in five languages (PUB-5)
 - The landing page copy is translated into French, Spanish, German and
   Portuguese (browser language, or the new language menu in the nav;
