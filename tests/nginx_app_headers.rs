@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 
 const CONF: &str = include_str!("../deploy/nginx/on-internet-subdomains.conf");
 /// Same minor version as production, pinned by digest: the test runs with host
-/// networking on the CI runner that holds the deploy key, so a floating tag
-/// must not pick the binary (PR #102 review). Digest from
+/// networking on the CI runner, so a floating tag must not pick the binary (PR #102 review). Digest from
 /// `podman image inspect nginx:1.28-alpine --format '{{.Digest}}'`; it matches
 /// the published amd64 manifest digest of tag `1.28-alpine` on Docker Hub
 /// (pushed 2026-03-25, still current on 2026-12-09). To re-pin:

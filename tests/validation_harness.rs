@@ -126,6 +126,10 @@ fn agents_md_carries_the_validation_lane() {
 fn doc_sibling_f10_artifacts() {
     let doc = Path::new("../on-internet-doc");
     if !doc.exists() {
+        // acP3b (PUB-1 #139): the doc repo's own CI sets this and must fail.
+        if std::env::var("DOC_LINT_REQUIRE_SIBLING").map(|v| v == "1").unwrap_or(false) {
+            panic!("DOC_LINT_REQUIRE_SIBLING=1 but ../on-internet-doc is absent");
+        }
         eprintln!("validation_harness: doc repo absent (CI?), skipping sibling checks");
         return;
     }

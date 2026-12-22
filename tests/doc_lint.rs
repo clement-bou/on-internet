@@ -5,7 +5,7 @@
 //! 1. Added .md artifacts in ../on-internet-doc (specs/, handoffs/, audits/,
 //!    journal/, postmortems/, README, ROADMAP, HISTORY) must start with a
 //!    YAML front-matter block containing date, author, status, links.
-//! 2. ADR files under docs/adr/ must contain `status:` and a date.
+//! 2. ADR files under docs/adr/ must contain `status:`.
 //! 3. handoffs/*.md must contain the 5 mandatory sections.
 //! 4. specs/*.md must contain "## Acceptance criteria" and "WHEN".
 //! 5. ROADMAP.md must NOT regrow history/ADR-list content (F6 guard).
@@ -43,13 +43,36 @@
 //!    The parse + rules are pure functions with synthetic self-tests that run
 //!    even in CI.
 //!
-//! When ../on-internet-doc does not exist (CI), checks 1-6 skip cleanly.
+//! When ../on-internet-doc does not exist (the public CI, PUB-1 #139), the
+//! doc-repo checks (1, 3-6) skip cleanly — unless DOC_LINT_REQUIRE_SIBLING=1 is
+//! set (the doc repo's own doc-lint.yml, acP13), in which case they FAIL, not
+//! skip. The code-repo-only assertions (ADR `status:` under docs/adr/) live in
+//! their own test, `code_repo_docs_lint` (acP3b): it needs no sibling and
+//! FAILS when origin/main is missing, never skips.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
 const DOC_REPO: &str = "../on-internet-doc";
+
+/// acP3b (PUB-1 #139): DOC_LINT_REQUIRE_SIBLING=1 (set by the doc repo's own
+/// workflow, acP13) turns the doc-repo skips below into failures.
+fn require_sibling() -> bool {
+    std::env::var("DOC_LINT_REQUIRE_SIBLING").map(|v| v == "1").unwrap_or(false)
+}
+
+fn walk(p: &Path) -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let ep = e.path();
+            if ep.is_dir() { v.extend(walk(&ep)); }
+            else if ep.extension().map(|x| x == "md").unwrap_or(false) { v.push(ep); }
+        }
+    }
+    v
+}
 
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git")
@@ -112,22 +135,19 @@ fn is_utc_datetime(s: &str) -> bool {
 
 #[test]
 fn doc_artifacts_carry_front_matter() {
-    let Some(base) = baseline() else { eprintln!("doc_lint: no baseline, skipping"); return; };
+    // acP3b (PUB-1 #139): the public CI has no ../on-internet-doc sibling by
+    // design — doc-repo checks skip there, unless DOC_LINT_REQUIRE_SIBLING=1
+    // (doc repo's own workflow, acP13) makes them fail.
     let doc = Path::new(DOC_REPO);
-    if !doc.exists() { eprintln!("doc_lint: doc repo absent (CI?), skipping"); return; }
-    let mut problems: Vec<String> = Vec::new();
-
-    fn walk(p: &Path) -> Vec<std::path::PathBuf> {
-        let mut v = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(p) {
-            for e in rd.flatten() {
-                let ep = e.path();
-                if ep.is_dir() { v.extend(walk(&ep)); }
-                else if ep.extension().map(|x| x == "md").unwrap_or(false) { v.push(ep); }
-            }
+    if !doc.exists() {
+        if require_sibling() {
+            panic!("doc_lint: {DOC_REPO} absent with DOC_LINT_REQUIRE_SIBLING=1 — doc-repo checks fail, not skip (acP3b)");
         }
-        v
+        eprintln!("doc_lint: doc repo absent (public CI), skipping doc-repo checks");
+        return;
     }
+    let Some(base) = baseline() else { eprintln!("doc_lint: no baseline, skipping"); return; };
+    let mut problems: Vec<String> = Vec::new();
 
     // --- doc repo artifacts (whole current-file check for NEW files and
     // --- changed-line check flagging; front-matter is header-level = checked per file)
@@ -148,17 +168,6 @@ fn doc_artifacts_carry_front_matter() {
         if rel.starts_with("specs/") {
             if !content.contains("## Acceptance criteria") || !content.contains("WHEN") {
                 problems.push(format!("{DOC_REPO}/specs/{rel}: EARS acceptance criteria missing"));
-            }
-        }
-    }
-
-    // --- ADRs in this repo
-    if Path::new("docs/adr").exists() {
-        for f in walk(Path::new("docs/adr")) {
-            let Ok(content) = std::fs::read_to_string(&f) else { continue };
-            let rel = f.to_string_lossy().to_string();
-            if !content.contains("status:") {
-                problems.push(format!("{rel}: ADR missing status:"));
             }
         }
     }
@@ -252,6 +261,32 @@ fn doc_artifacts_carry_front_matter() {
 
     assert!(problems.is_empty(), "doc_lint findings:\n{}", problems.join("\n"));
     let _ = changed_lines; // ratchet helper kept for the ROADMAP guard
+}
+
+/// acP3b (PUB-1 #139): the code-repo-only assertions — they read only THIS
+/// repo, so they need no ../on-internet-doc sibling and still fail the public
+/// CI (hosted runners, no doc clone). When origin/main — the ratchet
+/// baseline — is missing the test FAILS, never skips: a shallow checkout must
+/// not silently disable the gate.
+#[test]
+fn code_repo_docs_lint() {
+    let Some(_base) = baseline() else {
+        panic!("doc_lint: no baseline (origin/main missing) — code-repo checks fail, not skip (acP3b; the checkout needs fetch-depth: 0)");
+    };
+    let mut problems: Vec<String> = Vec::new();
+
+    // --- ADRs in this repo (moved unchanged from doc_artifacts_carry_front_matter)
+    if Path::new("docs/adr").exists() {
+        for f in walk(Path::new("docs/adr")) {
+            let Ok(content) = std::fs::read_to_string(&f) else { continue };
+            let rel = f.to_string_lossy().to_string();
+            if !content.contains("status:") {
+                problems.push(format!("{rel}: ADR missing status:"));
+            }
+        }
+    }
+
+    assert!(problems.is_empty(), "doc_lint code-repo findings:\n{}", problems.join("\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -520,7 +555,10 @@ fn evaluate_claims(doc: &str, merged: &BTreeSet<u32>, now: Option<i64>) -> (Vec<
 fn roadmap_claims_table_ratchet() {
     let rel = format!("{DOC_REPO}/ROADMAP.md");
     let Ok(doc) = std::fs::read_to_string(&rel) else {
-        eprintln!("doc_lint check 6: {rel} absent (CI?), skipping");
+        if require_sibling() {
+            panic!("doc_lint check 6: {rel} absent with DOC_LINT_REQUIRE_SIBLING=1 — failing, not skipping (acP3b)");
+        }
+        eprintln!("doc_lint check 6: {rel} absent (public CI?), skipping");
         return;
     };
     let mut merged = match git(&["rev-parse", "--verify", "--quiet", "origin/main"]) {
