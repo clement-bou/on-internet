@@ -1,232 +1,273 @@
 # on-internet
 
-A standalone, config-driven API that deploys static HTML pages to a Kubernetes
-cluster or a VPS (SSH + nginx), host-agnostic. Admin panel v0 of the MSSF
-project (MCP Static Site Framework): the long-term goal is to let an agent
-(via MCP) submit an HTML artifact and get back a live URL that hosts it, with
-Git versioning and CI/CD handled in the background.
+A self-hosted publishing platform, shipped as a single Rust binary: an AI
+agent submits an HTML page or a full application over MCP and gets back a
+live URL — with Git versioning, per-user subdomains, quotas and
+authentication handled. Run it on your own infrastructure (a VPS over SSH
+or a Kubernetes cluster); your users' agents connect to your instance.
 
-## Principles
+## What it does
 
-- **Config-based**: all behavior is driven by `config.yaml` (namespace, site
-  image, node IP, limits).
-- **Standalone**: a single binary, no external dependency beyond a kubeconfig
-  (or an in-cluster ServiceAccount).
-- **API-first**: the embedded MCP server and the admin UI are thin wrappers
-  over the same REST API.
+### Publishing and hosting
 
-## Endpoints
+- **Two artifact kinds.** `static`: a single HTML page, live in seconds.
+  `app`: a project folder (a `Dockerfile` at the root plus sources) that the
+  platform builds and runs in a rootless container. Sites convert between
+  kinds in place (`convert_site`) — URL, visibility and shares survive.
+- **Config-declared environments.** Targets are declared in `config.yaml`:
+  `vps` (SSH + nginx + podman, the production target) and `kubernetes`
+  (ConfigMap + Deployment + NodePort Service). Callers pass only an
+  environment name (ADR-0001).
+- **Per-user namespaces.** Sites live at `https://<user>.<domain>/<site>/`
+  when the environment sets `subdomain_base` (it takes precedence when set),
+  otherwise on the apex as `https://<domain>/<user>/<site>/` via `path_base`
+  (ADR-0009). Usernames are editable; a rename moves the whole namespace.
+- **Private by default.** Sites are private unless published
+  (`public: true`). Sharing emails a one-shot, replay-proof link that
+  doubles as the invite for recipients without an account (ADR-0008); on
+  apps, shares can expose `ui`/`api`/`mcp` channels via site-scoped
+  tokens (ADR-0013).
+- **Preview slot.** An app can be built into a second slot at `/<site>-pv/`
+  (ADR-0014): iterate with `update_site(preview: true)`, then
+  `publish_preview` — the live site is never touched meanwhile.
+- **Git versioning.** Every change is pushed to a Git repository you attach
+  (deploy key scoped to that one repo, ADR-0006); the repo doubles as backup
+  and as the IaC manifest for `on-internet apply` (ADR-0005).
+- **Archive and restore** of deleted sites; per-site QR code.
+- **In progress:** per-site rollback from Git history (ADR-0017), custom
+  domains with DNS-TXT proof (ADR-0019).
 
-| Method | Route | Auth | Description |
-|---|---|---|---|
-| GET | `/` | none | Admin UI (mobile-first, embedded in the binary) |
-| GET | `/healthz` | none | Health probe |
-| GET | `/auth/whoami` | session/Bearer | Identity of the caller (`{name, role}`) |
-| POST | `/auth/login` | none | Email-or-name + password → session cookie (httpOnly, 7 days) |
-| POST | `/auth/logout` | session | Clears the session cookie |
-| POST | `/auth/set-password` | session/Bearer | Set or change own password (argon2) |
-| POST | `/auth/invites` | admin | Create a user and a 24 h invite magic link (displayed in the panel — no SMTP) |
-| POST | `/auth/resets` | admin | Generate a 1 h one-shot reset link for a user |
-| POST | `/auth/accept` | none | Accept an invite/reset link, set the password, open a session |
-| POST | `/sites` | Bearer | Create a site: `{"name": "my-site", "html": "<h1>...</h1>", "environment": "vps-ovh"}` (`environment` optional) → `{"name", "url", "environment"}` |
-| GET | `/sites` | Bearer | List managed sites (all environments merged) |
-| GET | `/sites/{name}` | Bearer | Status of a site (ready replicas, URL) |
-| PUT | `/sites/{name}` | Bearer | Update the HTML — targets the environment where the site lives (`environment` optional) |
-| DELETE | `/sites/{name}` | Bearer | Delete a site (targeted, idempotent; `?environment=` optional) |
-| POST | `/sites/{name}/rename` | Bearer | Rename: `{"new_name": ...}` — the new name becomes the new URL |
-| GET | `/sites/{name}/html` | Bearer | Current HTML of a site |
-| GET | `/users` | admin | List users |
-| POST | `/users` | admin | Create a user + principal token (bootstrap path, shown once) |
-| DELETE | `/users/{name}` | admin | Delete a user |
-| GET/POST | `/users/{name}/tokens` | self/admin | List / create agent tokens (named, multiple per user) |
-| DELETE | `/users/{name}/tokens/{token}` | self/admin | Revoke an agent token |
+### Apps and data
 
-## Authentication (v2)
+- **Isolated runtime.** Apps run rootless (podman) on a per-app internal
+  network — zero runtime egress, no host access, no app-to-app traffic —
+  with ports on a dedicated loopback alias proxied by nginx (ADR-0015).
+- **Object storage for persistence.** An S3-compatible store (Garage, run by
+  the platform as a container on each app's network) gives each user
+  buckets; each app gets its own key, scoped to the buckets linked to it.
+  Bucket data is never in Git.
+- **Exposed endpoints.** An app can serve an HTTP API and a streamable-HTTP
+  MCP endpoint at `/<site>/mcp` (ADR-0013) — always bearer-token protected,
+  even on public sites. Omitted exposure flags are auto-detected from the
+  project files.
+- **Secrets vault.** Per-user secrets, AEAD-encrypted at rest
+  (XChaCha20-Poly1305), injected into app containers as read-only files at
+  `/run/secrets/<NAME>` (ADR-0024). No read path: values never leave the vault
+  over the API/MCP surface — they enter only through the panel fill endpoint
+  (`POST /secrets/{name}/fill`, session + CSRF + step-up; bearer refused).
+- **Quotas.** Named profiles bound per user: max static sites, max apps,
+  aggregate storage MB, max secrets; admin-managed and enforced at creation
+  (ADR-0012).
+- **Ops visibility.** `app_logs`, `app_tools`, `get_site_files` (secrets
+  redacted), an audit ring (`GET /admin/audit`), host/site metrics, nightly
+  object-store backups, ops alerts by email (shipped; ADR-0021).
 
-Two surfaces, one core:
+### Identity and security
 
-- **Humans (UI)**: login with email or name + password (hashed with argon2),
-  session cookie `HttpOnly` + `SameSite=Lax` (+ `Secure` behind HTTPS) signed
-  with HMAC-SHA256, 7-day expiry. Invitations and password resets use
-  **magic links** generated by an admin in the panel (24 h / 1 h, one-shot)
-  and handed over manually — no SMTP required in v1.
-- **Agents (MCP/API)**: Bearer tokens. Multiple **named tokens per user**
-  (one per agent or device), individually revocable, with creation date and
-  last-used tracking.
-- Roles: `admin` (users + sites) and `user` (sites only).
-- On first boot with no users, an `admin` account is created and its token is
-  printed **once** in the logs.
-- Only **SHA-256 token hashes** and **argon2 password hashes** are persisted
-  in `config.yaml` (section `auth.users`). Plaintext tokens are shown exactly
-  once at creation.
+- **Humans:** argon2-hashed passwords; server-side, individually revocable
+  sessions (opaque `HttpOnly` cookie; pre-v3 signed session cookies are still
+  accepted and expire only by TTL); optional TOTP 2FA with hashed
+  recovery codes (an admin can require it per user); invite-only accounts
+  via one-shot email magic links; reset links; forced password change on
+  first login (ADR-0022).
+- **Agents:** named bearer tokens per user, stored as SHA-256 hashes only,
+  with a mandatory end-of-life, rotation and revocation; site-scoped tokens
+  for shared apps.
+- **OAuth 2.1 authorization server** built in (discovery documents, dynamic
+  client registration, authorization code + PKCE S256, rotating refresh
+  tokens), so hosted MCP clients such as claude.ai can connect without a
+  static header (ADR-0010).
+- **Roles** `admin` / `user`; a same-origin trust boundary with a per-session
+  CSRF token on cookie-authenticated mutations (shipped; ADR-0020); private
+  sites enforced fail-closed by nginx `auth_request`; security headers on
+  every response.
 
-## MCP server (Streamable HTTP)
+### Operations
 
-The API embeds a stateless MCP server reachable **over the network** (no
-stdio, no local client): `POST http://<host>:8180/mcp` — or behind a reverse
-proxy such as `https://api.example.com/mcp`.
+- One binary serves the REST API, the MCP server (`POST /mcp`, streamable
+  HTTP) and the embedded web UI (admin panel, per-user panel, public landing
+  page), behind nginx (TLS termination, rate limits, vhosts).
+- Fully config-driven: `config.yaml` (template with example values:
+  `config.yaml.example`), plus an IaC mode:
+  `on-internet apply -f sites.yaml [--dry-run] [--prune]`.
+- Production assets in `deploy/` (nginx vhosts, hardened systemd unit,
+  `install.sh`); `scripts/provision-vps.sh` provisions a VPS.
+- Local development: `scripts/dev-stack.sh start` boots a disposable
+  loopback-only stack (platform + Garage S3 + SMTP sink); see
+  [docs/local-dev.md](docs/local-dev.md).
+- In-app feedback (`report_feedback` tool / `POST /api/feedback`) posts a
+  GitHub issue on this repository.
 
-- Transport: Streamable HTTP (MCP spec 2025-03-26 / 2025-06-18), JSON-RPC 2.0.
-- Auth: same Bearer tokens as the panel (`Authorization: Bearer <token>`).
-- Tools: `create_site {name, html, environment?}`, `list_sites`,
-  `get_site_status {name}`, `update_site {name, html, environment?}`,
-  `rename_site {name, new_name}`, `delete_site {name, environment?}`.
+## Architecture
 
-Connecting an agent (e.g. Vibe / Claude):
+```mermaid
+flowchart LR
+    agent["AI agent (MCP client)"] -- "POST /mcp, Bearer token or OAuth 2.1" --> nginx
+    browser["Browser (panels, published sites)"] -- HTTPS --> nginx
+    nginx["nginx: TLS, rate limits, auth_request, vhosts"] -- "127.0.0.1:8180" --> oi
+
+    subgraph oi["on-internet: one Rust binary"]
+        rest["REST API"]
+        mcp["MCP server, streamable HTTP"]
+        ui["Embedded web UI (admin + user panels)"]
+    end
+
+    oi -- "SSH, deploy user" --> vps["VPS provider: webroot + nginx + rootless podman apps"]
+    oi -- "kube API" --> k8s["Kubernetes provider: ConfigMap / Deployment / Service"]
+    oi -- "git push, scoped deploy key" --> git["Git mirror (your repository)"]
+    oi -- "S3 API, loopback" --> s3["Garage object storage, per-user buckets"]
+    oi --- vault["Secrets vault: AEAD store (store 0600, key 0400)"]
+```
+
+## Connect an agent
+
+Add the MCP server to the agent's config (endpoint `https://<your-domain>/mcp`):
 
 ```json
 {
   "mcpServers": {
     "on-internet": {
-      "url": "https://api.example.com/mcp",
+      "url": "https://<your-domain>/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
 ```
 
+Tokens are created in the panel (or `POST /users/{name}/tokens`) and shown
+exactly once. Hosted clients that cannot send a static header (claude.ai,
+...) use the OAuth 2.1 flow instead (discovery at
+`/.well-known/oauth-protected-resource`).
+
+Main MCP tools (registered in `src/mcp.rs`; full reference in
+[docs/api.md](docs/api.md)):
+
+| Group | Tools |
+|---|---|
+| Sites and apps | `create_site` `list_sites` `get_site_status` `update_site` `convert_site` `redeploy_site` `rename_site` `delete_site` `get_site_files` |
+| Preview slot | `publish_preview` `discard_preview` |
+| Sharing and visibility | `share_site` `update_share` `unshare_site` `set_site_visibility` `set_default_visibility` |
+| Storage buckets | `create_bucket` `list_buckets` `link_bucket` `delete_bucket` |
+| Secrets vault | `create_secret` `list_secrets` `link_secret` `unlink_secret` `rotate_secret` `delete_secret` |
+| App operations | `app_logs` `app_tools` |
+| Account | `account_info` `me_overview` `ui_link` `create_token` `rotate_user_token` `revoke_user_token` |
+| Archive | `list_archive` `restore_site` |
+| Admin | `list_users` `invite_user` `delete_user` `set_user_role` `set_user_quota` `list_profiles` `create_profile` `update_profile` `delete_profile` `set_user_profile` `list_audit` `reset_user_password` `get_storage_settings` `set_storage_settings` `request_invite` `list_invite_requests` `approve_invite_request` `reject_invite_request` |
+| Feedback | `report_feedback` |
+
 Manual test:
 
 ```bash
-curl -X POST http://localhost:8180/mcp \
+curl -X POST https://<your-domain>/mcp \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
-       "params":{"name":"create_site","arguments":{"name":"demo","html":"<h1>Hi</h1>"}}}'
+       "params":{"name":"create_site","arguments":{"name":"demo","html":"<h1>Hi</h1>","public":true}}}'
 ```
 
-## Environments (kubernetes / vps)
+## Quickstart
 
-Sites are deployed to an **environment** defined in the config:
-
-```yaml
-default_environment: k3s-local
-environments:
-  k3s-local:
-    type: kubernetes          # ConfigMap + nginx Deployment + NodePort Service
-  vps-ovh:
-    type: vps                # SSH + nginx, one directory per site
-    host: "51.x.x.x"
-    user: deploy
-    webroot: /var/www/on-internet
-    # Site URL: https://<site>.<subdomain_base>/ when subdomain_base is set,
-    # otherwise <base_url>/<site>/ (default: http://<host>/<site>/)
-    subdomain_base: "example.com"
-    identity_file: ~/.ssh/id_ed25519    # optional, must be passphrase-less
-```
-
-- The API merges sites from all environments (`environment` in each response).
-- `vps` adapter: the HTML is pushed over SSH
-  (`ssh … "mkdir -p && cat > index.html"`), no server-side dependency beyond
-  nginx. Provisioning: `scripts/provision-vps.sh`.
-- The MCP `create_site` tool takes an optional `environment` argument.
-
-## IaC mode — declarative manifest
-
-For DevOps usage, the desired state is declared in a manifest versioned in
-Git, and the tool converges reality toward it (Terraform pattern):
-
-```yaml
-# sites.yaml
-sites:
-  - name: landing
-    environment: k3s-local
-    html_file: ./sites/landing.html   # Git-friendly: content in a file
-  - name: docs
-    environment: vps-ovh
-    html: "<h1>inline works too</h1>"
-```
+The supported local boot is the disposable dev stack — it generates its own
+config, so there is nothing to copy or edit first:
 
 ```bash
-on-internet apply -f sites.yaml --dry-run   # plan: diff printed, nothing applied
-on-internet apply -f sites.yaml              # apply: create / update (no recreate)
-on-internet apply -f sites.yaml --prune      # + delete orphaned sites
+git clone <this-repository> && cd on-internet
+scripts/dev-stack.sh start   # platform + Garage S3 + SMTP sink, loopback only
 ```
 
-Semantics:
-- **create**: desired site missing from reality
-- **update**: content differs → replacement (k8s ConfigMap / vps file),
-  no pod recreation and no URL change
-- **unchanged**: identical content, nothing to do (idempotent)
-- **prune (opt-in)**: deletes real sites absent from the manifest, **only in
-  the environments referenced by the manifest** — an empty manifest declares
-  no managed environment and therefore deletes nothing
+It needs rootless podman (with a working user session), `python3`, `curl`,
+`openssl`, `cargo` (the first start builds the binary from this checkout),
+and `ssh 127.0.0.1` working in BatchMode (a local sshd with your key
+authorized), with loopback ports 8181/1025/3900 free; the first start also
+pulls the Garage image from a public registry. Everything stays on loopback
+and all data lives under `/tmp/oi-dev-stack`.
 
-The API also exposes `PUT /sites/{name} {"html": ...}`, and the flow plugs
-naturally into CI/CD: `git push` → pipeline → `on-internet apply`.
+On first boot an `admin` account is created; its token and generated
+password are written once to `/tmp/oi-dev-stack/config.yaml.bootstrap-token`
+/ `config.yaml.bootstrap-password` (0600), and the first login forces a
+password change. The panel is at `http://127.0.0.1:8181`. Create an agent
+token in the panel, plug it into the snippet above, and call `create_site`.
 
-## How it works
+Teardown: `scripts/dev-stack.sh stop` (`clean` also wipes the data); `status`
+and `--help` list the rest — see [docs/local-dev.md](docs/local-dev.md).
 
-`POST /sites` creates, in the configured namespace (default: `mssf`):
+For a production boot, write a real `config.yaml` (start from the template
+`config.yaml.example`) and run `cargo run`, which reads `./config.yaml` (or
+`$ON_INTERNET_CONFIG`). A bare `cp config.yaml.example config.yaml && cargo
+run` does not boot on a fresh machine: the example defaults to a
+`kubernetes` environment, which requires a reachable cluster at boot, and
+the default vault paths under `/var/lib/on-internet` must already exist.
 
-1. a **ConfigMap** `<name>-html` containing the `index.html`;
-2. a **Deployment** `<name>` (nginx:alpine) mounting the ConfigMap;
-3. a NodePort **Service** `<name>` exposing the pod.
+## How it's built
 
-The returned URL is `http://<node_ip>:<node_port>/`.
+This repository is developed almost entirely by AI agents, under the rules
+written down in [AGENTS.md](AGENTS.md):
 
-All created resources carry the labels `on-internet.cloud/managed-by=on-internet`
-and `on-internet.cloud/site=<name>`, which makes them easy to identify and clean up.
-
-## Run locally
-
-```bash
-cargo run            # reads ./config.yaml and the default kubeconfig
-```
-
-```bash
-curl -X POST localhost:8180/sites \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"demo","html":"<h1>Hello</h1>"}'
-```
-
-## Run in a container (in-cluster)
-
-```bash
-docker build -t registry.local/on-internet:0.1.0 .
-# push to a registry reachable by the cluster, then:
-kubectl apply -f k8s/on-internet.yaml
-```
-
-The RBAC is minimal: manage ConfigMaps/Services/Deployments in the `mssf`
-namespace, create/read namespaces at cluster scope.
-
-## Configuration (`config.yaml`)
-
-The configuration file is loaded from `./config.yaml` (or the path given by
-`ON_INTERNET_CONFIG`). Sanitized template: `config.yaml.example`. `config.yaml`
-contains token and password hashes: it is listed in `.gitignore` and never
-committed.
-
-```yaml
-server:
-  listen: "127.0.0.1:8180"
-kubernetes:
-  namespace: "mssf"         # namespace hosting the sites
-  site_image: "nginx:alpine"
-  node_ip: "192.0.2.10" # base of returned URLs
-  max_html_bytes: 900000
-```
+- **Specs first.** Every story starts from a spec with EARS acceptance
+  criteria (`WHEN ... THEN ...`). Work that can change who may access what,
+  expose secrets or weaken CI/deploy goes through the full lane: spec pushed
+  and reviewed *before* the first code commit, two independent reviewers. The
+  default light lane is one PR with one review.
+- **ADRs.** Architectural decisions are recorded in
+  [docs/adr/](docs/adr/) (24 today), one file per decision.
+- **One story, one agent, one worktree.** Each story is developed by an AI
+  agent in its own git worktree on a branch `agent/<slug>`, as a single PR
+  against `main`. Pushes to `main` are forbidden; PRs only.
+- **Review before merge.** Every PR gets at least one formal review from a
+  different agent identity (a comment whose first line is
+  `VERDICT: APPROVE`), plus an adversarial security review on security
+  surfaces. CI must be green: build, unit tests, e2e, and the ratchet lints
+  `conf_lint` (nginx config safety), `no_french` (English-only), `doc_lint`
+  (doc structure).
+- **Merge and deploy gates.** Agents may merge autonomously once CI is green
+  and the required reviews are posted (ADR-0023). Deploying is a separate,
+  human-only gate: the `cd` workflow runs only on manual `workflow_dispatch`,
+  so a merge never deploys by itself.
+- **Post-deploy validation.** A dedicated lane replays the story on
+  production: real MCP calls with a non-admin validator account (happy path
+  plus negatives: bad/revoked token, cross-owner access, mutation without
+  CSRF token) and browser-driven UI checks.
 
 ## Security
 
-- Bearer-token auth for agents: only **SHA-256 hashes** are persisted; tokens
-  are displayed exactly once at creation.
-- Human auth: argon2 password hashes, signed httpOnly session cookies,
-  one-shot magic links.
-- `config.yaml` is never committed (see `config.yaml.example`).
-- To report a vulnerability: [SECURITY.md](SECURITY.md).
-- Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at your option.
+- Passwords are hashed with argon2; only SHA-256 hashes of tokens (and hashed
+  recovery codes) are persisted; sessions live server-side and can be
+  revoked individually or all at once (pre-v3 signed session cookies are the
+  exception: they expire only by their TTL and cannot be revoked).
+- Agent tokens are named, per-user, never permanent (mandatory TTL) and
+  individually revocable or rotatable; scoped tokens for shared apps never
+  yield a full identity.
+- Optional TOTP 2FA (RFC 6238); admins can require it per user; fresh
+  installs force a password change at first login.
+- Hosted MCP clients authenticate through the built-in OAuth 2.1 server
+  (PKCE S256, rotating refresh tokens, dynamic client registration).
+- Apps are contained: rootless podman, per-app internal networks with zero
+  runtime egress, per-app S3 keys, secrets injected as read-only files from an
+  AEAD-encrypted vault; platform credentials are stripped before proxying to
+  an app.
+- Every cookie-authenticated mutation requires a per-session CSRF token and
+  an exact origin match (ADR-0020, shipped) — except `/oauth/login` and
+  `/oauth/approve`, which skip the CSRF header because they run in a
+  third-party popup: `/oauth/login` is protected by an Origin check that
+  applies to every caller, `/oauth/approve` by a signed consent token bound
+  to the presenting account. Private sites are enforced fail-closed.
+- To report a vulnerability, use GitHub private vulnerability reporting
+  (see [SECURITY.md](SECURITY.md)).
 
-## Roadmap
+## Documentation
 
-- [x] v0: submit an HTML → pod → URL
-- [x] Bearer tokens + roles (admin/user) + embedded admin UI
-- [x] Streamable HTTP MCP server (network, stateless, Bearer token)
-- [x] Multi-environment (kubernetes / vps), targeted update/delete, site rename
-- [x] Auth v2: passwords (argon2), sessions, admin invites, per-user agent tokens
-- [ ] in-cluster container (waiting for an image builder on the machine)
-- [ ] Ingress + wildcard DNS (replace NodePort with `http://<name>.mssf.local`)
-- [ ] automatic Git versioning + CI/CD (Gitea/Woodpecker chain)
-- [ ] site ownership per user, quotas, on-prem/cloud environments
-- [ ] per-artifact DB provisioner
-- [ ] React UI (the current UI consumes the same REST API)
+- [docs/adr/](docs/adr/) — architecture decision records
+- [docs/api.md](docs/api.md) — REST API, MCP tools and configuration reference
+- [docs/local-dev.md](docs/local-dev.md) — local dev stack
+- [SECURITY.md](SECURITY.md) — security policy and responsible disclosure
+- [CONTRIBUTING.md](CONTRIBUTING.md) — how to contribute
+- [CHANGELOG.md](CHANGELOG.md) — release notes
+
+## License
+
+Licensed under either of Apache License 2.0 (LICENSE-APACHE) or MIT (LICENSE-MIT)
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
