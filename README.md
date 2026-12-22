@@ -199,11 +199,11 @@ committed.
 
 ```yaml
 server:
-  listen: "0.0.0.0:8180"
+  listen: "127.0.0.1:8180"
 kubernetes:
   namespace: "mssf"         # namespace hosting the sites
   site_image: "nginx:alpine"
-  node_ip: "192.168.68.114" # base of returned URLs
+  node_ip: "192.0.2.10" # base of returned URLs
   max_html_bytes: 900000
 ```
 
@@ -215,7 +215,7 @@ kubernetes:
   one-shot magic links.
 - `config.yaml` is never committed (see `config.yaml.example`).
 - To report a vulnerability: [SECURITY.md](SECURITY.md).
-- Code under the [MIT](LICENSE) license.
+- Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at your option.
 
 ## Roadmap
 

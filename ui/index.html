@@ -456,9 +456,9 @@ function setTheme(v) {
         <h2 data-i18n="invite_title"></h2>
         <p class="mut" data-i18n="invite_hint"></p>
         <label for="inv-name" data-i18n="name"></label>
-        <input id="inv-name" placeholder="clement">
+        <input id="inv-name" placeholder="agent">
         <label for="inv-email" data-i18n="email"></label>
-        <input id="inv-email" placeholder="clement@…">
+        <input id="inv-email" placeholder="agent@example.com">
         <label for="inv-role" data-i18n="role"></label>
         <select id="inv-role">
           <option value="user">user</option>
@@ -2813,7 +2813,7 @@ $('btn-smtp-save').onclick = () => busy('btn-smtp-save', async () => {
 });
 $('btn-smtp-test').onclick = async () => {
   $('smtp-err').textContent = '';
-  const to = prompt(t('smtp_test_prompt'), ME.email || 'clementboulanger@icloud.com');
+  const to = prompt(t('smtp_test_prompt'), ME.email || '');
   if (!to) return;
   await busy('btn-smtp-test', async () => {
     try { await api('POST', '/admin/smtp/test', { to: to.trim() }); toast(t('smtp_test_sent', to), 'ok'); }
