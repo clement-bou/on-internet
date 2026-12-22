@@ -16,7 +16,14 @@
 //! - the top-level `permissions` is anything but exactly `contents: read`, or
 //!   any permission value is `write`/`write-all` (a job may only add
 //!   pull-requests/issues/actions/contents, each `read`);
-//! - any mapping uses the YAML merge key `<<`.
+//! - any mapping uses the YAML merge key `<<` (a raw scan of `<<:` outside
+//!   comments also fires inside a `run: |` body: fail-closed on purpose);
+//! - any value carries a YAML tag (`!x`): GitHub ignores unknown tags while
+//!   the walks below would skip the tagged node;
+//! - a job calls a reusable workflow (job-level `uses:`), or has no usable
+//!   `runs-on` (missing, null or empty);
+//! - a top-level key is outside the known workflow keys (so a case variant
+//!   such as `Jobs:` cannot hide the job block from these rules).
 //!
 //! Every message cites "PUB-1 acP7".
 
@@ -61,6 +68,17 @@ fn lint(yaml_text: &str) -> Vec<String> {
     let Value::Mapping(root) = &doc else {
         return out;
     };
+    // PR-B review r2 F3: unknown / case-variant root keys fail closed
+    const ROOT_KEYS: [&str; 8] = ["name", "on", "run-name", "permissions", "env", "defaults", "concurrency", "jobs"];
+    for k in root.keys() {
+        let key = scalar_key(k);
+        if k.as_bool() == Some(true) {
+            continue; // `on` read as YAML 1.1 boolean, handled by lint_triggers
+        }
+        if !ROOT_KEYS.contains(&key.as_str()) {
+            out.push(msg(&format!("unknown top-level key `{key}` (allowed: {})", ROOT_KEYS.join(", "))));
+        }
+    }
     lint_triggers(root, &mut out);
     lint_top_permissions(root, &mut out);
     let jobs = match root.get("jobs") {
@@ -174,6 +192,9 @@ fn lint_runs_on(job: &str, runs_on: Option<&Value>, out: &mut Vec<String>) {
     // string, list, or mapping (labels/group): check every scalar in it
     let mut scalars = Vec::new();
     collect_strings(r, &mut scalars);
+    if scalars.is_empty() {
+        out.push(msg(&format!("job `{job}`: missing `runs-on`")));
+    }
     for s in scalars {
         if s.contains("${{") {
             out.push(msg(&format!(
@@ -481,6 +502,17 @@ fn fixture_duplicate_runs_on_fails() {
     // GitHub keeps the last value, the lint must never read a different one
     let y = BASE.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-24.04\n    runs-on: [self-hosted]");
     fails(&y);
+}
+
+#[test]
+fn fixture_case_variant_root_key_fails() {
+    assert_any(&fails(&BASE.replace("jobs:", "Jobs:")), "unknown top-level key");
+}
+
+#[test]
+fn fixture_empty_runs_on_fails() {
+    assert_any(&fails(&with_runs_on("[]")), "missing `runs-on`");
+    assert_any(&fails(&with_runs_on("")), "missing `runs-on`");
 }
 
 #[test]
