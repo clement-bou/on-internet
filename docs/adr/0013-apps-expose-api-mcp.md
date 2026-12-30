@@ -41,9 +41,9 @@ A profile now bounds **three** resources per user:
 auth:
   profiles:
     - name: basic
-      max_sites_static: 5   # pages statiques
-      max_apps: 2           # conteneurs stateful
-      storage_mb: 50        # object storage agrégé
+      max_sites_static: 5   # static pages
+      max_apps: 2           # stateful containers
+      storage_mb: 50        # aggregated object storage
 ```
 
 - `check_quota` counts per kind (static vs app) at creation/restore.

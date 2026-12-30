@@ -1,14 +1,14 @@
-//! ADR-0016 : home dashboard du namespace `<user>.<domain>/`.
+//! ADR-0016: home dashboard of the `<user>.<domain>/` namespace.
 //!
-//! - `GET /api/me/overview` : agrégation READ-ONLY de tout ce que la
-//!   plateforme sait du user (sites/apps/previews, accès donnés/reçus,
-//!   ressources/quotas, buckets, sessions, tokens, archives). Jamais de
-//!   valeur de secret (règle ADR-0013 étendue au dashboard).
-//! - `GET /home?user=X` : la page HTML (ui/home.html) avec les données
-//!   embarquées — servie à la racine du namespace via nginx
+//! - `GET /api/me/overview`: READ-ONLY aggregation of everything the
+//!   platform knows about the user (sites/apps/previews, access given/received,
+//!   resources/quotas, buckets, sessions, tokens, archives). Never any
+//!   secret value (ADR-0013 rule extended to the dashboard).
+//! - `GET /home?user=X`: the HTML page (ui/home.html) with the data
+//!   embedded — served at the namespace root via nginx
 //!   (`location = /` + auth_request /_ns_auth).
-//! - `GET /auth/ns-access?user=X` : endpoint interne nginx — 200 si
-//!   l'appelant (cookie/bearer) est le owner du namespace ou admin.
+//! - `GET /auth/ns-access?user=X`: internal nginx endpoint — 200 if
+//!   the caller (cookie/bearer) is the namespace owner or admin.
 
 use axum::{
     extract::{Query, State},
@@ -27,7 +27,7 @@ pub struct MeQuery {
     pub user: Option<String>,
 }
 
-/// Overview agrégé (ADR-0016 §3). Read-only : aucune écriture ici.
+/// Aggregated overview (ADR-0016 §3). Read-only: no writes here.
 pub async fn me_overview(
     State(state): State<AppState>,
     identity: Identity,
@@ -35,9 +35,9 @@ pub async fn me_overview(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
     let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
-    // Privacy (ADR-0016 §5) : owner only, ou admin.
+    // Privacy (ADR-0016 §5): owner only, or admin.
     if user != identity.name && !identity.is_admin() {
-        return Err((StatusCode::FORBIDDEN, "réservé au propriétaire".into()));
+        return Err((StatusCode::FORBIDDEN, "owner only".into()));
     }
     let rec = cfg
         .auth
@@ -45,9 +45,9 @@ pub async fn me_overview(
         .iter()
         .find(|u| u.name == user)
         .cloned()
-        .ok_or((StatusCode::NOT_FOUND, "user introuvable".into()))?;
+        .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
 
-    // Sites/apps de l'owner (avec previews et expositions).
+    // Sites/apps of the owner (with previews and exposures).
     let all_sites = crate::deploy::list_sites(&cfg).await.unwrap_or_default();
     let sites: Vec<serde_json::Value> = all_sites
         .iter()
@@ -61,7 +61,7 @@ pub async fn me_overview(
         })
         .collect();
 
-    // Accès donnés : grants de chaque site de l'owner, avec canaux.
+    // Access given: grants of each of the owner's sites, with channels.
     let mut grants: Vec<serde_json::Value> = Vec::new();
     for s in all_sites.iter().filter(|s| s.owner.as_deref() == Some(user.as_str())) {
         if let Ok((entries, _pending)) =
@@ -75,11 +75,11 @@ pub async fn me_overview(
         }
     }
 
-    // Accès reçus (sites d'autrui partagés avec l'email du user).
+    // Access received (other people's sites shared with the user's email).
     let shared = crate::deploy::shared_sites(&cfg, &identity).await.unwrap_or_default();
     let shared: Vec<serde_json::Value> = shared
         .iter()
-        .filter(|_| user == identity.name) // un admin voyant un autre user ne voit que ses propres reçus
+        .filter(|_| user == identity.name) // an admin viewing another user only sees their own received shares
         .map(|s| {
             serde_json::json!({
                 "name": s.name, "owner": s.user, "url": s.url, "kind": s.kind,
@@ -107,7 +107,7 @@ pub async fn me_overview(
     let storage_quota = crate::store::effective_storage_quota_bytes(&cfg, &rec)
         .unwrap_or_else(|| crate::storage::user_storage_quota(&cfg));
 
-    // Sessions + tokens (métadonnées uniquement — jamais de hash/valeur).
+    // Sessions + tokens (metadata only — never hash/value).
     let sessions = crate::sessions::list_for(&state, &user);
     let tokens: Vec<serde_json::Value> = rec
         .tokens
@@ -143,7 +143,7 @@ pub async fn me_overview(
             "totp_enabled": rec.totp_secret.is_some(), "totp_required": rec.required_totp,
         },
         "sites": sites,
-        "previews": [], // les previews sont dans sites (preview=true) — section dédiée côté UI
+        "previews": [], // previews are in sites (preview=true) — dedicated section on the UI side
         "grants_given": grants,
         "shares_received": shared,
         "buckets": buckets,
@@ -163,14 +163,14 @@ pub async fn me_overview(
         "sessions_count": sessions.len(),
         "tokens": tokens,
         "archive": archive,
-        // ADR-0016 §2 + ADR-0013 étendu : métadonnées de secrets UNIQUEMENT,
-        // jamais de valeur. Vide tant que #28 n'existe pas.
+        // ADR-0016 §2 + extended ADR-0013: secret metadata ONLY,
+        // never values. Empty until #28 exists.
         "secrets": [],
     })))
 }
 
-/// Endpoint interne nginx (auth_request) pour la racine du namespace :
-/// 200 si l'appelant est le owner du namespace ou un admin, 403 sinon.
+/// Internal nginx endpoint (auth_request) for the namespace root:
+/// 200 if the caller is the namespace owner or an admin, 403 otherwise.
 pub(crate) async fn ns_access(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
@@ -199,8 +199,8 @@ pub(crate) async fn ns_access(
 
 const HOME_HTML: &str = include_str!("../../ui/home.html");
 
-/// Page dashboard servie à la racine du namespace (ADR-0016) : HTML avec
-/// les données embarquées (pas de CORS, pas de round-trip API).
+/// Dashboard page served at the namespace root (ADR-0016): HTML with
+/// embedded data (no CORS, no API round-trip).
 pub(crate) async fn home_page(
     State(state): State<AppState>,
     identity: Identity,
@@ -209,10 +209,10 @@ pub(crate) async fn home_page(
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
     let user = q.user.as_deref().unwrap_or(&identity.name).to_string();
     if user != identity.name && !identity.is_admin() {
-        return Err((StatusCode::FORBIDDEN, "réservé au propriétaire".into()));
+        return Err((StatusCode::FORBIDDEN, "owner only".into()));
     }
-    // Réutilise l'agrégation (identity peut être un admin voyant un user :
-    // on appelle me_overview avec une identité adaptée).
+    // Reuses the aggregation (identity can be an admin viewing a user:
+    // we call me_overview with an adapted identity).
     let view_identity = if user == identity.name {
         identity.clone()
     } else {
@@ -225,7 +225,7 @@ pub(crate) async fn home_page(
     )
     .await?;
     let json = serde_json::to_string(&data).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // Échappement anti-XSS : </script> dans le JSON casserait la page.
+    // Anti-XSS escaping: </script> in the JSON would break the page.
     let json = json.replace("</", "<\\/");
     // Same-origin (ADR-0020): the home page is served by this backend on the
     // user subdomain; nginx proxies the API prefixes there, so every call is
@@ -239,8 +239,8 @@ pub(crate) async fn home_page(
         .replace("/*__HOME_DATA__*/", &format!("window.__HOME_DATA__ = {json};"))
         .replace("/*__API_BASE__*/", "/")
         .replace("/*__CSRF__*/", &csrf);
-    // Comme le panel (index/panel) : JAMAIS de cache navigateur — sinon les
-    // mises à jour du dashboard ne se voient pas (stale "Manage" etc.).
+    // Like the panel (index/panel): NEVER browser cache — otherwise the
+    // dashboard updates are not seen (stale "Manage" etc.).
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store, must-revalidate")],
         Html(html),

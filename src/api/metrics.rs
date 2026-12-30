@@ -1,4 +1,4 @@
-//! Métriques de capacité des hôtes et d'activité des sites (admin).
+//! Host capacity metrics and site activity (admin).
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -9,7 +9,7 @@ use crate::store::AppState;
 use crate::deploy;
 use crate::domain::{HostMetrics, SiteActivity};
 
-/// Métriques de capacité des hôtes (admin) — polymorphes par type d'env.
+/// Host capacity metrics (admin) — polymorphic by environment type.
 pub(crate) async fn metrics_host(
     State(state): State<AppState>,
     _admin: AdminOnly,
@@ -21,7 +21,7 @@ pub(crate) async fn metrics_host(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Activité des sites : dernier accès et visites du jour (admin).
+/// Site activity: last access and visits of the day (admin).
 pub(crate) async fn metrics_sites(
     State(state): State<AppState>,
     _admin: AdminOnly,

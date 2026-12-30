@@ -1,6 +1,6 @@
-//! Couche HTTP : routage et handlers fins par ressource. Les règles métier
-//! vivent dans access/deploy/providers, la persistance dans store — les
-//! handlers ne font que parser, déléguer et sérialiser.
+//! HTTP layer: routing and thin handlers per resource. Business rules
+//! live in access/deploy/providers, persistence in store — the
+//! handlers only parse, delegate and serialize.
 
 pub mod admin;
 pub mod buckets;
@@ -64,7 +64,7 @@ pub(crate) fn name_owns_leftovers(cfg: &Config, name: &str) -> bool {
         || crate::secrets::with(|s| s.count_owner(name)).unwrap_or(0) > 0
 }
 
-/// Sauvegarde la config sur disque puis remplace l'état en mémoire.
+/// Persists the config to disk then swaps the in-memory state.
 pub(crate) fn persist(state: &AppState, cfg: Config) -> Result<(), (StatusCode, String)> {
     persist_cfg(state, cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
@@ -99,8 +99,8 @@ pub(crate) fn secure_request(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// Domaine du cookie de session : partagé avec les sous-domaines des sites
-/// pour que le auth_request nginx voie l'identité du visiteur.
+/// Session cookie domain: shared with the site subdomains
+/// so the nginx auth_request sees the visitor's identity.
 pub(crate) fn cookie_domain(cfg: &Config) -> Option<String> {
     cfg.environments.values().find_map(|e| {
         e.subdomain_base
@@ -110,9 +110,9 @@ pub(crate) fn cookie_domain(cfg: &Config) -> Option<String> {
 }
 
 pub(crate) fn base_url(headers: &HeaderMap, cfg: &Config) -> String {
-    // L'URL publique canonique prime sur le header Host (un attaquant
-    // contrôle Host, pas la config serveur) : les liens de magic link ne
-    // peuvent pas être forgés via Host header injection.
+    // The canonical public URL wins over the Host header (an attacker
+    // controls Host, not the server config): magic links cannot
+    // be forged via Host header injection.
     if let Some(p) = cfg.server.public_url.as_ref().filter(|p| !p.is_empty()) {
         return p.trim_end_matches('/').to_string();
     }
@@ -134,8 +134,8 @@ pub(crate) fn platform_base(cfg: &Config) -> String {
     auth_routes::apex_base(cfg)
 }
 
-/// Erreur 500 générique : le détail (souvent stderr SSH ou chemins internes)
-/// part dans les logs, jamais dans la réponse.
+/// Generic 500 error: the detail (often SSH stderr or internal paths)
+/// goes to the logs, never into the response.
 pub(crate) fn internal_err(context: &str, e: anyhow::Error) -> (StatusCode, String) {
     tracing::warn!("{context}: {e:#}");
     (
@@ -144,19 +144,19 @@ pub(crate) fn internal_err(context: &str, e: anyhow::Error) -> (StatusCode, Stri
     )
 }
 
-/// Mappe les erreurs d'accès site (404 introuvable, 403 non-propriétaire).
+/// Maps site access errors (404 not found, 403 not owner).
 pub(crate) fn access_err(e: anyhow::Error) -> (StatusCode, String) {
     let msg = e.to_string();
-    if msg.contains("introuvable") {
+    if msg.contains("not found") {
         (StatusCode::NOT_FOUND, msg)
-    } else if msg.contains("accès refusé") {
+    } else if msg.contains("access denied") {
         (StatusCode::FORBIDDEN, msg)
     } else {
         (StatusCode::INTERNAL_SERVER_ERROR, msg)
     }
 }
 
-// ---------- Handlers de base ----------
+// ---------- Basic handlers ----------
 
 async fn healthz() -> &'static str {
     "ok"
@@ -178,10 +178,10 @@ async fn change_password_page(headers: HeaderMap) -> impl IntoResponse {
 
 static CHANGE_PASSWORD_HTML: &str = include_str!("../../ui/change-password.html");
 
-/// L'UI n'est JAMAIS mise en cache navigateur (no-store) : les mises à
-/// jour du panel doivent être visibles immédiatement.
+/// The UI is NEVER browser-cached (no-store): panel updates must
+/// be visible immediately.
 async fn index(headers: HeaderMap) -> impl IntoResponse {
-    // Sur l'hôte API, les appels restent relatifs : __API_BASE__ = "".
+    // On the API host, calls stay relative: __API_BASE__ = "".
     // CSRF per-session (ADR-0020 v2): embedded only when a session cookie is
     // present — the apex/admin origin hosts no user content.
     let csrf = crate::csrf_embed(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
@@ -278,7 +278,7 @@ async fn vitrine(
     )
 }
 
-/// Favicon du panel admin : globe "world wide web" (SVG embarqué).
+/// Admin panel favicon: "world wide web" globe (embedded SVG).
 pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="29" fill="#007aff"/><g fill="none" stroke="#fff" stroke-width="2.5"><circle cx="32" cy="32" r="20"/><ellipse cx="32" cy="32" rx="9" ry="20"/><path d="M12.6 24h38.8M12.6 40h38.8M32 12v40"/></g></svg>"##;
 
 async fn favicon() -> impl IntoResponse {
@@ -377,7 +377,7 @@ async fn whoami(
     })
 }
 
-/// Préférences du compte : visibilité et style d'URL par défaut des
+/// Account preferences: default visibility and URL style of the
 /// FUTURS sites (ADR-0008).
 #[derive(Deserialize)]
 pub struct PreferencesRequest {
@@ -400,7 +400,7 @@ async fn set_preferences(
         .users
         .iter_mut()
         .find(|u| u.name == identity.name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     let old_public = user.default_public;
     if let Some(p) = req.default_public {
         user.default_public = p;
@@ -563,7 +563,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/accept", post(auth_routes::accept_invite).get(index))
         .route("/auth/site-access", get(sites::site_access))
         .route("/auth/site-access-bearer", get(sites::site_access_bearer))
-        // Grants (ADR-0008) : liens de partage + interstitial page privée.
+        // Grants (ADR-0008): share links + private interstitial page.
         .route("/auth/share", get(index))
         .route("/auth/share-info", get(auth_routes::share_info))
         .route("/auth/share-accept", post(auth_routes::share_accept))
@@ -622,7 +622,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics/host", get(metrics::metrics_host))
         .route("/metrics/sites", get(metrics::metrics_sites))
         .route("/sites", post(sites::create_site).get(sites::list_sites))
-        // Buckets S3 (ADR-0011 phase 3) : stockage par user, hors sites.
+        // S3 buckets (ADR-0011 phase 3): per-user storage, outside sites.
         .route("/buckets", post(buckets::create_bucket).get(buckets::list_buckets))
         .route("/buckets/{name}", axum::routing::delete(buckets::delete_bucket).patch(buckets::link_bucket))
         // E5 secrets vault (#28, ADR-0024): metadata-only REST + panel page.

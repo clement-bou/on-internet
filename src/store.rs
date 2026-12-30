@@ -12,12 +12,12 @@ pub struct Config {
     pub kubernetes: KubernetesConfig,
     #[serde(default)]
     pub auth: AuthConfig,
-    /// Sauvegarde / versioning Git des pages publiées (ADR-0005) :
-    /// le repo est un miroir + manifest d'état désiré, jamais un moteur.
+    /// Git save / versioning of published pages (ADR-0005):
+    /// the repo is a mirror + desired-state manifest, never an engine.
     #[serde(default)]
     pub git: GitConfig,
-    /// Envoi des magic links par email (invites, resets — puis grants).
-    /// Désactivé par défaut : sans SMTP, les liens restent affichés à l'admin.
+    /// Sending magic links by email (invites, resets — then grants).
+    /// Disabled by default: without SMTP, links stay displayed to the admin.
     #[serde(default)]
     pub smtp: SmtpConfig,
     #[serde(default)]
@@ -39,56 +39,56 @@ pub struct Config {
     /// so existing configs parse byte-identical.
     #[serde(default)]
     pub secrets: SecretsConfig,
-    /// Environnement utilisé quand la requête n'en précise pas.
+    /// Environment used when the request does not specify one.
     #[serde(default = "default_environment")]
     pub default_environment: String,
-    /// Cibles de déploiement : type kubernetes ou vps.
+    /// Deployment targets: kubernetes or vps type.
     #[serde(default)]
     pub environments: std::collections::BTreeMap<String, Environment>,
-    /// Demandes d'invitation en attente (tracées : demandeur, date).
-    /// Seul un admin peut inviter : un user non-admin qui veut partager
-    /// avec un email sans compte demande ici, l'admin approuve.
+    /// Pending invite requests (tracked: requester, date).
+    /// Only an admin can invite: a non-admin user who wants to share
+    /// with an email without an account asks here; the admin approves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invite_requests: Vec<InviteRequest>,
-    /// Secret partagé avec nginx pour l'endpoint interne d'auth_request
-    /// (/auth/site-access) : les appels qui ne portent pas ce header sont
-    /// refusés — l'endpoint n'est pas destiné à être appelé directement.
+    /// Secret shared with nginx for the internal auth_request endpoint
+    /// (/auth/site-access): calls without this header are
+    /// rejected — the endpoint is not meant to be called directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_request_secret: Option<String>,
 }
 
-/// Demande d'invitation émise par un utilisateur (lui-même non-admin) :
-/// seul un admin peut inviter, donc la demande attend son approbation.
+/// Invite request issued by a user (themselves non-admin):
+/// only an admin can invite, so the request waits for their approval.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InviteRequest {
     pub id: String,
     pub email: String,
-    /// Nom du user qui demande l'invitation.
+    /// Name of the user requesting the invite.
     pub requested_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub created_at: i64,
 }
 
-/// Relais SMTP pour la livraison des magic links (OVH, SendGrid, SMTP perso).
+/// SMTP relay for magic link delivery (OVH, SendGrid, personal SMTP).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SmtpConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// Hôte du relais (ex: ssl0.ovh.net).
+    /// Relay host (e.g. ssl0.ovh.net).
     #[serde(default)]
     pub host: String,
     #[serde(default = "default_smtp_port")]
     pub port: u16,
-    /// "starttls" (défaut) ou "tls" (SMTPS implicite, port 465).
+    /// "starttls" (default) or "tls" (implicit SMTPS, port 465).
     #[serde(default = "default_smtp_encryption")]
     pub encryption: String,
     #[serde(default)]
     pub username: String,
-    /// Mot de passe du relais — secret au repos (voir SECURITY.md).
+    /// Relay password — secret at rest (see SECURITY.md).
     #[serde(default)]
     pub password: String,
-    /// Expéditeur affiché (doit être accepté par le relais).
+    /// Displayed sender (must be accepted by the relay).
     #[serde(default)]
     pub from: String,
 }
@@ -243,20 +243,20 @@ fn default_secrets_key_file() -> String {
     "/var/lib/on-internet/secrets.key".to_string()
 }
 
-/// Miroir Git des sites (best-effort, jamais bloquant pour un déploiement).
+/// Git mirror of the sites (best-effort, never blocks a deployment).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// Remote du repo de backup (SSH ou https).
+    /// Remote of the backup repo (SSH or https).
     #[serde(default)]
     pub remote: String,
     #[serde(default = "default_git_branch")]
     pub branch: String,
-    /// Clone local de travail (créé au premier sync).
+    /// Local working clone (created on first sync).
     #[serde(default = "default_git_workdir")]
     pub workdir: String,
-    /// Clé SSH dédiée pour le push (optionnelle).
+    /// Dedicated SSH key for push (optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
     #[serde(default = "default_git_author_name")]
@@ -265,9 +265,9 @@ pub struct GitConfig {
     pub author_email: String,
 }
 
-/// Default explicite : `#[serde(default)]` sur le champ `git` de Config
-/// appelle Default::default() SANS les defaults serde des sous-champs —
-/// sans ça, workdir arriverait vide sur une config sans section git.
+/// Explicit Default: `#[serde(default)]` on Config's `git` field
+/// calls Default::default() WITHOUT the serde defaults of sub-fields —
+/// without it, workdir would be empty on a config with no git section.
 impl Default for GitConfig {
     fn default() -> Self {
         Self {
@@ -302,53 +302,53 @@ fn default_environment() -> String {
     "kubernetes".to_string()
 }
 
-/// Stockage object (ADR-0011 phase 3) : buckets S3 par user, quota en
-/// nombre de buckets + taille par bucket. Garage (S3-compatible) tourne
-/// sur le VPS de l'environnement par défaut ; le registre ci-dessous est
-/// la source de vérité de l'APPERTENANCE (les noms de buckets contiennent
-/// le préfixe user, mais le parsing serait ambigu : usernames avec '-').
+/// Object storage (ADR-0011 phase 3): per-user S3 buckets, quota in
+/// number of buckets + size per bucket. Garage (S3-compatible) runs
+/// on the VPS of the default environment; the registry below is
+/// the source of truth for OWNERSHIP (bucket names contain
+/// the user prefix, but parsing would be ambiguous: usernames with '-').
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageConfig {
-    /// Backend de stockage (ADR-0011) : "hosted" (défaut — Garage sur le
-    /// VPS de l'environnement par défaut, piloté par SSH, quotas natifs)
-    /// ou "external" (object storage S3-compatible distant — pas encore
-    /// implémenté, le boot refuse explicitement plutôt que d'ignorer).
+    /// Storage backend (ADR-0011): "hosted" (default — Garage on the
+    /// VPS of the default environment, driven over SSH, native quotas)
+    /// or "external" (remote S3-compatible object storage — not yet
+    /// implemented; boot refuses explicitly rather than ignoring).
     #[serde(default = "default_storage_backend")]
     pub backend: String,
-    /// Chemin du garage.toml SUR le VPS de l'environnement par défaut
-    /// (backend hosted). Absent = stockage désactivé sur cette instance.
+    /// Path of garage.toml ON the VPS of the default environment
+    /// (backend hosted). Absent = storage disabled on this instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub garage_config: Option<String>,
     /// E4 (#17): Garage DATA dir on the default VPS (ADR-0011) — the dir
     /// the backup job snapshots. Empty = default (resolved_garage_data_dir).
     #[serde(default = "default_garage_data_dir")]
     pub garage_data_dir: String,
-    /// Binaire garage distant (chemin standard).
+    /// Remote garage binary (standard path).
     #[serde(default = "default_garage_bin")]
     pub garage_bin: String,
-    /// Quota de buckets PAR USER.
+    /// Bucket quota PER USER.
     #[serde(default = "default_max_buckets")]
     pub max_buckets_per_user: usize,
-    /// Taille max d'un bucket (Mo) — appliquée au niveau S3 (hard limit).
+    /// Max bucket size (MB) — enforced at the S3 level (hard limit).
     #[serde(default = "default_bucket_quota_mb")]
     pub bucket_quota_mb: u64,
-    /// Registre : appartenance et date de création de chaque bucket.
+    /// Registry: ownership and creation date of each bucket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buckets: Vec<BucketEntry>,
-    /// Clés S3 par user (#14) — injectées dans les conteneurs d'apps.
-    /// secret_key AU REPOS dans config.yaml (0600) : même classe que le
-    /// session_secret et les secrets TOTP. JAMAIS retournée par l'API,
-    /// le MCP ou la UI — la clé ne vit que côté serveur et dans le
-    /// conteneur de l'app qui l'utilise.
+    /// S3 keys per user (#14) — injected into app containers.
+    /// secret_key AT REST in config.yaml (0600): same class as the
+    /// session_secret and the TOTP secrets. NEVER returned by the API,
+    /// the MCP or the UI — the key only lives server-side and in the
+    /// container of the app that uses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_keys: Vec<S3KeyEntry>,
-    /// Endpoint S3 VU PAR LES CONTENEURS d'apps (mode VPS standalone) :
-    /// le conteneur de stockage `oi-garage`, connecté au réseau interne
-    /// de chaque app, résout par le DNS podman (F1+F2, audit 2026-10-30
-    /// — plus d'accès au loopback de l'hôte depuis les apps).
+    /// S3 endpoint SEEN BY app containers (standalone VPS mode):
+    /// the `oi-garage` storage container, connected to the internal network
+    /// of each app, resolved by podman DNS (F1+F2, audit 2026-10-30
+    /// — no more host-loopback access from apps).
     #[serde(default = "default_app_s3_endpoint")]
     pub app_s3_endpoint: String,
-    /// Clés S3 par app (F3, ADR-0015) : scoping bucket par site.
+    /// S3 keys per app (F3, ADR-0015): bucket scoping per site.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_keys: Vec<AppS3KeyEntry>,
 }
@@ -362,14 +362,14 @@ pub struct S3KeyEntry {
     pub created_at: i64,
 }
 
-/// Clé S3 PAR APP (F3, audit 2026-10-30 / ADR-0015) : une app ne voit
-/// que les buckets liés à SON site — plus de clé user qui ouvre tout.
-/// Le user garde sa clé maître (user_keys) pour la gestion.
+/// PER-APP S3 key (F3, audit 2026-10-30 / ADR-0015): an app only sees
+/// the buckets linked to ITS site — no more user key opening everything.
+/// The user keeps their master key (user_keys) for management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppS3KeyEntry {
     pub owner: String,
-    /// Nom du site/app : la clé n'ouvre que les buckets
-    /// `site == Some(site)` du même owner.
+    /// Site/app name: the key only opens the buckets
+    /// `site == Some(site)` of the same owner.
     pub site: String,
     pub access_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,15 +383,15 @@ fn default_app_s3_endpoint() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BucketEntry {
-    /// Nom complet du bucket : <user>-<name>.
+    /// Full bucket name: <user>-<name>.
     pub full_name: String,
-    /// Nom « court » choisi par le user.
+    /// "Short" name chosen by the user.
     pub name: String,
     pub owner: String,
     pub created_at: i64,
-    /// Site/app auquel le bucket est LIÉ (F3, ADR-0015) : la clé par app
-    /// n'ouvre que les buckets liés à son site. None = gestion par la clé
-    /// maître du user uniquement.
+    /// Site/app the bucket is LINKED to (F3, ADR-0015): the per-app key
+    /// only opens the buckets linked to its site. None = management via the
+    /// user master key only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
 }
@@ -432,9 +432,9 @@ fn default_bucket_quota_mb() -> u64 {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     pub listen: String,
-    /// URL publique canonique de l'API (ex: https://api.on-internet.cloud).
-    /// Sert à construire les magic links : jamais de Host header (anti
-    /// host-header poisoning). Si absent : dérivé de la requête.
+    /// Canonical public URL of the API (e.g. https://api.on-internet.cloud).
+    /// Used to build magic links: never the Host header (anti
+    /// host-header poisoning). If absent: derived from the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
 }
@@ -447,21 +447,21 @@ pub struct KubernetesConfig {
     pub max_html_bytes: usize,
 }
 
-/// Profil de quotas (ADR-0012) : un user est rattaché à un profil, qui
-/// borne ses ressources — nombre de sites et stockage object AGRÉGÉ.
-/// Le profil par défaut « basic » = 5 sites / 50 Mo.
+/// Quota profile (ADR-0012): a user is attached to a profile, which
+/// bounds their resources — number of sites and AGGREGATED object storage.
+/// Default "basic" profile = 5 sites / 50 MB.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
-    /// Quota de sites STATIQUES. None = illimité.
-    /// (alias max_sites = profils v1 pré-ADR-0013)
+    /// STATIC site quota. None = unlimited.
+    /// (alias max_sites = pre-ADR-0013 v1 profiles)
     #[serde(default, alias = "max_sites", skip_serializing_if = "Option::is_none")]
     pub max_sites_static: Option<usize>,
-    /// Quota d'APPS (conteneurs stateful : web + API + MCP + stockage).
-    /// None = illimité. (ADR-0013)
+    /// APP quota (stateful containers: web + API + MCP + storage).
+    /// None = unlimited. (ADR-0013)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_apps: Option<usize>,
-    /// Quota object storage agrégé du user, en Mo. None = illimité.
+    /// Aggregated object storage quota of the user, in MB. None = unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_mb: Option<u64>,
     /// E5 (#28, ADR-0024 §7): secrets quota per user. None = unlimited.
@@ -469,7 +469,7 @@ pub struct Profile {
     pub max_secrets: Option<usize>,
 }
 
-/// Profil par défaut « basic » : 5 sites, 50 Mo de stockage.
+/// Default "basic" profile: 5 sites, 50 MB of storage.
 pub const DEFAULT_PROFILE_NAME: &str = "basic";
 pub const DEFAULT_PROFILE_MAX_SITES_STATIC: usize = 5;
 pub const DEFAULT_PROFILE_MAX_APPS: usize = 2;
@@ -493,10 +493,10 @@ fn default_profile_name() -> String {
     DEFAULT_PROFILE_NAME.to_string()
 }
 
-/// Feedback utilisateur (feature request / bug) posté dans les issues
-/// GitHub via l'API — piloté par le MCP (report_feedback). Le token est
-/// un secret : jamais sérialisé, lu depuis la config (0600) ou
-/// l'env OI_GITHUB_TOKEN.
+/// User feedback (feature request / bug) posted to the GitHub issues
+/// via the API — driven by the MCP (report_feedback). The token is
+/// a secret: never serialized, read from the config (0600) or
+/// the OI_GITHUB_TOKEN env var.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FeedbackConfig {
     #[serde(default)]
@@ -515,58 +515,58 @@ fn default_feedback_api() -> String {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthConfig {
-    /// Méthode d'authentification. Seule implémentation actuelle : "local"
-    /// (argon2 + sessions signées + tokens Bearer, dans `authx`).
-    /// Seam pour les backends à venir : "oidc" (Google/Microsoft/Apple ou
-    /// tout IdP), "ldap". Le boot refuse explicitement une méthode non
-    /// implémentée (main.rs) plutôt que de l'ignorer en silence.
+    /// Authentication method. Only current implementation: "local"
+    /// (argon2 + signed sessions + Bearer tokens, in `authx`).
+    /// Seam for future backends: "oidc" (Google/Microsoft/Apple or
+    /// any IdP), "ldap". Boot explicitly refuses an unimplemented method
+    /// (main.rs) rather than silently ignoring it.
     #[serde(default = "default_auth_method")]
     pub method: String,
     #[serde(default)]
     pub users: Vec<AuthUser>,
-    /// Secret HMAC des sessions et magic links (auto-généré au boot).
+    /// HMAC secret for sessions and magic links (auto-generated at boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
-    /// Quota de sites appliqué à tout nouveau user (défaut : 5).
+    /// Site quota applied to every new user (default: 5).
     #[serde(default = "default_user_quota")]
     pub default_max_sites: usize,
-    /// Quota de tokens d'agents PAR USER (défaut : 10) — chaque token est
-    /// un identifiant révocable, une fuite non bornée multiplie la surface
-    /// (le flow OAuth en minte un par reconnexion de client).
+    /// Agent token quota PER USER (default: 10) — each token is
+    /// a revocable identifier; an unbounded leak multiplies the surface
+    /// (the OAuth flow mints one per client reconnection).
     #[serde(default = "default_max_tokens")]
     pub max_tokens_per_user: usize,
-    /// Durée de vie des tokens d'agents, en secondes (défaut : 90 jours,
-    /// `authx::TOKEN_TTL_SECS`). Aucun token n'est permanent : à
-    /// l'expiration, l'agent est reconfiguré (rollout) ou repasse par le
-    /// refresh OAuth. Les tokens existants sans date reçoivent la leur au
-    /// boot selon leur âge réel.
+    /// Agent token lifetime in seconds (default: 90 days,
+    /// `authx::TOKEN_TTL_SECS`). No token is permanent: at
+    /// expiration, the agent is reconfigured (rollout) or goes back through
+    /// the OAuth refresh. Existing date-less tokens get theirs at
+    /// boot based on their real age.
     #[serde(default = "default_token_ttl")]
     pub token_ttl_secs: i64,
-    /// #37 — Timeout d'INACTIVITÉ des sessions UI (cookie) : au-delà, la
-    /// session est expirée côté serveur même si le plafond absolu (7 j)
-    /// n'est pas atteint. Défaut 5 h (reco compte avec tokens d'agent).
+    /// #37 — IDLE timeout of UI sessions (cookie): beyond it, the
+    /// session is expired server-side even if the absolute cap (7 d)
+    /// is not reached. Default 5 h (recommended for accounts with agent tokens).
     #[serde(default = "default_session_idle_ttl")]
     pub session_idle_ttl_secs: i64,
-    /// Profils de quotas (ADR-0012). Un user sans profil explicite retombe
-    /// sur `default_profile`.
+    /// Quota profiles (ADR-0012). A user without an explicit profile falls
+    /// back on `default_profile`.
     #[serde(default = "default_profiles")]
     pub profiles: Vec<Profile>,
     #[serde(default = "default_profile_name")]
     pub default_profile: String,
-    /// Demandes d'invitation en attente (tracées : demandeur, date).
-    /// Seul un admin peut inviter : un user non-admin qui veut partager
-    /// avec un email sans compte demande ici, l'admin approuve.
+    /// Pending invite requests (tracked: requester, date).
+    /// Only an admin can invite: a non-admin user who wants to share
+    /// with an email without an account asks here; the admin approves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invite_requests: Vec<InviteRequest>,
-    /// Clients OAuth enregistrés (RFC 7591 dynamic client registration) :
-    /// clients publics (PKCE, pas de secret) type claude.ai. Persistés dans
-    /// la config : l'enregistrement survit aux redémarrages.
+    /// Registered OAuth clients (RFC 7591 dynamic client registration):
+    /// public clients (PKCE, no secret) such as claude.ai. Persisted in
+    /// the config: registration survives restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oauth_clients: Vec<OAuthClient>,
 }
 
-/// Client OAuth public (MCP) : identifié par client_id, callback(s)
-/// exacts, PKCE obligatoire côté authorize.
+/// Public OAuth client (MCP): identified by client_id, exact callback(s),
+/// PKCE required on the authorize side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthClient {
     pub client_id: String,
@@ -604,49 +604,49 @@ pub const ENV_VPS: &str = "vps";
 pub struct Environment {
     #[serde(rename = "type")]
     pub type_: String,
-    /// VPS : hôte SSH (IP ou domaine)
+    /// VPS: SSH host (IP or domain)
     #[serde(default)]
     pub host: String,
-    /// VPS : utilisateur SSH
+    /// VPS: SSH user
     #[serde(default = "default_vps_user")]
     pub user: String,
-    /// VPS : racine des sites sur le serveur
+    /// VPS: site root on the server
     #[serde(default = "default_webroot")]
     pub webroot: String,
-    /// VPS : base de l'URL publique (défaut : http://<host>/)
+    /// VPS: base of the public URL (default: http://<host>/)
     #[serde(default)]
     pub base_url: Option<String>,
-    /// VPS : si défini, les URLs sont <path_base>/<site>/ — sites servis
-    /// sur une route du domaine principal (un seul certificat requis).
-    /// Prioritaire sur subdomain_base.
+    /// VPS: if set, URLs are <path_base>/<site>/ — sites served
+    /// on a route of the main domain (a single certificate required).
+    /// Takes precedence over subdomain_base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_base: Option<String>,
-    /// VPS : si défini, les URLs sont https://<site>.<subdomain_base>/
+    /// VPS: if set, URLs are https://<site>.<subdomain_base>/
     #[serde(default)]
     pub subdomain_base: Option<String>,
-    /// VPS : clé privée SSH à utiliser (optionnel)
+    /// VPS: SSH private key to use (optional)
     #[serde(default)]
     pub identity_file: Option<String>,
-    /// VPS : racine des SOURCES d'apps kind=app (ADR-0011) — hors webroot :
-    /// jamais servies en statique par nginx. Contenu : <user>/<page>/…
+    /// VPS: root of app sources kind=app (ADR-0011) — outside the webroot:
+    /// never served statically by nginx. Content: <user>/<page>/…
     #[serde(default = "default_apps_root")]
     pub apps_root: String,
-    /// VPS : chemin du fichier « map » nginx des upstreams d'apps
-    /// (généré par la plateforme). Absent = pas de reverse-proxy géré
-    /// (e2e, environnements sans nginx).
+    /// VPS: path of the nginx "map" file for app upstreams
+    /// (generated by the platform). Absent = no managed reverse-proxy
+    /// (e2e, environments without nginx).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps_nginx_map: Option<String>,
-    /// Kubernetes : chemin de kubeconfig dédié (défaut : kubeconfig de la machine)
+    /// Kubernetes: path of a dedicated kubeconfig (default: the machine's kubeconfig)
     #[serde(default)]
     pub kubeconfig: Option<String>,
-    /// Kubernetes : contexte à utiliser dans le kubeconfig
+    /// Kubernetes: context to use in the kubeconfig
     #[serde(default)]
     pub context: Option<String>,
-    /// Capacité : nombre maximum de sites hébergés (None = illimité).
+    /// Capacity: max number of hosted sites (None = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sites_per_host: Option<usize>,
-    /// Capacité : refuser tout déploiement sous ce seuil d'espace disque
-    /// libre (Mo). Défaut si absent : 1024.
+    /// Capacity: refuse any deployment below this free-disk threshold
+    /// free (MB). Default if absent: 1024.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_disk_mb: Option<u64>,
     /// E5 (#28) config seam (ADR-0001): podman binary used by the remote
@@ -673,8 +673,8 @@ fn default_apps_root() -> String {
 }
 
 impl Environment {
-    /// URL canonique d'un site (ADR-0009) : le sous-domaine est le NAMESPACE
-    /// (username du propriétaire), le premier segment du chemin est la page.
+    /// Canonical URL of a site (ADR-0009): the subdomain is the NAMESPACE
+    /// (owner's username), the first path segment is the page.
     /// https://<user>.<base>/<name>/
     pub fn url_for_user(&self, user: &str, name: &str) -> String {
         let page = name.trim_matches('/');
@@ -694,8 +694,8 @@ impl Environment {
 }
 
 impl GitConfig {
-    /// Workdir effectif : la valeur de la config, ou le défaut si vide
-    /// (sanitise une config persistée avant le fix Default).
+    /// Effective workdir: the config value, or the default if empty
+    /// (sanitizes a config persisted before the Default fix).
     pub fn resolved_workdir(&self) -> &str {
         if self.workdir.is_empty() {
             "/var/lib/on-internet/repo"
@@ -706,15 +706,15 @@ impl GitConfig {
 }
 
 impl Config {
-    /// Charge la config depuis le chemin donné par ON_INTERNET_CONFIG,
-    /// sinon ./config.yaml. Retourne (config, chemin) pour pouvoir
-    /// persister les modifications (users) ultérieurement.
+    /// Loads the config from the path given by ON_INTERNET_CONFIG,
+    /// otherwise ./config.yaml. Returns (config, path) so that
+    /// later persist modifications (users).
     pub fn load() -> Result<(Self, String)> {
         let path = std::env::var("ON_INTERNET_CONFIG").unwrap_or_else(|_| "config.yaml".to_string());
         let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("impossible de lire la config {path}"))?;
+            .with_context(|| format!("cannot read config {path}"))?;
         let mut cfg: Config = serde_yaml::from_str(&raw)
-            .with_context(|| format!("config invalide: {path}"))?;
+            .with_context(|| format!("invalid config: {path}"))?;
         // SEC-low-batch (#47-6): an empty-string auth_request_secret must
         // behave as UNSET — ct_eq("", "") would authenticate an absent
         // header against the internal endpoints.
@@ -744,17 +744,17 @@ impl Config {
         Ok((cfg, path))
     }
 
-    /// Réécrit le fichier de config complet (après ajout/suppression d'un user).
-    /// Le fichier contient des secrets : toujours créé/écrit en 0600.
+    /// Rewrites the full config file (after adding/removing a user).
+    /// The file contains secrets: always created/written with 0600.
     pub fn save(&self, path: &str) -> Result<()> {
-        let raw = serde_yaml::to_string(self).context("sérialisation config")?;
-        write_private(path, &raw).with_context(|| format!("écriture config {path}"))?;
+        let raw = serde_yaml::to_string(self).context("config serialization")?;
+        write_private(path, &raw).with_context(|| format!("writing config {path}"))?;
         Ok(())
     }
 }
 
-/// Écrit un fichier sensible en 0600 (création ET resserrage si le fichier
-/// existait déjà avec des droits plus larges).
+/// Writes a sensitive file with 0600 (creation AND tightening if the file
+/// already existed with broader permissions).
 #[cfg(unix)]
 pub(crate) fn write_private(path: &str, content: &str) -> Result<()> {
     use std::io::Write;
@@ -775,23 +775,23 @@ pub(crate) fn write_private(path: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------- État applicatif partagé ----------
+// ---------- Shared application state ----------
 
-/// État partagé par les handlers : config en mémoire ( RwLock ) + chemin de
-/// persistance. Vit dans `store` (et pas dans `api`) pour que authx et les
-/// futurs backends d'auth puissent y accéder sans dépendre de la couche HTTP.
+/// State shared by the handlers: in-memory config ( RwLock ) + path of
+/// persistence. Lives in `store` (not in `api`) so that authx and the
+/// future auth backends can reach it without depending on the HTTP layer.
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<RwLock<Config>>,
     pub config_path: String,
-    /// Sessions révocables (chantier B1a) — store persisté à côté de la config.
+    /// Revocable sessions (workstream B1a) — store persisted next to the config.
     pub sessions: Arc<RwLock<crate::sessions::SessionFile>>,
     /// E3-S4 (#68): parsed audit events, queryable via GET /admin/audit and
     /// MCP list_audit. The tracing log line stays the durable record.
     pub audit: Arc<crate::audit::AuditLog>,
 }
 
-/// Sauvegarde la config sur disque puis remplace l'état en mémoire.
+/// Persists the config to disk then swaps the in-memory state.
 pub fn persist(state: &AppState, cfg: Config) -> Result<(), String> {
     cfg.save(&state.config_path)
         .map_err(|e| e.to_string())?;
@@ -832,7 +832,7 @@ impl AuthConfig {
         self.profiles.iter().find(|p| p.name == name)
     }
 
-    /// Profil effectif d'un user : son profil assigné, sinon le défaut.
+    /// Effective profile of a user: their assigned profile, else the default.
     pub fn profile_for_user<'a>(&'a self, user: &crate::authx::AuthUser) -> Option<&'a Profile> {
         user.profile
             .as_deref()
@@ -842,8 +842,8 @@ impl AuthConfig {
     }
 }
 
-/// Quota de sites STATIQUES effectif : l'override legacy par user gagne,
-/// sinon le profil (ADR-0012/0013). None = illimité.
+/// Effective STATIC site quota: the legacy per-user override wins,
+/// else the profile (ADR-0012/0013). None = unlimited.
 pub fn effective_max_sites_static(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
     user.max_sites
         .or_else(|| cfg.auth.profile_for_user(user).and_then(|p| p.max_sites_static))
@@ -852,15 +852,15 @@ pub fn effective_max_sites_static(cfg: &Config, user: &crate::authx::AuthUser) -
         })
 }
 
-/// Quota d'APPS effectif (ADR-0013) : profil uniquement. None = illimité.
+/// Effective APP quota (ADR-0013): profile only. None = unlimited.
 pub fn effective_max_apps(cfg: &Config, user: &crate::authx::AuthUser) -> Option<usize> {
     cfg.auth
         .profile_for_user(user)
         .and_then(|p| p.max_apps)
 }
 
-/// Quota de stockage object agrégé, en octets. None = illimité ou store
-/// non configuré.
+/// Aggregated object storage quota, in bytes. None = unlimited or store
+/// not configured.
 pub fn effective_storage_quota_bytes(cfg: &Config, user: &crate::authx::AuthUser) -> Option<u64> {
     cfg.auth
         .profile_for_user(user)
@@ -903,28 +903,28 @@ mod profile_tests {
     }
 
     fn cfg() -> Config {
-        // Config minimale : profiles par défaut via serde defaults.
+        // Minimal config: default profiles via serde defaults.
         serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap()
     }
 
     #[test]
     fn profile_resolution_and_effective_quotas() {
         let c = cfg();
-        // défaut = basic (5 sites / 50 Mo)
+        // default = basic (5 sites / 50 MB)
         let u = user(None, None);
         assert_eq!(effective_max_sites_static(&c, &u), Some(5));
         assert_eq!(effective_storage_quota_bytes(&c, &u), Some(50 * 1024 * 1024));
-        // override legacy max_sites prioritaire sur le profil
+        // legacy max_sites override wins over the profile
         let u2 = user(None, Some(42));
         assert_eq!(effective_max_sites_static(&c, &u2), Some(42));
-        // profil assigné
+        // assigned profile
         let mut c2 = c.clone();
         c2.auth.profiles.push(Profile { name: "pro".into(), max_sites_static: Some(2), max_apps: Some(1), storage_mb: Some(10), max_secrets: None });
         let u3 = user(Some("pro"), None);
         assert_eq!(effective_max_sites_static(&c2, &u3), Some(2));
         assert_eq!(effective_max_apps(&c2, &u3), Some(1));
         assert_eq!(effective_storage_quota_bytes(&c2, &u3), Some(10 * 1024 * 1024));
-        // profil inconnu -> retombe sur le défaut
+        // unknown profile -> falls back to the default
         let u4 = user(Some("nope"), None);
         assert_eq!(effective_max_sites_static(&c2, &u4), Some(5));
         assert_eq!(effective_max_apps(&c, &u4), Some(2));

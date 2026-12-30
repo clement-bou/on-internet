@@ -210,7 +210,7 @@
   @keyframes shimmer { to { background-position:-200% 0; } }
   .hidden { display:none; }
   #login, #landing .card { max-width:440px; margin:0 auto; }
-  /* carte de signin / landing VRAIMENT centrées dans le viewport (vertical + horizontal) */
+  /* signin / landing card REALLY centered in the viewport (vertical + horizontal) */
   body:has(> #login:not(.hidden)), body:has(> #landing:not(.hidden)) { display:flex; align-items:center; justify-content:center; }
   body:has(> #login:not(.hidden)) #login, body:has(> #landing:not(.hidden)) #landing .card { margin:0 auto; }
   .hero { text-align:center; padding:42px 16px 18px; max-width:560px; margin:0 auto; }
@@ -289,8 +289,8 @@
 </style>
 <script>
 (function () {
-  // thème lu d'abord dans le cookie oi_theme (partagé entre sous-domaines),
-  // sinon localStorage (par origine), sinon préférence système
+  // theme read first from the oi_theme cookie (shared across subdomains),
+  // else localStorage (per origin), else system preference
   var m = document.cookie.match(/(?:^|;\s*)oi_theme=(dark|light)/);
   var t = m ? m[1] : localStorage.getItem('on-internet_theme');
   if (!t) t = (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
@@ -298,7 +298,7 @@
 })();
 function setTheme(v) {
   localStorage.setItem('on-internet_theme', v);
-  // cookie domain-wide : le thème suit les redirections apex <-> <user>.<domain>
+  // domain-wide cookie: the theme follows apex <-> <user>.<domain> redirects
   var reg = location.hostname.split('.').slice(-2).join('.');
   if (/[a-z]/i.test(reg) && !/^\d+(\.\d+)+$/.test(reg))
     document.cookie = 'oi_theme=' + v + '; Domain=.' + reg + '; Path=/; SameSite=Lax; Max-Age=31536000';
@@ -386,7 +386,7 @@ function setTheme(v) {
     <div class="brand"><span class="dot"></span> on-internet</div>
     <div style="display:flex; align-items:center; gap:10px">
       <span class="mut small" id="whoami"></span>
-      <button class="ghost mini" id="btn-refresh" title="Rafraîchir" aria-label="Refresh">&#x21bb;</button>
+      <button class="ghost mini" id="btn-refresh" title="Refresh" aria-label="Refresh">&#x21bb;</button>
       <button class="ghost mini" id="btn-logout" data-i18n="logout"></button>
     </div>
   </header>
@@ -747,13 +747,13 @@ function detectLang() {
 let LANG = localStorage.getItem('on-internet_lang') || detectLang();
 const t = (k, ...a) => {
   let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k;
-  // H1 : les arguments interpolés sont des données utilisateur (email
-  // d'invitation, nom de site…) — toujours échappés, jamais de HTML brut.
+  // H1: interpolated arguments are user data (invitation
+  // email, site name…) — always escaped, never raw HTML.
   a.forEach((v, i) => { s = s.split('{' + i + '}').join(esc(v)); });
   return s;
 };
-// Fenêtres contextuelles modales : backdrop partagé, centrage CSS,
-// fermeture par clic hors fenêtre / backdrop / Échap.
+// Modal context windows: shared backdrop, CSS centering,
+// closed by click outside the window / backdrop / Escape.
 document.addEventListener('click', e => {
   if (!e.target.closest('.popmenu') && !e.target.closest('#lang-menu')) closePops();
 });
@@ -788,7 +788,7 @@ function applyI18n() {
       refreshLangBtn();
       closePops();
       applyI18n();
-      // re-rendu des vues dynamiques dans la nouvelle langue
+      // re-render of dynamic views in the new language
       if (!$('app').classList.contains('hidden') && ME) { refresh(); return; }
       // E1 phase 3 (AC-2): every onboarding step re-renders on language
       // switch, including the agent grid (setup/usage were already covered).
@@ -823,17 +823,17 @@ window.__API_BASE__ = "/*__API_BASE__*/";
 // Per-session CSRF token (ADR-0020): required by the backend on credentialed
 // browser mutations; empty when the shell renders without a session.
 window.__CSRF__ = "/*__CSRF__*/";
-window.__PANEL_KIND__ = "/*__PANEL_KIND__*/"; // "user" (à <user>.<domain>/) ou "admin" (api.<domain>)
+window.__PANEL_KIND__ = "/*__PANEL_KIND__*/"; // "user" (at <user>.<domain>/) or "admin" (api.<domain>)
 async function api(method, path, body) {
-  // Auth humaine : cookie de session uniquement (#11 — le token n'est
-  // PAS un moyen de connexion à la UI, il vit dans les agents/MCP).
+  // Human auth: session cookie only (#11 — the token is
+  // NOT a way to log into the UI, it lives in agents/MCP).
   const opts = { method, headers: {}, credentials: "include" };
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
   if (window.__CSRF__) opts.headers['X-OI-CSRF'] = window.__CSRF__;
   const res = await fetch((window.__API_BASE__ || "") + path, opts);
-  // 401 : on lit le body — /auth/login y renvoie « totp_required » quand le
-  // mot de passe est bon mais le code 2FA manque (sinon l'UI l'écrasait et
-  // affichait « identifiants invalides », incident 2026-11-05).
+  // 401: we read the body — /auth/login returns « totp_required » when the
+  // password is right but the 2FA code is missing (otherwise the UI overwrote it
+  // and showed « invalid credentials », incident 2026-11-05).
   if (res.status === 401) throw new Error((await res.text()) || t('err_required'));
   if (!res.ok) throw new Error((await res.text()) || res.status);
   return res.status === 204 ? null : res.json();
@@ -886,12 +886,12 @@ function fmtKb(kb) { const g = kb / 1048576; return g >= 1 ? (g < 10 ? g.toFixed
 function show(view) { ['landing','login','app'].forEach(v => $(v).classList.add('hidden')); $(view).classList.remove('hidden'); }
 
 function enterApp() {
-  // Retour automatique vers une page partagée après login (ADR-0008) :
-  // l'interstitial pointe ici avec ?next=<url de la page>, ex.
-  // https://<user>.<domain>/<page>/ — un SOUS-DOMAINE du panel, pas la
-  // même origine. `next` est forgeable par quiconque construit un lien
-  // vers le panel : on n'accepte que les URLs same-origin ou sur un
-  // sous-domaine du domaine du panel (anti open-redirect phishing).
+  // Automatic return to a shared page after login (ADR-0008):
+  // the interstitial points here with ?next=<page url>, e.g.
+  // https://<user>.<domain>/<page>/ — a SUBDOMAIN of the panel, not the
+  // same origin. `next` is forgeable by anyone who builds a link
+  // to the panel: we only accept same-origin URLs or URLs on a
+  // subdomain of the panel domain (anti open-redirect phishing).
   const next = new URLSearchParams(location.search).get('next');
   let nextSafe = null;
   if (next) {
@@ -901,24 +901,24 @@ function enterApp() {
       const base = location.hostname.split('.').slice(-2).join('.');
       const isOurs = base !== location.hostname && u.hostname.endsWith('.' + base);
       if (isSameOrigin || isOurs) nextSafe = u.href;
-    } catch (e) { /* URL invalide : ignorée */ }
+    } catch (e) { /* invalid URL: ignored */ }
   }
   if (nextSafe) { location.href = nextSafe; return; }
-  // Apex (on-internet.cloud) : connecté -> toujours SA page user
-  // (<user>.<domain>/) — le panel admin vit sur admin.<domain>.
+  // Apex (on-internet.cloud): signed in -> always THEIR user page
+  // (<user>.<domain>/) — the admin panel lives on admin.<domain>.
   if (location.hostname === __reg) {
     location.href = 'https://' + ME.name + '.' + __reg + '/'; return;
   }
-  // User panel : après login, retour à la racine du namespace — c'est là
-  // que nginx applique le gate owner (auth_request) ; /panel ne sert que
-  // le shell (login page), pas les données.
+  // User panel: after login, back to the namespace root — that is where
+  // nginx applies the owner gate (auth_request); /panel only serves
+  // the shell (login page), not the data.
   if (window.__PANEL_KIND__ === 'user' && location.pathname === '/panel') { location.href = '/'; return; }
   show('app');
   api('GET', '/auth/whoami').then(m => { ME = m; $('whoami').textContent = ME.name + ' \u00b7 ' + ME.role; initDefaults(); }).catch(() => {});
   $('whoami').textContent = ME.name + ' · ' + ME.role;
-  // Split user/admin : la page user (<user>.<domain>/) ne montre QUE le scope
-  // user (Sites/Mon compte) — même pour un admin. Les onglets Users/Admin
-  // n'existent que sur la page admin (admin.<domain>), réservée aux admins.
+  // User/admin split: the user page (<user>.<domain>/) shows ONLY the user scope
+  // (Sites/My account) — even for an admin. The Users/Admin tabs
+  // exist only on the admin page (admin.<domain>), reserved to admins.
   const isUserPanel = window.__PANEL_KIND__ === 'user';
   const adminOnly = isUserPanel || ME.role !== 'admin';
   $('nav-users-btn').classList.toggle('hidden', adminOnly);
@@ -944,7 +944,7 @@ async function refresh() {
     ME ? loadTotp() : Promise.resolve()]);
 }
 
-// ---------- Demandes d'invitation (admin) + pages partagées avec moi ----------
+// ---------- Invitation requests (admin) + pages shared with me ----------
 
 async function loadRequests() {
   const card = $('requests-card'), box = $('requests-list');
@@ -1101,8 +1101,8 @@ async function loadShared() {
   } catch (e) { card.classList.add('hidden'); }
 }
 
-// Rollout self-service des tokens d'un partage app (ADR-0013) : la
-// révélation n'existe QUE dans le panel — jamais dans une réponse agent.
+// Self-service rollout of an app share's tokens (ADR-0013): the
+// reveal exists ONLY in the panel — never in an agent response.
 document.addEventListener('click', async e => {
   const b = e.target.closest('[data-sharedroll]');
   if (!b) return;
@@ -1143,8 +1143,8 @@ async function doLoginPw() {
       $('login-2fa').classList.remove('hidden');
       $('login-code').focus();
       $('login-err').textContent = t('err_totp_required');
-    } else if (msg.includes('trop de tentatives')) {
-      // 429 throttle : ne PAS masquer en « identifiants invalides »
+    } else if (msg.includes('too many attempts')) {
+      // 429 throttle: do NOT mask as "invalid credentials"
       $('login-err').textContent = t('err_too_many');
     } else { $('login-err').textContent = t('err_credentials'); }
   }
@@ -1179,7 +1179,7 @@ $('forgot-id').addEventListener('keydown', e => { if (e.key === 'Enter') sendFor
 $('btn-refresh').onclick = () => busy('btn-refresh', refresh);
 $('btn-logout').onclick = async () => { try { await api('POST', '/auth/logout'); } catch (e) {} location.href = '/'; };
 
-// ---------- logos & icônes (SVG inline, pas d'assets externes) ----------
+// ---------- logos & icons (inline SVG, no external assets) ----------
 const ICO = {
   copy: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="5.5" y="5.5" width="8.5" height="8.5" rx="2"/><path d="M10.5 5.5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v4.5a2 2 0 0 0 2 2h1.5"/></svg>',
   rotate: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.8 8A5.8 5.8 0 1 1 12 3.6"/><path d="M12.3 1.2v3h3"/></svg>',
@@ -1192,7 +1192,7 @@ const LOGO = {
   chatgpt: '<svg viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#0d8a6e"/><g fill="none" stroke="#fff" stroke-width="2.4" transform="rotate(0 16 16)"><ellipse cx="16" cy="16" rx="3.4" ry="9.5"/><ellipse cx="16" cy="16" rx="3.4" ry="9.5" transform="rotate(60 16 16)"/><ellipse cx="16" cy="16" rx="3.4" ry="9.5" transform="rotate(120 16 16)"/></g></svg>'
 };
 
-// ---------- copier partout : registre + handler délégué ----------
+// ---------- copy everywhere: registry + delegated handler ----------
 const COPYTEXT = {};
 let copySeq = 0;
 function copyBtn(text, label) {
@@ -1213,8 +1213,8 @@ document.addEventListener('click', e => {
 
 // ---------- landing (magic link) + onboarding ----------
 const MAGIC = new URLSearchParams(location.search).get('token');
-// Endpoint MCP canonique : l'apex du domaine (https://on-internet.cloud/mcp),
-// quel que soit l'hôte où le panel est servi (admin, sous-domaine user).
+// Canonical MCP endpoint: the domain apex (https://on-internet.cloud/mcp),
+// whatever the host serving the panel (admin, user subdomain).
 const __reg = location.hostname.split('.').slice(-2).join('.');
 // SEC-88: apps share this origin on a user subdomain, so the cards that take
 // a password become a link to the admin. host.
@@ -1228,7 +1228,7 @@ if (USER_ORIGIN) ['pw-cur', 'def-username', 'totp-body', 'smtp-proof'].forEach(i
 // The proof leaves its field with the request, whatever the answer.
 function pwProof(el) { const v = el.value; el.value = ''; return v ? { password: v } : null; }
 const MCP_URL = /[a-z]/i.test(__reg) && !/^\d+(\.\d+)+$/.test(__reg) ? 'https://' + __reg + '/mcp' : location.origin + '/mcp';
-// Lien MCP affiché en clair dans l'onglet Mon compte (statique, rempli une fois).
+// MCP link shown in cleartext in the My account tab (static, filled once).
 document.getElementById('mcp-url').textContent = MCP_URL;
 document.getElementById('mcp-copy').innerHTML = copyBtn(MCP_URL);
 const AGENTS = {
@@ -1287,8 +1287,8 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
       $('acc-form').classList.add('hidden');
       document.querySelector('.hero').classList.add('hidden');
       if (acceptPurpose === 'reset') {
-        // Reset de mot de passe : PAS d'onboarding agent (le compte existait
-        // déjà ; M2 a révoqué les sessions et tokens). Confirmation + panel.
+        // Password reset: NO agent onboarding (the account already
+        // existed; M2 revoked sessions and tokens). Confirmation + panel.
         document.querySelector('#ob-steps').classList.add('hidden');
         $('reset-done').classList.remove('hidden');
         $('btn-reset-continue').onclick = () => enterApp();
@@ -1302,13 +1302,13 @@ if (MAGIC && location.pathname.startsWith('/auth/accept')) {
     } catch (e) { $('acc-err').textContent = e.message; }
   };
 }
-// ---------- landing d'un lien de partage (ADR-0008, parcours 1 & 2) ----------
+// ---------- share-link landing (ADR-0008, flows 1 & 2) ----------
 if (MAGIC && location.pathname.startsWith('/auth/share')) {
   show('landing');
   document.querySelector('#ob-steps')?.classList.add('hidden');
   document.querySelector('.hero')?.classList.add('hidden');
-  // Le landing propose TOUJOURS les deux choix : créer un compte avec
-  // l'email du lien, OU se connecter (compte existant — même un autre email).
+  // The landing ALWAYS offers both choices: create an account with
+  // the link's email, OR sign in (existing account — even another email).
   api('GET', '/auth/share-info?token=' + encodeURIComponent(MAGIC)).then(info => {
     const sf = $('acc-form');
     const loginBlock = () =>
@@ -1331,7 +1331,7 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
       };
     };
     if (info.current_user) {
-      // Déjà connecté : proposer l'ouverture avec le compte courant.
+      // Already signed in: offer to open with the current account.
       sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
         + '<p class="mut">' + t('share_landing_intro') + '</p>'
         + (info.current_user.email && !info.current_user.email.toLowerCase().includes(info.email.toLowerCase())
@@ -1347,7 +1347,7 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
       });
       wireLogin();
     } else if (info.existing_account) {
-      // Parcours 1 : un clic, session + page.
+      // Flow 1: one click, session + page.
       sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
         + '<p class="mut">' + t('share_landing_intro') + '</p>'
         + '<button id="btn-open-share">' + t('open_page') + '</button>'
@@ -1361,8 +1361,8 @@ if (MAGIC && location.pathname.startsWith('/auth/share')) {
       });
       wireLogin();
     } else {
-      // Parcours 2 : création de compte (username éditable, email prouvé),
-      // OU connexion avec un compte existant.
+      // Flow 2: account creation (editable username, proven email),
+      // OR sign in with an existing account.
       sf.innerHTML = '<h2>' + t('share_landing_title', info.site) + '</h2>'
         + '<p class="mut">' + t('share_landing_new') + '</p>'
         + '<label for="share-name">' + t('share_username') + '</label>'
@@ -1431,7 +1431,7 @@ function renderAgentGrid() {
     + '<div><div class="aname">' + a.label + '</div><div class="mut small">' + t(a.sub) + '</div></div></div>').join('');
   $('agent-grid').querySelectorAll('[data-agent]').forEach(c => c.onclick = () => showAgentSetup(c.dataset.agent));
 }
-// état courant de l'onboarding pour re-rendre à la langue active
+// current onboarding state to re-render in the active language
 let ONBOARD = { view: 'grid', key: null, token: null };
 
 async function showAgentSetup(key) {
@@ -1443,10 +1443,10 @@ async function showAgentSetup(key) {
   try {
     tok = await api('POST', '/users/' + encodeURIComponent(ME.name) + '/tokens', { name: a.tokenName });
   } catch (e) {
-    // Le backend refuse un doublon de nom (409) : plutôt qu'une erreur
-    // brute, proposer la rotation du token existant (l'ancienne valeur
-    // cesse immédiatement de marcher, la nouvelle est affichée une fois).
-    if (String(e.message).includes('existe déjà')) {
+    // The backend rejects a duplicate name (409): rather than a raw
+    // error, offer to rotate the existing token (the old value
+    // stops working immediately, the new one is shown once).
+    if (String(e.message).includes('already exists')) {
       box.innerHTML = '<div class="row-actions" style="margin:0 0 10px"><button class="ghost mini" id="btn-back-agent">' + t('back') + '</button></div>'
         + '<h2>' + t('token_exists', a.tokenName) + '</h2>'
         + '<p class="mut">' + t('token_exists_hint') + '</p>'
@@ -1535,8 +1535,8 @@ function renderStats(hostm) {
   let html = ''
     + '<div class="stat"><div class="v">' + live + '</div><div class="l">' + esc(t('metrics_sites')) + '</div>'
     + (ME && ME.max_sites != null ? '<div class="sub">' + live + ' / ' + ME.max_sites + '</div>' : '') + '</div>'
-    // « En ligne » = sites réellement UP (statuts patchés après rendu),
-    // pas un doublon du total ci-dessus.
+    // "Online" = sites actually UP (statuses patched after render),
+    // not a duplicate of the total above.
     + '<div class="stat"><div class="v" id="live-count">' + live + '</div><div class="l">' + esc(t('metrics_live')) + '</div></div>';
   (hostm || []).forEach(h => {
     if (h.env_type === 'vps' && h.data) {
@@ -1576,7 +1576,7 @@ function renderOwnerFilter() {
 }
 
 const OPEN_CARDS = new Set();
-let SITE_DETAIL = null; // page contextuelle d'un site (clé name|user)
+let SITE_DETAIL = null; // context page of a site (key name|user)
 
 function sectionHtml(titleKey, count, inner) {
   return '<h3 class="sect">' + esc(t(titleKey)) + ' (' + count + ')</h3><div>' + inner + '</div>';
@@ -1651,7 +1651,7 @@ function renderSites() {
   let arch = (ARCHIVE || []).filter(a => OWNERS_FILTER === 'all' || (a.owner || a.user) === OWNERS_FILTER);
   if (Q.sites) { sites = sites.filter(x => matchQ(Q.sites, x)); arch = arch.filter(x => matchQ(Q.sites, x)); }
 
-  // Page contextuelle : un seul site, carte dépliée (accès + actions).
+  // Context page: a single site, expanded card (access + actions).
   if (SITE_DETAIL) {
     const s0 = SITES.find(s => (s.name + '|' + (s.user || '')) === SITE_DETAIL);
     if (!s0) SITE_DETAIL = null;
@@ -1661,7 +1661,7 @@ function renderSites() {
     }
   }
   if (!SITE_DETAIL) {
-  // Une seule liste, filtrée par kind (chips #kind-filter).
+  // A single list, filtered by kind (chips #kind-filter).
   if (KIND_FILTER === 'archived') {
     list.innerHTML = arch.length ? arch.map(a =>
       '<div class="dcard"><div class="meta"><div class="title"><strong>' + esc(a.name) + '</strong> <span class="badge wait">' + esc(t('archived')) + '</span> <span class="badge dim">' + esc(a.environment) + '</span>' + (a.owner ? ' <span class="badge dim">' + esc(a.owner) + '</span>' : '') + '</div></div>'
@@ -1682,7 +1682,7 @@ function renderSites() {
   all.forEach(box => {
     const back = box.querySelector('[data-back-sites]');
     if (back) back.onclick = () => { SITE_DETAIL = null; renderSites(); };
-    // clic sur la card (hors boutons/liens/champs) -> page contextuelle du site
+    // click on the card (outside buttons/links/fields) -> site context page
     box.querySelectorAll('[data-card]').forEach(c => c.onclick = e => {
       if (e.target.closest('button,a,input,select,label')) return;
       SITE_DETAIL = c.dataset.card;
@@ -1691,7 +1691,7 @@ function renderSites() {
     });
     box.querySelectorAll('[data-del]').forEach(b =>
       b.onclick = async () => { if (confirm(t('confirm_delete_site', b.dataset.del))) { await api('DELETE', '/sites/' + encodeURIComponent(b.dataset.del) + uq(b.dataset.user)); refresh(); } });
-    // modale générique (logs / tools MCP) — créée à la volée comme qr-modal
+    // generic modal (logs / MCP tools) — created on the fly like qr-modal
     const infoModal = (title, html) => {
       let m = $('info-modal');
       if (!m) {
@@ -1826,7 +1826,7 @@ function renderSites() {
     });
   });
 
-  // en page contextuelle, charge la liste des accès dans la carte ouverte
+  // in a contextual page, loads the access list into the open card
   if (SITE_DETAIL) {
     const s0 = SITES.find(s => (s.name + '|' + (s.user || '')) === SITE_DETAIL);
     const card = s0 && list.querySelector('[data-card="' + SITE_DETAIL.replace(/"/g, '\\"') + '"]');
@@ -1890,8 +1890,8 @@ async function loadAccessInto(card, name, user) {
     list.querySelectorAll('[data-rollout]').forEach(b => b.onclick = async () => {
       try {
         const r = await api('POST', '/sites/' + encodeURIComponent(name) + '/shares/rollout' + uq, { email: b.dataset.rollout });
-        // Jamais de token brut affiché ici : on montre juste que le rollout est fait;
-        // les nouvelles valeurs sont révélées UNE fois sur la page d'accès (lien emailé).
+        // Never a raw token shown here: we only show that the rollout happened;
+        // new values are revealed ONCE on the access page (emailed link).
         toast(t('token_rollout'), 'ok');
       } catch (e) { toast(e.message, 'err'); }
     });
@@ -1899,9 +1899,9 @@ async function loadAccessInto(card, name, user) {
 }
 
 async function shareSite(name, user) {
-  // v3/ADR-0009 : quand un admin gère le site d'un autre user, TOUS les
-  // appels doivent viser son namespace (?user=), sinon POST/DELETE
-  // tombent sur le namespace de l'admin (403 ou mauvais site).
+  // v3/ADR-0009: when an admin manages another user's site, ALL the
+  // calls must target its namespace (?user=), otherwise POST/DELETE
+  // land in the admin's namespace (403 or wrong site).
   const uq = user && user !== ME.name ? '?user=' + encodeURIComponent(user) : '';
   const list = $('sites-list');
   list.innerHTML = '';
@@ -1925,17 +1925,17 @@ async function shareSite(name, user) {
         { email: $('share-email').value.trim() });
       $('share-ok').textContent = t('share_sent', r.emailed_to);
       if (r.access_url) {
-        // ADR-0013 : jamais de token brut dans l'UI/API — un lien vers la
-        // page plateforme qui révèle le token par rollout.
+        // ADR-0013: never a raw token in the UI/API — a link to the
+        // platform page that reveals the token via rollout.
         $('share-ok').innerHTML += '<div class="token-row" style="margin-top:8px"><a href="' + esc(r.access_url) + '" target="_blank">' + esc(t('access_page_link')) + '</a></div>';
       }
       $('share-email').value = '';
       loadShares(name, user);
     } catch (e) {
-      // Un user non-admin ne peut partager qu'avec des comptes existants.
-      // Si l'email n'a pas de compte, proposer de demander une invitation
-      // à l'admin (policy v2) au lieu d'afficher l'erreur brute.
-      if (String(e.message).includes("pas de compte")) {
+      // A non-admin user can only share with existing accounts.
+      // If the email has no account, offer to request an invitation
+      // from the admin (policy v2) instead of showing the raw error.
+      if (String(e.message).includes("has no account")) {
         const email = $('share-email').value.trim();
         $('share-err').textContent = t('share_no_account');
         $('share-req').innerHTML = '<button id="btn-share-invreq">' + t('request_invite_btn') + '</button>';
@@ -2163,7 +2163,7 @@ function tokenChips(user) {
 
 let USERS = [];
 let UF = { search: '', role: '', profile: '', sort: 'name' };
-// requêtes de recherche par liste (champ input dédié au-dessus de chaque liste)
+// per-list search requests (dedicated input above each list)
 const Q = { sites: '', shared: '', req: '', storage: '', sessions: '', tokens: '', profiles: '' };
 const matchQ = (q, obj) => !q || JSON.stringify(obj).toLowerCase().includes(q);
 function bindQueryInputs() {
@@ -2193,7 +2193,7 @@ let ARCHIVE = [];
 let GIT_REMOTE = '';
 let GIT_BRANCH = 'main';
 
-// lien web vers le dossier du site dans le miroir git
+// web link to the site's directory in the git mirror
 function gitLinkFor(s) {
   if (!GIT_REMOTE) return '';
   let m = GIT_REMOTE.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/);
@@ -2323,7 +2323,7 @@ function bindUsersToolbar() {
       }
       return;
     }
-    // clic sur la card (hors boutons/champs) -> page contextuelle de l'user
+    // click on the card (outside buttons/fields) -> user context page
     const card = e.target.closest('.ucard');
     if (card && !e.target.closest('button') && !e.target.closest('select') && !e.target.closest('input')) {
       SELECTED_USER = SELECTED_USER === card.dataset.user ? null : card.dataset.user;
@@ -2388,7 +2388,7 @@ function siteRowsHtml(u) {
   return rows.join('') || '<p class="mut small">' + esc(t('no_sites')) + '</p>';
 }
 
-// enrichissements async après rendu : visibilité shared + statut live
+// async enrichments after render: shared visibility + live status
 async function enhanceSites(box, user) {
   box.querySelectorAll('[data-vis]').forEach(async c => {
     try {
@@ -2419,7 +2419,7 @@ function renderUsers() {
     sessions: (a, b) => b.sessions_count - a.sessions_count,
   };
   rows.sort(sorters[UF.sort] || sorters.name);
-  // page contextuelle : un seul user, déplié, avec bouton retour
+  // context page: a single user, expanded, with back button
   if (SELECTED_USER) {
     const u0 = USERS.find(u => u.name === SELECTED_USER);
     rows = u0 ? [u0] : [];
@@ -2479,7 +2479,7 @@ function renderUsers() {
   wrap.innerHTML = html;
   const bb = wrap.querySelector('[data-back-users]');
   if (bb) bb.onclick = () => { SELECTED_USER = null; renderUsers(); };
-  // remplir les listes dépliées (synchro : les liens sont là tout de suite)
+  // fill the expanded lists (sync: the links are there right away)
   for (const u of rows) {
     if (!EXPANDED.has(u.name)) continue;
     const box = wrap.querySelector('[data-sites="' + CSS.escape(u.name) + '"]');
@@ -2492,7 +2492,7 @@ function renderUsers() {
 
 function renderUserDetail() { renderUsers(); }
 
-// ---------- admin : hôtes ----------
+// ---------- admin: hosts ----------
 async function loadGit() {
   try {
     const g = await api('GET', '/admin/git');
@@ -2537,13 +2537,13 @@ $('btn-git-sync').onclick = () => busy('btn-git-sync', async () => {
 });
 
 
-// ---------- préférences : défauts des futurs sites (ADR-0008) ----------
+// ---------- preferences: defaults for future sites (ADR-0008) ----------
 function initDefaults() {
   if (!$('def-public')) return;
   $('def-public').checked = !!ME.default_public;
   if ($('def-username')) $('def-username').value = ME.name;
 }
-// La case n'était jamais câblée (bug) : PUT /auth/preferences à chaque toggle.
+// The checkbox was never wired (bug): PUT /auth/preferences on every toggle.
 $('def-public').addEventListener('change', async () => {
   $('def-ok').textContent = ''; $('def-err').textContent = '';
   try {
@@ -2565,7 +2565,7 @@ $('btn-username-save').onclick = async () => {
   } catch (e) { $('un-err').textContent = e.message; }
 };
 
-// ---------- sessions actives (B1a) ----------
+// ---------- active sessions (B1a) ----------
 async function loadSessions() {
   const box = $('sessions-list');
   skelOnce(box, 2);
@@ -2907,9 +2907,9 @@ async function loadProfiles() {
       if (!confirm(t('confirm_delete_profile', b.dataset.pfdel))) return;
       try { await api('DELETE', '/admin/profiles/' + encodeURIComponent(b.dataset.pfdel)); loadProfiles(); loadUsers(); }
       catch (e) {
-        // 409 du backend : des users utilisent encore ce type — l'admin doit
-        // d'abord les migrer vers un autre type (colonne Profil), puis delete.
-        $('pf-err').textContent = String(e.message).includes('utilisent ce profil')
+        // backend 409: users still use this type — the admin must
+        // first migrate them to another type (Profile column), then delete.
+        $('pf-err').textContent = String(e.message).includes('still use this profile')
           ? t('profile_in_use_hint', b.dataset.pfdel) : e.message;
       }
     });
@@ -2958,7 +2958,7 @@ async function loadHosts() {
     ).join('');
   } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
-// Page Ressources : conso vs capacité totale du setup (hôte VPS).
+// Resources page: usage vs total capacity of the setup (VPS host).
 async function loadHostResources() {
   const box = $('host-resources');
   try {
@@ -2970,7 +2970,7 @@ async function loadHostResources() {
   } catch (e) { box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 
-// ---------- mon compte ----------
+// ---------- my account ----------
 $('btn-pw').onclick = async () => {
   $('pw-err').textContent = ''; $('pw-ok').textContent = '';
   if ($('pw-new').value !== $('pw-new2').value) { $('pw-err').textContent = t('err_pw_mismatch'); return; }
@@ -3031,7 +3031,7 @@ $('nav').querySelectorAll('button').forEach(b => b.onclick = () => {
   if (b.dataset.page === 'audit') { loadAudit(true); }
 });
 
-// bouton œil : voir exactement ce qui sera envoyé (piège autofill/gestionnaire)
+// eye button: see exactly what will be sent (autofill/password-manager trap)
 document.querySelectorAll('[data-eye]').forEach(b => {
   b.onclick = () => {
     const inp = $(b.dataset.eye);
@@ -3045,12 +3045,12 @@ document.querySelectorAll('[data-eye]').forEach(b => {
 // ---------- boot ----------
 applyI18n();
 if (MAGIC && (location.pathname.startsWith('/auth/accept') || location.pathname.startsWith('/auth/share'))) {
-  // landing magic-link déjà affichée (invitation OU partage) : ne PAS
-  // retomber sur l'écran de login — un destinataire sans compte verrait
-  // "se connecter" alors que la landing propose la création de compte.
+  // magic-link landing already shown (invitation OR share): do NOT
+  // fall back to the login screen — a recipient without an account would
+  // see "sign in" while the landing offers account creation.
 } else {
-  // pas de token en stock : tenter la reprise de la session cookie
-  // (login par mot de passe) avant de retomber sur l'écran de login.
+  // no token in stock: try to resume the cookie session
+  // (password login) before falling back to the login screen.
   api('GET', '/auth/whoami').then(m => { ME = m; enterApp(); }).catch(() => show('login'));
 }
 </script>

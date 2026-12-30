@@ -11,7 +11,7 @@ permissions:
 # PUB-1 (#139): the PUBLIC repo's CI runs only on GitHub-hosted runners
 # (`ubuntu-24.04` on every job below) — no self-hosted runner is ever
 # registered on this repo (ratchet: tests/public_ci_lint.rs, PR-B). The
-# workflows that need the owner's laptop (deploy `cd`, validation drift,
+# workflows that need the maintainer's private runner (deploy `cd`, validation drift,
 # e2e-nightly) live in the PRIVATE on-internet-ops repo on its own runner
 # instance, and the doc repo has its own doc-lint.yml on its own runner.
 # Concurrency stays: one in-flight run per ref — a new push cancels the
@@ -395,7 +395,7 @@ jobs:
       - run: cargo clippy
       # e2e is EXCLUDED from the public CI on purpose: the full blocking e2e
       # pass runs nightly in the PRIVATE on-internet-ops repo (e2e-nightly.yml
-      # on its own runner instance on the owner's laptop — PUB-1 #139), never
+      # on its own runner instance on the maintainer's private runner — PUB-1 #139), never
       # on a public hosted runner. nginx_app_headers (SEC-98) also uses
       # podman, but only a local nginx and local stubs: no VPS, no SSH, no
       # secret — safe on a hosted runner.

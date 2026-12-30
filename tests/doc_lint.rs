@@ -1,6 +1,6 @@
 //! doc_lint — front-matter & structure ratchet for the documentation set.
 //!
-//! Checks, on the files changed vs origin/main (per-file ratchet like
+//! Checks the files changed vs origin/main (per-file ratchet like
 //! no_french.rs; whole file when new):
 //! 1. Added .md artifacts in ../on-internet-doc (specs/, handoffs/, audits/,
 //!    journal/, postmortems/, README, ROADMAP, HISTORY) must start with a

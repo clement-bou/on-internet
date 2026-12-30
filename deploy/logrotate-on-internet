@@ -1,5 +1,5 @@
-# Logs d'accès par site. 0640 : le world ne lit pas (LOW-10), mais le
-# groupe deploy oui — l'API les lit via SSH pour les métriques par site.
+# Per-site access logs. 0640: world cannot read (LOW-10), but the
+# deploy group can — the API reads them over SSH for per-site metrics.
 /var/log/nginx/sites/*.access.log /var/log/nginx/sites/*.log {
     daily
     missingok

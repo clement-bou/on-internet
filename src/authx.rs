@@ -1,5 +1,5 @@
-//! Auth : users, mots de passe (argon2), sessions cookie signées HMAC,
-//! magic links (invitations / resets) et tokens Bearer pour les agents.
+//! Auth: users, passwords (argon2), HMAC-signed cookie sessions,
+//! magic links (invitations / resets) and Bearer tokens for agents.
 
 use axum::extract::FromRequestParts;
 use axum::response::{IntoResponse, Response};
@@ -14,31 +14,31 @@ pub const ROLE_USER: &str = "user";
 
 pub const SESSION_COOKIE: &str = "on-internet_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
-/// #37 — Timeout d'inactivité des sessions UI : 5 h sans requête = session
-/// expirée côté serveur (plafond absolu SESSION_TTL_SECS toujours appliqué).
+/// #37 — UI session idle timeout: 5 h without a request = session
+/// expired server-side (the SESSION_TTL_SECS absolute cap still applies).
 pub const SESSION_IDLE_TTL_SECS: i64 = 5 * 3600;
-/// Durée de vie maximale d'un token d'agent (bearer). AUCUN token n'est
-/// permanent (issue #11) : à l'expiration l'agent doit être reconfiguré
-/// (rollout) ou repasser par le refresh OAuth, qui renouvelle le couple.
+/// Max lifetime of an agent token (bearer). NO token is
+/// permanent (issue #11): at expiration the agent must be reconfigured
+/// (rollout) or go through the OAuth refresh again, which renews the pair.
 pub const TOKEN_TTL_SECS: i64 = 90 * 24 * 3600;
 pub const INVITE_TTL_SECS: i64 = 24 * 3600;
 pub const RESET_TTL_SECS: i64 = 3600;
-/// Magic login contextuel MCP (ADR-0018) : très court.
+/// Contextual MCP magic login (ADR-0018): very short.
 pub const MCP_LOGIN_TTL_SECS: i64 = 300;
-/// Lien de partage (grants, ADR-0008) : même TTL que les invitations.
+/// Share link (grants, ADR-0008): same TTL as invites.
 pub const SHARE_TTL_SECS: i64 = 24 * 3600;
 
-/// Token de partage (ADR-0008/0009) : purpose "share", payload
-/// "<user>#<site>#<email>#<nonce>". Le séparateur `#` n'existe ni dans les
-/// usernames/noms de pages ([a-z0-9-]) ni dans les emails validés par
-/// validate_email — le découpage est non ambigu. Le nonce est comparé à
-/// `pending_shares[email]` dans la méta du site : consommé au premier
-/// usage, remplacé au re-partage (lien one-shot).
+/// Share token (ADR-0008/0009): purpose "share", payload
+/// "<user>#<site>#<email>#<nonce>". The `#` separator appears in neither
+/// usernames/page names ([a-z0-9-]) nor in emails validated by
+/// validate_email — the parsing is unambiguous. The nonce is compared to
+/// `pending_shares[email]` in the site meta: consumed on first
+/// use, replaced on re-share (one-shot link).
 pub fn sign_share(secret: &str, user: &str, site: &str, email: &str, nonce: &str) -> String {
     sign_token(secret, "share", &format!("{user}#{site}#{email}#{nonce}"), SHARE_TTL_SECS)
 }
 
-/// Décode un token de partage -> (user, site, email, nonce).
+/// Decodes a share token -> (user, site, email, nonce).
 pub fn verify_share(secret: &str, value: &str) -> Option<(String, String, String, String)> {
     let (purpose, payload) = verify_token(secret, value)?;
     if purpose != "share" {
@@ -55,7 +55,7 @@ pub fn verify_share(secret: &str, value: &str) -> Option<(String, String, String
     Some((user, site, email, nonce))
 }
 
-/// Token d'agent rattaché à un user (un par agent/appareil).
+/// Agent token attached to a user (one per agent/device).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthToken {
     pub name: String,
@@ -64,8 +64,8 @@ pub struct AuthToken {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub last_used_at: Option<i64>,
-    /// Hash du refresh token OAuth associé (clients MCP type claude.ai).
-    /// Rotation à chaque refresh : l'ancien est invalidé.
+    /// Hash of the associated OAuth refresh token (MCP clients such as claude.ai).
+    /// Rotated on every refresh: the old one is invalidated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_hash: Option<String>,
     /// SEC-8: OAuth client the token was minted for — a refresh grant must
@@ -73,22 +73,22 @@ pub struct AuthToken {
     /// None = UI-created token (not refreshable) or pre-SEC-8 legacy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// Scope restrictif (ADR-0013) : un token scopé « site#<owner>#<site>#<email> »
-    /// n'ouvre QUE ce site en bearer (endpoints exposés API/MCP) — il ne
-    /// donne JAMAIS une Identity complète (les extracteurs l'ignorent).
+    /// Restrictive scope (ADR-0013): a "site#<owner>#<site>#<email>"-scoped token
+    /// only opens THAT site as bearer (exposed API/MCP endpoints) — it
+    /// never yields a full Identity (extractors ignore it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Fin de vie du token (epoch secondes) — TOUJOURS fixée à la création
-    /// (created_at + auth.token_ttl_secs). Un token expiré est refusé au
-    /// bearer ; les tokens pré-existant sans date (pré-TTL) reçoivent la
-    /// leur au boot (migration main.rs, âge réel pris en compte).
+    /// Token end of life (epoch seconds) — ALWAYS set at creation
+    /// (created_at + auth.token_ttl_secs). An expired token is rejected at
+    /// bearer; pre-existing date-less tokens (pre-TTL) get theirs at
+    /// boot (main.rs migration, real age taken into account).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
 }
 
 impl AuthToken {
-    /// Calcule la fin de vie d'un token : âge connu + TTL, sinon maintenant
-    /// + TTL (migration des tokens hérités sans created_at).
+    /// Computes a token's end of life: known age + TTL, else now
+    /// + TTL (migration of inherited tokens without created_at).
     pub fn expiry_from(created_at: Option<i64>, ttl_secs: i64) -> i64 {
         created_at.unwrap_or_else(crate::authx::now_epoch) + ttl_secs
     }
@@ -101,38 +101,38 @@ pub struct AuthUser {
     pub email: Option<String>,
     #[serde(default)]
     pub role: String,
-    /// Hash argon2 du mot de passe (None = pas encore inscrit).
+    /// argon2 hash of the password (None = not yet registered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hash: Option<String>,
-    /// Tokens d'agents (multiples par user).
+    /// Agent tokens (multiple per user).
     #[serde(default)]
     pub tokens: Vec<AuthToken>,
-    /// Legacy : token unique d'avant la v2, migré vers tokens[] au boot.
+    /// Legacy: single token from before v2, migrated into tokens[] at boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash: Option<String>,
-    /// Hash du magic link de reset en cours (usage unique).
+    /// Hash of the in-progress reset magic link (single-use).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_token_hash: Option<String>,
-    /// Hash du magic login MCP en cours (ADR-0018 — usage unique, un seul
-    /// lien actif par user : un nouveau lien invalide le précédent).
+    /// Hash of the in-progress MCP magic login (ADR-0018 — single-use, only one
+    /// active link per user: a new link invalidates the previous one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_login_hash: Option<String>,
-    /// Quota : nombre maximum de sites (None = illimité).
+    /// Quota: max number of sites (None = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sites: Option<usize>,
-    /// Profil de quotas assigné (ADR-0012) — None = profil par défaut.
+    /// Assigned quota profile (ADR-0012) — None = default profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Secret TOTP activé (base32) — None = 2FA désactivée.
+    /// Enabled TOTP secret (base32) — None = 2FA disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_secret: Option<String>,
-    /// Secret TOTP en attente de confirmation (setup démarré, non validé).
+    /// TOTP secret pending confirmation (setup started, not validated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_pending_secret: Option<String>,
-    /// Hashes des codes de récupération non consommés.
+    /// Hashes of unconsumed recovery codes.
     #[serde(default)]
     pub totp_recovery: Vec<String>,
-    /// L'admin exige la 2FA pour ce user (bannière UI tant que non activée).
+    /// The admin requires 2FA for this user (UI banner until enabled).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required_totp: bool,
     /// #21 (E2 ops hardening, F7 SPEC-CHANGES applied): this password was
@@ -143,8 +143,8 @@ pub struct AuthUser {
     /// clears the flag atomically with the re-hash (G1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub must_change_password: bool,
-    /// Dernier compteur TOTP accepté (anti-replay : un code déjà utilisé
-    /// est refusé, même dans sa fenêtre de validité).
+    /// Last accepted TOTP counter (anti-replay: an already used code
+    /// is rejected, even within its validity window).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_last_counter: Option<i64>,
     /// SEC-88: a password holder vouched for the enrolled seed (enrolment
@@ -152,18 +152,18 @@ pub struct AuthUser {
     /// TOTP code count as a step-up proof.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub totp_step_up: bool,
-    /// Visibilité par défaut des NOUVEAUX sites de ce user (grants/ADR-0008 :
-    /// privé par défaut = safe default, override par site à la création).
+    /// Default visibility of this user's NEW sites (grants/ADR-0008:
+    /// private by default = safe default, per-site override at creation).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_public: bool,
-    /// Traçabilité : nom de l'utilisateur qui a invité ce compte
-    /// (admin direct, ou demandeur approuvé).
+    /// Traceability: name of the user who invited this account
+    /// (direct admin, or approved requester).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invited_by: Option<String>,
 }
 
-/// Comparaison à temps constant (évite le side-channel sur les HMAC et
-/// les codes de récupération).
+/// Constant-time comparison (avoids side channels on HMACs and
+/// recovery codes).
 pub fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -176,14 +176,14 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Secret de session : jamais de fallback sur chaîne vide (fail-closed).
+/// Session secret: never falls back to an empty string (fail-closed).
 pub fn session_secret(cfg: &crate::store::Config) -> Option<String> {
     cfg.auth.session_secret.clone().filter(|s| !s.is_empty())
 }
 
-/// Validation stricte d'un email (invites, resets, grants) : pas de
-/// whitespace ni de caractères d'injection HTML/CRLF, un seul @, domaine
-/// avec un point.
+/// Strict email validation (invites, resets, grants): no
+/// whitespace or HTML/CRLF injection chars, a single @, a domain
+/// with a dot.
 pub fn validate_email(email: &str) -> bool {
     let email = email.trim();
     if email.is_empty() || email.len() > 254 {
@@ -209,13 +209,13 @@ pub fn validate_email(email: &str) -> bool {
     ok_local && ok_domain
 }
 
-/// Hash SHA-256 d'un token, préfixé pour distinguer le schéma.
+/// SHA-256 hash of a token, prefixed to identify the scheme.
 pub fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     format!("sha256${digest:x}")
 }
 
-/// Génère un token aléatoire (32 octets depuis /dev/urandom, hex).
+/// Generates a random token (32 bytes from /dev/urandom, hex).
 pub fn generate_token() -> String {
     use std::io::Read;
     let mut buf = [0u8; 32];
@@ -225,11 +225,11 @@ pub fn generate_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Mot de passe bootstrap lisible et fort (20 caractères sans
-/// ambigus, 4 groupes de 5) : l'admin le retape une fois puis le change.
+/// Readable, strong bootstrap password (20 chars without
+/// ambiguous ones, 4 groups of 5): the admin retypes it once, then changes it.
 pub fn generate_bootstrap_password() -> String {
     use std::io::Read;
-    // Alphabet sans confusion (0/O, 1/l/I, u/v séparés).
+    // Alphabet without confusables (0/O, 1/l/I, u/v separated).
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut buf = [0u8; 20];
     std::fs::File::open("/dev/urandom")
@@ -252,11 +252,11 @@ pub fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
-// ---------- Mots de passe (argon2) ----------
+// ---------- Passwords (argon2) ----------
 
-/// Hash du mot de passe (argon2id, paramètres explicites : 64 MiB / 3
-/// itérations — au-dessus du minimum OWASP. La vérification reste
-/// agnostique : les anciens hash (19 MiB) continuent de passer).
+/// Password hash (argon2id, explicit params: 64 MiB / 3
+/// iterations — above the OWASP minimum. Verification stays
+/// agnostic: old hashes (19 MiB) still verify).
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     use argon2::password_hash::SaltString;
     use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
@@ -291,12 +291,12 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
     }
 }
 
-// ---------- Valeurs signées HMAC : sessions + magic links ----------
+// ---------- HMAC-signed values: sessions + magic links ----------
 
 type HmacSha256 = Hmac<Sha256>;
 
 fn hmac_hex(secret: &str, payload: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("clé hmac");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(payload.as_bytes());
     mac.finalize()
         .into_bytes()
@@ -408,14 +408,14 @@ pub fn session_id_from_cookie_header(cookie_header: &str) -> Option<String> {
     None
 }
 
-/// Valeur signée : "<purpose>:<user>:<exp>:<hmac>".
+/// Signed value: "<purpose>:<user>:<exp>:<hmac>".
 pub fn sign_token(secret: &str, purpose: &str, user: &str, ttl_secs: i64) -> String {
     let exp = now_epoch() + ttl_secs;
     let payload = format!("{purpose}:{user}:{exp}");
     format!("{payload}:{}", hmac_hex(secret, &payload))
 }
 
-/// Vérifie une valeur signée → (purpose, user). None si invalide ou expirée.
+/// Verifies a signed value → (purpose, user). None if invalid or expired.
 pub fn verify_token(secret: &str, value: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = value.split(':').collect();
     if parts.len() != 4 {
@@ -448,11 +448,11 @@ pub fn clear_session_cookie(secure: bool, domain: Option<&str>) -> String {
     )
 }
 
-/// Valeurs du cookie de session présentes dans un header Cookie, dans
-/// l'ordre. Un navigateur peut porter DEUX cookies homonymes : un host-only
-/// (posé avant que le Domain=<racine> existe) et le Domain actuel — le
-/// clear/logout ne supprime jamais la variante host-only, qui survit donc
-/// indéfiniment. Tout consommateur doit essayer TOUTES les valeurs.
+/// Session cookie values present in a Cookie header, in
+/// order. A browser may carry TWO same-named cookies: a host-only
+/// (set before Domain=<root> existed) and the current Domain one — the
+/// clear/logout never deletes the host-only variant, so it survives
+/// indefinitely. Every consumer must try ALL values.
 pub fn session_cookie_values(cookies: &str) -> Vec<&str> {
     let prefix = format!("{SESSION_COOKIE}=");
     cookies
@@ -462,7 +462,7 @@ pub fn session_cookie_values(cookies: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Identité authentifiée d'une requête (Bearer agent ou session humaine).
+/// Authenticated identity of a request (Bearer agent or human session).
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub name: String,
@@ -475,10 +475,10 @@ impl Identity {
     }
 }
 
-/// Résout UNIQUEMENT un header `Authorization: Bearer <token>` en
-/// Identity (sans fallback cookie). Utilisé par l'endpoint interne
-/// /auth/site-access-bearer : les endpoints MCP des apps exigent un
-/// token, jamais une session navigateur (ADR-0013).
+/// Resolves ONLY an `Authorization: Bearer <token>` header into an
+/// Identity (no cookie fallback). Used by the internal endpoint
+/// /auth/site-access-bearer: the apps' MCP endpoints require a
+/// token, never a browser session (ADR-0013).
 pub fn identity_from_bearer(
     state: &crate::store::AppState,
     headers: &axum::http::HeaderMap,
@@ -491,7 +491,7 @@ pub fn identity_from_bearer(
     for user in &mut cfg.auth.users {
         if let Some(tok) = user.tokens.iter_mut().find(|t| {
             t.token_hash == hash
-                && t.scope.is_none() // les tokens scopés ne sont pas des identities
+                && t.scope.is_none() // scoped tokens are not identities
                 && t.expires_at.map(|e| e > now).unwrap_or(false)
         }) {
             if tok.last_used_at.map(|t| now - t > 3600).unwrap_or(true) {
@@ -506,10 +506,10 @@ pub fn identity_from_bearer(
     None
 }
 
-/// Vrai si le header Authorization contient un token SCOPÉ valide qui
-/// couvre ce site : scope "site#<owner>#<site>#<email>" (ADR-0013).
-/// Utilisé par les endpoints d'accès interne (site_access*) en plus des
-/// tokens utilisateur complets.
+/// True if the Authorization header holds a valid SCOPED token that
+/// covers this site: scope "site#<owner>#<site>#<email>" (ADR-0013).
+/// Used by the internal access endpoints (site_access*) in addition to the
+/// full user tokens.
 pub fn scoped_site_token_allows(
     state: &crate::store::AppState,
     headers: &axum::http::HeaderMap,
@@ -618,11 +618,11 @@ impl FromRequestParts<crate::store::AppState> for Identity {
         // the gate and forced_change_page must not re-resolve it.
         let namespace = request_namespace(state, &parts.headers);
 
-        // 1) Bearer : tokens d'agents (tokens[] + legacy token_hash).
-        // Si le Bearer est invalide, on NE REJETTE PAS immédiatement : un
-        // navigateur peut porter un token périmé en localStorage (rotation)
-        // ALORS que sa session cookie est valide — on retombe sur le cookie.
-        // Un agent (curl/SDK) n'a pas de cookie : le refus final est le même.
+        // 1) Bearer: agent tokens (tokens[] + legacy token_hash).
+        // If the Bearer is invalid, we do NOT reject immediately: a
+        // browser may carry an expired token in localStorage (rotation)
+        // even though its cookie session is valid — we fall back to the cookie.
+        // An agent (curl/SDK) has no cookie: the final refusal is the same.
         let mut had_bearer = false;
         if let Some(value) = parts.headers.get(axum::http::header::AUTHORIZATION) {
             if let Ok(header) = value.to_str() {
@@ -635,16 +635,16 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     // already hold (SEC-100 review).
                     let forced_page = forced_change_page(namespace.as_deref(), &cfg);
                     for user in &mut cfg.auth.users {
-                        // Fin de vie OBLIGATOIRE (issue #11) : un token
-                        // expiré (ou sans date, fail-closed) est refusé —
-                        // pas de bearer permanent.
+                        // Mandatory end of life (issue #11): an expired token
+                        // (or date-less, fail-closed) is rejected —
+                        // no permanent bearer.
                         if let Some(tok) = user.tokens.iter_mut().find(|t| {
                             t.token_hash == hash
-                                && t.scope.is_none() // scopé = pas une identity
+                                && t.scope.is_none() // scoped = not an identity
                                 && t.expires_at.map(|e| e > now).unwrap_or(false)
                         }) {
-                            // last_used rafraîchi au maximum toutes les heures (mémoire,
-                            // persisté à la prochaine sauvegarde de la config).
+                            // last_used refreshed at most once per hour (memory,
+                            // persisted at the next config save).
                             if tok.last_used_at.map(|t| now_epoch() - t > 3600).unwrap_or(true) {
                                 tok.last_used_at = Some(now_epoch());
                             }
@@ -674,13 +674,13 @@ impl FromRequestParts<crate::store::AppState> for Identity {
             }
         }
 
-        // 2) Cookie de session : humains. Sessions révocables côté serveur ;
-        //    les anciens cookies HMAC restent acceptés jusqu'à expiration.
-        //    Plusieurs cookies homonymes peuvent coexister (host-only
-        //    historique + Domain=<racine>) : on essaie chaque valeur, la
-        //    première qui résout gagne — cf. session_cookie_values.
+        // 2) Session cookie: humans. Server-side revocable sessions;
+        //    old HMAC cookies stay accepted until natural expiration.
+        //    Multiple homonymous cookies can coexist (host-only
+        //    history + Domain=<root>): we try each value, the
+        //    first that resolves wins — see session_cookie_values.
         if let Some(value) = parts.headers.get(axum::http::header::COOKIE) {
-            let cookies = value.to_str().map_err(|_| err("cookie invalide"))?;
+            let cookies = value.to_str().map_err(|_| err("invalid cookie"))?;
             let candidates = session_cookie_values(cookies);
             // SEC-100: on a user subdomain a COOKIE identity is accepted only
             // for that namespace's owner — a hosted page shares the origin,
@@ -702,7 +702,7 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     _ => true,
                 }
             };
-            // a) Sessions serveur (B1a) : identifiants opaques dans le store.
+            // a) Server sessions (B1a): opaque identifiers in the store.
             for token in &candidates {
                 if let Some(session) = crate::sessions::lookup(state, token) {
                     let cfg = state.cfg.read().expect("lock config");
@@ -722,8 +722,8 @@ impl FromRequestParts<crate::store::AppState> for Identity {
                     }
                 }
             }
-            // b) Legacy HMAC : accepté jusqu'à expiration naturelle (≤ TTL).
-            //    Sans secret configuré, pas de fallback sur une clé vide (L2).
+            // b) Legacy HMAC: accepted until natural expiration (≤ TTL).
+            //    Without a configured secret, no fallback to an empty key (L2).
             for token in &candidates {
                 let cfg = state.cfg.read().expect("lock config");
                 if let Some(secret) = session_secret(&cfg) {
@@ -752,17 +752,17 @@ impl FromRequestParts<crate::store::AppState> for Identity {
             }
         }
 
-        // Refus final : message distinct selon qu'un Bearer (invalide) était
-        // présent ou pas — aide au diagnostic côté UI.
+        // Final refusal: distinct message depending on whether an (invalid) Bearer was
+        // present or not — helps diagnosis on the UI side.
         if had_bearer {
-            Err(err("token invalide (ou session expirée)"))
+            Err(err("invalid token (or expired session)"))
         } else {
-            Err(err("authentification requise (Bearer ou session)"))
+            Err(err("authentication required (Bearer or session)"))
         }
     }
 }
 
-/// Identité avec privilèges admin exigés.
+/// Identity with required admin privileges.
 pub struct AdminOnly(pub Identity);
 
 impl FromRequestParts<crate::store::AppState> for AdminOnly {
@@ -785,8 +785,8 @@ impl FromRequestParts<crate::store::AppState> for AdminOnly {
     }
 }
 
-/// Identité optionnelle : None si l'appelant est anonyme (pas d'erreur).
-/// Utilisé pour les checks de visibilité des sites (auth_request nginx).
+/// Optional identity: None if the caller is anonymous (not an error).
+/// Used for site visibility checks (nginx auth_request).
 pub struct OptionalIdentity(pub Option<Identity>);
 
 impl FromRequestParts<crate::store::AppState> for OptionalIdentity {
@@ -811,15 +811,15 @@ impl FromRequestParts<crate::store::AppState> for OptionalIdentity {
     }
 }
 
-// ---------- TOTP (RFC 6238) — 2FA optionnelle, chantier B1b ----------
+// ---------- TOTP (RFC 6238) — optional 2FA, workstream B1b ----------
 
 const TOTP_STEP_SECS: i64 = 30;
 const TOTP_DIGITS: u32 = 6;
-/// Tolérance ±1 fenêtre (horloge légèrement décalée).
+/// ±1 window tolerance (slightly skewed clock).
 const TOTP_WINDOW: i64 = 1;
 const RECOVERY_CODE_COUNT: usize = 10;
 
-/// Encodage Base32 (RFC 4648, sans padding) pour les secrets TOTP.
+/// Base32 encoding (RFC 4648, no padding) for TOTP secrets.
 pub fn base32_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::new();
@@ -839,7 +839,7 @@ pub fn base32_encode(data: &[u8]) -> String {
     out
 }
 
-/// Décode le Base32 d'un secret TOTP (tolérant : ignore espaces et casse).
+/// Decodes a TOTP secret's Base32 (lenient: ignores spaces and case).
 fn base32_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buffer: u32 = 0;
@@ -861,14 +861,14 @@ fn base32_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// Code TOTP pour un compteur donné (dynamic truncation du RFC 4226).
+/// TOTP code for a given counter (RFC 4226 dynamic truncation).
 fn hotp(secret: &[u8], counter: u64) -> u32 {
     use hmac::{Hmac, Mac};
     use sha1::Sha1;
     type HmacSha1 = Hmac<Sha1>;
     let mut msg = [0u8; 8];
     msg.copy_from_slice(&counter.to_be_bytes());
-    let mut mac = HmacSha1::new_from_slice(secret).expect("clé hmac");
+    let mut mac = HmacSha1::new_from_slice(secret).expect("hmac key");
     mac.update(&msg);
     let digest = mac.finalize().into_bytes();
     let offset = (digest[19] & 0x0f) as usize;
@@ -879,9 +879,9 @@ fn hotp(secret: &[u8], counter: u64) -> u32 {
     code % 10_u32.pow(TOTP_DIGITS)
 }
 
-/// Génère un secret TOTP (20 octets, base32).
+/// Generates a TOTP secret (20 bytes, base32).
 pub fn generate_totp_secret() -> String {
-    let secret = generate_token(); // 32 octets hex : source d'aléa
+    let secret = generate_token(); // 32 hex bytes: entropy source
     let bytes: Vec<u8> = secret
         .as_bytes()
         .chunks(2)
@@ -891,13 +891,13 @@ pub fn generate_totp_secret() -> String {
     base32_encode(&bytes)
 }
 
-/// URI otpauth:// pour les apps (QR code côté UI).
+/// otpauth:// URI for the apps (QR code on the UI side).
 pub fn otpauth_uri(user: &str, secret: &str) -> String {
     format!("otpauth://totp/on-internet:{user}?secret={secret}&issuer=on-internet&digits={TOTP_DIGITS}&period={TOTP_STEP_SECS}")
 }
 
-/// Vérifie un code TOTP (fenêtre ±1). Retourne le compteur correspondant
-/// si le code est valide (pour l'anti-replay côté appelant).
+/// Verifies a TOTP code (±1 window). Returns the matching counter
+/// if the code is valid (for anti-replay on the caller side).
 pub fn verify_totp(secret: &str, code: &str) -> Option<i64> {
     let bytes = base32_decode(secret);
     let now = now_epoch();
@@ -910,7 +910,7 @@ pub fn verify_totp(secret: &str, code: &str) -> Option<i64> {
         .find(|&c| hotp(&bytes, c as u64) == code)
 }
 
-/// Génère les codes de récupération (format xxxx-xxxx-xxxx, hashés au stockage).
+/// Generates recovery codes (format xxxx-xxxx-xxxx, hashed at rest).
 pub fn generate_recovery_codes() -> Vec<(String, String)> {
     (0..RECOVERY_CODE_COUNT)
         .map(|_| {
@@ -1007,7 +1007,7 @@ mod tests {
         assert!(hash.starts_with("$argon2id$"));
         assert!(verify_password(&hash, "correct horse battery staple"));
         assert!(!verify_password(&hash, "wrong password"));
-        // Deux hachages du même mot de passe diffèrent (sel aléatoire).
+        // Two hashes of the same password differ (random salt).
         assert_ne!(hash, hash_password("correct horse battery staple").unwrap());
     }
 
@@ -1033,7 +1033,7 @@ mod tests {
         let counter = now_epoch() / TOTP_STEP_SECS;
         let code = format!("{:06}", hotp(&bytes, counter as u64));
         assert_eq!(verify_totp(&secret, &code), Some(counter));
-        // Hors fenêtre : refusé. Non numérique : refusé.
+        // Out of window: rejected. Non-numeric: rejected.
         let far = format!("{:06}", hotp(&bytes, (counter + 100) as u64));
         assert!(verify_totp(&secret, &far).is_none());
         assert!(verify_totp(&secret, "not-a-code").is_none());
@@ -1046,7 +1046,7 @@ mod tests {
             "kubernetes": {"namespace": "mssf", "site_image": "nginx:alpine", "node_ip": "127.0.0.1", "max_html_bytes": 900000}
         }))
         .unwrap();
-        // Absent -> None (fail closed, jamais de secret vide).
+        // Absent -> None (fail closed, never an empty secret).
         assert!(session_secret(&cfg).is_none());
         let mut cfg = cfg;
         cfg.auth.session_secret = Some("s3cret".to_string());
@@ -1059,7 +1059,7 @@ mod tests {
     fn validate_email_rejects_dangerous_input() {
         assert!(validate_email("first.last@example.com"));
         assert!(validate_email("a@b.co"));
-        // CRLF (injection d'en-tête), HTML, espaces, sans @, trop long.
+        // CRLF (header injection), HTML, spaces, no @, too long.
         assert!(!validate_email("a@b.co\r\nBcc: x@y.z"));
         assert!(!validate_email("<script>@b.co"));
         assert!(!validate_email("a b@c.co"));
@@ -1069,15 +1069,15 @@ mod tests {
 
     #[test]
     fn token_expiry_from_age() {
-        // Issue #11 : fin de vie calculée depuis l'âge RÉEL du token.
+        // Issue #11: end of life computed from the token's REAL age.
         let now = now_epoch();
         assert_eq!(AuthToken::expiry_from(Some(now - 3600), 7200), now - 3600 + 7200);
-        // Token hérité sans created_at : bail complet depuis maintenant.
+        // Inherited token without created_at: full lease from now.
         let e = AuthToken::expiry_from(None, 100);
         assert!(e >= now + 100 && e <= now_epoch() + 100);
-        // Un token ancien au-delà du TTL est déjà mort à la migration.
+        // An old token past the TTL is already dead at migration.
         let dead = AuthToken::expiry_from(Some(now - TOKEN_TTL_SECS - 1), TOKEN_TTL_SECS);
-        assert!(dead < now, "les tokens infinis hérités meurent selon leur âge");
+        assert!(dead < now, "inherited non-expiring tokens die by age");
     }
 
     #[test]
@@ -1085,12 +1085,12 @@ mod tests {
         let secret = "test-secret";
         let tok = sign_token(secret, "invite", "clement", 3600);
         assert_eq!(verify_token(secret, &tok), Some(("invite".to_string(), "clement".to_string())));
-        // Secret différent : rejeté. Payload altéré : rejeté.
+        // Different secret: rejected. Tampered payload: rejected.
         assert!(verify_token("other", &tok).is_none());
         let mut bad = tok.clone();
         bad.push('x');
         assert!(verify_token(secret, &bad).is_none());
-        // Expiré : rejeté.
+        // Expired: rejected.
         let expired = sign_token(secret, "invite", "clement", -1);
         assert!(verify_token(secret, &expired).is_none());
     }

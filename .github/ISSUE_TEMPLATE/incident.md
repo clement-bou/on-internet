@@ -1,9 +1,9 @@
 ---
 type: incident            # bug|feature|discovery|feedback|incident
-labels: []           # epic/story/task/discovery/feedback/incident/security/prio:P0..P3
-links: []            # e.g. [ROADMAP.md, specs/E3-admin-parity.md, ADR-0016]
+labels: []           # set by the maintainers
+links: []            # e.g. [ADR-0016, #123]
 date: YYYY-MM-DD
-author: @clement-bou
+author: @<github-handle>
 ---
 
 ## Type
@@ -19,11 +19,11 @@ incident
 - [ ] AC1:
 - [ ] AC2 (e2e acXX when feasible):
 
-## Severity / priority (owner sets prio:P*)
-<!-- bug: user impact; incident: P0 template + postmortem link when resolved -->
+## Severity / priority
+<!-- bug: user impact; incident: P0 template + postmortem link when resolved; maintainers set the priority -->
 
-## Linked epic / spec
-<!-- e.g. E3 / specs/E3-admin-parity.md — or "new, agent files the spec at claim time" -->
+## Spec / design notes (maintainers, optional)
+<!-- Optional: link a design doc or a related issue here -->
 
 ## Incident specifics
 - Timeline (UTC):

@@ -6,9 +6,9 @@ COPY src ./src
 RUN cargo build --release
 
 # --- runtime stage ---
-# LOW-14 : pas de config.yaml embarquée (elle contient les secrets) —
-# la config est montée au runtime via ON_INTERNET_CONFIG.
-# openssh-client : le provider VPS shell out vers `ssh`.
+# LOW-14: no embedded config.yaml (it holds the secrets) —
+# the config is mounted at runtime via ON_INTERNET_CONFIG.
+# openssh-client: the VPS provider shells out to `ssh`.
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates openssh-client \

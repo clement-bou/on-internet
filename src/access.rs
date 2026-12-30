@@ -1,11 +1,11 @@
-//! Règles d'accès et d'isolation entre utilisateurs : propriété des sites,
-//! visibilité (public/privé), quotas par user, cache des méta hôtes.
+//! Access and isolation rules between users: site ownership,
+//! visibility (public/private), per-user quotas, host meta cache.
 //!
-//! C'est LE point d'entrée unique pour "qui peut voir/faire quoi" — c'est ici
-//! que les grants (accès partagé par email + liens d'invitation à usage
-//! unique) seront ajoutés, sans toucher aux providers ni aux handlers.
-//! Les opérations (déploiement, suppression) restent dans `deploy`, qui
-//! appelle ces règles avant d'agir.
+//! This is THE single entry point for "who can see/do what" — it is here
+//! that grants (access shared by email + single-use invite links)
+//! will be added, without touching providers or handlers.
+//! Operations (deploy, delete) stay in `deploy`, which
+//! calls these rules before acting.
 
 use anyhow::{anyhow, Result};
 
@@ -13,10 +13,10 @@ use crate::authx::Identity;
 use crate::domain::{SiteInfo, SiteStatus};
 use crate::store::{Config, ENV_VPS};
 
-// ---------- Visibilité & cache méta ----------
+// ---------- Visibility & meta cache ----------
 
-/// Cache mémoire des méta de sites (TTL court) : le auth_request nginx
-/// déclenche un appel API par page vue, on ne doit pas SSH à chaque fois.
+/// In-memory cache of site metadata (short TTL): the nginx auth_request
+/// triggers an API call per page view, we must not SSH every time.
 ///
 /// SEC-108 (#108, ac190–ac192): a cached "no metadata" answer used to keep a
 /// just-created PRIVATE site readable for up to 30 s. The cache is now
@@ -72,8 +72,8 @@ pub(crate) fn invalidate_meta(env_name: &str, user: &str, site: &str) {
     *guard.gen.entry(key).or_insert(0) += 1;
 }
 
-/// Invalide tout le cache (renommage de namespace : toutes les pages du
-/// user changent d'identifiant). Bumps the GLOBAL generation: in-flight
+/// Invalidates the whole cache (namespace rename: all pages of the
+/// user change identifier). Bumps the GLOBAL generation: in-flight
 /// readers of ANY key can never re-insert their pre-rename answer.
 pub(crate) fn invalidate_all() {
     let mut guard = META_CACHE.lock().expect("lock meta cache");
@@ -133,9 +133,9 @@ pub(crate) async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: 
         Some(e) => e,
         None => return Ok(None),
     };
-    // Fail-closed : une erreur du provider (SSH en panne, etc.) ne doit
-    // JAMAIS être traitée comme "pas de méta = public". Seuls les Ok sont
-    // mis en cache (pas de cache négatif des erreurs).
+    // Fail-closed: a provider error (SSH down, etc.) must
+    // NEVER be treated as "no meta = public". Only Ok values are
+    // cached (no negative caching of errors).
     let meta = if env.type_.as_str() == ENV_VPS && !env.host.is_empty() {
         match crate::providers::vps::site_meta(env, user, site).await {
             Ok(m) => m,
@@ -157,16 +157,16 @@ pub(crate) async fn cached_meta(cfg: &Config, env_name: &str, user: &str, site: 
     Ok(meta)
 }
 
-/// Le contenu servi du site peut-il être délivré à cette identité ?
-/// (utilisé par le auth_request nginx ; None = anonyme)
+/// Can the site's served content be delivered to this identity?
+/// (used by the nginx auth_request; None = anonymous)
 ///
-/// Règles (ADR-0008) : public = tout le monde ; privé = owner, admins,
-/// et users dont l'EMAIL figure dans les grants du site (case-insensitive —
-/// un user sans email ne peut pas être granté).
+/// Rules (ADR-0008): public = everyone; private = owner, admins,
+/// and users whose EMAIL is in the site's grants (case-insensitive —
+/// a user without email cannot be granted).
 ///
-/// Site sans méta connue -> autorisé : défaut public, et nginx rendra
-/// un 404 naturel si le répertoire n'existe pas. En revanche, une
-/// ERREUR de lecture de la méta -> Err (fail-closed : nginx refuse).
+/// Site with unknown meta -> allowed: default public, and nginx will
+/// render a natural 404 if the directory does not exist. However, a
+/// meta read ERROR -> Err (fail-closed: nginx refuses).
 pub async fn site_access_allowed(
     cfg: &Config,
     identity: Option<&Identity>,
@@ -188,8 +188,8 @@ pub async fn site_access_allowed(
                 if id.is_admin() || meta.owner.as_deref() == Some(id.name.as_str()) {
                     return Ok(true);
                 }
-                // Grant : l'email de l'utilisateur (pas son nom) doit
-                // figurer dans les shares du site.
+                // Grant: the user's email (not their name) must
+                // be listed in the site's shares.
                 let email = cfg
                     .auth
                     .users
@@ -204,7 +204,7 @@ pub async fn site_access_allowed(
                 return Ok(false);
             }
             Ok(None) => continue,
-            Err(e) => return Err(anyhow!("méta illisible pour {user}/{name}: {e}")),
+            Err(e) => return Err(anyhow!("unreadable meta for {user}/{name}: {e}")),
         }
     }
     Ok(true)
@@ -240,11 +240,11 @@ pub(crate) async fn site_has_meta(cfg: &Config, user: &str, name: &str) -> Resul
     Ok(false)
 }
 
-/// Vérifie que l'identité peut opérer ce site (admin ou propriétaire)
-/// et retourne son statut. Err si introuvable ou accès refusé.
-/// Vérifie que l'identité peut opérer ce site. Le namespace `user` est
-/// celui du PROPRIÉTAIRE : un non-admin ne peut viser que son propre
-/// namespace (son username) ; un admin peut opérer n'importe lequel.
+/// Checks that the identity may operate this site (admin or owner)
+/// and returns its status. Err if not found or access denied.
+/// Checks that the identity may operate this site. The `user` namespace is
+/// the OWNER's: a non-admin can only target their own
+/// namespace (their username); an admin may operate any of them.
 pub async fn require_site_access(
     cfg: &Config,
     identity: &Identity,
@@ -254,7 +254,7 @@ pub async fn require_site_access(
     crate::domain::validate_name(user)?;
     crate::domain::validate_name(name)?;
     if !identity.is_admin() && user != identity.name {
-        return Err(anyhow!("accès refusé : site {user}/{name} appartenant à un autre utilisateur"));
+        return Err(anyhow!("access denied: site {user}/{name} belongs to another user"));
     }
     let status = crate::deploy::site_status(cfg, user, name).await?;
     if identity.is_admin()
@@ -263,11 +263,11 @@ pub async fn require_site_access(
     {
         Ok(status)
     } else {
-        Err(anyhow!("accès refusé : site {user}/{name} appartenant à un autre utilisateur"))
+        Err(anyhow!("access denied: site {user}/{name} belongs to another user"))
     }
 }
 
-/// Sites visibles par une identité (admin : tout, sinon les siens).
+/// Sites visible to an identity (admin: all, otherwise their own).
 pub fn visible_sites(identity: &Identity, sites: Vec<SiteInfo>) -> Vec<SiteInfo> {
     if identity.is_admin() {
         sites
@@ -279,10 +279,10 @@ pub fn visible_sites(identity: &Identity, sites: Vec<SiteInfo>) -> Vec<SiteInfo>
     }
 }
 
-/// Quota de création : err si l'utilisateur a atteint son maximum de sites.
-/// Quota par KIND (ADR-0013) : sites statiques et apps sont comptés
-/// séparément, chacun borné par le profil du user (override legacy
-/// max_sites = statiques). Admins exemptés.
+/// Creation quota: err if the user has reached their max number of sites.
+/// Quota per KIND (ADR-0013): static sites and apps are counted
+/// separately, each bounded by the user's profile (legacy override
+/// max_sites = static). Admins are exempt.
 pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Result<()> {
     if identity.is_admin() {
         return Ok(());
@@ -296,7 +296,7 @@ pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Resul
     } else {
         (
             user.and_then(|u| crate::store::effective_max_sites_static(cfg, u)),
-            "sites statiques",
+            "static sites",
         )
     };
     if let Some(max) = max {
@@ -314,7 +314,7 @@ pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Resul
             })
             .count();
         if owned >= max {
-            return Err(anyhow!("quota atteint : {max} {label} maximum"));
+            return Err(anyhow!("quota reached: {max} {label} maximum"));
         }
         // PR #73 round-1 MED-1: cap the per-app S3 keys at the same max (one
         // key per allowed app) — a key without its app must not accumulate.

@@ -1,11 +1,11 @@
-//! Sessions serveur révocables : le cookie contient un identifiant opaque,
-//! l'état vit ici (fichier JSON à côté de la config). C'est le prérequis
-//! de la 2FA (TOTP, chantier B1) : révocation immédiate, « me déconnecter
-//! partout », expiration côté serveur.
+//! Revocable server sessions: the cookie holds an opaque identifier,
+//! the state lives here (JSON file next to the config). This is the prerequisite
+//! for 2FA (TOTP, workstream B1): immediate revocation, "log me out
+//! everywhere", server-side expiration.
 //!
-//! Les anciens cookies HMAC (stateless, pré-B1a) restent acceptés jusqu'à
-//! leur expiration naturelle pour ne pas déconnecter les sessions ouvertes ;
-//! les nouvelles sessions sont toutes côté serveur.
+//! Old HMAC cookies (stateless, pre-B1a) stay accepted until
+//! their natural expiry so as not to log out open sessions;
+//! new sessions are all server-side.
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
@@ -15,8 +15,8 @@ use crate::store::AppState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSession {
-    /// Identifiant opaque — la valeur du cookie. Jamais dérivé de quoi que
-    /// ce soit, purement aléatoire.
+    /// Opaque identifier — the cookie value. Never derived from anything,
+    /// purely random.
     pub id: String,
     pub user: String,
     pub created_at: i64,
@@ -32,7 +32,7 @@ pub struct SessionFile {
     sessions: Vec<UserSession>,
 }
 
-/// Chemin du fichier de sessions, voisin de la config.
+/// Path of the sessions file, next to the config.
 fn path_for(state: &AppState) -> String {
     format!("{}.sessions.json", state.config_path)
 }
@@ -45,8 +45,8 @@ fn persist(state: &AppState, file: &SessionFile) {
     let path = path_for(state);
     let write = || -> anyhow::Result<()> {
         let raw = serde_json::to_string_pretty(file)?;
-        // Identifiants de session au repos : fichier créé en 0600 dès le
-        // premier octet (pas de fenêtre 0644), resserré si préexistant.
+        // Session identifiers at rest: file created with 0600 from the
+        // first byte (no 0644 window), tightened if pre-existing.
         crate::store::write_private(&path, &raw)?;
         Ok(())
     };
@@ -55,7 +55,7 @@ fn persist(state: &AppState, file: &SessionFile) {
     }
 }
 
-/// Charge le store au boot (fichier absent ou illisible = vide).
+/// Loads the store at boot (missing or unreadable file = empty).
 pub fn load(path: &str) -> SessionFile {
     std::fs::read_to_string(path)
         .ok()
@@ -63,9 +63,9 @@ pub fn load(path: &str) -> SessionFile {
         .unwrap_or_default()
 }
 
-/// #37 — Timeout d'inactivité : une session est vivante si le plafond
-/// absolu (expires_at, 7 j) n'est pas atteint ET si elle a été vue dans
-/// la fenêtre d'inactivité (auth.session_idle_ttl_secs, défaut 5 h).
+/// #37 — Idle timeout: a session is alive if the absolute cap
+/// (expires_at, 7 d) is not reached AND if it was seen within
+/// the idle window (auth.session_idle_ttl_secs, default 5 h).
 fn session_alive(s: &UserSession, now: i64, idle_ttl: i64) -> bool {
     s.expires_at > now && now - s.last_seen_at <= idle_ttl
 }
@@ -78,7 +78,7 @@ fn idle_ttl_of(state: &AppState) -> i64 {
         .unwrap_or(crate::authx::SESSION_IDLE_TTL_SECS)
 }
 
-/// Ouvre une session pour un user, la persiste, la retourne.
+/// Opens a session for a user, persists it, returns it.
 ///
 /// SEC-batch-2 (#115, ac206): refuse to mint for a name that no longer
 /// exists — a login whose TOTP was validated just before a delete_user
@@ -113,22 +113,22 @@ pub fn create(state: &AppState, user: &str, user_agent: Option<String>) -> Optio
     let mut file = store(state).write().expect("lock sessions");
     file.sessions.push(session.clone());
     let idle = idle_ttl_of(state);
-    file.sessions.retain(|s| session_alive(s, now, idle)); // purge expirées (idle + absolu)
+    file.sessions.retain(|s| session_alive(s, now, idle)); // purge expired (idle + absolute)
     persist(state, &file);
     drop(file);
     Some(session)
 }
 
-/// Résout un cookie en session valide (None si inconnue, expirée en idle
-/// ou au plafond absolu). Rafraîchit last_seen en mémoire (persisté à la
-/// prochaine écriture).
+/// Resolves a cookie to a valid session (None if unknown, idle-expired
+/// or at the absolute cap). Refreshes last_seen in memory (persisted on
+/// the next write).
 pub fn lookup(state: &AppState, id: &str) -> Option<UserSession> {
     let now = now_epoch();
     let idle = idle_ttl_of(state);
     let mut file = store(state).write().expect("lock sessions");
     let pos = file.sessions.iter().position(|s| s.id == id)?;
     if !session_alive(&file.sessions[pos], now, idle) {
-        // #37 : expirée (inactivité ou plafond) -> purge immédiate + refus.
+        // #37: expired (idle or cap) -> immediate purge + refusal.
         file.sessions.remove(pos);
         persist(state, &file);
         return None;
@@ -138,8 +138,8 @@ pub fn lookup(state: &AppState, id: &str) -> Option<UserSession> {
     Some(s.clone())
 }
 
-/// Révoque une session par id (le cookie est la preuve de possession :
-/// pas besoin de vérifier le user ici, l'appelant porte son propre cookie).
+/// Revokes a session by id (the cookie is proof of possession:
+/// no need to check the user here, the caller carries its own cookie).
 pub fn revoke_by_id(state: &AppState, id: &str) -> bool {
     let mut file = store(state).write().expect("lock sessions");
     let before = file.sessions.len();
@@ -151,8 +151,8 @@ pub fn revoke_by_id(state: &AppState, id: &str) -> bool {
     removed
 }
 
-/// Révoque la session d'un user par id (check d'appartenance explicite,
-/// utilisé par la liste de sessions où l'on révoque par id tiers).
+/// Revokes a user's session by id (explicit ownership check,
+/// used by the session list where a third-party id is revoked).
 pub fn revoke(state: &AppState, user: &str, id: &str) -> bool {
     let mut file = store(state).write().expect("lock sessions");
     let before = file.sessions.len();
@@ -182,8 +182,8 @@ pub fn revoke_all_except(state: &AppState, user: &str, keep: &[String]) -> usize
     removed
 }
 
-/// Révoque toutes les sessions d'un user (« me déconnecter partout »).
-/// Retourne le nombre révoqué.
+/// Revokes all sessions of a user ("log me out everywhere").
+/// Returns the revoked count.
 pub fn revoke_all(state: &AppState, user: &str) -> usize {
     let mut file = store(state).write().expect("lock sessions");
     let before = file.sessions.len();
@@ -195,8 +195,8 @@ pub fn revoke_all(state: &AppState, user: &str) -> usize {
     removed
 }
 
-/// Renomme le titulaire des sessions actives (username éditable, ADR-0009) :
-/// l'utilisateur garde ses sessions ouvertes, pas de re-login imposé.
+/// Renames the holder of active sessions (editable username, ADR-0009):
+/// the user keeps their sessions open, no forced re-login.
 pub fn rename_user(state: &AppState, old: &str, new: &str) {
     let mut file = store(state).write().expect("lock sessions");
     let mut changed = false;
@@ -211,7 +211,7 @@ pub fn rename_user(state: &AppState, old: &str, new: &str) {
     }
 }
 
-/// Sessions d'un user, pour affichage.
+/// Sessions of a user, for display.
 pub fn list_for(state: &AppState, user: &str) -> Vec<UserSession> {
     let now = now_epoch();
     let file = store(state).read().expect("lock sessions");
@@ -285,13 +285,13 @@ mod idle_tests {
     fn session_alive_idle_matrix() {
         let now = 1_000_000;
         let idle = 5 * 3600;
-        // active récente -> vivante
+        // recently active -> alive
         assert!(session_alive(&sess(now - 60, now - 60, now + 7 * 24 * 3600), now, idle));
-        // idle dépassée -> morte (#37)
+        // idle exceeded -> dead (#37)
         assert!(!session_alive(&sess(now - 7 * 24 * 3600, now - 6 * 3600, now + 3600), now, idle));
-        // plafond absolu dépassé -> morte même si active
+        // absolute cap exceeded -> dead even if active
         assert!(!session_alive(&sess(now - 60, now - 60, now - 1), now, idle));
-        // pile à la limite idle -> vivante
+        // exactly at the idle limit -> alive
         assert!(session_alive(&sess(now - idle, now - idle, now + 3600), now, idle));
     }
 }

@@ -1,6 +1,6 @@
-//! REST : buckets S3 par user (ADR-0011 phase 3). Le stockage est un
-//! holdback des apps — les buckets vivent indépendamment des sites, la
-//! clé d'accès (credentials) viendra avec le chantier secrets.
+//! REST: per-user S3 buckets (ADR-0011 phase 3). Storage is a
+//! holdback of apps — buckets live independently of sites, the
+//! access key (credentials) will come with the secrets workstream.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -13,19 +13,19 @@ use crate::store::{AppState, BucketEntry};
 #[derive(Deserialize)]
 pub struct CreateBucketRequest {
     pub name: String,
-    /// Site/app à laquelle lier le bucket (F3, ADR-0015) : la clé par app
-    /// n'ouvre que les buckets liés à son site.
+    /// Site/app to link the bucket to (F3, ADR-0015): the per-app key
+    /// only opens the buckets linked to its site.
     #[serde(default)]
     pub site: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
 pub struct LinkBucketRequest {
-    /// Site/app à lier ; null/absent = déliaison (révoque la clé par app).
+    /// Site/app to link; null/absent = unlink (revokes the per-app key).
     #[serde(default)]
     pub site: Option<String>,
-    /// #34 — déplacer/délier un bucket lié à une app vivante exige
-    /// force:true (sinon 409 : l'app propriétaire perdrait son S3).
+    /// #34 — moving/unlinking a bucket linked to a live app requires
+    /// force:true (otherwise 409: the owning app would lose its S3).
     #[serde(default)]
     pub force: Option<bool>,
 }
@@ -36,13 +36,13 @@ pub struct BucketOut {
     pub full_name: String,
     pub owner: String,
     pub created_at: i64,
-    /// Taille max appliquée côté S3 (Mo).
+    /// Max size enforced on the S3 side (MB).
     pub quota_mb: u64,
-    /// Usage réel du bucket (octets), lu dans le store.
+    /// Actual bucket usage (bytes), read from the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used_bytes: Option<u64>,
-    /// Site/app liée (F3, ADR-0015) : la clé par app n'ouvre que ses
-    /// buckets liés. None = clé maître du user uniquement.
+    /// Linked site/app (F3, ADR-0015): the per-app key only opens its
+    /// linked buckets. None = user master key only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
 }
@@ -50,9 +50,9 @@ pub struct BucketOut {
 #[derive(Serialize)]
 pub struct BucketsResponse {
     pub buckets: Vec<BucketOut>,
-    /// Usage TOTAL des buckets visibles (octets).
+    /// TOTAL usage of visible buckets (bytes).
     pub used_bytes: u64,
-    /// Quota de stockage total (max_buckets * bucket_quota_mb).
+    /// Total storage quota (max_buckets * bucket_quota_mb).
     pub quota_bytes: u64,
     pub quota_buckets: usize,
 }
@@ -85,9 +85,9 @@ pub(crate) async fn create_bucket(
             let msg = e.to_string();
             if msg.contains("quota") {
                 Err(err(StatusCode::TOO_MANY_REQUESTS, msg))
-            } else if msg.contains("existe déjà") || msg.contains("invalide") {
+            } else if msg.contains("already exists") || msg.contains("invalid") {
                 Err(err(StatusCode::BAD_REQUEST, msg))
-            } else if msg.contains("désactivé") {
+            } else if msg.contains("disabled") {
                 Err(err(StatusCode::NOT_FOUND, msg))
             } else {
                 tracing::warn!("create_bucket: {e:#}");
@@ -97,8 +97,8 @@ pub(crate) async fn create_bucket(
     }
 }
 
-/// Lie/délie un bucket à un site (F3, ADR-0015) : la clé par app de ce
-/// site (et elle seule) ouvre le bucket.
+/// Links/unlinks a bucket to a site (F3, ADR-0015): that site's per-app
+/// key (and only it) opens the bucket.
 pub(crate) async fn link_bucket(
     State(state): State<AppState>,
     identity: Identity,
@@ -114,12 +114,12 @@ pub(crate) async fn link_bucket(
         }
         Err(e) => {
             let msg = e.to_string();
-            if msg.contains("introuvable") || msg.contains("invalide") {
+            if msg.contains("not found") || msg.contains("invalid") {
                 Err(err(StatusCode::NOT_FOUND, msg))
-            } else if msg.contains("est lié à l'app") {
-                // #34 — garde-fou : conflit actionnable, pas un 500.
+            } else if msg.contains("is linked to the app") {
+                // #34 — guardrail: actionable conflict, not a 500.
                 Err(err(StatusCode::CONFLICT, msg))
-            } else if msg.contains("accès refusé") {
+            } else if msg.contains("access denied") {
                 Err(err(StatusCode::FORBIDDEN, msg))
             } else {
                 tracing::warn!("link_bucket: {e:#}");
@@ -129,17 +129,17 @@ pub(crate) async fn link_bucket(
     }
 }
 
-/// Buckets : les siens ; un admin voit TOUS les buckets de l'instance.
-/// La réponse embarque l'usage réel de chaque bucket + le résumé de quota
-/// (pour la barre « % stockage » de la UI, comme pour les sites).
+/// Buckets: their own; an admin sees ALL buckets of the instance.
+/// The response embeds the actual usage of each bucket + the quota summary
+/// (for the UI's "% storage" bar, as for sites).
 pub(crate) async fn list_buckets(
     State(state): State<AppState>,
     identity: Identity,
 ) -> Json<BucketsResponse> {
     let cfg = state.cfg.read().expect("lock config").clone();
     let scope = if identity.is_admin() { None } else { Some(identity.name.as_str()) };
-    // Usage réel : une passe SSH pour TOUS les buckets du registre ;
-    // indisponible (store down) -> None par bucket, résumé dégradé à 0.
+    // Actual usage: one SSH pass for ALL buckets in the registry;
+    // unavailable (store down) -> None per bucket, summary degraded to 0.
     let usage = crate::storage::buckets_usage(&cfg).await.unwrap_or_default();
     let buckets = crate::storage::list_buckets(&cfg, scope)
         .iter()
@@ -157,19 +157,19 @@ pub(crate) async fn list_buckets(
     })
 }
 
-/// Suppression : le sien (un admin peut viser celui d'un autre via le
-/// registre — la cible est <owner>-<name>).
+/// Deletion: their own (an admin can target another's via the
+/// registry — the target is <owner>-<name>).
 pub(crate) async fn delete_bucket(
     State(state): State<AppState>,
     identity: Identity,
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    // Admin : le nom peut être le nom complet <owner>-<name> d'autrui.
+    // Admin: the name can be another user's full <owner>-<name>.
     let (owner, short) = if identity.is_admin() {
         let cfg = state.cfg.read().expect("lock config").clone();
         match cfg.storage.buckets.iter().find(|b| b.name == name || b.full_name == name) {
             Some(e) => (e.owner.clone(), e.name.clone()),
-            None => return Err((StatusCode::NOT_FOUND, "bucket introuvable".into())),
+            None => return Err((StatusCode::NOT_FOUND, "bucket not found".into())),
         }
     } else {
         (identity.name.clone(), name)
@@ -178,9 +178,9 @@ pub(crate) async fn delete_bucket(
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(e) => {
             let msg = e.to_string();
-            if msg.contains("introuvable") {
+            if msg.contains("not found") {
                 Err((StatusCode::NOT_FOUND, msg))
-            } else if msg.contains("accès refusé") {
+            } else if msg.contains("access denied") {
                 Err((StatusCode::FORBIDDEN, msg))
             } else {
                 tracing::warn!("delete_bucket: {e:#}");

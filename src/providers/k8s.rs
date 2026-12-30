@@ -16,7 +16,7 @@ pub const MANAGED_BY_VALUE: &str = "on-internet";
 pub const SITE_LABEL: &str = "on-internet.cloud/site";
 pub const OWNER_LABEL: &str = "on-internet.cloud/owner";
 
-/// Crée le namespace géré s'il n'existe pas.
+/// Creates the managed namespace if it does not exist.
 pub async fn ensure_namespace(client: &Client, namespace: &str) -> Result<()> {
     let api: Api<Namespace> = Api::all(client.clone());
     match api.get_opt(namespace).await? {
@@ -68,9 +68,9 @@ fn deployment(cfg: &KubernetesConfig, name: &str, owner: Option<&str>) -> Deploy
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
-                    // LOW-12 : les pods de sites n'ont besoin ni du token
-                    // du ServiceAccount, ni de privilèges — un site compromis
-                    // ne doit pas pouvoir parler à l'API Kubernetes.
+                    // LOW-12: site pods need neither the token
+                    // of the ServiceAccount, nor privileges — a compromised site
+                    // must not be able to talk to the Kubernetes API.
                     automount_service_account_token: Some(false),
                     security_context: Some(k8s_openapi::api::core::v1::PodSecurityContext {
                         run_as_non_root: Some(true),
@@ -169,8 +169,8 @@ fn site_labels(name: &str) -> std::collections::BTreeMap<String, String> {
     .into()
 }
 
-/// Labels de métadonnées : ceux du site + le propriétaire.
-/// Jamais dans les sélecteurs (pods/selector restent sur site_labels).
+/// Metadata labels: those of the site + the owner.
+/// Never in selectors (pods/selector stay on site_labels).
 fn resource_labels(name: &str, owner: Option<&str>) -> std::collections::BTreeMap<String, String> {
     let mut labels = site_labels(name);
     if let Some(owner) = owner {
@@ -179,7 +179,7 @@ fn resource_labels(name: &str, owner: Option<&str>) -> std::collections::BTreeMa
     labels
 }
 
-/// Crée les 3 ressources d'un site et retourne son URL.
+/// Creates the 3 resources of a site and returns its URL.
 pub async fn create_site(
     client: &Client,
     cfg: &KubernetesConfig,
@@ -189,7 +189,7 @@ pub async fn create_site(
 ) -> Result<SiteInfo> {
     validate_name(name)?;
     if html.len() > cfg.max_html_bytes {
-        return Err(anyhow!("html trop volumineux (> {} octets)", cfg.max_html_bytes));
+        return Err(anyhow!("html too large (> {} bytes)", cfg.max_html_bytes));
     }
 
     let ns = &cfg.namespace;
@@ -199,7 +199,7 @@ pub async fn create_site(
     let cm_name = format!("{name}-html");
 
     if cms.get_opt(&cm_name).await?.is_some() {
-        return Err(anyhow!("le site {name} existe déjà"));
+        return Err(anyhow!("site {name} already exists"));
     }
 
     cms.create(&kube::api::PostParams::default(), &config_map(&cm_name, name, owner, html)).await?;
@@ -212,7 +212,7 @@ pub async fn create_site(
         .and_then(|s| s.ports.as_ref())
         .and_then(|ports| ports.first())
         .and_then(|p| p.node_port)
-        .unwrap_or_else(|| panic!("NodePort non alloué pour {name}"));
+        .unwrap_or_else(|| panic!("no NodePort allocated for {name}"));
 
     Ok(SiteInfo {
         name: name.to_string(),
@@ -231,7 +231,7 @@ pub async fn create_site(
     })
 }
 
-/// Liste les sites gérés (noms dérivés des ConfigMaps labellisées).
+/// Lists managed sites (names derived from labeled ConfigMaps).
 pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<SiteInfo>> {
     let svcs: Api<Service> = Api::namespaced(client.clone(), &cfg.namespace);
     let lp = ListParams::default().labels(&format!("{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"));
@@ -277,7 +277,7 @@ pub async fn list_sites(client: &Client, cfg: &KubernetesConfig) -> Result<Vec<S
     Ok(sites)
 }
 
-/// Statut détaillé d'un site.
+/// Detailed status of a site.
 pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) -> Result<SiteStatus> {
     let deps: Api<Deployment> = Api::namespaced(client.clone(), &cfg.namespace);
     let svcs: Api<Service> = Api::namespaced(client.clone(), &cfg.namespace);
@@ -285,7 +285,7 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
     let dep = deps
         .get_opt(name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     let node_port = svcs
         .get_opt(name)
         .await?
@@ -319,7 +319,7 @@ pub async fn site_status(client: &Client, cfg: &KubernetesConfig, name: &str) ->
     })
 }
 
-/// Retourne le HTML courant d'un site (None si absent).
+/// Returns the current HTML of a site (None if absent).
 pub async fn get_site_html(client: &Client, cfg: &KubernetesConfig, name: &str) -> Result<Option<String>> {
     let cm_name = format!("{name}-html");
     let cms: Api<ConfigMap> = Api::namespaced(client.clone(), &cfg.namespace);
@@ -330,20 +330,20 @@ pub async fn get_site_html(client: &Client, cfg: &KubernetesConfig, name: &str) 
         .and_then(|d| d.get("index.html").cloned()))
 }
 
-/// Met à jour le HTML d'un site existant (ConfigMap seule, sans recreate).
+/// Updates the HTML of an existing site (ConfigMap only, no recreate).
 pub async fn update_site(client: &Client, cfg: &KubernetesConfig, name: &str, html: &str) -> Result<()> {
     let cm_name = format!("{name}-html");
     let cms: Api<ConfigMap> = Api::namespaced(client.clone(), &cfg.namespace);
     let mut cm = cms
         .get_opt(&cm_name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     cm.data = Some([("index.html".to_string(), html.to_string())].into());
     cms.replace(&cm_name, &kube::api::PostParams::default(), &cm).await?;
     Ok(())
 }
 
-/// Supprime les 3 ressources d'un site. Idempotent.
+/// Deletes the 3 resources of a site. Idempotent.
 pub async fn delete_site(client: &Client, cfg: &KubernetesConfig, name: &str) -> Result<()> {
     let ns = &cfg.namespace;
     let cm_name = format!("{name}-html");

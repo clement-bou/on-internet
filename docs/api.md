@@ -227,7 +227,7 @@ environments:
     # URL style: subdomain_base wins when set, path_base otherwise
     path_base: "https://example.com"        # -> https://example.com/<user>/<site>/
     # subdomain_base: "example.com"         # -> https://<user>.example.com/<site>/
-    identity_file: ~/.ssh/id_on-internet    # dedicated key, no passphrase (BatchMode)
+    identity_file: "~/.ssh/<deploy-key>"    # dedicated key, no passphrase (BatchMode)
     apps_root: /var/lib/on-internet/apps    # app sources, never served statically
     # max_sites_per_host: 50                # admission control
     # min_free_disk_mb: 1024                 # refuse deploys below this free disk
@@ -345,7 +345,7 @@ git:                        # ADR-0005/0006: attached-mode mirror
   remote: "git@github.com:org/on-internet-mirror.git"
   branch: main
   workdir: /var/lib/on-internet/repo   # default
-  identity_file: /var/lib/on-internet/deploy_key   # scoped to this one repo
+  identity_file: /var/lib/on-internet/<deploy-key>   # scoped to this one repo
 
 smtp:                       # magic links (invites, resets, shares)
   enabled: true

@@ -1,4 +1,4 @@
-//! Sessions humaines, mots de passe et magic links (invites, resets).
+//! Human sessions, passwords and magic links (invites, resets).
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -15,13 +15,13 @@ use super::{cookie_domain, secure_request};
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
-    /// Email ou nom d'utilisateur.
+    /// Email or username.
     pub login: String,
     pub password: String,
-    /// Code TOTP (2FA activée).
+    /// TOTP code (2FA enabled).
     #[serde(default)]
     pub totp_code: Option<String>,
-    /// Code de récupération (alternative au TOTP).
+    /// Recovery code (alternative to TOTP).
     #[serde(default)]
     pub recovery_code: Option<String>,
 }
@@ -61,16 +61,16 @@ pub struct Whoami {
     /// reaches whoami — the gate 403s it first).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub must_change_password: bool,
-    /// Sites de l'utilisateur (admin : total de l'instance).
+    /// Sites of the user (admin: instance-wide total).
     #[serde(default)]
     pub sites_count: usize,
-    /// Quota de sites (None = illimité).
+    /// Site quota (None = unlimited).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sites: Option<usize>,
-    /// Visibilité par défaut des futurs sites (ADR-0008).
+    /// Default visibility of future sites (ADR-0008).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_public: bool,
-    /// Quota de tokens d'agents (borne, affichée dans la UI).
+    /// Agent token quota (bound, shown in the UI).
     #[serde(default = "default_max_tokens_field")]
     pub max_tokens: usize,
 }
@@ -83,7 +83,7 @@ fn default_max_tokens_field() -> usize {
 pub struct InviteResponse {
     pub name: String,
     pub role: String,
-    /// Le lien n'est JAMAIS retourné : il vit uniquement dans l'email.
+    /// The link is NEVER returned: it only lives in the email.
     pub emailed_to: String,
 }
 
@@ -94,7 +94,7 @@ pub struct ResetResponse {
 
 #[derive(Deserialize)]
 pub struct ForgotRequest {
-    /// Email ou nom d'utilisateur — même champ que le login.
+    /// Email or username — same field as login.
     pub login: String,
 }
 
@@ -103,10 +103,10 @@ pub struct ForgotResponse {
     pub ok: bool,
 }
 
-// ---------- Auth : sessions humaines + magic links ----------
+// ---------- Auth: human sessions + magic links ----------
 
-/// Tentatives de login par compte : 5 échecs → blocage 15 min (M4). Le
-/// compteur est effacé au premier succès.
+/// Login attempts per account: 5 failures → 15 min lockout (M4). The
+/// counter is cleared on the first success.
 static LOGIN_FAILS: Mutex<BTreeMap<String, (u32, i64, i64)>> = Mutex::new(BTreeMap::new());
 const LOGIN_MAX_FAILS: u32 = 5;
 const LOGIN_BLOCK_SECS: i64 = 15 * 60;
@@ -489,7 +489,7 @@ pub(crate) async fn login(
     ))
 }
 
-/// Succès de login : session créée (identifiant + cookie prêt à poser).
+/// Login success: session created (identifier + cookie ready to set).
 pub(crate) struct LoginSuccess {
     pub user: String,
     pub role: String,
@@ -500,16 +500,16 @@ pub(crate) struct LoginSuccess {
     /// /auth/change-password) and agents (surface "the operator must
     /// change the password") can act on it.
     pub must_change_password: bool,
-    /// Quota de tokens d'agents (affiché par la UI).
+    /// Agent token quota (shown by the UI).
     pub max_tokens: usize,
-    /// Valeur du cookie de session à renvoyer tel quel en Set-Cookie.
+    /// Session cookie value to send back as-is in Set-Cookie.
     pub cookie: String,
 }
 
-/// Normalise un identifiant de login (email ou nom) : trim + minuscules +
-/// suppression des caractères invisibles copiés-collés (zero-width, BOM,
-/// soft hyphen, contrôles) — sinon le lookup échoue silencieusement et
-/// l'utilisateur voit « identifiants invalides » (incident 2026-11-05).
+/// Normalizes a login identifier (email or name): trim + lowercase +
+/// removal of invisible copy-pasted characters (zero-width, BOM,
+/// soft hyphen, controls) — otherwise the lookup fails silently and
+/// the user sees "invalid credentials" (incident 2026-11-05).
 fn normalize_login(raw: &str) -> String {
     raw.chars()
         .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{0}'..='\u{1F}' | '\u{7F}'))
@@ -518,9 +518,9 @@ fn normalize_login(raw: &str) -> String {
         .to_lowercase()
 }
 
-/// Cœur du login, partagé par la REST API (Json) et le flow OAuth
-/// (formulaire HTML de /oauth/authorize) : throttle, argon2, TOTP
-/// (anti-rejeu + codes de récupération), création de session.
+/// Login core, shared by the REST API (Json) and the OAuth flow
+/// (HTML form of /oauth/authorize): throttle, argon2, TOTP
+/// (anti-replay + recovery codes), session creation.
 pub(crate) fn login_core(
     state: &AppState,
     headers: &HeaderMap,
@@ -537,23 +537,23 @@ pub(crate) fn login_core(
         ));
     }
     let login = normalize_login(&req.login);
-    // Throttle AVANT le hachage argon2 : pas d'oracle de timing, pas de
-    // brute-force libre (nginx limite à 10 r/s, ce garde-fou est par compte).
+    // Throttle BEFORE the argon2 hash: no timing oracle, no
+    // free brute-force (nginx caps at 10 r/s; this guard is per account).
     {
         let mut fails = LOGIN_FAILS.lock().unwrap_or_else(|e| e.into_inner());
-        // blocked_until = 0 tant que le seuil n'est pas atteint : dans ce
-        // cas on NE TOUCHE PAS à l'entrée (sinon chaque nouvelle tentative
-        // remettait le compteur à zéro avant l'enregistrement de l'échec
-        // — le blocage ne se déclenchait jamais).
+        // blocked_until = 0 while the threshold is not reached: in that
+        // case we do NOT touch the entry (otherwise each new attempt
+        // would reset the counter before the failure is recorded
+        // — the lockout would never trigger).
         if let Some((_, blocked_until, _)) = fails.get(&login) {
             if *blocked_until != 0 {
                 if authx::now_epoch() < *blocked_until {
                     return Err((
                         StatusCode::TOO_MANY_REQUESTS,
-                        "trop de tentatives, réessayez plus tard".to_string(),
+                        "too many attempts, try again later".to_string(),
                     ));
                 }
-                // blocage expiré : on repart de zéro
+                // lockout expired: start over from zero
                 fails.remove(&login);
             }
         }
@@ -592,7 +592,7 @@ pub(crate) fn login_core(
             let _ = authx::verify_password(authx::DUMMY_HASH, &req.password);
             record_login_fail(&login);
             record_login_ip_fail(&ip);
-            return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
+            return Err((StatusCode::UNAUTHORIZED, "invalid credentials".to_string()));
         }
     };
     if !authx::verify_password(user.password_hash.as_deref().unwrap_or(""), &req.password) {
@@ -601,22 +601,22 @@ pub(crate) fn login_core(
         let acct = user.name.clone();
         record_login_fail(&acct);
         record_login_ip_fail(&ip);
-        return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid credentials".to_string()));
     }
-    // Copie de ce dont on a besoin ensuite, avant d'emprunter cfg en mutable.
+    // Copy what is needed next, before borrowing cfg mutably.
     let (user_name, user_role, must_change) =
         (user.name.clone(), user.role.clone(), user.must_change_password);
     let totp_secret = user.totp_secret.clone();
     let totp_enabled = totp_secret.is_some();
     let required_totp = user.required_totp;
     if required_totp && totp_secret.is_none() {
-        // 2FA exigée par l'admin mais jamais configurée : fail closed (M3).
+        // 2FA required by the admin but never configured: fail closed (M3).
         return Err((
             StatusCode::FORBIDDEN,
-            "2FA requise sur ce compte — contactez l'administrateur".to_string(),
+            "2FA required on this account — contact the administrator".to_string(),
         ));
     }
-    // 2FA : TOTP ou code de récupération (consommé à l'usage).
+    // 2FA: TOTP or recovery code (consumed on use).
     if let Some(secret) = &totp_secret {
         // SEC-2 lock BEFORE the code check: 10 consecutive 6-digit failures
         // lock the TOTP code for 15 min. Recovery codes stay usable (48-bit
@@ -631,12 +631,12 @@ pub(crate) fn login_core(
             .totp_code
             .as_deref()
             .and_then(|c| authx::verify_totp(secret, c));
-        // Anti-rejeu (M1) : un compteur TOTP déjà accepté est refusé.
+        // Anti-replay (M1): an already accepted TOTP counter is rejected.
         let totp_ok = totp_counter
             .is_some_and(|c| claim_totp_counter(&user_name, c, user.totp_last_counter));
         let recovery_hash = req.recovery_code.as_deref().map(|c| authx::hash_token(c.trim()));
-        // H3 : un code de récupération n'est valable que pour SON utilisateur
-        // (comparaison à temps constant, consommé chez ce user uniquement).
+        // H3: a recovery code is only valid for ITS user
+        // (constant-time comparison, consumed for that user only).
         let recovery_ok = !totp_ok
             && recovery_hash
                 .as_deref()
@@ -703,7 +703,7 @@ pub(crate) fn login_core(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
     ) else {
-        return Err((StatusCode::UNAUTHORIZED, "identifiants invalides".to_string()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid credentials".to_string()));
     };
     let secure = secure_request(headers);
     let domain = cookie_domain(&cfg);
@@ -722,15 +722,15 @@ pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Révoque TOUTES les sessions portées par les cookies de la requête :
-    // un vieux cookie host-only peut coexister avec le Domain actuel.
+    // Revoke ALL sessions carried by the request cookies:
+    // an old host-only cookie can coexist with the current Domain one.
     for id in current_session_ids(&headers) {
         crate::sessions::revoke_by_id(&state, &id);
     }
     let secure = secure_request(&headers);
-    // Double clear : le Domain=<racine> ET la variante host-only — un clear
-    // avec Domain ne supprime jamais un cookie host-only (I1), il faut
-    // émettre les deux pour nettoyer les navigateurs pollués.
+    // Double clear: Domain=<root> AND the host-only variant — a clear
+    // with Domain never deletes a host-only cookie (I1), we must
+    // emit both to clean up polluted browsers.
     let domain = cookie_domain(&state.cfg.read().expect("lock config"));
     (
         StatusCode::NO_CONTENT,
@@ -744,8 +744,8 @@ pub(crate) async fn logout(
     )
 }
 
-/// Identifiants de session portés par les cookies de la requête (il peut y
-/// en avoir plusieurs : host-only historique + Domain=<racine>).
+/// Session identifiers carried by the request cookies (there may be
+/// several: historical host-only + Domain=<root>).
 fn current_session_ids(headers: &HeaderMap) -> Vec<String> {
     let cookies = match headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         Some(c) => c,
@@ -764,10 +764,10 @@ pub struct SetEmailRequest {
     pub step_up: StepUp,
 }
 
-/// Change l'email de SON PROPRE compte (self-service). Les grants des sites
-/// (shares[] dans les méta .on-internet.json) qui désignaient l'ancienne
-/// adresse sont re-pointés vers la nouvelle — sinon l'utilisateur perdrait
-/// l'accès aux sites qu'on lui a partagés.
+/// Change the email of one's OWN account (self-service). The site grants
+/// (shares[] in the .on-internet.json metas) that referenced the old
+/// address are re-pointed to the new one — otherwise the user would lose
+/// access to the sites shared with them.
 pub(crate) async fn set_email(
     State(state): State<AppState>,
     identity: Identity,
@@ -776,7 +776,7 @@ pub(crate) async fn set_email(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let email = req.email.trim().to_lowercase();
     if !crate::authx::validate_email(&email) {
-        return Err((StatusCode::BAD_REQUEST, "adresse email invalide".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid email address".into()));
     }
     let old = {
         let cfg = state.cfg.read().expect("lock config");
@@ -821,8 +821,8 @@ pub(crate) async fn set_email(
         })?;
     }
 
-    // Re-point des grants : chaque méta mentionnant l'ancienne adresse.
-    // Les partages en attente (pending_shares) et les canaux suivent aussi.
+    // Re-point the grants: every meta mentioning the old address.
+    // Pending shares and channels follow too.
     if let Some(old) = old {
         let cfg = state.cfg.read().expect("lock config").clone();
         for (env_name, env) in &cfg.environments {
@@ -895,7 +895,7 @@ pub(crate) async fn set_password(
     if req.new_password.len() < 8 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "mot de passe trop court (8 caractères minimum)".into(),
+            "password too short (8 characters minimum)".into(),
         ));
     }
     // G2 (#21) + SEC-88: same budget as login, so no unthrottled probe here;
@@ -912,7 +912,7 @@ pub(crate) async fn set_password(
             .users
             .iter()
             .find(|u| u.name == identity.name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?
             .must_change_password
     };
     {
@@ -922,7 +922,7 @@ pub(crate) async fn set_password(
             .users
             .iter_mut()
             .find(|u| u.name == identity.name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
         let old_hash = user.password_hash.clone();
         if let Some(existing) = &user.password_hash {
             // G1 (#21): the flag must never be cleared without a REAL change —
@@ -966,8 +966,8 @@ pub(crate) async fn set_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Invitation : crée un user sans mot de passe et génère un magic link
-/// (affiché à l'admin, remis à la main — pas de SMTP en v1).
+/// Invite: creates a user without a password and generates a magic link
+/// (shown to the admin, handed over — no SMTP in v1).
 pub(crate) async fn create_invite(
     State(state): State<AppState>,
     admin: AdminOnly,
@@ -980,13 +980,13 @@ pub(crate) async fn create_invite(
     }
     let name = req.name.trim().to_string();
     let email = req.email.trim().to_string();
-    // Validation stricte : pas de CRLF (injection d'en-tête dans l'email),
-    // pas de caractères HTML, format local@domain raisonnable.
+    // Strict validation: no CRLF (header injection in the email),
+    // no HTML characters, reasonable local@domain format.
     if !authx::validate_email(&email) {
-        return Err((StatusCode::BAD_REQUEST, "nom ou email invalide".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid name or email".into()));
     }
-    // Mêmes règles que les noms de sites : sans espace ni accent, sinon
-    // le nom se retrouve dans les tokens et les URLs des magic links.
+    // Same rules as site names: no spaces or accents, otherwise
+    // the name ends up in tokens and magic link URLs.
     if let Err(e) = crate::domain::validate_username(&name) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
@@ -1052,8 +1052,8 @@ pub(crate) async fn create_invite(
         })?;
         (invite_url, emailed_to)
     };
-    // Magic link par email UNIQUEMENT : le lien n'est jamais retourné au
-    // panel. L'envoi reste en tâche de fond, l'admin voit la confirmation.
+    // Magic link by email ONLY: the link is never returned to the
+    // panel. Sending stays a background task; the admin sees the confirmation.
     let to = emailed_to.clone();
     let cfg2 = state.cfg.read().expect("lock config").clone();
     tokio::spawn(async move {
@@ -1068,7 +1068,7 @@ pub(crate) async fn create_invite(
     })))
 }
 
-/// Reset : magic link à usage unique (hash stocké sur le user), 1 h.
+/// Reset: single-use magic link (hash stored on the user), 1 h.
 pub(crate) async fn create_reset(
     State(state): State<AppState>,
     _admin: AdminOnly,
@@ -1094,7 +1094,7 @@ pub(crate) async fn create_reset(
                 .users
                 .iter()
                 .find(|u| u.name == req.name)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
             (
                 user.email
                     .clone()
@@ -1120,10 +1120,10 @@ pub(crate) async fn create_reset(
     Ok(Json(ResetResponse { emailed_to: emailed_out }))
 }
 
-/// Signe le magic link de reset (one-shot, TTL 1 h), stocke son hash sur
-/// le user et retourne l'URL d'acceptation. Partagé par le reset admin
-/// (create_reset) et le self-service (forgot_password, #33) — les deux
-/// chemins restent identiques par construction.
+/// Signs the reset magic link (one-shot, TTL 1 h), stores its hash on
+/// the user and returns the accept URL. Shared by the admin reset
+/// (create_reset) and self-service (forgot_password, #33) — both
+/// paths stay identical by construction.
 fn issue_reset_link(cfg: &mut crate::store::Config, secret: &str, user_name: &str) -> String {
     let token = authx::sign_token(secret, "reset", user_name, authx::RESET_TTL_SECS);
     if let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user_name) {
@@ -1132,10 +1132,10 @@ fn issue_reset_link(cfg: &mut crate::store::Config, secret: &str, user_name: &st
     format!("{}/auth/accept?token={token}", apex_base(cfg))
 }
 
-/// #33 — anti-bombing du forgot-password : par identifiant, cooldown
-/// 60 s + plafond 5/h ; par IP, plafond 5/h seulement (pas de cooldown
-/// IP : deux users légitimes derrière le même NAT ne se bloquent pas).
-/// Les refus sont silencieux (même réponse générique) : aucun oracle.
+/// #33 — forgot-password anti-bombing: per identifier, cooldown
+/// 60 s + cap 5/h; per IP, cap 5/h only (no cooldown
+/// IP: two legitimate users behind the same NAT do not block each other).
+/// Refusals are silent (same generic response): no oracle.
 static FORGOT_RATE: Mutex<BTreeMap<String, Vec<i64>>> = Mutex::new(BTreeMap::new());
 const FORGOT_COOLDOWN_SECS: i64 = 60;
 const FORGOT_MAX_PER_HOUR: usize = 5;
@@ -1163,14 +1163,14 @@ fn forgot_gate(key: &str, cooldown: bool) -> bool {
     true
 }
 
-/// IP cliente : trusted_ip() (SEC-7) — X-Real-IP first, XFF rightmost as
+/// Client IP: trusted_ip() (SEC-7) — X-Real-IP first, XFF rightmost as
 /// the untrusted fallback; "-" for direct/test access.
 
-/// #33 — « Forgot password » self-service depuis la page de login : le
-/// MÊME magic link que le reset admin (one-shot 1 h, l'acceptation tue
-/// les tokens d'agents, M2), pour l'utilisateur trouvé par nom OU email.
-/// Anti-énumération : la réponse est identique que le compte existe,
-/// ait un email, ou non — seul l'email éventuel témoigne du compte.
+/// #33 — self-service "Forgot password" from the login page: the
+/// SAME magic link as the admin reset (one-shot 1 h; acceptance kills
+/// agent tokens, M2), for the user found by name OR email.
+/// Anti-enumeration: the response is identical whether the account exists,
+/// has an email or not — only a possible email reveals the account.
 pub(crate) async fn forgot_password(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1178,7 +1178,7 @@ pub(crate) async fn forgot_password(
 ) -> Result<Json<ForgotResponse>, (StatusCode, String)> {
     let login = normalize_login(&req.login);
     if login.is_empty() || login.len() > 254 {
-        return Err((StatusCode::BAD_REQUEST, "identifiant invalide".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid identifier".into()));
     }
     // SEC-batch-2 (#70): the one-shot reset hash is minted under the WRITE
     // lock with persist_or_revert (no read-clone/persist window); the
@@ -1240,11 +1240,11 @@ pub(crate) async fn forgot_password(
     Ok(generic())
 }
 
-/// ADR-0018 — magic login contextuel MCP : un one-shot de 5 minutes,
-/// lié au user du token agent, qui ouvre une session cookie normale.
+/// ADR-0018 — contextual MCP magic login: a 5-minute one-shot,
+/// bound to the agent token's user, opening a normal cookie session.
 
-/// Domaine registrable de l'URL publique ("on-internet.cloud") ; vide si
-/// l'hôte n'est pas un vrai domaine (tests en 127.0.0.1).
+/// Registrable domain of the public URL ("on-internet.cloud"); empty if
+/// the host is not a real domain (tests on 127.0.0.1).
 pub(crate) fn registrable_of(cfg: &crate::store::Config) -> String {
     let public = cfg.server.public_url.as_deref().unwrap_or("");
     let host = public
@@ -1264,8 +1264,8 @@ pub(crate) fn registrable_of(cfg: &crate::store::Config) -> String {
     }
 }
 
-/// `next` valide (anti open-redirect) : chemin relatif `/...` ou URL
-/// https sur un hôte de la plateforme (apex, admin, sous-domaine user).
+/// Valid `next` (anti open-redirect): relative path `/...` or URL
+/// https on a platform host (apex, admin, user subdomain).
 pub(crate) fn is_valid_next(cfg: &crate::store::Config, next: &str) -> bool {
     if next.is_empty() {
         return true;
@@ -1283,7 +1283,7 @@ pub(crate) fn is_valid_next(cfg: &crate::store::Config, next: &str) -> bool {
     !reg.is_empty() && (h == reg || h.ends_with(&format!(".{reg}")))
 }
 
-/// Cible par défaut : la page user de l'appelant ; "/" en tests.
+/// Default target: the caller's user page; "/" in tests.
 fn ui_next_target(cfg: &crate::store::Config, user: &str, next: Option<&str>) -> String {
     let reg = registrable_of(cfg);
     let default = if reg.is_empty() {
@@ -1298,10 +1298,10 @@ fn ui_next_target(cfg: &crate::store::Config, user: &str, next: Option<&str>) ->
     }
 }
 
-/// Base publique de l'apex — la porte d'entrée de la plateforme
-/// (https://on-internet.cloud) : login de tous les users, invitations,
-/// endpoint MCP. En tests (127.0.0.1, pas de vrai domaine) on retombe
-/// sur l'URL publique classique.
+/// Public base of the apex — the platform's front door
+/// (https://on-internet.cloud): login of all users, invites,
+/// MCP endpoint. In tests (127.0.0.1, no real domain) we fall back
+/// to the classic public URL.
 pub(crate) fn apex_base(cfg: &crate::store::Config) -> String {
     let reg = registrable_of(cfg);
     if reg.is_empty() {
@@ -1311,8 +1311,8 @@ pub(crate) fn apex_base(cfg: &crate::store::Config) -> String {
     }
 }
 
-/// Génère le lien one-shot pour le user appelant (tool MCP `ui_link`).
-/// Un nouveau lien remplace le précédent (hash stocké, consommé à l'usage).
+/// Generates the one-shot link for the calling user (MCP tool `ui_link`).
+/// A new link replaces the previous one (hash stored, consumed on use).
 pub(crate) async fn mcp_login_link(
     state: &crate::store::AppState,
     user: &str,
@@ -1321,7 +1321,7 @@ pub(crate) async fn mcp_login_link(
     if let Some(n) = next {
         if !n.is_empty() && !is_valid_next(&state.cfg.read().expect("lock config").clone(), n) {
             return Err(
-                "next invalide : chemin relatif /... ou URL https sur un hôte de la plateforme"
+                "invalid next: relative path /... or https URL on a platform host"
                     .into(),
             );
         }
@@ -1337,7 +1337,7 @@ pub(crate) async fn mcp_login_link(
             .users
             .iter_mut()
             .find(|u| u.name == user)
-            .ok_or("utilisateur introuvable")?;
+            .ok_or("user not found")?;
         let old_hash = u.mcp_login_hash.take();
         u.mcp_login_hash = Some(authx::hash_token(&token));
         let target = ui_next_target(&cfg, user, next);
@@ -1362,8 +1362,8 @@ pub struct McpLoginQuery {
     pub next: Option<String>,
 }
 
-/// Consomme le lien : vérifie la signature + le hash one-shot, ouvre une
-/// session cookie normale et redirige vers `next` (validé).
+/// Consumes the link: checks the signature + one-shot hash, opens a
+/// normal cookie session and redirects to `next` (validated).
 pub(crate) async fn mcp_login(
     State(state): State<crate::store::AppState>,
     headers: HeaderMap,
@@ -1378,7 +1378,7 @@ pub(crate) async fn mcp_login(
         let (purpose, user_name) = authx::verify_token(&secret, &q.token)
             .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid or expired link".into()))?;
         if purpose != "mcplogin" {
-            return Err((StatusCode::UNAUTHORIZED, "lien invalide".into()));
+            return Err((StatusCode::UNAUTHORIZED, "invalid link".into()));
         }
         // One-shot: the stored hash is consumed (a replay -> 401).
         let expected = {
@@ -1387,7 +1387,7 @@ pub(crate) async fn mcp_login(
                 .users
                 .iter_mut()
                 .find(|u| u.name == user_name)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".into()))?;
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".into()))?;
             u.mcp_login_hash.take().unwrap_or_default()
         };
         if expected.is_empty() || !authx::ct_eq(&expected, &authx::hash_token(&q.token)) {
@@ -1399,7 +1399,7 @@ pub(crate) async fn mcp_login(
                     u.mcp_login_hash = Some(expected);
                 }
             }
-            return Err((StatusCode::UNAUTHORIZED, "lien invalide ou déjà utilisé".into()));
+            return Err((StatusCode::UNAUTHORIZED, "invalid or already used link".into()));
         }
         let target = ui_next_target(&cfg, &user_name, q.next.as_deref());
         let domain = cookie_domain(&cfg);
@@ -1419,7 +1419,7 @@ pub(crate) async fn mcp_login(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
     ) else {
-        return Err((StatusCode::UNAUTHORIZED, "lien invalide".to_string()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid link".to_string()));
     };
     let secure = secure_request(&headers);
     let cookie = authx::session_cookie(&session.id, secure, domain.as_deref());
@@ -1432,8 +1432,8 @@ pub(crate) async fn mcp_login(
     ))
 }
 
-/// Acceptation d'un magic link (invitation ou reset) : fixe le mot de
-/// passe et ouvre une session.
+/// Magic link acceptance (invite or reset): sets the password
+/// and opens a session.
 pub(crate) async fn accept_invite(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1442,7 +1442,7 @@ pub(crate) async fn accept_invite(
     if req.password.len() < 8 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "mot de passe trop court (8 caractères minimum)".into(),
+            "password too short (8 characters minimum)".into(),
         ));
     }
     // SEC-batch-2 (#70): the whole accept (hash consumption, password set,
@@ -1460,7 +1460,7 @@ pub(crate) async fn accept_invite(
             .users
             .iter_mut()
             .find(|u| u.name == user_name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
         let (old_hash, old_reset, old_tokens) =
             (user.password_hash.clone(), user.reset_token_hash.clone(), user.tokens.clone());
         let role = {
@@ -1486,7 +1486,7 @@ pub(crate) async fn accept_invite(
                     // (a token thief does not survive the reset).
                     user.tokens.clear();
                 }
-                _ => return Err((StatusCode::UNAUTHORIZED, "lien invalide".into())),
+                _ => return Err((StatusCode::UNAUTHORIZED, "invalid link".into())),
             }
             // SEC-batch-2 (#70, ac207): the hash is computed BEFORE the
             // write; on failure the consumption above (reset take, tokens
@@ -1514,7 +1514,7 @@ pub(crate) async fn accept_invite(
         })?;
         (user_name, role, domain, max_tokens)
     };
-    // M2 : (re)définir le mot de passe révoque les sessions existantes.
+    // M2: (re)setting the password revokes existing sessions.
     crate::sessions::revoke_all(&state, &user_name);
     // ac206: refuse the mint if the account vanished mid-flow.
     let Some(session) = crate::sessions::create(
@@ -1548,7 +1548,7 @@ pub(crate) async fn accept_invite(
     ))
 }
 
-// ---------- Sessions actives (révocables, B1a) ----------
+// ---------- Active sessions (revocable, B1a) ----------
 
 #[derive(Serialize)]
 pub struct PublicSession {
@@ -1560,7 +1560,7 @@ pub struct PublicSession {
     pub current: bool,
 }
 
-/// Sessions actives de l'utilisateur courant.
+/// Active sessions of the current user.
 pub(crate) async fn list_sessions(
     State(state): State<AppState>,
     identity: Identity,
@@ -1582,7 +1582,7 @@ pub(crate) async fn list_sessions(
     )
 }
 
-/// Révoque une session par id (les siennes uniquement).
+/// Revokes a session by id (their own only).
 /// SEC-100: `id` is the opaque handle from the listing — a raw cookie value
 /// is not accepted as a credential.
 pub(crate) async fn revoke_session(
@@ -1593,11 +1593,11 @@ pub(crate) async fn revoke_session(
     if crate::sessions::revoke_handle(&state, &identity.name, &id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err((StatusCode::NOT_FOUND, "session introuvable".to_string()))
+        Err((StatusCode::NOT_FOUND, "session not found".to_string()))
     }
 }
 
-/// « Me déconnecter partout » : révoque toutes les sessions du user.
+/// "Log me out everywhere": revokes all of the user's sessions.
 pub(crate) async fn logout_everywhere(
     State(state): State<AppState>,
     identity: Identity,
@@ -1613,7 +1613,7 @@ pub(crate) async fn logout_everywhere(
     )
 }
 
-// ---------- TOTP : setup, activation, désactivation (B1b) ----------
+// ---------- TOTP: setup, enable, disable (B1b) ----------
 
 #[derive(Deserialize)]
 pub struct TotpEnableRequest {
@@ -1627,7 +1627,7 @@ pub struct TotpDisableRequest {
     pub password: String,
 }
 
-/// Démarre le setup : secret en attente, retourné avec l'URI otpauth.
+/// Starts the setup: pending secret, returned with the otpauth URI.
 pub(crate) async fn totp_setup(
     State(state): State<AppState>,
     identity: Identity,
@@ -1641,7 +1641,7 @@ pub(crate) async fn totp_setup(
             .users
             .iter_mut()
             .find(|u| u.name == identity.name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
         if user.totp_secret.is_some() {
             return Err((StatusCode::CONFLICT, "2FA is already enabled".to_string()));
         }
@@ -1658,8 +1658,8 @@ pub(crate) async fn totp_setup(
     Ok(Json(serde_json::json!({ "secret": secret, "otpauth_uri": uri })))
 }
 
-/// Confirme le setup avec un code valide : active la 2FA et retourne les
-/// codes de récupération (affichés une seule fois).
+/// Confirms the setup with a valid code: enables 2FA and returns the
+/// recovery codes (shown once).
 pub(crate) async fn totp_enable(
     State(state): State<AppState>,
     identity: Identity,
@@ -1677,13 +1677,13 @@ pub(crate) async fn totp_enable(
             .users
             .iter_mut()
             .find(|u| u.name == identity.name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
         let pending = user
             .totp_pending_secret
             .clone()
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "aucun setup en cours".to_string()))?;
         let counter = authx::verify_totp(&pending, &req.code)
-            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "code invalide".to_string()))?;
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "invalid code".to_string()))?;
         let (old_secret, old_pending, old_counter, old_step_up, old_recovery) = (
             user.totp_secret.clone(),
             user.totp_pending_secret.clone(),
@@ -1716,7 +1716,7 @@ pub(crate) async fn totp_enable(
     })))
 }
 
-/// Désactive la 2FA (mot de passe exigé).
+/// Disables 2FA (password required).
 pub(crate) async fn totp_disable(
     State(state): State<AppState>,
     identity: Identity,
@@ -1734,7 +1734,7 @@ pub(crate) async fn totp_disable(
             .users
             .iter_mut()
             .find(|u| u.name == identity.name)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
         let (old_secret, old_step_up, old_pending, old_recovery) = (
             user.totp_secret.clone(),
             user.totp_step_up,
@@ -1757,10 +1757,10 @@ pub(crate) async fn totp_disable(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Information publique portée par un magic link (affichée sur la page
-/// d'acceptation). Le token EST le secret : rien de sensible n'est exposé,
-/// et ce renseigner l'identifiant permet aux gestionnaires de mot de passe
-/// d'associer le couple identifiant/mot de passe (best practice).
+/// Public info carried by a magic link (shown on the
+/// acceptance page). The token IS the secret: nothing sensitive is exposed, and
+/// entering the identifier lets password managers
+/// associate the username/password pair (best practice).
 #[derive(Deserialize)]
 pub struct AcceptInfoQuery {
     pub token: String,
@@ -1781,7 +1781,7 @@ pub(crate) async fn accept_info(
         .users
         .iter()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     Ok(Json(serde_json::json!({
         "purpose": purpose,
         "name": user.name,
@@ -1789,7 +1789,7 @@ pub(crate) async fn accept_info(
     })))
 }
 
-// ---------- Partage de pages privées (grants, ADR-0008) ----------
+// ---------- Private page sharing (grants, ADR-0008) ----------
 
 #[derive(Deserialize)]
 pub struct ShareTokenQuery {
@@ -1799,21 +1799,21 @@ pub struct ShareTokenQuery {
 #[derive(Deserialize)]
 pub struct ShareAcceptRequest {
     pub token: String,
-    /// Nouveau compte uniquement : nom d'utilisateur éditable (pré-rempli
-    /// depuis l'email) et mot de passe choisi par le destinataire.
+    /// New account only: editable username (pre-filled
+    /// from the email) and password chosen by the recipient.
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    /// "Se connecter" : une session valide existe déjà — on applique le
-    /// grant au compte de la session (et à l'email du lien), sans créer
-    /// de compte.
+    /// "Sign in": a valid session already exists — we apply the
+    /// grant to the session's account (and to the link's email), without creating
+    /// an account.
     #[serde(default)]
     pub use_current_session: Option<bool>,
 }
 
-/// Username suggéré depuis la partie locale de l'email (charset
-/// validate_name), suffixe numérique en cas de collision.
+/// Suggested username from the email's local part (charset
+/// validate_name), numeric suffix on collision.
 fn suggested_name(cfg: &crate::store::Config, email: &str) -> String {
     let local = email.split('@').next().unwrap_or("user");
     let mut base: String = local
@@ -1838,8 +1838,8 @@ fn suggested_name(cfg: &crate::store::Config, email: &str) -> String {
     base
 }
 
-/// Info portée par un lien de partage (rendue par le SPA).
-/// Ne divulgue que ce que le porteur du lien sait déjà : site + email.
+/// Info carried by a share link (rendered by the SPA).
+/// Only discloses what the link holder already knows: site + email.
 pub(crate) async fn share_info(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
@@ -1857,9 +1857,9 @@ pub(crate) async fn share_info(
             .map(|e| e.eq_ignore_ascii_case(&email))
             .unwrap_or(false)
     });
-    // AC-4.7 : connecté sous un AUTRE compte que le destinataire — la UI
-    // affichera un avertissement avant d'ouvrir (le lien ouvrira une session
-    // pour l'email destinataire, pas pour le compte courant).
+    // AC-4.7: logged in under ANOTHER account than the recipient — the UI
+    // will show a warning before opening (the link will open a session
+    // for the recipient email, not the current account).
     let current_user = identity
         .as_ref()
         .and_then(|id| cfg.auth.users.iter().find(|u| u.name == id.name))
@@ -1880,11 +1880,11 @@ pub(crate) async fn share_info(
     })))
 }
 
-/// Page publique /share/access?token=<magic> (ADR-0013) : le destinataire
-/// d'un partage d'app exposée y récupère son token d'accès API/MCP.
-/// Le token n'est JAMAIS renvoyé par l'API/MCP : il est révélé UNIQUEMENT
-/// ici, par rollout (bouton), et affiché une fois. Le magic link est validé
-/// SANS consommer le grant UI (la consommation reste sur /auth/share-accept).
+/// Public page /share/access?token=<magic> (ADR-0013): the recipient
+/// of an exposed-app share retrieves their API/MCP access token there.
+/// The token is NEVER returned by the API/MCP: it is revealed ONLY
+/// here, via rollout (button), and shown once. The magic link is validated
+/// WITHOUT consuming the UI grant (consumption stays on /auth/share-accept).
 pub(crate) async fn share_access_page(
     State(state): State<AppState>,
     Query(q): Query<ShareTokenQuery>,
@@ -1897,9 +1897,9 @@ pub(crate) async fn share_access_page(
     };
     let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
         .await
-        .map_err(|_| (StatusCode::GONE, "lien invalide".to_string()))?;
+        .map_err(|_| (StatusCode::GONE, "invalid link".to_string()))?;
     if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
-        return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
+        return Err((StatusCode::GONE, "invalid or already used link".into()));
     }
     let exposed = crate::api::sites::site_is_exposed_app_pub(&cfg, &user, &site).await;
     let html = format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -1931,8 +1931,8 @@ document.getElementById('b').onclick = async () => {{
     Ok(axum::response::Html(html))
 }
 
-/// Rollout du token scopé via la page publique (magic link en body) :
-/// mint/rotate le token « site#user#site#email », retourné UNE fois.
+/// Rollout of the scoped token via the public page (magic link in body):
+/// mint/rotate the "site#user#site#email" token, returned ONCE.
 pub(crate) async fn share_access_rollout(
     State(state): State<AppState>,
     Json(req): Json<ShareAcceptRequest>,
@@ -1945,15 +1945,15 @@ pub(crate) async fn share_access_rollout(
     };
     let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
         .await
-        .map_err(|_| (StatusCode::GONE, "lien invalide".to_string()))?;
+        .map_err(|_| (StatusCode::GONE, "invalid link".to_string()))?;
     if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
-        return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
+        return Err((StatusCode::GONE, "invalid or already used link".into()));
     }
     if !crate::api::sites::site_is_exposed_app_pub(&cfg, &user, &site).await {
-        return Err((StatusCode::BAD_REQUEST, "ce site n'expose pas d'API/MCP".into()));
+        return Err((StatusCode::BAD_REQUEST, "this site does not expose an API/MCP".into()));
     }
-    // Renouvelle tous les tokens scopés de ce partage (un par canal) et les
-    // retourne UNE fois sous forme de map canal -> token (jamais via l'API agent).
+    // Renews all scoped tokens of this share (one per channel) and
+    // returns them ONCE as a channel -> token map (never via the agent API).
     let mut out = serde_json::Map::new();
     {
         let prefix = format!("site#{user}#{site}#{email}#");
@@ -1981,7 +1981,7 @@ pub(crate) async fn share_access_rollout(
             }
         }
         if !any {
-            // Premier reveal : mint api + mcp.
+            // First reveal: mint api + mcp.
             let short = &email[..email.len().min(12)];
             for ch in ["api", "mcp"] {
                 if owner.tokens.len() >= max_tokens { break; }
@@ -2008,10 +2008,10 @@ pub(crate) async fn share_access_rollout(
     Ok(Json(serde_json::json!({ "tokens": out, "note": "shown once; previous values revoked" })))
 }
 
-/// Consommation d'un lien de partage (parcours 1 & 2 de l'ADR-0008) :
-/// compte existant -> session + grant + redirect ; pas de compte ->
-/// création (le lien EST l'invitation, email prouvé par le token) puis
-/// session + grant + redirect. One-shot : le nonce est consommé.
+/// Share link consumption (flows 1 & 2 of ADR-0008):
+/// existing account -> session + grant + redirect; no account ->
+/// creation (the link IS the invite, email proven by the token) then
+/// session + grant + redirect. One-shot: the nonce is consumed.
 #[axum::debug_handler]
 pub(crate) async fn share_accept(
     State(state): State<AppState>,
@@ -2024,14 +2024,14 @@ pub(crate) async fn share_accept(
     let Some((user, site, email, nonce)) = authx::verify_share(&secret, &req.token) else {
         return Err((StatusCode::UNAUTHORIZED, "invalid or expired link".into()));
     };
-    // Fail-fast : le lien est-il encore en attente ? (avant de créer un compte)
+    // Fail-fast: is the link still pending? (before creating an account)
     let (_, pending) = crate::deploy::site_shares(&cfg, None, &user, &site)
         .await
-        .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
+        .map_err(|_| (StatusCode::GONE, "invalid or already used link".into()))?;
     if !pending.iter().any(|p| p.eq_ignore_ascii_case(&email)) {
-        return Err((StatusCode::GONE, "lien invalide ou déjà utilisé".into()));
+        return Err((StatusCode::GONE, "invalid or already used link".into()));
     }
-    // « Se connecter avec mon compte » : session courante prioritaire.
+    // "Sign in with my account": the current session takes priority.
     let session_identity = if req.use_current_session.unwrap_or(false) {
         let cookie = headers
             .get(header::COOKIE)
@@ -2047,11 +2047,11 @@ pub(crate) async fn share_accept(
         None
     };
     if req.use_current_session.unwrap_or(false) && session_identity.is_none() {
-        return Err((StatusCode::UNAUTHORIZED, "session requise pour ce choix".into()));
+        return Err((StatusCode::UNAUTHORIZED, "session required for this choice".into()));
     }
-    // Compte existant (match email) ou création.
+    // Existing account (email match) or creation.
     let user_name = if let Some(id) = &session_identity {
-        // Grant aussi à l'email du compte connecté (s'il diffère du lien).
+        // Also grant to the connected account's email (if different from the link).
         let account_email = cfg
             .auth
             .users
@@ -2075,9 +2075,9 @@ pub(crate) async fn share_accept(
             let password = req
                 .password
                 .as_deref()
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "mot de passe requis pour créer le compte".into()))?;
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "password required to create the account".into()))?;
             if password.len() < 8 {
-                return Err((StatusCode::BAD_REQUEST, "mot de passe trop court (8 caractères minimum)".into()));
+                return Err((StatusCode::BAD_REQUEST, "password too short (8 characters minimum)".into()));
             }
             let name = req.name.clone().unwrap_or_else(|| suggested_name(&cfg, &email));
             crate::domain::validate_username(&name)
@@ -2145,14 +2145,14 @@ pub(crate) async fn share_accept(
         }
         })
     };
-    // Consomme le lien (nonce one-shot) et applique le grant.
-    // NB : cloner la config — jamais de garde RwLock à travers un await.
+    // Consume the link (one-shot nonce) and apply the grant.
+    // NB: clone the config — never hold a RwLock guard across an await.
     let cfg2 = state.cfg.read().expect("lock config").clone();
     let (_env, url) = crate::deploy::accept_share(&cfg2, &user, &site, &email, &nonce, extra_grant.as_deref())
         .await
-        .map_err(|_| (StatusCode::GONE, "lien invalide ou déjà utilisé".into()))?;
+        .map_err(|_| (StatusCode::GONE, "invalid or already used link".into()))?;
     crate::git::schedule_sync(&state);
-    // Session pour le destinataire : le lien fait office de magic login.
+    // Session for the recipient: the link acts as a magic login.
     let domain = cookie_domain(&state.cfg.read().expect("lock config"));
     // ac206: refuse the mint if the account vanished mid-flow.
     let Some(session) = crate::sessions::create(
@@ -2176,9 +2176,9 @@ pub(crate) async fn share_accept(
     ))
 }
 
-/// Interstitial servi par nginx (error_page 403) quand un visiteur tombe
-/// sur une page privée. Sans session : proposition de login avec retour
-/// automatique ; avec session non grantée : « pas d'accès ».
+/// Interstitial served by nginx (error_page 403) when a visitor lands
+/// on a private page. No session: login offer with redirect back
+/// automatic; with a non-granted session: "no access".
 pub(crate) async fn private_landing(
     State(state): State<AppState>,
     OptionalIdentity(identity): OptionalIdentity,
@@ -2204,13 +2204,13 @@ pub(crate) async fn private_landing(
             .replace('"', "&quot;")
     };
     let (title, body, action) = if identity.is_none() {
-        // Anonyme : page privée, bouton login avec retour (next).
+        // Anonymous: private page, login button with return (next).
         // SEC-100 (#100 review): a login form exists on the PLATFORM hosts
         // only (a namespace host redirects /panel there), so the href is
         // absolute — a relative link would land on a namespace 404. The
         // next return address is kept as-is.
         let next = site_url.clone().unwrap_or_else(|| {
-            // racine du namespace : retour sur la racine elle-même
+            // namespace root: redirect to the root itself
             let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
             format!("https://{}", host)
         });
@@ -2218,16 +2218,16 @@ pub(crate) async fn private_landing(
             "<a class=\"btn\" href=\"{}/panel?login=1&amp;next={}\">{}</a>",
             crate::api::platform_base(&cfg),
             esc(&urlencoding_compat(&next)),
-            if lang_fr { "Se connecter" } else { "Sign in" }
+            if lang_fr { "Se connecter" } else { "Sign in" } // no_french: allow — lang_fr (Accept-Language) branch of the server-rendered page, same role as ui/i18n-*.js
         );
         if lang_fr {
-            ("Page privée", format!("La page « {} » est privée. Connecte-toi pour la voir si tu y as accès.", esc(&site)), login)
+            ("Page privée", format!("La page « {} » est privée. Connecte-toi pour la voir si tu y as accès.", esc(&site)), login) // no_french: allow — lang_fr branch, see above
         } else {
             ("Private page", format!("The page \"{}\" is private. Sign in to view it if you have access.", esc(&site)), login)
         }
     } else {
         if lang_fr {
-            ("Pas d'accès", "Tu es connecté, mais cette page ne t'a pas été partagée. Demande à son propriétaire de t'inviter.".to_string(), String::new())
+            ("Pas d'accès", "Tu es connecté, mais cette page ne t'a pas été partagée. Demande à son propriétaire de t'inviter.".to_string(), String::new()) // no_french: allow — lang_fr branch, see above
         } else {
             ("No access", "You are signed in, but this page has not been shared with you. Ask its owner to share it with you.".to_string(), String::new())
         }
@@ -2244,7 +2244,7 @@ pub(crate) async fn private_landing(
     ))
 }
 
-/// Encodage minimal pour paramètre URL (query).
+/// Minimal encoding for a URL parameter (query).
 pub(crate) fn urlencoding_compat(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -2254,10 +2254,10 @@ pub(crate) fn urlencoding_compat(s: &str) -> String {
         .collect()
 }
 
-// ---------- Demandes d'invitation (un user ne peut pas inviter) ----------
-// Seul un admin invite. Un user qui veut partager une page avec un email
-// sans compte demande ici ; l'admin approuve (l'invite part alors au
-// nom du demandeur, traçabilité invited_by) ou rejette.
+// ---------- Invite requests (a user cannot invite) ----------
+// Only an admin invites. A user who wants to share a page with an email
+// without an account asks here; the admin approves (the invite then goes out
+// in the requester's name, traceability invited_by) or rejects.
 
 #[derive(Deserialize)]
 pub struct InviteRequestCreate {
@@ -2286,7 +2286,7 @@ fn request_out(r: &crate::store::InviteRequest) -> InviteRequestOut {
     }
 }
 
-/// Core de création de demande (partagé REST + MCP).
+/// Invite request creation core (shared REST + MCP).
 pub(crate) async fn create_invite_request_core(
     state: &AppState,
     requested_by: &str,
@@ -2295,7 +2295,7 @@ pub(crate) async fn create_invite_request_core(
 ) -> Result<InviteRequestOut, (StatusCode, String)> {
     let email = email.trim().to_lowercase();
     if !authx::validate_email(&email) {
-        return Err((StatusCode::BAD_REQUEST, "email invalide".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid email".into()));
     }
     // SEC-batch-2 (#70): the request is registered under the WRITE lock with
     // persist_or_revert (guards re-validated inside) — no read-clone/persist
@@ -2330,7 +2330,7 @@ pub(crate) async fn create_invite_request_core(
     Ok(out)
 }
 
-/// Un utilisateur (non-admin) demande l'invitation d'un email.
+/// A (non-admin) user requests an email's invite.
 pub(crate) async fn create_invite_request(
     State(state): State<AppState>,
     identity: Identity,
@@ -2340,7 +2340,7 @@ pub(crate) async fn create_invite_request(
     Ok(StatusCode::CREATED)
 }
 
-/// Demandes en attente (admin).
+/// Pending requests (admin).
 pub(crate) async fn list_invite_requests(
     _admin: AdminOnly,
     State(state): State<AppState>,
@@ -2351,15 +2351,15 @@ pub(crate) async fn list_invite_requests(
 
 #[derive(Deserialize)]
 pub struct ApproveRequest {
-    /// Username souhaité pour le compte créé (défaut : dérivé de l'email).
+    /// Desired username for the created account (default: derived from the email).
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
 }
 
-/// Core d'approbation (partagé REST + MCP). L'invite part au nom du
-/// DEMANDEUR (invited_by), pas de l'admin qui clique — trace demandée.
+/// Approval core (shared REST + MCP). The invite goes out in the name of the
+/// REQUESTER (invited_by), not the admin who clicked — requested trace.
 pub(crate) async fn approve_invite_core(
     state: &AppState,
     id: &str,
@@ -2374,7 +2374,7 @@ pub(crate) async fn approve_invite_core(
     let (out, email, invite_url) = {
         let mut cfg = state.cfg.write().expect("lock config");
         let Some(pos) = cfg.auth.invite_requests.iter().position(|r| r.id == id) else {
-            return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+            return Err((StatusCode::NOT_FOUND, "request not found".into()));
         };
         // SEC-batch-2 (#70, ac207): the request is CLONED here and removed
         // only on the success path — every error return below leaves the
@@ -2462,7 +2462,7 @@ pub(crate) async fn approve_invite_core(
     Ok(out)
 }
 
-/// Wrapper REST de l'approbation (admin).
+/// REST wrapper of the approval (admin).
 pub(crate) async fn approve_invite_request(
     State(state): State<AppState>,
     _admin: AdminOnly,
@@ -2482,7 +2482,7 @@ pub(crate) async fn approve_invite_request(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
-/// Rejet : la demande est retirée, rien n'est envoyé.
+/// Rejection: the request is withdrawn, nothing is sent.
 pub(crate) async fn reject_invite_request(
     _admin: AdminOnly,
     State(state): State<AppState>,
@@ -2502,7 +2502,7 @@ pub(crate) async fn reject_invite_request(
             .collect();
         cfg.auth.invite_requests.retain(|r| r.id != id);
         if cfg.auth.invite_requests.len() == before {
-            return Err((StatusCode::NOT_FOUND, "demande introuvable".into()));
+            return Err((StatusCode::NOT_FOUND, "request not found".into()));
         }
         super::persist_or_revert(&state, &mut cfg, |c| {
             for r in removed {
@@ -2523,22 +2523,22 @@ mod tests {
 
     use super::*;
 
-    /// forgot_gate (#33) : cooldown par identifiant, plafond 5/h, fenêtre
-    /// glissante 1 h. Timestamps injectés dans la map pour rester
-    /// déterministes — aucune attente réelle.
+    /// forgot_gate (#33): cooldown per identifier, cap 5/h, sliding
+    /// window 1 h. Timestamps injected into the map to stay
+    /// deterministic — no real waiting.
     #[test]
     fn forgot_gate_cooldown_and_cap() {
         FORGOT_RATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        assert!(forgot_gate("t:login", true), "première demande acceptée");
+        assert!(forgot_gate("t:login", true), "first request accepted");
         assert!(
             !forgot_gate("t:login", true),
-            "cooldown 60 s par identifiant"
+            "cooldown 60 s per identifier"
         );
         assert!(
             forgot_gate("t:login", false),
-            "sans cooldown (clé IP) : deux users derrière un même NAT passent"
+            "no cooldown (IP key): two users behind the same NAT get through"
         );
-        // Plafond horaire : clé forgée déjà saturée.
+        // Hourly cap: forged key already saturated.
         let now = authx::now_epoch();
         FORGOT_RATE
             .lock()
@@ -2549,13 +2549,13 @@ mod tests {
                     .map(|k| now - 100 - k)
                     .collect(),
             );
-        assert!(!forgot_gate("t:full", false), "plafond 5/h atteint");
-        // Fenêtre glissante : timestamps plus vieux qu'1 h → purgés.
+        assert!(!forgot_gate("t:full", false), "5/h cap reached");
+        // Sliding window: timestamps older than 1 h → purged.
         FORGOT_RATE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert("t:old".into(), vec![now - 3700; FORGOT_MAX_PER_HOUR]);
-        assert!(forgot_gate("t:old", true), "fenêtre expirée : nouvelle demande ok");
+        assert!(forgot_gate("t:old", true), "window expired: new request ok");
         FORGOT_RATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }

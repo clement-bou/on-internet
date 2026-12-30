@@ -1,23 +1,23 @@
-//! Stockage object (ADR-0011 phase 3) : buckets S3 par user.
+//! Object storage (ADR-0011 phase 3): S3 buckets per user.
 //!
-//! Garage (S3-compatible, tourné vers l'auto-hébergement) tourne sur le
-//! VPS de l'environnement par défaut. La plateforme pilote la CLI garage
-//! par SSH : ni les identifiants admin du store ni le rpc_secret ne
-//! transitent jamais par le processus — ils vivent dans garage.toml sur
-//! le VPS (0600), lu par la CLI distante.
+//! Garage (S3-compatible, self-hosting-oriented) runs on the
+//! VPS of the default environment. The platform drives the garage CLI
+//! over SSH: neither the store's admin credentials nor the rpc_secret
+//! ever transit through the process — they live in garage.toml on
+//! the VPS (0600), read by the remote CLI.
 //!
-//! Le registre `storage.buckets` de la config est la source de vérité de
-//! l'APPARTENANCE (le préfixe <user>- du nom complet serait ambigu à
-//! parser : les usernames contiennent des '-'). Le store S3 reste la
-//! source de vérité des DONNÉES ; une divergence est réconciliée à la
-//! suppression (bucket absent → entrée purgée).
+//! The `storage.buckets` registry of the config is the source of truth for
+//! OWNERSHIP (the <user>- prefix of the full name would be ambiguous to
+//! parse: usernames contain '-'). The S3 store remains the source of
+//! truth for the DATA; a divergence is reconciled at deletion
+//! (bucket absent -> entry purged).
 
 use anyhow::{anyhow, Context, Result};
 
 use crate::store::{AppState, BucketEntry, Config, Environment, S3KeyEntry};
 
-/// Le stockage est-il actif sur cette instance ? Exige un environnement
-/// VPS par défaut + un garage.toml configuré.
+/// Is storage active on this instance? Requires a default VPS
+/// environment + a configured garage.toml.
 pub fn storage_env(cfg: &Config) -> Result<&Environment> {
     let name = cfg
         .default_environment
@@ -27,24 +27,24 @@ pub fn storage_env(cfg: &Config) -> Result<&Environment> {
         .unwrap_or("")
         .to_string();
     if name.is_empty() {
-        return Err(anyhow!("stockage : aucun environnement par défaut"));
+        return Err(anyhow!("storage: no default environment"));
     }
     let env = cfg
         .environments
         .get(&name)
-        .ok_or_else(|| anyhow!("stockage : environnement {name} inconnu"))?;
+        .ok_or_else(|| anyhow!("storage: unknown environment {name}"))?;
     if env.type_ != "vps" || env.host.is_empty() {
-        return Err(anyhow!("stockage : nécessite un environnement VPS"));
+        return Err(anyhow!("storage: requires a VPS environment"));
     }
     if cfg.storage.garage_config.as_deref().unwrap_or("").is_empty() {
         return Err(anyhow!(
-            "stockage désactivé : configurez storage.garage_config (chemin du garage.toml sur le VPS)"
+            "storage disabled: set storage.garage_config (path of garage.toml on the VPS)"
         ));
     }
     Ok(env)
 }
 
-/// Nom court de bucket : DNS-safe, distinct du namespace user.
+/// Short bucket name: DNS-safe, distinct from the user namespace.
 pub fn validate_bucket_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 40
@@ -57,11 +57,11 @@ pub fn validate_bucket_name(name: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(anyhow!("nom de bucket invalide : 3-40 caractères [a-z0-9-]"))
+        Err(anyhow!("invalid bucket name: 3-40 characters [a-z0-9-]"))
     }
 }
 
-/// Commande garage distante : le binaire + garage.toml vivent sur le VPS.
+/// Remote garage command: the binary + garage.toml live on the VPS.
 async fn garage(
     env: &Environment,
     cfg: &Config,
@@ -94,10 +94,10 @@ async fn garage_cred(env: &Environment, cfg: &Config, args: &str, cred: &str) ->
         .with_context(|| format!("garage {args}"))
 }
 
-/// Crée un bucket pour un user : quota de NOMBRE d'abord, puis le bucket
-/// S3 avec sa QUOTA DE TAILLE (hard limit côté store, défaut 100 Mo).
-/// `site` lie le bucket à une app : la clé par app (F3, ADR-0015) n'ouvre
-/// que les buckets liés à son site ; la clé maître du user garde l'accès.
+/// Creates a bucket for a user: NUMBER quota first, then the
+/// S3 bucket with its SIZE quota (hard limit on the store side, default 100 MB).
+/// `site` links the bucket to an app: the per-app key (F3, ADR-0015) only
+/// opens the buckets linked to its site; the user's master key keeps access.
 pub async fn create_bucket(
     state: &AppState,
     owner: &str,
@@ -113,7 +113,7 @@ pub async fn create_bucket(
     let owned = cfg0.storage.buckets.iter().filter(|b| b.owner == owner).count();
     if owned >= cfg0.storage.max_buckets_per_user {
         return Err(anyhow!(
-            "quota de buckets atteint ({}/{}) — supprimez-en un avant",
+            "bucket quota reached ({}/{}) — delete one first",
             owned,
             cfg0.storage.max_buckets_per_user
         ));
@@ -123,11 +123,11 @@ pub async fn create_bucket(
     // name can never collide with an existing one either).
     let full_name = format!("{owner}.{name}");
     if cfg0.storage.buckets.iter().any(|b| b.full_name == full_name) {
-        return Err(anyhow!("ce bucket existe déjà"));
+        return Err(anyhow!("this bucket already exists"));
     }
-    // Quota AGRÉGÉ par user dérivé du PROFIL (ADR-0012) : chaque bucket
-    // reçoit min(cap par bucket, espace restant du user) — la somme des
-    // écritures est donc bornée durement par le quota du profil.
+    // AGGREGATE quota per user derived from the PROFILE (ADR-0012): each bucket
+    // gets min(per-bucket cap, the user's remaining space) — the sum of
+    // writes is thus hard-bounded by the profile quota.
     let cap_bytes = cfg0.storage.bucket_quota_mb * 1024 * 1024;
     let mut quota_bytes = cap_bytes;
     if let Some(user_quota) = cfg0
@@ -147,7 +147,7 @@ pub async fn create_bucket(
             .sum();
         if used >= user_quota {
             return Err(anyhow!(
-                "quota de stockage atteint ({} / {} Mo, profil) — libérez de l'espace ou changez de profil",
+                "storage quota reached ({} / {} MB, profile) — free up space or change profile",
                 used / (1024 * 1024),
                 user_quota / (1024 * 1024)
             ));
@@ -155,9 +155,9 @@ pub async fn create_bucket(
         quota_bytes = quota_bytes.min(user_quota - used);
     }
     garage(env, &cfg0, &format!("bucket create {}", crate::providers::vps::shq(&full_name))).await?;
-    // #14 : la clé S3 maître du user (créée à la demande) accède à SON
-    // bucket ; la clé par app aussi, si le bucket est lié à son site et
-    // que la clé existe déjà (sinon ce sera fait à sa création, F3).
+    // #14: the user's master S3 key (created on demand) accesses THEIR
+    // bucket; the per-app key too, if the bucket is linked to its site and
+    // the key already exists (otherwise it will be at its creation, F3).
     ensure_user_key(state, owner).await?;
     allow_key_on_bucket(state, owner, &full_name).await?;
     if let Some(s) = site {
@@ -191,13 +191,13 @@ pub async fn create_bucket(
         if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
             c.storage.buckets.retain(|b| b.full_name != entry.full_name);
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
     }
     Ok(entry)
 }
 
-/// Buckets d'un user (tous si `None`) — lecture du registre.
+/// A user's buckets (all if `None`) — registry read.
 pub fn list_buckets(cfg: &Config, owner: Option<&str>) -> Vec<BucketEntry> {
     cfg.storage
         .buckets
@@ -207,21 +207,21 @@ pub fn list_buckets(cfg: &Config, owner: Option<&str>) -> Vec<BucketEntry> {
         .collect()
 }
 
-/// Lie (ou délie) un bucket à un site/app (F3, ADR-0015) : registre +
-/// grant/deny de la clé par app côté garage. `site = None` délie ET
-/// révoque l'accès de la clé par app (deny explicite).
-/// #34 — Garde-fou (incident 2026-11-01) : déplacer ou délier un bucket
-/// d'une app VIVANTE lui casse son stockage — sa clé S3 est deny au
-/// passage et son conteneur écrit dans le vide. Matrice de décision pure,
-/// testée en unit ; le déplacement d'un lien dangling (site supprimé)
-/// reste libre : c'est la réconciliation.
+/// Links (or unlinks) a bucket to a site/app (F3, ADR-0015): registry +
+/// grant/deny of the per-app key on the garage side. `site = None` unlinks AND
+/// revokes the per-app key's access (explicit deny).
+/// #34 — Guardrail (incident 2026-11-01): moving or unlinking a bucket
+/// of a LIVE app breaks its storage — its S3 key is denied in passing and
+/// its container writes into the void. Pure decision matrix,
+/// unit-tested; moving a dangling link (site deleted)
+/// stays free: that is the reconciliation.
 pub fn bucket_move_requires_force(
     old_site: Option<&str>,
     new_site: Option<&str>,
     old_site_live: bool,
 ) -> bool {
     if old_site == new_site {
-        return false; // re-lien identique : no-op sûr
+        return false; // identical re-link: safe no-op
     }
     old_site.is_some() && old_site_live
 }
@@ -248,15 +248,15 @@ pub async fn link_bucket_site(
         .find(|b| b.owner == owner && b.name == name)
         .cloned()
     else {
-        return Err(anyhow!("bucket introuvable"));
+        return Err(anyhow!("bucket not found"));
     };
     if entry.owner != owner {
-        return Err(anyhow!("accès refusé : bucket d'un autre utilisateur"));
+        return Err(anyhow!("access denied: bucket of another user"));
     }
     let full_name = entry.full_name.clone();
     let old_site = entry.site.clone();
-    // #34 — un agent qui « emprunte » un bucket déjà lié casse l'app
-    // propriétaire sans s'en rendre compte : refus sans force explicite.
+    // #34 — an agent that "borrows" an already-linked bucket breaks the
+    // owning app without noticing: refusal without explicit force.
     let old_live = match old_site.as_deref() {
         Some(old) if old != site.unwrap_or("") => crate::providers::vps::site_meta(env, owner, old)
             .await
@@ -268,11 +268,11 @@ pub async fn link_bucket_site(
     if !force && bucket_move_requires_force(old_site.as_deref(), site, old_live) {
         let old = old_site.unwrap_or_default();
         return Err(anyhow!(
-            "ce bucket est lié à l'app « {old} » — passez force:true pour le déplacer (l'app « {old} » perdra son accès S3)"
+            "this bucket is linked to the app \"{old}\" — pass force:true to move it (app \"{old}\" loses its S3 access)"
         ));
     }
-    // Révoque l'ancienne liaison (deny explicite : la clé par app de
-    // l'ancien site ne doit plus ouvrir ce bucket).
+    // Revoke the old link (explicit deny: the old site's per-app key
+    // must no longer open this bucket).
     if let Some(old) = old_site.as_deref() {
         if old != site.unwrap_or("") {
             if let Some(k) = cfg0
@@ -304,7 +304,7 @@ pub async fn link_bucket_site(
             .find(|b| b.full_name == full_name)
         {
             Some(b) => b,
-            None => return Err(anyhow!("bucket introuvable")),
+            None => return Err(anyhow!("bucket not found")),
         };
         let old_link = b.site.clone();
         b.site = site.map(str::to_string);
@@ -314,21 +314,21 @@ pub async fn link_bucket_site(
                 b.site = old_link;
             }
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
         entry
     };
-    // Nouvelle liaison : grant la clé par app si elle existe déjà (sinon
-    // ce sera fait à sa création).
+    // New link: grant the per-app key if it already exists (otherwise
+    // it will be at its creation).
     if let Some(s) = site {
         let _ = allow_app_key_on_bucket(state, owner, s, &full_name).await;
     }
     Ok(entry)
 }
 
-/// Supprime un bucket : le store d'abord (données), puis le registre.
-/// Si le bucket a déjà disparu du store, l'entrée est purgée quand même
-/// (réconciliation) — la suppression reste idempotente.
+/// Deletes a bucket: the store first (data), then the registry.
+/// If the bucket has already disappeared from the store, the entry is purged
+/// anyway (reconciliation) — deletion stays idempotent.
 pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<()> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let env = storage_env(&cfg0)?;
@@ -340,10 +340,10 @@ pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<
         .find(|b| b.owner == owner && b.name == name)
         .cloned()
     else {
-        return Err(anyhow!("bucket introuvable"));
+        return Err(anyhow!("bucket not found"));
     };
     if entry.owner != owner {
-        return Err(anyhow!("accès refusé : bucket d'un autre utilisateur"));
+        return Err(anyhow!("access denied: bucket of another user"));
     }
     let full_name = entry.full_name.clone();
     garage(
@@ -364,7 +364,7 @@ pub async fn delete_bucket(state: &AppState, owner: &str, name: &str) -> Result<
         if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
             c.storage.buckets.push(entry);
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
     }
     Ok(())
@@ -430,15 +430,15 @@ mod tests {
         // DISTINCT garage key aliases (and can never grant through or
         // revoke each other's key).
         assert_ne!(app_key_name("mia", "blog-x"), app_key_name("mia-blog", "x"));
-        // owner/site sont validés DNS-safe avant l'appel : un nom hostile
-        // ne peut pas injecter d'arguments CLI garage.
+        // owner/site are validated DNS-safe before the call: a hostile name
+        // cannot inject garage CLI arguments.
         assert!(crate::domain::validate_name("bad name").is_err());
         assert!(crate::domain::validate_name("../x").is_err());
     }
 
     #[test]
     fn legacy_config_without_app_keys_deserializes() {
-        // F3 : les configs pré-existantes (sans app_keys) restent lisibles.
+        // F3: pre-existing configs (without app_keys) stay readable.
         let cfg: crate::store::Config =
             serde_yaml::from_str(include_str!("../config.yaml.example")).unwrap();
         assert!(cfg.storage.app_keys.is_empty());
@@ -446,8 +446,8 @@ mod tests {
 
     #[test]
     fn legacy_bucket_entry_without_site_deserializes() {
-        // F3 : un bucket pré-F3 n'a pas de champ site -> None (gestion
-        // par la clé maître uniquement).
+        // F3: a pre-F3 bucket has no site field -> None (managed
+        // by the master key only).
         let e: crate::store::BucketEntry = serde_yaml::from_str(
             "full_name: clement-todo-data\nname: todo-data\nowner: clement\ncreated_at: 1\n",
         )
@@ -455,35 +455,35 @@ mod tests {
         assert_eq!(e.site, None);
     }
 
-    /// #34 — matrice du garde-fou : seul le déplacement/déliaison d'un
-    /// bucket lié à une app VIVANTE exige force. Re-lien identique et
-    /// lien dangling (site supprimé) passent librement (réconciliation).
+    /// #34 — guardrail matrix: only moving/unlinking a bucket linked
+    /// to a LIVE app requires force. Identical re-link and
+    /// dangling link (site deleted) pass freely (reconciliation).
     #[test]
     fn bucket_move_requires_force_matrix() {
-        // Re-lien identique : jamais de force.
+        // Identical re-link: never any force.
         assert!(!bucket_move_requires_force(Some("todo"), Some("todo"), true));
         assert!(!bucket_move_requires_force(None, None, false));
-        // Déplacement/déliaison depuis une app vivante : force exigée.
+        // Moving/unlinking from a live app: force required.
         assert!(bucket_move_requires_force(Some("todo"), Some("autre"), true));
         assert!(bucket_move_requires_force(Some("todo"), None, true));
-        // Lien dangling (site supprimé) : réconciliation libre.
+        // Dangling link (site deleted): free reconciliation.
         assert!(!bucket_move_requires_force(Some("mort"), Some("todo"), false));
         assert!(!bucket_move_requires_force(Some("mort"), None, false));
-        // Bucket jamais lié : libre.
+        // Never-linked bucket: free.
         assert!(!bucket_move_requires_force(None, Some("todo"), false));
     }
 
     #[test]
     fn bucket_names_validated() {
         assert!(validate_bucket_name("todo-data").is_ok());
-        assert!(validate_bucket_name("ab").is_err(), "trop court");
+        assert!(validate_bucket_name("ab").is_err(), "too short");
         assert!(validate_bucket_name("a-b-c").is_ok());
-        assert!(validate_bucket_name("UPPER").is_err(), "minuscules only");
-        assert!(validate_bucket_name("-abc").is_err(), "tiret initial");
-        assert!(validate_bucket_name("abc-").is_err(), "tiret final");
-        assert!(validate_bucket_name("a b").is_err(), "pas d'espace");
-        assert!(validate_bucket_name(&"x".repeat(41)).is_err(), "trop long");
-        assert!(validate_bucket_name("../etc").is_err(), "pas de traversal");
+        assert!(validate_bucket_name("UPPER").is_err(), "lowercase only");
+        assert!(validate_bucket_name("-abc").is_err(), "leading dash");
+        assert!(validate_bucket_name("abc-").is_err(), "trailing dash");
+        assert!(validate_bucket_name("a b").is_err(), "no space");
+        assert!(validate_bucket_name(&"x".repeat(41)).is_err(), "too long");
+        assert!(validate_bucket_name("../etc").is_err(), "no traversal");
     }
 
     #[test]
@@ -495,9 +495,9 @@ mod tests {
     }
 }
 
-/// Usage réel (octets) de CHAQUE bucket du registre — une seule passe SSH
-/// sur la CLI garage (bucket info par bucket). Les tailles garage sont en
-/// unités décimales : « 12.3 MB » = 12.3e6 octets.
+/// Actual usage (bytes) of EVERY bucket in the registry — a single SSH
+/// pass over the garage CLI (bucket info per bucket). Garage sizes are in
+/// decimal units: "12.3 MB" = 12.3e6 bytes.
 pub async fn buckets_usage(cfg: &Config) -> Result<std::collections::BTreeMap<String, u64>> {
     use std::collections::BTreeMap;
     let env = storage_env(cfg)?;
@@ -530,9 +530,9 @@ pub async fn buckets_usage(cfg: &Config) -> Result<std::collections::BTreeMap<St
     Ok(map)
 }
 
-/// « Size: 12.3 MB (12.9 MB) » -> 12.3e6 octets. Les affichages garage
-/// portent la valeur décimale puis la binaire entre parenthèses — on ne
-/// garde que la première paire valeur+unité.
+/// "Size: 12.3 MB (12.9 MB)" -> 12.3e6 bytes. Garage displays
+/// carry the decimal value then the binary one in parentheses — we only
+/// keep the first value+unit pair.
 pub fn parse_human_size(text: &str) -> u64 {
     let mut value = 0.0f64;
     let mut unit = 1u64;
@@ -544,8 +544,8 @@ pub fn parse_human_size(text: &str) -> u64 {
             value = n;
             continue;
         }
-        // Seuls les vrais tokens d'unité comptent (« kB », « MB »…) —
-        // « Size: » et autres labels sont ignorés.
+        // Only real unit tokens count ("kB", "MB"...) —
+        // "Size:" and other labels are ignored.
         let u = tok.strip_suffix('B').unwrap_or(tok);
         let next = match u {
             "K" | "k" => Some(1_000u64),
@@ -563,21 +563,21 @@ pub fn parse_human_size(text: &str) -> u64 {
     (value * unit as f64) as u64
 }
 
-/// Quota de stockage TOTAL d'un user : max_buckets * bucket_quota_mb.
+/// TOTAL storage quota of a user: max_buckets * bucket_quota_mb.
 pub fn user_storage_quota(cfg: &Config) -> u64 {
     cfg.storage.max_buckets_per_user as u64 * cfg.storage.bucket_quota_mb * 1024 * 1024
 }
 
-// ---------- Clés S3 par user (#14) ----------
+// ---------- S3 keys per user (#14) ----------
 //
-// Option du mode VPS standalone : si le stockage est configuré
-// (storage.garage_config), CHAQUE app reçoit les credentials S3 de son
-// owner dans son environnement (S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY
-// [+S3_BUCKET_NAME? non : l'app liste ses buckets]). Sans stockage
-// configuré, aucune injection — l'option est OFF par défaut.
+// VPS standalone mode option: if storage is configured
+// (storage.garage_config), EVERY app receives its owner's S3 credentials
+// in its environment (S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY
+// [+S3_BUCKET_NAME? no: the app lists its buckets]). Without storage
+// configured, no injection — the option is OFF by default.
 
-/// La clé S3 d'un user (réutilisée), créée à la première app s'il
-/// n'en a pas. Sortie de `garage key create` :
+/// A user's S3 key (reused), created at the first app if they
+/// have none. Output of `garage key create`:
 ///   Key ID:       GKxxxxxxxx
 ///   Secret key:   <hex>
 pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry> {
@@ -591,12 +591,12 @@ pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry
     let access = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Key ID:").map(str::trim))
-        .ok_or_else(|| anyhow!("garage key create : Key ID introuvable"))?
+        .ok_or_else(|| anyhow!("garage key create: Key ID not found"))?
         .to_string();
     let secret = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Secret key:").map(str::trim))
-        .ok_or_else(|| anyhow!("garage key create : Secret key introuvable"))?
+        .ok_or_else(|| anyhow!("garage key create: Secret key not found"))?
         .to_string();
     let entry = S3KeyEntry {
         owner: owner.to_string(),
@@ -604,10 +604,10 @@ pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry
         secret_key: Some(secret),
         created_at: crate::authx::now_epoch(),
     };
-    // La clé est NOUVELLE : Garage scope les permissions PAR BUCKET, or les
-    // buckets déjà créés par ce user référencent l'ancienne clé. Sans ce
-    // re-grant, une clé recréée (audit, rotation) coupe l'accès S3 de TOUTES
-    // les apps existantes (vu en prod : PutObject AccessDenied).
+    // The key is NEW: Garage scopes permissions PER BUCKET, but the
+    // buckets already created by this user reference the old key. Without this
+    // re-grant, a recreated key (audit, rotation) cuts S3 access for ALL
+    // existing apps (seen in prod: PutObject AccessDenied).
     let owned: Vec<String> = cfg0
         .storage
         .buckets
@@ -638,15 +638,15 @@ pub async fn ensure_user_key(state: &AppState, owner: &str) -> Result<S3KeyEntry
         if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
             c.storage.user_keys.retain(|k| k.access_key != entry.access_key);
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
     }
-    tracing::info!("clé S3 créée pour {owner}");
+    tracing::info!("S3 key created for {owner}");
     Ok(entry)
 }
 
-/// Accorde la clé du user sur son nouveau bucket (read + write) — Garage
-/// scope les clés PAR BUCKET, pas par préfixe.
+/// Grants the user's key on their new bucket (read + write) — Garage
+/// scopes keys PER BUCKET, not by prefix.
 pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str) -> Result<()> {
     let cfg = state.cfg.read().expect("lock config").clone();
     let entry = cfg
@@ -654,7 +654,7 @@ pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str)
         .user_keys
         .iter()
         .find(|k| k.owner == owner)
-        .ok_or_else(|| anyhow!("clé S3 absente pour {owner}"))?;
+        .ok_or_else(|| anyhow!("S3 key missing for {owner}"))?;
     let env = storage_env(&cfg)?;
     // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
     garage_cred(
@@ -667,17 +667,17 @@ pub async fn allow_key_on_bucket(state: &AppState, owner: &str, full_name: &str)
     Ok(())
 }
 
-// ---------- Clés S3 PAR APP (F3, audit 2026-10-30 / ADR-0015) ----------
+// ---------- S3 keys PER APP (F3, audit 2026-10-30 / ADR-0015) ----------
 //
-// Une app ne doit ouvrir que les buckets LIÉS à son site. Chaque app
-// reçoit sa propre clé garage `oi-app-<owner>-<site>`, granted read/write
-// sur les buckets `site == Some(site)` du owner. La clé maître du user
-// (user_keys) reste pour la gestion (panel, autres buckets). Les deux
-// chemins de grant se recouvrent sans course :
-// - clé créée APRÈS des buckets : grant sur les buckets du site existants ;
-// - bucket créé APRÈS la clé : grant dans create_bucket.
+// An app must only open the buckets LINKED to its site. Each app
+// gets its own garage key `oi-app-<owner>-<site>`, granted read/write
+// on the owner's buckets with `site == Some(site)`. The user's master key
+// (user_keys) remains for management (panel, other buckets). The two
+// grant paths overlap without racing:
+// - key created AFTER buckets: grant on the site's existing buckets ;
+// - bucket created AFTER the key: grant in create_bucket.
 
-/// Nom garage de la clé d'une app.
+/// Garage name of an app's key.
 /// SEC-99 (#99, ac199): `.` join — owner and site are both `[a-z0-9-]`, so
 /// the `.` separator makes the name unambiguous: two accounts whose
 /// (owner, site) pairs join to the same `-` string can never mint the same
@@ -687,17 +687,17 @@ pub fn app_key_name(owner: &str, site: &str) -> String {
     format!("oi-app-{owner}.{site}")
 }
 
-/// La clé S3 d'une app (réutilisée), créée à la première demande.
+/// An app's S3 key (reused), created at the first request.
 fn parse_key_output(out: &str) -> Result<(String, String)> {
     let access = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Key ID:").map(str::trim))
-        .ok_or_else(|| anyhow!("garage key create : Key ID introuvable"))?
+        .ok_or_else(|| anyhow!("garage key create: Key ID not found"))?
         .to_string();
     let secret = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Secret key:").map(str::trim))
-        .ok_or_else(|| anyhow!("garage key create : Secret key introuvable"))?
+        .ok_or_else(|| anyhow!("garage key create: Secret key not found"))?
         .to_string();
     Ok((access, secret))
 }
@@ -729,7 +729,7 @@ pub async fn ensure_app_key(
     )
     .await?;
     let (access, secret) = parse_key_output(&out)?;
-    // La clé est NOUVELLE : grant sur les buckets du site déjà existants.
+    // The key is NEW: grant on the site's already-existing buckets.
     let linked: Vec<String> = cfg0
         .storage
         .buckets
@@ -773,16 +773,16 @@ pub async fn ensure_app_key(
         if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
             c.storage.app_keys.retain(|k| k.access_key != entry.access_key);
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
     }
-    tracing::info!("clé S3 par app créée pour {owner}/{site}");
+    tracing::info!("per-app S3 key created for {owner}/{site}");
     Ok(entry)
 }
 
-/// Grant la clé d'une app sur un bucket lié (si la clé existe déjà).
-/// Best effort : la clé sera créée (et granted) au prochain déploiement
-/// de l'app si elle n'existe pas encore.
+/// Grants an app's key on a linked bucket (if the key already exists).
+/// Best effort: the key will be created (and granted) at the app's next
+/// deploy if it does not exist yet.
 pub async fn allow_app_key_on_bucket(
     state: &AppState,
     owner: &str,
@@ -796,7 +796,7 @@ pub async fn allow_app_key_on_bucket(
         .iter()
         .find(|k| k.owner == owner && k.site == site)
     else {
-        return Ok(()); // pas encore de clé : rien à faire
+        return Ok(()); // no key yet: nothing to do
     };
     let env = storage_env(&cfg)?;
     // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
@@ -904,9 +904,9 @@ fn s3_env_pairs(
         ("S3_SECRET_KEY".into(), secret),
         ("S3_REGION".into(), "on-internet".into()),
     ];
-    // Bucket lié au site -> S3_BUCKET (nom complet <user>-<name>). Évite le
-    // piège du nom deviné : sans ça, les apps inventent un nom de bucket
-    // et tombent en NoSuchBucket (constaté sur l'app todo, 2026-11-01).
+    // Bucket linked to the site -> S3_BUCKET (full name <user>-<name>). Avoids the
+    // guessed-name trap: without it, apps invent a bucket name
+    // and fall into NoSuchBucket (seen on the todo app, 2026-11-01).
     if let Some(b) = cfg
         .storage
         .buckets
@@ -918,9 +918,9 @@ fn s3_env_pairs(
     Some(env)
 }
 
-/// Révoque la clé S3 d'une app (suppression du site, conversion en
-/// statique) : le store puis le registre. Idempotent. Best effort — la
-/// clé garage perdue du store sera purgée par réconciliation manuelle.
+/// Revokes an app's S3 key (site deletion, conversion to
+/// static): the store then the registry. Idempotent. Best effort — the
+/// garage key lost from the store will be purged by manual reconciliation.
 pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result<()> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let Some(entry) = cfg0
@@ -933,9 +933,9 @@ pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result
         return Ok(());
     };
     if let Ok(env) = storage_env(&cfg0) {
-        // `podman network rm -f` (exécuté juste avant, à la suppression du
-        // site) fait flapper le port publié rootlessport de oi-garage ~5 s :
-        // on réessaie avec backoff au lieu de laisser une clé orpheline.
+        // `podman network rm -f` (run just before, at site deletion)
+        // flaps oi-garage's published rootlessport for ~5 s:
+        // we retry with backoff instead of leaving an orphan key.
         let mut last_err = None;
         for attempt in 0..4u32 {
             // E5-S1b (#83): the key id goes via stdin, never the ssh argv.
@@ -952,14 +952,14 @@ pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!("key delete garage tentative {attempt} échouée ({owner}/{site}) : {e:#}");
+                    tracing::warn!("garage key delete attempt {attempt} failed ({owner}/{site}): {e:#}");
                     last_err = Some(e);
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 }
             }
         }
         if last_err.is_some() {
-            tracing::warn!("key delete garage définitivement échoué ({owner}/{site}) — clé orpheline à purger manuellement");
+            tracing::warn!("garage key delete permanently failed ({owner}/{site}) — orphaned key to purge manually");
         }
     }
     // PR #69 round-2 fix (R1/N1): purge the registry under the WRITE lock
@@ -973,7 +973,7 @@ pub async fn delete_app_key(state: &AppState, owner: &str, site: &str) -> Result
         if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
             c.storage.app_keys.push(entry);
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
     }
     Ok(())
@@ -1021,8 +1021,8 @@ pub async fn delete_app_key_if_minted(
     true
 }
 
-/// Supprime la clé S3 d'un user (suppression du compte) : le store puis
-/// le registre — clé maître ET clés par app. Idempotent.
+/// Deletes a user's S3 key (account deletion): the store then
+/// the registry — master key AND per-app keys. Idempotent.
 pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
     let cfg0 = state.cfg.read().expect("lock config").clone();
     let Some(entry) = cfg0.storage.user_keys.iter().find(|k| k.owner == owner).cloned() else {
@@ -1055,7 +1055,7 @@ pub async fn delete_user_key(state: &AppState, owner: &str) -> Result<()> {
                 c.storage.app_keys.push(k);
             }
         }) {
-            return Err(anyhow!("persistance config : {e}"));
+            return Err(anyhow!("config persist: {e}"));
         }
     }
     Ok(())

@@ -1,4 +1,4 @@
-//! Users, rôles, tokens d'agents et quotas.
+//! Users, roles, agent tokens and quotas.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -29,7 +29,7 @@ pub struct PublicToken {
     pub name: String,
     pub created_at: Option<i64>,
     pub last_used_at: Option<i64>,
-    /// Fin de vie du token (#11) : affichée dans la UI, aucun token
+    /// Token end of life (#11): shown in the UI, no token
     /// permanent.
     pub expires_at: Option<i64>,
 }
@@ -46,27 +46,27 @@ pub struct PublicUser {
     pub totp_enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required_totp: bool,
-    /// Traçabilité : qui a invité ce compte.
+    /// Traceability: who invited this account.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invited_by: Option<String>,
-    /// Usage de stockage S3 du user (octets) — None si store indisponible.
+    /// User's S3 storage usage (bytes) — None if store unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_used_bytes: Option<u64>,
-    /// Quota de stockage total du user, dérivé de son PROFIL (ADR-0012).
+    /// Total storage quota of the user, derived from their PROFILE (ADR-0012).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_quota_bytes: Option<u64>,
-    /// Profil de quotas assigné (ADR-0012) — None = profil par défaut.
+    /// Assigned quota profile (ADR-0012) — None = default profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Quota de sites statiques effectif. None = illimité.
+    /// Effective static site quota. None = unlimited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_sites_effective: Option<usize>,
-    /// Quota d'apps effectif (profil). None = illimité. (ADR-0013)
+    /// Effective app quota (profile). None = unlimited. (ADR-0013)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_apps_effective: Option<usize>,
     /// Sessions actives (cookies serveur valides).
     pub sessions_count: usize,
-    /// Nombre de sites possédés.
+    /// Number of owned sites.
     pub sites_count: usize,
 }
 
@@ -83,20 +83,20 @@ pub struct TokenCreated {
     pub token: String,
 }
 
-// ---------- Users et tokens d'agents ----------
+// ---------- Users and agent tokens ----------
 
 pub(crate) async fn list_users(State(state): State<AppState>, _admin: AdminOnly) -> Json<Vec<PublicUser>> {
     let cfg = state.cfg.read().expect("lock config").clone();
-    // Métriques de stockage (une seule passe SSH pour tous les buckets) :
-    // usage par user pour la barre « % du quota », comme pour les sites.
+    // Storage metrics (a single SSH pass for all buckets):
+    // per-user usage for the "% of quota" bar, as for sites.
     let usage: std::collections::BTreeMap<String, u64> =
         crate::storage::buckets_usage(&cfg)
             .await
             .unwrap_or_default()
             .iter()
             .map(|(full, used)| {
-                // <owner>-<name> : le owner est l'entrée du registre la plus
-                // fiable — on mappe full_name -> owner via le registre.
+                // <owner>-<name>: the owner is the most reliable registry entry —
+                // we map full_name -> owner via the registry.
                 let owner = cfg
                     .storage
                     .buckets
@@ -159,10 +159,10 @@ pub(crate) async fn create_user(
 ) -> Result<(StatusCode, Json<CreatedUser>), (StatusCode, String)> {
     let role = req.role.unwrap_or_else(|| ROLE_USER.to_string());
     if role != ROLE_ADMIN && role != ROLE_USER {
-        return Err((StatusCode::BAD_REQUEST, format!("rôle inconnu: {role}")));
+        return Err((StatusCode::BAD_REQUEST, format!("unknown role: {role}")));
     }
-    // LOW-13/L6 : mêmes règles que les noms de sites — le nom d'utilisateur
-    // finit dans les URLs de magic link, les logs et les chemins de session.
+    // LOW-13/L6: same rules as site names — the username
+    // ends up in magic link URLs, logs and session paths.
     if let Err(e) = crate::domain::validate_username(req.name.trim()) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
@@ -192,7 +192,7 @@ pub(crate) async fn create_user(
         token_hash: None,
         reset_token_hash: None,
         mcp_login_hash: None,
-        max_sites: None, // le PROFIL décide (ADR-0012)
+        max_sites: None, // the PROFILE decides (ADR-0012)
         profile: None,
         totp_secret: None,
         totp_pending_secret: None,
@@ -213,7 +213,7 @@ pub(crate) async fn create_user(
     // admin can no longer resurrect `role: admin` via this path).
     let mut cfg = state.cfg.write().expect("lock config");
     if cfg.auth.users.iter().any(|u| u.name == user.name) {
-        return Err((StatusCode::CONFLICT, "cet utilisateur existe déjà".into()));
+        return Err((StatusCode::CONFLICT, "this user already exists".into()));
     }
     // SEC-99 (#99, ac202): a name freed by a deleted account is only
     // reusable once it owns nothing — buckets, S3 keys or vault secrets.
@@ -248,7 +248,7 @@ pub(crate) async fn delete_user(
     if name == admin.0.name {
         return Err((
             StatusCode::BAD_REQUEST,
-            "impossible de se supprimer soi-même".into(),
+            "cannot delete yourself".into(),
         ));
     }
     // PR #69 review fix (R1): hold the WRITE lock across removal and the
@@ -265,7 +265,7 @@ pub(crate) async fn delete_user(
             .cloned()
             .collect();
         if removed.is_empty() {
-            return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
+            return Err((StatusCode::NOT_FOUND, "user not found".into()));
         }
         cfg.auth.users.retain(|u| u.name != name);
         // PR #69 round-2 (N1): a failed disk write reverts the live change too.
@@ -278,8 +278,8 @@ pub(crate) async fn delete_user(
     // #115 (ac197): every session of the deleted name dies with the account —
     // a session cookie must never open a recreated account of the same name.
     crate::sessions::revoke_all(&state, &name);
-    // #14 : la clé S3 du compte supprimé est révoquée côté store (les
-    // buckets restent, administrables par l'admin).
+    // #14: the deleted account's S3 key is revoked on the store side (the
+    // buckets remain, manageable by the admin).
     let _ = crate::storage::delete_user_key(&state, &name).await;
     // E5 (#28, ac83): the deleted user's secrets are purged — grants and
     // podman secrets removed, ciphertexts destroyed, each audited.
@@ -294,7 +294,7 @@ pub(crate) async fn delete_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Liste les tokens d'un user (soi-même, ou admin pour autrui).
+/// Lists a user's tokens (themselves, or admin for others).
 pub(crate) async fn list_tokens(
     State(state): State<AppState>,
     identity: Identity,
@@ -303,7 +303,7 @@ pub(crate) async fn list_tokens(
     if identity.name != name && !identity.is_admin() {
         return Err((
             StatusCode::FORBIDDEN,
-            "privilèges admin requis pour lister les tokens d'un autre utilisateur".into(),
+            "admin privileges required to list another user's tokens".into(),
         ));
     }
     let cfg = state.cfg.read().expect("lock config");
@@ -312,7 +312,7 @@ pub(crate) async fn list_tokens(
         .users
         .iter()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     Ok(Json(
         user.tokens
             .iter()
@@ -326,7 +326,7 @@ pub(crate) async fn list_tokens(
     ))
 }
 
-/// Crée un token d'agent pour un user (soi-même, ou admin pour autrui).
+/// Creates an agent token for a user (themselves, or admin for others).
 pub(crate) async fn create_token(
     State(state): State<AppState>,
     identity: Identity,
@@ -336,12 +336,12 @@ pub(crate) async fn create_token(
     if identity.name != name && !identity.is_admin() {
         return Err((
             StatusCode::FORBIDDEN,
-            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+            "admin privileges required to manage another user's tokens".into(),
         ));
     }
     let token_name = req.name.trim().to_string();
     if token_name.is_empty() || token_name.len() > 40 {
-        return Err((StatusCode::BAD_REQUEST, "nom de token invalide".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid token name".into()));
     }
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and
     // the disk persist — closes the read-clone/persist lost-update window.
@@ -357,16 +357,16 @@ pub(crate) async fn create_token(
         .users
         .iter_mut()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     if user.tokens.iter().any(|t| t.name == token_name) {
-        return Err((StatusCode::CONFLICT, "ce nom de token existe déjà".into()));
+        return Err((StatusCode::CONFLICT, "this token name already exists".into()));
     }
-    // Quota de tokens (garde-fou : chaque token est un identifiant vivant).
+    // Token quota (guardrail: each token is a living credential).
     if user.tokens.len() >= max_tokens {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "quota de tokens atteint ({} / {}) — révoquez un token avant d\'en créer un autre",
+                "token quota reached ({} / {}) — revoke a token before creating another",
                 user.tokens.len(),
                 max_tokens
             ),
@@ -397,7 +397,7 @@ pub(crate) async fn create_token(
     })))
 }
 
-/// Révoque un token d'agent (soi-même, ou admin pour autrui).
+/// Revokes an agent token (themselves, or admin for others).
 pub(crate) async fn delete_token(
     State(state): State<AppState>,
     identity: Identity,
@@ -406,7 +406,7 @@ pub(crate) async fn delete_token(
     if identity.name != name && !identity.is_admin() {
         return Err((
             StatusCode::FORBIDDEN,
-            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+            "admin privileges required to manage another user's tokens".into(),
         ));
     }
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and
@@ -417,7 +417,7 @@ pub(crate) async fn delete_token(
         .users
         .iter_mut()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     let removed: Vec<authx::AuthToken> = user
         .tokens
         .iter()
@@ -425,7 +425,7 @@ pub(crate) async fn delete_token(
         .cloned()
         .collect();
     if removed.is_empty() {
-        return Err((StatusCode::NOT_FOUND, "token introuvable".into()));
+        return Err((StatusCode::NOT_FOUND, "token not found".into()));
     }
     user.tokens.retain(|t| t.name != token_name);
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.
@@ -440,7 +440,7 @@ pub(crate) async fn delete_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Remplace un token par une nouvelle valeur (l'ancien meurt immédiatement).
+/// Replaces a token with a new value (the old one dies immediately).
 pub(crate) async fn rotate_token(
     State(state): State<AppState>,
     identity: Identity,
@@ -449,7 +449,7 @@ pub(crate) async fn rotate_token(
     if identity.name != name && !identity.is_admin() {
         return Err((
             StatusCode::FORBIDDEN,
-            "privilèges admin requis pour gérer les tokens d'un autre utilisateur".into(),
+            "admin privileges required to manage another user's tokens".into(),
         ));
     }
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and
@@ -463,21 +463,21 @@ pub(crate) async fn rotate_token(
         .users
         .iter_mut()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     let token = authx::generate_token();
     let tok = user
         .tokens
         .iter_mut()
         .find(|t| t.name == token_name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "token introuvable".into()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "token not found".into()))?;
     // PR #69 round-2 (N1): snapshot BEFORE the mutation — a failed disk
     // write reverts the live rotation (the OLD token value stays valid).
     let old_tok = tok.clone();
     tok.token_hash = authx::hash_token(&token);
     tok.created_at = Some(authx::now_epoch());
     tok.last_used_at = None;
-    // Le rollout RENOUVELLE la fin de vie (#11) : c'est le moyen prévu
-    // de prolonger un agent — pas de token permanent, un nouveau bail.
+    // Rollout RENEWS the end of life (#11): this is the intended
+    // way to extend an agent — no permanent token, a new lease.
     tok.expires_at = Some(authx::now_epoch() + token_ttl);
     super::persist_or_revert(&state, &mut cfg, |c| {
         if let Some(u) = c.auth.users.iter_mut().find(|u| u.name == name) {
@@ -492,7 +492,7 @@ pub(crate) async fn rotate_token(
     }))
 }
 
-/// Fixe le quota de sites d'un utilisateur (None = illimité).
+/// Sets a user's site quota (None = unlimited).
 pub(crate) async fn set_max_sites(
     State(state): State<AppState>,
     _admin: AdminOnly,
@@ -507,7 +507,7 @@ pub(crate) async fn set_max_sites(
         .users
         .iter_mut()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     let old_max = user.max_sites;
     user.max_sites = req.max_sites;
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.
@@ -525,9 +525,9 @@ pub struct RequireTotpRequest {
     pub required: bool,
 }
 
-/// L'admin exige (ou non) la 2FA pour un user. N'active rien de force :
-/// le user voit une bannière l'invitant à activer sa 2FA (jamais de
-/// deadlock : il peut toujours se connecter pour la configurer).
+/// The admin requires (or not) 2FA for a user. Enables nothing by force:
+/// the user sees a banner inviting them to enable their 2FA (never a
+/// deadlock: they can still log in to configure it).
 pub(crate) async fn set_required_totp(
     State(state): State<AppState>,
     _admin: AdminOnly,
@@ -542,7 +542,7 @@ pub(crate) async fn set_required_totp(
         .users
         .iter_mut()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     let old_required = user.required_totp;
     user.required_totp = req.required;
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.
@@ -555,7 +555,7 @@ pub(crate) async fn set_required_totp(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---------- Username éditable (ADR-0009) ----------
+// ---------- Editable username (ADR-0009) ----------
 
 #[derive(Deserialize)]
 pub struct RenameUsernameRequest {
@@ -565,8 +565,8 @@ pub struct RenameUsernameRequest {
     pub step_up: crate::api::auth_routes::StepUp,
 }
 
-/// Logique commune du renommage : validations, namespace disque + métas,
-/// config, sessions conservées. Toutes les URLs du user changent
+/// Common rename logic: validations, disk namespace + metas,
+/// config, sessions kept. All the user's URLs change
 /// (https://<new>.on-internet.cloud/<page>/).
 pub(crate) async fn apply_username_rename(
     state: &AppState,
@@ -589,7 +589,7 @@ pub(crate) async fn apply_username_rename(
             return Err((StatusCode::CONFLICT, "username already taken".into()));
         }
         if !cfg.auth.users.iter().any(|u| u.name == old) {
-            return Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()));
+            return Err((StatusCode::NOT_FOUND, "user not found".into()));
         }
     }
     // SEC-88 (ac141) + SEC-99 (#99, ac203): records left by a former account
@@ -620,7 +620,7 @@ pub(crate) async fn apply_username_rename(
         let _proofs = crate::api::auth_routes::proof_guard();
         let mut cfg = state.cfg.write().expect("lock config");
         if !cfg.auth.users.iter().any(|u| u.name == old) {
-            Err((StatusCode::NOT_FOUND, "utilisateur introuvable".into()))
+            Err((StatusCode::NOT_FOUND, "user not found".into()))
         } else if cfg.auth.users.iter().any(|u| u.name == new) {
             Err((StatusCode::CONFLICT, "username already taken".into()))
         } else {
@@ -688,12 +688,12 @@ pub(crate) async fn apply_username_rename(
         let _ = crate::deploy::rename_namespace(&snapshot, new, old).await;
     }
     res?;
-    // Sessions actives : le titulaire change, les sessions restent valides.
+    // Active sessions: the holder changes, the sessions stay valid.
     crate::sessions::rename_user(state, old, new);
     Ok(())
 }
 
-/// Renommage de son PROPRE username (self-service).
+/// Self-service rename of one's OWN username.
 pub(crate) async fn rename_self_username(
     State(state): State<AppState>,
     identity: Identity,
@@ -706,7 +706,7 @@ pub(crate) async fn rename_self_username(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Renommage par un admin (n'importe quel user).
+/// Rename by an admin (any user).
 pub(crate) async fn rename_user_username(
     State(state): State<AppState>,
     admin: AdminOnly,

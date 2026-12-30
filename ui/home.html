@@ -52,7 +52,7 @@
   code { background:rgba(118,118,128,.12); padding:1px 6px; border-radius:6px; font-size:.8rem; }
   button.ghost { border:1px solid var(--line); background:transparent; color:var(--txt); border-radius:10px; padding:6px 12px; cursor:pointer; font-size:.85rem; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  /* cards cliquables + menu contextuel (même langage glass) */
+  /* clickable cards + context menu (same glass look) */
   .item.click { cursor:pointer; transition:transform .15s ease-out, box-shadow .15s ease-out; }
   .item.click:hover { transform:translateY(-1px); box-shadow:0 6px 18px rgba(0,0,0,.10); }
   #backdrop { position:fixed; inset:0; background:rgba(10,10,14,.38); z-index:55; }
@@ -90,7 +90,7 @@
            background:rgba(30,30,34,.85); color:#f5f5f7; font-size:.85rem; backdrop-filter:blur(10px); }
   #toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
   #toast.err { background:rgba(140,30,20,.9); }
-  /* Mon compte : lignes label + champ + bouton */
+  /* My account: label + field + button rows */
   .acc-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
   .acc-row label { min-width:150px; font-weight:600; font-size:.85rem; }
   .acc-row input { flex:1; min-width:180px; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--txt); padding:8px 10px; font-size:.85rem; }
@@ -134,29 +134,29 @@ const translate = () => {
 };
 translate();
 document.getElementById('home-title').textContent = (D.user?.name || '') + ' — on-internet';
-// Bouton header role-dépendant : un admin va au PANEL ADMIN (session
-// partagée via le cookie Domain=<racine> — aucun re-login), un user va
-// à la gestion /panel de son sous-domaine.
+// Role-dependent header button: an admin goes to the ADMIN PANEL (session
+// shared via the Domain=<root> cookie — no re-login), a user goes
+// to the /panel management page of their subdomain.
 if ((D.user?.role) === 'admin') {
   const reg0 = location.hostname.split('.').slice(-2).join('.');
   const adminHost = /[a-z]/i.test(reg0) && !/^\d+(\.\d+)+$/.test(reg0) ? 'https://admin.'+reg0+'/' : '/';
   const pl = document.getElementById('panel-link');
   if (pl) { pl.dataset.i18n = 'admin_panel_link'; pl.href = adminHost; pl.textContent = t('admin_panel_link'); }
 }
-// thème
+// theme
 var mTh = document.cookie.match(/(?:^|;\s*)oi_theme=(dark|light)/);
 const th = (mTh && mTh[1]) || localStorage.getItem('on-internet_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = th; document.body.classList.toggle('dark', th==='dark');
 function setTheme(v) {
   localStorage.setItem('on-internet_theme', v);
-  // cookie domain-wide : le thème suit les redirections apex <-> <user>.<domain>
+  // domain-wide cookie: the theme follows apex <-> <user>.<domain> redirects
   var reg = location.hostname.split('.').slice(-2).join('.');
   if (/[a-z]/i.test(reg) && !/^\d+(\.\d+)+$/.test(reg))
     document.cookie = 'oi_theme=' + v + '; Domain=.' + reg + '; Path=/; SameSite=Lax; Max-Age=31536000';
 }
 
-// Le handler relit le thème COURANT à chaque clic (dataset.theme) — pas la
-// valeur de chargement : sinon le toggle ne marche qu'une fois (bug 2026-11-02).
+// The handler re-reads the CURRENT theme on each click (dataset.theme) — not the
+// load-time value: otherwise the toggle only works once (bug 2026-11-02).
 document.getElementById('theme-btn').onclick = () => {
   const cur = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
   const n = cur === 'dark' ? 'light' : 'dark';
@@ -190,7 +190,7 @@ const sharedCard = s => '<div class="item click" data-shared="'+esc(s.name)+'"><
   + '<div class="pv" data-url="'+esc(s.url)+'" data-name="'+esc(s.name)+'" style="background:'+gradOf(s.name)+'"></div>'
   + '<div class="mut" style="margin-top:6px"><a href="'+esc(s.url)+'" target="_blank">'+esc(s.url)+'</a></div></div>';
 document.getElementById('shared-grid').innerHTML = shared.map(sharedCard).join('');
-// usage : ressources vs profil/quota
+// usage: resources vs profile/quota
 const r = D.resources || {};
 document.getElementById('resources').innerHTML =
   '<p class="mut" style="margin:0 0 12px">'+t('profile_label')+' : <strong>'+esc(D.user?.profile||'default')+'</strong> \u00b7 '+t('role_label')+' : '+esc(D.user?.role||'')+'</p>'
@@ -212,12 +212,12 @@ document.getElementById('toks').innerHTML = (D.tokens||[]).map(tk =>
   + '<div class="mut">'+t('last_used')+' '+fmtD(tk.last_used_at)+' \u00b7 '+t('expires')+' '+fmtD(tk.expires_at)+'</div></div>'
   + '<div class="row"><button class="chan" data-tokrot="'+esc(tk.name)+'">'+t('rotate_btn')+'</button>'
   + '<button class="chan danger" data-tokdel="'+esc(tk.name)+'">'+t('revoke')+'</button></div></div>').join('') || '<p class="mut">'+t('no_tokens')+'</p>';
-// Créer un token d'agent : nom + bouton — valeur révélée UNE fois.
+// Create an agent token: name + button — value revealed ONCE.
 document.getElementById('toks').insertAdjacentHTML('afterend',
   '<div class="row" style="margin-top:10px">'
   + '<input id="tok-new-name" placeholder="'+t('token_new_name_ph')+'" style="flex:1;min-width:160px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--txt);padding:8px 10px;font-size:.85rem">'
   + '<button class="chan" id="tok-new-btn">'+t('token_create_btn')+'</button></div>');
-// Endpoint MCP canonique (apex) : toujours affiché sur la page user.
+// Canonical MCP endpoint (apex): always shown on the user page.
 const __reg = location.hostname.split('.').slice(-2).join('.');
 const MCPURL = /[a-z]/i.test(__reg) && !/^\d+(\.\d+)+$/.test(__reg) ? 'https://'+__reg+'/mcp' : location.origin+'/mcp';
 document.getElementById('toks').insertAdjacentHTML('afterend',
@@ -246,7 +246,7 @@ translate();
 // archives (restauration)
 document.getElementById('arch-grid').innerHTML = (D.archive||[]).map(a =>
   '<div class="item click" data-arch="'+esc(a.name)+'"><strong>'+esc(a.name)+'</strong> <span class="badge wait">'+t('archived')+'</span><div class="mut">'+fmtD(a.archived_at)+'</div></div>').join('');
-// ---------- recherche dans chaque liste (masquage DOM) ----------
+// ---------- search in each list (DOM hiding) ----------
 const homeQ = {};
 function applyHomeFilter(id) {
   const inp = document.getElementById(id), f = homeQ[id];
@@ -269,7 +269,7 @@ bindHomeSearch('q-home-buckets', '#buckets > div');
 function applyAllHomeFilters() { Object.keys(homeQ).forEach(applyHomeFilter); }
 </script>
 <script>
-// ---------- API + menu contextuel (CONSULTER / ÉDITER sans quitter la page) ----------
+// ---------- API + context menu (VIEW / EDIT without leaving the page) ----------
 const API_BASE = "/*__API_BASE__*/";
 // Per-session CSRF token (ADR-0020): see index.html api().
 window.__CSRF__ = "/*__CSRF__*/";
@@ -292,7 +292,7 @@ const SITES = window.__HOME_DATA__.sites || [];
 const byName = n => SITES.find(s => s.name === n);
 function closeMenu() { MENU.classList.add('hidden'); MENU.innerHTML = ''; const bd = document.getElementById('backdrop'); if (bd) bd.classList.add('hidden'); }
 function openMenu(html, x, y, url) {
-  // fenêtre contextuelle centrée (x/y ignorés) + backdrop
+  // centered context window (x/y ignored) + backdrop
   MENU.innerHTML = html; MENU.classList.remove('hidden');
   MENU.style.left = ''; MENU.style.top = '';
   const bd = document.getElementById('backdrop'); if (bd) bd.classList.remove('hidden');
@@ -366,9 +366,9 @@ function bindCards() {
     const a = (window.__HOME_DATA__.archive||[]).find(x => x.name === el.dataset.arch) || { name: el.dataset.arch };
     openMenu(archMenu(a), e.clientX, e.clientY);
   });
-  // Preview : on SONDE l'URL (cookies inclus). Si elle répond du HTML, on
-  // insère l'aperçu live ; sinon la boîte garde son gradient comme fond —
-  // pas d'iframe cassée, pas de détection au doigt mouillé sur load.
+  // Preview: we PROBE the URL (cookies included). If it answers HTML, we
+  // insert the live preview; otherwise the card keeps its gradient as
+  // background — no broken iframe, no wet-finger detection on load.
   document.querySelectorAll('.pv[data-url]').forEach(box => {
     const url = box.dataset.url;
     if (!url || box.dataset.probed === '1') return;
@@ -382,14 +382,14 @@ function bindCards() {
       const f = document.createElement('iframe');
       f.src = url; f.title = box.dataset.name || '';
       box.textContent = ''; box.appendChild(f);
-    }).catch(() => { /* pas de preview : le gradient reste le fond */ });
+    }).catch(() => { /* no preview: the gradient stays as the background */ });
   });
 }
 bindCards();
-// ---------- feedback d'action : bouton occupé + toast ----------
+// ---------- action feedback: busy button + toast ----------
 const busy = b => { b.disabled = true; b.classList.add('busy'); };
 const unbusy = b => { b.disabled = false; b.classList.remove('busy'); };
-// ---------- sessions : liste live + révocabilité directe ----------
+// ---------- sessions: live list + direct revocation ----------
 async function loadSessions() {
   const el = document.getElementById('sess-list');
   if (!el) return;
@@ -422,7 +422,7 @@ async function loadSessions() {
   } catch (e) { el.innerHTML = '<p class="mut">\u2014</p>'; }
 }
 loadSessions();
-// tokens agents : révoquer / regénérer depuis la page user (self-service).
+// agent tokens: revoke / regenerate from the user page (self-service).
 function bindTokens() {
   const uname = (window.__HOME_DATA__.user||{}).name || '';
   document.querySelectorAll('[data-tokdel]').forEach(b => b.onclick = async () => {
@@ -571,7 +571,7 @@ document.getElementById('tok-new-btn').onclick = async function() {
 document.getElementById('logout-btn').onclick = async function() {
   const b = this;
   busy(b);
-  try { await api('POST', 'auth/logout'); } catch (e) { /* la session peut déjà être morte */ }
+  try { await api('POST', 'auth/logout'); } catch (e) { /* the session may already be dead */ }
   location.href = '/';
 };
 document.getElementById('mcp-copy').onclick = () => {

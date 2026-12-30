@@ -1,5 +1,5 @@
-//! Sous-commande CLI : `on-internet apply -f sites.yaml [--dry-run] [--prune]`
-//! Converge l'état réel vers le manifest (pattern Terraform : plan puis apply).
+//! CLI subcommand: `on-internet apply -f sites.yaml [--dry-run] [--prune]`
+//! Converges real state towards the manifest (Terraform pattern: plan then apply).
 
 use anyhow::{anyhow, Context, Result};
 
@@ -21,11 +21,11 @@ pub fn parse_args(args: &[String]) -> Result<ApplyOptions> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-f" | "--file" => {
-                file = Some(it.next().ok_or_else(|| anyhow!("{arg} exige un chemin"))?.clone())
+                file = Some(it.next().ok_or_else(|| anyhow!("{arg} requires a path"))?.clone())
             }
             "--dry-run" => dry_run = true,
             "--prune" => prune = true,
-            other => return Err(anyhow!("option inconnue: {other}")),
+            other => return Err(anyhow!("unknown option: {other}")),
         }
     }
     Ok(ApplyOptions {
@@ -35,12 +35,12 @@ pub fn parse_args(args: &[String]) -> Result<ApplyOptions> {
     })
 }
 
-/// Diff entre manifest (désiré) et réel, puis convergence.
+/// Diff between manifest (desired) and actual, then convergence.
 pub async fn apply(opts: &ApplyOptions) -> Result<()> {
     let (cfg, _config_path) = Config::load()?;
     let (_manifest, desired) = Manifest::load(&opts.file, &cfg.default_environment)?;
 
-    // Environments touchés par le manifest (le prune se limite à ceux-là).
+    // Environments touched by the manifest (prune is limited to those).
     let touched_envs: Vec<String> = {
         let mut v: Vec<String> = desired.iter().map(|s| s.environment.clone()).collect();
         v.sort();
@@ -49,7 +49,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
     };
     for env_name in &touched_envs {
         if !cfg.environments.contains_key(env_name) {
-            return Err(anyhow!("environnement inconnu dans le manifest: {env_name}"));
+            return Err(anyhow!("unknown environment in the manifest: {env_name}"));
         }
     }
 
@@ -77,7 +77,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
         }
         let current = deploy::get_site_html(&cfg, &site.environment, &site.user, &site.name)
             .await
-            .with_context(|| format!("lecture du site {}/{}", site.environment, site.name))?;
+            .with_context(|| format!("reading site {}/{}", site.environment, site.name))?;
         if current.as_deref() == Some(site.html.as_str()) {
             unchanged += 1;
         } else {
@@ -90,7 +90,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
         .cloned()
         .collect();
 
-    println!("Manifest: {} site(s) désiré(s) sur {} environnement(s)", desired.len(), touched_envs.len());
+    println!("Manifest: {} desired site(s) on {} environment(s)", desired.len(), touched_envs.len());
     for site in &to_create {
         println!("  + create  {}/{}/{}", site.environment, site.user, site.name);
     }
@@ -104,12 +104,12 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
                 println!("  - delete  {env}/{user}/{name} (prune)");
             }
         } else {
-            println!("  ! {} site(s) orphelin(s) — ignoré(s) (--prune pour supprimer)", to_delete.len());
+            println!("  ! {} orphan site(s) — ignored (--prune to delete)", to_delete.len());
         }
     }
 
     if opts.dry_run {
-        println!("--dry-run : aucun changement appliqué.");
+        println!("--dry-run: no changes applied.");
         return Ok(());
     }
 
@@ -141,7 +141,7 @@ pub async fn apply(opts: &ApplyOptions) -> Result<()> {
     }
 
     println!(
-        "Apply terminé : {} créé(s), {} mis à jour, {} inchangé(s), {} supprimé(s).",
+        "Apply done: {} created, {} updated, {} unchanged, {} deleted.",
         to_create.len(),
         to_update.len(),
         unchanged,

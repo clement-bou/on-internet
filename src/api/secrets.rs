@@ -172,7 +172,7 @@ fn map_err(e: anyhow::Error) -> (StatusCode, String) {
         err(StatusCode::TOO_MANY_REQUESTS, msg)
     } else if msg.contains("FORBIDDEN") {
         err(StatusCode::FORBIDDEN, msg)
-    } else if msg.contains("not found") || msg.contains("introuvable") {
+    } else if msg.contains("not found") {
         err(StatusCode::NOT_FOUND, msg)
     } else if msg.contains("invalid") || msg.contains("too large") || msg.contains("already") {
         err(StatusCode::BAD_REQUEST, msg)

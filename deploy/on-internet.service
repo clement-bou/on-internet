@@ -13,10 +13,10 @@ Restart=always
 RestartSec=3
 
 # --- Sandbox (MEDIUM-5) ---
-# Le service n'a besoin que de : lire la config et la clé SSH (ProtectHome
-# en read-only suffit — known_hosts dégrade en warning si non inscriptible),
-# écrire la config/sessions (/opt/on-internet), les sites (/var/www/on-internet)
-# et le miroir git (/var/lib/on-internet).
+# The service only needs to: read the config and the SSH key (ProtectHome
+# read-only is enough — known_hosts degrades to a warning if not writable),
+# write the config/sessions (/opt/on-internet), the sites (/var/www/on-internet)
+# and the git mirror (/var/lib/on-internet).
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

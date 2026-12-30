@@ -1,4 +1,4 @@
-//! Panel admin : configuration du miroir Git (ADR-0005) et statut de sync.
+//! Admin panel: Git mirror configuration (ADR-0005) and sync status.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -8,14 +8,14 @@ use serde::{Deserialize, Serialize};
 use crate::authx::{AdminOnly, Identity};
 use crate::store::{AppState, Config, GitConfig};
 
-// ---------- Validation des champs host (MEDIUM-8) ----------
-// Ces champs sont éditables par l'admin et finissent interpolés dans des
-// commandes shell (provider VPS : ssh, mkdir, nginx) ou dans GIT_SSH_COMMAND.
-// Charset strict, pas de `..`, pas d'espace, pas de métacaractères shell.
+// ---------- Host field validation (MEDIUM-8) ----------
+// These fields are admin-editable and end up interpolated into
+// shell commands (VPS provider: ssh, mkdir, nginx) or in GIT_SSH_COMMAND.
+// Strict charset, no `..`, no spaces, no shell metacharacters.
 
-/// Chemin absolu de fichier/répertoire : `/` + `[A-Za-z0-9/_.-]`, sans `..`.
+/// Absolute file/dir path: `/` + `[A-Za-z0-9/_.-]`, without `..`.
 fn validate_path(field: &str, value: &str) -> Result<(), (StatusCode, String)> {
-    let bad = anyhow::anyhow!("{field} invalide (chemin absolu attendu, caractères [A-Za-z0-9/_.-] uniquement)");
+    let bad = anyhow::anyhow!("{field} invalid (absolute path expected, characters [A-Za-z0-9/_.-] only)");
     if !value.starts_with('/') {
         return Err((StatusCode::BAD_REQUEST, bad.to_string()));
     }
@@ -31,9 +31,9 @@ fn validate_path(field: &str, value: &str) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
-/// Host SSH : hostname ou IP (avec port optionnel `:`).
+/// SSH host: hostname or IP (with optional `:` port).
 fn validate_host(value: &str) -> Result<(), (StatusCode, String)> {
-    let bad = "host invalide (hostname ou IP, caractères [A-Za-z0-9.-:] uniquement)";
+    let bad = "host invalid (hostname or IP, characters [A-Za-z0-9.-:] only)";
     if value.is_empty()
         || !value
             .chars()
@@ -44,9 +44,9 @@ fn validate_host(value: &str) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
-/// Utilisateur SSH : charset login Unix.
+/// SSH user: Unix login charset.
 fn validate_user(value: &str) -> Result<(), (StatusCode, String)> {
-    let bad = "user invalide (caractères [A-Za-z0-9._-] uniquement)";
+    let bad = "user invalid (characters [A-Za-z0-9._-] only)";
     if value.is_empty()
         || !value
             .chars()
@@ -57,9 +57,9 @@ fn validate_user(value: &str) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
-/// Contexte kubeconfig : identifiant simple.
+/// Kubeconfig context: simple identifier.
 fn validate_context(value: &str) -> Result<(), (StatusCode, String)> {
-    let bad = "context invalide (caractères [A-Za-z0-9._-] uniquement)";
+    let bad = "context invalid (characters [A-Za-z0-9._-] only)";
     if value.is_empty()
         || !value
             .chars()
@@ -163,7 +163,7 @@ pub(crate) async fn sync_git(
     Json(admin_status(&cfg))
 }
 
-// ---------- SMTP (livraison des magic links) ----------
+// ---------- SMTP (magic link delivery) ----------
 
 #[derive(Serialize)]
 pub struct SmtpAdminStatus {
@@ -172,7 +172,7 @@ pub struct SmtpAdminStatus {
     pub port: u16,
     pub encryption: String,
     pub username: String,
-    /// Jamais retourné — écriture seule.
+    /// Never returned — write-only.
     pub password_set: bool,
     pub from: String,
 }
@@ -201,7 +201,7 @@ pub struct SmtpAdminUpdate {
     pub port: Option<u16>,
     pub encryption: Option<String>,
     pub username: Option<String>,
-    /// Vide = conserver le mot de passe actuel.
+    /// Empty = keep the current password.
     #[serde(default)]
     pub password: Option<String>,
     pub from: Option<String>,
@@ -222,7 +222,7 @@ pub(crate) async fn update_smtp(
     let mut cfg = state.cfg.write().expect("lock config");
     if let Some(enc) = &req.encryption {
         if enc != "starttls" && enc != "tls" {
-            return Err((StatusCode::BAD_REQUEST, "encryption: starttls ou tls".to_string()));
+            return Err((StatusCode::BAD_REQUEST, "encryption: starttls or tls".to_string()));
         }
     }
     let password = match req.password.as_deref() {
@@ -266,15 +266,15 @@ pub(crate) async fn test_smtp(
     );
     match crate::mail::send(&cfg, &req.to, "on-internet SMTP test", &body).await {
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true, "sent_to": req.to }))),
-        // M6 : le détail SMTP (réponses serveur) est loggé, pas renvoyé.
+        // M6: the SMTP detail (server responses) is logged, not returned.
         Err(e) => {
             tracing::warn!("smtp_test: {e:#}");
-            Err((StatusCode::BAD_GATEWAY, "échec de l'envoi SMTP".to_string()))
+            Err((StatusCode::BAD_GATEWAY, "SMTP send failed".to_string()))
         }
     }
 }
 
-// ---------- Environnements (setup des hôtes) ----------
+// ---------- Environments (host setup) ----------
 
 #[derive(Serialize)]
 pub struct EnvAdmin {
@@ -328,7 +328,7 @@ pub struct EnvAdminUpdate {
     pub host: Option<String>,
     pub user: Option<String>,
     pub webroot: Option<String>,
-    /// Some("") = effacer le champ, None = conserver.
+    /// Some("") = clear the field, None = keep.
     pub identity_file: Option<String>,
     pub path_base: Option<String>,
     pub subdomain_base: Option<String>,
@@ -366,8 +366,8 @@ pub(crate) async fn update_environment(
     let env = cfg
         .environments
         .get_mut(&name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "environnement introuvable".to_string()))?;
-    // Le type ne change pas depuis l'UI : il définit la nature de l'env.
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "environment not found".to_string()))?;
+    // The type does not change from the UI: it defines the nature of the env.
     if let Some(host) = &req.host {
         validate_host(host)?;
         env.host = host.clone();
@@ -413,9 +413,9 @@ pub(crate) async fn update_environment(
     Ok(Json(out))
 }
 
-// ---------- Profils de quotas (ADR-0012) ----------
+// ---------- Quota profiles (ADR-0012) ----------
 
-/// Liste les profils + nombre d'utilisateurs rattachés.
+/// Lists the profiles + number of attached users.
 pub(crate) async fn list_profiles(
     _admin: AdminOnly,
     State(state): State<AppState>,
@@ -468,7 +468,7 @@ pub(crate) async fn create_profile(
     // disk persist — closes the read-clone/persist lost-update window.
     let mut cfg = state.cfg.write().expect("lock config");
     if cfg.auth.profile_of(&name).is_some() {
-        return Err((StatusCode::CONFLICT, "ce profil existe déjà".into()));
+        return Err((StatusCode::CONFLICT, "this profile already exists".into()));
     }
     cfg.auth.profiles.push(crate::store::Profile {
         name: name.clone(),
@@ -502,7 +502,7 @@ pub(crate) async fn update_profile(
         .profiles
         .iter_mut()
         .find(|p| p.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "profil introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "profile not found".to_string()))?;
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.
     let old = (
         p.max_sites_static,
@@ -548,7 +548,7 @@ pub(crate) async fn delete_profile(
     if name == cfg.auth.default_profile {
         return Err((
             StatusCode::BAD_REQUEST,
-            "impossible de supprimer le profil par défaut".into(),
+            "cannot delete the default profile".into(),
         ));
     }
     let in_use = cfg
@@ -559,12 +559,12 @@ pub(crate) async fn delete_profile(
     if in_use {
         return Err((
             StatusCode::CONFLICT,
-            "des utilisateurs utilisent ce profil — réassignez-les d'abord".into(),
+            "users still use this profile — reassign them first".into(),
         ));
     }
     let removed = cfg.auth.profiles.iter().find(|p| p.name == name).cloned();
     if removed.is_none() {
-        return Err((StatusCode::NOT_FOUND, "profil introuvable".into()));
+        return Err((StatusCode::NOT_FOUND, "profile not found".into()));
     }
     cfg.auth.profiles.retain(|p| p.name != name);
     // PR #69 round-2 (N1): a failed disk write reverts the live change too
@@ -583,7 +583,7 @@ pub(crate) async fn delete_profile(
 
 #[derive(Deserialize)]
 pub struct SetProfileRequest {
-    /// Nom du profil, ou null pour retomber sur le profil par défaut.
+    /// Profile name, or null to fall back to the default profile.
     pub profile: Option<String>,
 }
 
@@ -630,7 +630,7 @@ pub(crate) async fn set_user_role(
             actor, target, at
         );
         crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("invalid_role"), None, None, None));
-        return Err((StatusCode::BAD_REQUEST, "rôle invalide (user|admin)".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid role (user|admin)".into()));
     }
     let mut cfg = state.cfg.write().expect("lock config");
     let admins = cfg.auth.users.iter().filter(|u| u.role == "admin").count();
@@ -643,7 +643,7 @@ pub(crate) async fn set_user_role(
                 actor, target, at
             );
             crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("last_admin"), None, None, None));
-            return Err((StatusCode::CONFLICT, "dernier admin — impossible de retirer le rôle admin".into()));
+            return Err((StatusCode::CONFLICT, "last admin — cannot remove the admin role".into()));
         }
         let old = u.role.clone();
         u.role = req.role.clone();
@@ -677,7 +677,7 @@ pub(crate) async fn set_user_role(
             actor, target, at
         );
         crate::audit::record(&state, crate::audit::event(at, "role_change_denied", &actor, &target, Some("unknown_user"), None, None, None));
-        Err((StatusCode::NOT_FOUND, "user introuvable".into()))
+        Err((StatusCode::NOT_FOUND, "user not found".into()))
     }
 }
 
@@ -742,7 +742,7 @@ pub(crate) async fn set_user_profile(
     let mut cfg = state.cfg.write().expect("lock config");
     if let Some(p) = &req.profile {
         if cfg.auth.profile_of(p).is_none() {
-            return Err((StatusCode::BAD_REQUEST, "profil inconnu".into()));
+            return Err((StatusCode::BAD_REQUEST, "unknown profile".into()));
         }
     }
     let user = cfg
@@ -750,7 +750,7 @@ pub(crate) async fn set_user_profile(
         .users
         .iter_mut()
         .find(|u| u.name == name)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "utilisateur introuvable".to_string()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
     let old_profile = user.profile.clone();
     user.profile = req.profile;
     // PR #69 round-2 (N1): a failed disk write reverts the live change too.

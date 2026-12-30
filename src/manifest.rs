@@ -1,4 +1,4 @@
-//! Manifest déclaratif de sites — l'état désiré versionné dans Git.
+//! Declarative manifest of sites — the desired state versioned in Git.
 //!
 //! ```yaml
 //! sites:
@@ -29,22 +29,22 @@ pub struct Manifest {
 #[derive(Debug, Deserialize)]
 pub struct ManifestSite {
     pub name: String,
-    /// Namespace du site (username du propriétaire, ADR-0009). Défaut : owner.
+    /// Site namespace (owner's username, ADR-0009). Default: owner.
     #[serde(default)]
     pub user: Option<String>,
-    /// Environnement cible (défaut : celui de la config).
+    /// Target environment (default: the one from the config).
     #[serde(default)]
     pub environment: Option<String>,
-    /// Propriétaire du site (défaut : aucun — visible admins uniquement).
+    /// Site owner (default: none — visible to admins only).
     #[serde(default)]
     pub owner: Option<String>,
     /// Contenu HTML inline.
     #[serde(default)]
     pub html: Option<String>,
-    /// Chemin vers un fichier HTML (relatif au manifest).
+    /// Path to an HTML file (relative to the manifest).
     #[serde(default)]
     pub html_file: Option<String>,
-    /// Visibilité : false = privé (owner/admin). Défaut : public.
+    /// Visibility: false = private (owner/admin). Default: public.
     #[serde(default)]
     pub public: Option<bool>,
 }
@@ -61,9 +61,9 @@ pub struct ResolvedSite {
 impl Manifest {
     pub fn load(path: &str, default_environment: &str) -> Result<(Self, Vec<ResolvedSite>)> {
         let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("lecture du manifest {path}"))?;
+            .with_context(|| format!("reading manifest {path}"))?;
         let manifest: Manifest =
-            serde_yaml::from_str(&raw).with_context(|| format!("manifest invalide: {path}"))?;
+            serde_yaml::from_str(&raw).with_context(|| format!("invalid manifest: {path}"))?;
 
         let base_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
         let mut resolved = Vec::new();
@@ -82,18 +82,18 @@ impl Manifest {
                         base_dir.join(f)
                     };
                     std::fs::read_to_string(&file)
-                        .with_context(|| format!("lecture {} (site {})", file.display(), site.name))?
+                        .with_context(|| format!("reading {} (site {})", file.display(), site.name))?
                 }
                 _ => {
                     return Err(anyhow!(
-                        "site {} : préciser html ou html_file (un seul des deux)",
+                        "site {}: specify html or html_file (exactly one of the two)",
                         site.name
                     ))
                 }
             };
             let key = (environment.clone(), site.name.clone());
             if !seen.insert(key) {
-                return Err(anyhow!("site {} déclaré plusieurs fois", site.name));
+                return Err(anyhow!("site {} declared multiple times", site.name));
             }
             let user = site
                 .user
