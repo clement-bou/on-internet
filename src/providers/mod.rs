@@ -1,15 +1,15 @@
-//! Adapters d'hébergement : chaque type d'environnement a son module ici.
-//! Contrat commun (dans l'esprit, pas encore un trait — les signatures
-//! convergent au fil des providers) :
+//! Hosting adapters: each environment type has its module here.
+//! Common contract (in spirit, not yet a trait — the signatures
+//! converge as providers are added):
 //!
-//! - create / update / read / delete / list / status : cycle de vie d'un site
-//! - host_metrics / site_activity : capacité et activité de l'hôte
+//! - create / update / read / delete / list / status: lifecycle of a site
+//! - host_metrics / site_activity: host capacity and activity
 //!
-//! L'orchestrateur (`crate::deploy`) choisit le provider selon la config et
-//! applique les règles transverses (admission, quotas, accès) ; l'API et le
-//! MCP ne connaissent jamais un provider directement. Un nouveau type de cible
-//! (S3, plateforme managée, autre hyperviseur) = un nouveau module ici + une
-//! branche dans le dispatch, sans toucher au reste.
+//! The orchestrator (`crate::deploy`) picks the provider based on the config and
+//! applies the cross-cutting rules (admission, quotas, access); the API and
+//! MCP never know a provider directly. A new target type
+//! (S3, managed platform, another hypervisor) = a new module here + a
+//! branch in the dispatch, without touching the rest.
 
 pub mod k8s;
 pub mod vps;

@@ -1,6 +1,6 @@
-# on-internet — déploiement in-cluster
-# Prérequis : image construite et disponible dans un registry atteignable
-# par le cluster (adapter `image:` ci-dessous).
+# on-internet — in-cluster deployment
+# Prerequisite: image built and available in a registry reachable
+# by the cluster (adjust `image:` below).
 
 apiVersion: v1
 kind: ServiceAccount
@@ -8,7 +8,7 @@ metadata:
   name: on-internet
   namespace: mssf
 ---
-# Création/lecture des namespaces (ensure_namespace au démarrage)
+# Creation/read of namespaces (ensure_namespace at startup)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -31,7 +31,7 @@ subjects:
     name: on-internet
     namespace: mssf
 ---
-# Gestion des sites dans le namespace mssf
+# Management of sites in the mssf namespace
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -40,8 +40,8 @@ metadata:
 rules:
   - apiGroups: ["", "apps"]
     resources: ["configmaps", "services", "deployments"]
-    # update/patch : l'API met à jour les sites existants in-place
-    # (PUT /sites/{name}) au lieu de delete+recreate.
+    # update/patch: the API updates existing sites in-place
+    # (PUT /sites/{name}) instead of delete+recreate.
     verbs: ["get", "list", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

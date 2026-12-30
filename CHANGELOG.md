@@ -15,12 +15,12 @@ versioning follows [SemVer](https://semver.org/).
   loaded by the landing page only), keyed by the English source string.
 
 ### Changed — new landing page (PUB-4, #144)
-- The apex landing page is the owner-approved "Your sysadmin, as an MCP"
-  design: chat opening, sysadmin room, use-case monitors, easter eggs.
+- The apex landing page is the "Your sysadmin, as an MCP" design: chat
+  opening, sysadmin room, use-case monitors, easter eggs.
 - Its webfonts are served same-origin from `/fonts/*.woff2` (OFL, seven
   fixed routes, cached immutable); no external font CDN.
 - Sign-in keeps the exact previous behavior (CSRF header, 2FA, 429, redirect).
-- English copy for now; other languages come in a follow-up story.
+- English copy for now; other languages come in a follow-up change.
 
 ### Changed — going public (PUB-2, #140)
 - Dual license MIT OR Apache-2.0; CONTRIBUTING.md; vulnerability reports via GitHub private reporting (#140).
@@ -43,6 +43,7 @@ versioning follows [SemVer](https://semver.org/).
   never a real site named like one.
 - Tests: ac170/ac171 (real nginx), ac172-ac174, ac176, ac177 (e2e), ac175
   (conf_lint).
+
 ### BUG-101 — a refused site rename changes nothing (#101)
 - Renaming a site onto a taken name moved its vault grants and bucket links,
   touched the target's S3 secrets, and answered 500. The rename now checks
@@ -54,18 +55,19 @@ versioning follows [SemVer](https://semver.org/).
   with its grants, links and key, and the error asks for a redeploy.
 - An unreachable host no longer reads as "site not found" (500, not 404).
 - App logs use the configured `podman_bin`.
-- e2e ac180-ac186; ac78, ac79, ac81, ac82 and ac85 repaired.
+- e2e ac180-ac186; ac78, ac79, ac81, ac82 and ac85.
 
 ### Security — hosted apps no longer receive platform credentials (SEC-98, #98)
 - nginx strips the session cookie and every `Authorization` header before
   proxying to an app (web, preview and MCP routes). Access control still gets
-  the originals. Owner, after the deploy: run the cleanup in
-  specs/SEC-98-app-credentials.md (sessions, tokens).
+  the originals. Operators should revoke existing sessions and tokens after
+  deploying this change.
 - **Breaking for apps**: one that reads `Authorization` for its own login or
   API key must use another header (e.g. `X-Api-Key`) or its own cookie.
 - Tests: `tests/nginx_app_headers.rs` (real nginx 1.28 in podman, ac125-ac130)
   and a conf_lint ratchet on every app `proxy_pass` (ac131/ac132).
 - Not covered: scripts in hosted pages (browser side), see #100.
+
 ### Security — vault step-up: human-only actions need a proof (#88, PR1)
 - A session alone no longer counts as a human. Filling a secret, making it
   agent-linkable and linking a non-agent-linkable one take the account's
@@ -84,7 +86,9 @@ versioning follows [SemVer](https://semver.org/).
 - e2e ac113-ac122, ac124, ac140-ac143 + a conf_lint on the subdomain vhost.
 
 ### Security — dependency advisories
-- serde_json 1.0.154 -> 1.0.157: closes RUSTSEC-2026-0649/0650/0659 (PR #92, squash e12573e, 2026-12-09; issue #91). Found by the 2026-12-09 security housekeeping cargo audit — advisories published 2026-12-06, after the last green audit; weekly advisory watch proposed as #95.
+- serde_json 1.0.154 -> 1.0.157 closes RUSTSEC-2026-0649/0650/0659 (PR #92,
+  issue #91); the advisories were published on 2026-12-06. A weekly
+  advisory watch is tracked as #95.
 
 ### BUG-89 — publish_preview keeps the app's S3 credentials (#89)
 - Publishing a preview recreated the live container without its
@@ -99,7 +103,7 @@ versioning follows [SemVer](https://semver.org/).
   AAD-bound ciphertexts) + per-instance key file (`secrets.key_file` 0400);
   values never in `config.yaml`, the git mirror or the E4 snapshots
   (boot-time path confinement, fail-closed boot with a sealed canary —
-  ADR-0024, specs/E5-secrets-db.md ac73-ac88).
+  ADR-0024; e2e ac73-ac88).
 - Six write-only MCP tools (`create_secret`, `list_secrets`, `link_secret`,
   `unlink_secret`, `rotate_secret`, `delete_secret`) — no tool accepts or
   returns a value; REST equivalents under `/secrets` + panel page
@@ -115,14 +119,14 @@ versioning follows [SemVer](https://semver.org/).
   cap, name `^[A-Z][A-Z0-9_]{0,63}$`; audit events `secret_*` (names only);
   git-mirror manifest gains a metadata-only `secrets:` section.
 - e2e ac73-ac88 + unit tests in src/secrets.rs.
-### F11 — factory: ROADMAP claims-table ratchet (doc_lint check 6)
-- `tests/doc_lint.rs` check 6 parses the "Claims in progress" table of
-  `../on-internet-doc/ROADMAP.md` and fails on: a story with both an open
-  and a DONE row, an open claim citing a PR already merged on origin/main,
-  malformed or out-of-order Since/Released, DONE with an empty Released.
-  Claims open for more than 24 h only warn. Skips cleanly in CI (no doc
-  sibling); 8 synthetic self-tests always run. Caught 3 real drifts on its
-  first run (duplicate F10 row, unreleased #77 and F0-F6 claims).
+
+### F11 — doc_lint claims-table ratchet
+- `tests/doc_lint.rs` gains a consistency check on the maintainers' claims
+  table (internal tooling): it fails on a story with both an open
+  and a DONE row, an open claim citing an already-merged PR, malformed or
+  out-of-order Since/Released stamps, or a DONE row with an empty Released.
+  Claims open for more than 24 h only warn. The check skips cleanly when the
+  registry is not part of the checkout; 8 synthetic self-tests always run.
 
 ### E4 — backups: nightly Garage data snapshots beside the git mirror (#17)
 - Nightly snapshot job (`backup.hour_utc` UTC, manual `POST
@@ -131,8 +135,7 @@ versioning follows [SemVer](https://semver.org/).
   channel, hardlink-deduped via `--link-dest`. Bucket data NEVER in git
   (ADR-0011): the git-mirror manifest gains a `storage:` section (bucket
   names + sizes at snapshot time), committed and pushed by the job and
-  preserved across site syncs. Restore = git mirror + snapshot dir
-  (specs/E4-backup-snapshots.md).
+  preserved across site syncs. Restore = git mirror + snapshot dir.
 - Retention configurable in config.yaml (`backup.retention_days`,
   `backup.min_free_disk_mb`): age-based pruning after each run; when free
   disk on the snapshot volume is below the floor, the oldest snapshots are
@@ -141,50 +144,23 @@ versioning follows [SemVer](https://semver.org/).
 - Status + failures surfaced in the admin panel (Backups card, GET/PUT
   /admin/backups) and via the #24 ops notification channel on failure
   (one email per cooldown window, ADR-0021: error carried as data).
-- e2e ac69-ac72 + unit tests in src/backup.rs.
-- Merged via PR #80 (squash e1a06ed on main, autonomous merge per ADR-0023;
-  CI 5/5 green on head dd1cf1a). validated-by: goldfish APPROVE R2 +
-  redteam APPROVE R2 + CI 5/5 + blocking e2e with E2E_REQUIRE_SSH=1 (skip
-  census 0; ac69-ac72) + unit 66/66 + conf_lint/no_french/doc_lint. Merge
-  did NOT deploy (cd manual-only per the new deploy gate).
+- e2e ac69-ac72 + unit tests in src/backup.rs (PR #80).
 
-### F10 — validation harness: real post-deploy MCP + browser-UI validation lane (#74)
-- AGENTS.md section 3.4 "validation lane": every full-lane story PR gets an
-  MCP-val run (real prod /mcp calls with the dedicated non-admin `validator`
-  account's named agent token, EOL + per-run rotation + revocation proof,
-  negatives: 401 garbage/revoked Bearer, 403 cookie-without-X-OI-CSRF, 415
-  non-JSON, cross-owner denied, non-mcp scoped token 401) and a UI-val run
-  (Firefox MCP, ADR-0014 preview slot else prod synthetic-only,
-  deterministic asserts only), by a dedicated validation subagent; reports
-  in on-internet-doc/validations/<run-id>/ with front-matter; validated-by
-  cites both runs.
-- scripts/validation/mcp_val.py (token from env/0600 file only, never argv;
-  refuses group/world-readable token files; redacts secrets from reports;
-  offline --selftest), ui_val.md (Firefox MCP driver instructions),
-  README.md.
-- .github/workflows/validation.yml: nightly drift on main (healthz, TLS
-  cert expiry, unauthenticated /mcp shape, nginx -t + service via VPS ssh),
-  self-hosted, non-blocking (continue-on-error), report artifact always +
-  tracking issue on drift; no secret in CI.
-- tests/validation_harness.rs ratchet tests (wired into the ci build job).
-- Spec (EARS acV1-acV18), runbook and report template live in on-internet-doc
-  (specs/F10-validation-harness.md, ops/validation-harness.md,
-  validations/TEMPLATE.md) and were pushed BEFORE this code.
-- Round-1 review fixes (PR #76): a required negative that cannot run makes
-  the MCP-val verdict INCOMPLETE, never PASS (acV17, spec pushed as doc
-  f9f974f before the code fix); the rotated token is assigned on both the
-  env and token-file paths; the endpoint is pinned to prod unless
-  --allow-arbitrary-endpoint is passed (acV18); the nightly workflow removes
-  the deploy ssh key from the persistent runner at job end (trap + cleanup
-  step); redact() has no length threshold and tool-result parsing is safe on
-  empty content lists.
-- Merged via PR #76 (squash 1672035 on main, autonomous merge per ADR-0023;
-  CI 5/5 green on head 164985b). validated-by: goldfish APPROVE R3 +
-  redteam APPROVE R2 + CI 5/5 + mcp_val.py --selftest 51 checks +
-  validation_harness ratchet 7/7. Merge did NOT deploy (cd manual-only per
-  the new deploy gate). Live lane pending owner actions on #74: prod
-  `validator` account + initial `val-run-*` token (0600+scp) +
-  OI_VAL_FOREIGN_SITE / OI_VAL_UI_SCOPED_TOKEN.
+### F10 — post-deploy validation harness (#74)
+- `scripts/validation/` — a two-layer post-deploy validation harness. MCP
+  layer: real JSON-RPC calls to `/mcp` with a dedicated non-admin account's
+  named token (end-of-life set, revoked in the same run with a proven 401);
+  happy path + negatives: missing/garbage/revoked Bearer -> 401, cross-owner
+  access -> denied, mutation without `X-OI-CSRF` -> 403, non-JSON -> 415.
+  UI layer: scripted browser checks with deterministic asserts only.
+- `scripts/validation/mcp_val.py` takes the token from an env var or a 0600
+  file only (never argv), refuses group/world-readable token files, redacts
+  secrets from reports, and has an offline `--selftest`; `ui_val.md` documents
+  the browser driver; `README.md` indexes both layers.
+- A required negative that cannot run makes the MCP verdict INCOMPLETE, never
+  PASS; the endpoint is pinned unless `--allow-arbitrary-endpoint` is passed.
+- `tests/validation_harness.rs` ratchets the harness shape (wired into the CI
+  build job).
 
 ### E3-S6 — sites-tab app flows: create a site (static or app) from the panel + app detail/files editor + audit (#68, epic E3)
 - New "New site" button + create card on the Sites tab: name, kind
@@ -198,27 +174,17 @@ versioning follows [SemVer](https://semver.org/).
   `{files, partial:true}`, same contract as MCP `update_site`.
 - Site lifecycle is now audited: `[audit] site_create|site_update|site_delete|
   site_redeploy actor=… target=<user>/<name> at=…` emitted AFTER the
-  successful operation, recorded in the E3-S4 ring (queryable via
-  `GET /admin/audit?type=site_*`; the panel filter select offers them).
+  successful operation, on both the REST and the MCP channel (with
+  `source=mcp`, including audited refusals), recorded in the E3-S4 ring
+  (queryable via `GET /admin/audit?type=site_*`; the panel filter select
+  offers them).
+- The per-app S3 key is minted only when needed (kind=app / files present /
+  key exists) and rolled back when the deploy fails; the quota check also caps
+  app keys (audited generic 403, name validated before the quota check).
 - i18n I18N_C20 (en+fr). e2e ac66 (served panel + i18n), ac67 (REST roundtrip +
   audit), ac68 (MCP parity on a REST-created app + MCP-channel audit pins +
   app-key mint/rollback pins). No new REST endpoint.
-- Merged via PR #73 (squash d98688d219ab14c86752c72d4228846e321c19c8, owner go
-  2026-11-21 ~17:1x UTC). CI 5/5 green on head dae4f78 (changes / spec-review-
-  gate / build / doc_lint / audit); goldfish + redteam APPROVE (round 3, after
-  two review fix batches: MCP-channel site_* audit with source=mcp incl.
-  audited refusals, app-key mint only-when-needed with conditional
-  access_key-compared rollback, app_keys quota cap, quota 403 leak-safe,
-  name validated before quota, ac68 fail-closed). Blocking e2e 72/72 (763.7 s,
-  no skips, ac66/67/68). CD green on the main push, prod smoke healthz 200,
-  service active. Issue #68 closed — epic E3 complete (S1-S6).
-- PR #73 review round 1: the MCP dispatch now emits the SAME site_* audit
-  events with `source=mcp` (success and audited refusals `site_<op>_denied`,
-  single emission — the MCP path never runs the REST handlers); the per-app
-  S3 key is minted only when needed (kind=app / files present / key exists)
-  and rolled back when the deploy fails; the quota check also caps app_keys
-  (audited generic 403, name validated before the quota check — no SSH stderr
-  leak).
+- Shipped in PR #73; issue #68 closed — epic E3 complete (S1-S6).
 
 ### E3-S5 — settings limits view/edit: storage & garage endpoint in the admin Settings page + MCP parity (#68, epic E3)
 - New admin-only `GET /admin/storage` + `PUT /admin/storage` (AdminOnly, same
@@ -230,23 +196,17 @@ versioning follows [SemVer](https://semver.org/).
   `app_s3_endpoint` are infra-level, shown read-only.
 - Validation 400 (absolute-path charset for the two paths, quotas >= 1); the
   whole validation+update+persist critical section holds the cfg WRITE lock
-  with `persist_or_revert` rollback on a failed disk write (PR #69 R1/N1
-  pattern). A successful change emits `[audit] storage_settings
-  actor=… target=storage old=… new=… at=…` after the persist and is recorded
-  in the E3-S4 ring (queryable via `GET /admin/audit?type=storage_settings`).
+  with rollback on a failed disk write. A successful change emits
+  `[audit] storage_settings actor=… target=storage old=… new=… at=…` after
+  the persist and is recorded in the E3-S4 ring (queryable via
+  `GET /admin/audit?type=storage_settings`).
 - MCP parity: `get_storage_settings` / `set_storage_settings` tools call the
   SAME core functions as the REST routes (admin-only tool errors otherwise).
 - Panel: new "Storage & limits" card on the admin Settings page calling the
   same endpoints; audit filter gains the `storage_settings` type; i18n
   I18N_C19 (en+fr). e2e ac63 (served panel + i18n), ac64 (REST contract incl.
   no secret leakage, 400s, persist + audit), ac65 (MCP parity).
-- Merged via PR #72 (squash fccc97f69cc4e0619a81638f8bd7609a70d7aa15, owner go
-  2026-11-21 ~13:5x UTC). CI 5/5 green on head fb4ac6c (changes / spec-review-
-  gate / build / doc_lint / audit); goldfish + redteam APPROVE (COMMENT reviews,
-  3 LOW non-blocking noted: MCP null-vs-empty garage_config semantic trap,
-  empty PUT emits a no-op audit event, no upper bound on quotas). Blocking
-  e2e 69/69 (ac63/64/65). CD green on the main push, prod smoke healthz 200,
-  service active.
+- Shipped in PR #72.
 
 ### E3-S4 — audit log UI: admin-only queryable view of the `[audit]` events (#68, epic E3)
 - New read-only `GET /admin/audit` (AdminOnly) serving the PARSED audit
@@ -261,21 +221,13 @@ versioning follows [SemVer](https://semver.org/).
   prev/next pagination, count) calling the same endpoint; every field
   escaped. i18n I18N_C18 (en+fr). MCP parity: read-only admin-only
   `list_audit` tool reading the same ring.
-- P2 decision (redteam LOW, PR #69 R3, documented in the spec): spam of
-  role_change_denied is bounded by the ring cap + the admin-only endpoint; a
-  dedicated rate limit on the role endpoint is DEFERRED to the owner
-  (authz surface, separate hardening story).
+- Spam of `role_change_denied` is bounded by the ring cap + the admin-only
+  endpoint; a dedicated rate limit on the role endpoint is deferred to a
+  separate hardening story (authz surface).
 - e2e ac60 (served panel + i18n parse/uniqueness), ac61 (REST contract:
   403/parsed shape/no raw log/filter/pagination), ac62 (MCP list_audit
   parity + source=mcp denial in the ring).
-- Merged via PR #71 (squash cda0b67c5aa3accf5715644b51466b3a942dcb25, owner go
-  2026-11-20 ~21:1x UTC). CI 5/5 green on head 63c5291 (changes / spec-review-
-  gate / build / doc_lint / audit); goldfish + redteam APPROVE (COMMENT reviews,
-  3 LOW non-blocking noted: audit_field keeps space/=, role_change_denied spam
-  bounded by the ring cap with the rate-limit deferred to owner (P2),
-  non-admin probes of /admin/audit not audited — consistent with the other
-  admin routes). Blocking e2e 66/66 (ac60/61/62). CD green on the main push,
-  prod smoke healthz 200, service active.
+- Shipped in PR #71.
 
 ### E3-S3 — role change (admin <-> user) from the panel + MCP parity (#68, epic E3)
 - Users tab: role select in each user card (admin only, never rendered on the
@@ -290,40 +242,20 @@ versioning follows [SemVer](https://semver.org/).
   E3-S4. MCP parity: the MCP tool dispatches to the same handler, so guards
   and audit apply to both surfaces.
 - New strings in ui/i18n-c.js (I18N_C17, en + fr). e2e ac57 pins the served
-  panel, the REST contract, the guards, the audit lines (harness stdout.log)
-  and adds an MCP cross-check; ac30 already pinned the MCP admin/non-admin
-  side.
-- Merged via PR #69 (squash 7fc6062fb2c3663d1875f114f454c6e5bf8cf31b, owner go
-  2026-11-20 19:21 UTC). CI 5/5 green on head 1db155d (changes / spec-review-
-  gate / build / doc_lint / audit); goldfish + redteam APPROVE (round 3).
-  Two review fix batches folded in before merge: write-locked
-  guard+update+persist on every reachable persister (storage/sites/mcp
-  included, frozen files left to owner issue #70) with persist_or_revert
-  rollback on failed saves, audited denials (REST + MCP dispatch),
-  ac58 (parallel demotions -> [204, 409]) and ac59 (concurrent bucket create
-  cannot resurrect a demoted role). Blocking e2e 63/63. CD green on the
-  main push, prod smoke healthz 200, service active.
+  panel, the REST contract, the guards, the audit lines and adds an MCP
+  cross-check; ac30 already pinned the MCP admin/non-admin side.
+- Shipped in PR #69.
 
-### Process audit P0-P2 batch (#56-#60) — 2026-11-19, PR #64, merge 6b63d30
-- Merged via PR #64 (squash 6b63d30, owner go). CI 5/5 green on head 4f41f0c
-  (changes / spec-review-gate / build / doc_lint / audit). CD green on the
-  self-hosted runner, prod smoke healthz 200 (systemd restart 18:54:43 UTC).
-- AGENTS.md + PR template: formal GitHub APPROVE reviews required (>=1 from a
-  different identity than the PR author; >=2 goldfish+redteam on security
-  surfaces; doc-repo verdicts must also be posted on GitHub) — #56.
-- Branch-protection checklist + test-PR plan delivered in on-internet-doc
-  ops/branch-protection-checklist.md; the Settings change is an owner action
-  — #57 closed (auto-closed by the PR #64 merge; owner decision: rule
-  declared but unenforced on the free private plan, risk accepted).
-- ci.yml: doc_lint job with on-internet-doc cloned as sibling ../on-internet-doc
-  (read-only PAT secret DOC_REPO_READ_PAT, prefix-env git config, base64
-  newline-stripped); fails loudly when the sibling is missing — #58.
-- ROADMAP claims table: immutable Since (UTC) + new Released (UTC) column,
-  enforced structurally by doc_lint — #59.
-- spec-review-gate hardened: link target must resolve (realpath-confined to
-  the workspace/doc sibling, or https://github.com/clement-bou/ URL with real
-  blob/issue/PR/comment target), extended security-surface list, merge-base
-  diff with --no-renames and core.quotepath=false — #60.
+### Process hardening batch (#56-#60, PR #64, 2026-11-19)
+- CI: `spec-review-gate` — a PR touching a security surface must carry a
+  `spec-review:` line in its body whose target resolves (a file in this repo
+  or a GitHub blob/issue/PR/comment URL); the changed-file list comes from the
+  merge-base diff with renames disabled, and fork PRs fail closed (the
+  maintainer runs the spec-review at merge time).
+- CI least privilege: top-level `permissions: contents: read`, read-only
+  per-job grants, SHA-pinned actions, `persist-credentials: false`.
+- Issue/PR templates + a review checklist; strict ADR front-matter
+  (date/author/status/links).
 
 ### E3-S2 — session revocation UI (#15): user self-service + admin per-user
 - Account page session rows now show user-agent + created/last-seen dates
@@ -338,8 +270,7 @@ versioning follows [SemVer](https://semver.org/).
   active sessions with per-session revoke and revoke-all.
 - i18n: new I18N_C16 block (en + fr). e2e ac54 (self list/revoke -> 401),
   ac55 (admin list/revoke one/all -> 401s), ac56 (403/401/404 authz).
-- Also fixes a compile break of the e2e test target on main (start_storage_instance
-  missing the #44 `salt` field added by PR #65 after PR #62 squashed in).
+- Also fixes an e2e compile break on main (a missing `salt` field from PR #65).
 
 ### E3-S1 — bucket management + quota visibility UI (#15, epic E3 first story)
 - Storage card (Resources page) is now a management UI: create-bucket form
@@ -368,46 +299,42 @@ versioning follows [SemVer](https://semver.org/).
 - All new user-facing strings via ui/i18n-c.js (en + fr), vitrine keys scanned
   by conf_lint. e2e ac48/ac49/ac50 pin the contracts.
 
-### Security — SEC-batch-1: fail-closed access gate, feedback abuse caps, TOTP throttle (2026-11-19, PR #46, merge 8b7885a)
-- **Audit fix rank 2 (SEC-3 + SEC-5 + SEC-2)**, per specs/SEC-batch-1.md
-  (spec-review apex before code, redteam verdict CLOSED):
-  - SEC-3: `site_access` fail closed — an unset `auth_request_secret`
-    refuses every probe (no enumeration oracle); shared `internal_auth_ok`
-  - SEC-5: feedback abuse caps — 200-char title / 4 KiB details explicit
-    rejects, per-account rolling 3/h limit, dedup in the
-    new-contains-existing direction (vote as `+1` comment)
-  - SEC-2: TOTP throttle — 10 failures / 15 min per account, expiry
-    resets the counter
-  - e2e ac40/ac41 pin the contracts; deployed 2026-11-19 (healthz 200)
+### Security — fail-closed access gate, feedback abuse caps, TOTP throttle (2026-11-19, PR #46)
+- SEC-3: `site_access` fail closed — an unset `auth_request_secret`
+  refuses every probe (no enumeration oracle); shared `internal_auth_ok`
+- SEC-5: feedback abuse caps — 200-char title / 4 KiB details explicit
+  rejects, per-account rolling 3/h limit, dedup in the
+  new-contains-existing direction (vote as `+1` comment)
+- SEC-2: TOTP throttle — 10 failures / 15 min per account, expiry
+  resets the counter
+- e2e ac40/ac41 pin the contracts
 
-### Security — SEC-6..12 low-severity batch + audit follow-ups (PR #49, ca6b0cd)
-- **Audit fix rank 3 (#47)**, per specs/SEC-low-batch.md (spec-review
-  rounds 1+2 approved before code):
-  - SEC-6: dummy argon2 verify on both pre-hash 401 login paths (timing
-    parity, compile-time DUMMY_HASH) + per-IP login gate 10 fails/15 min
-    checked before any lookup or verify, cleared on success
-  - SEC-7: `trusted_ip()` replaces first-entry XFF parsing (X-Real-IP
-    anchor, XFF rightmost as untrusted fallback)
-  - SEC-8: refresh tokens bound to `client_id` (fail closed, one
-    documented re-auth for legacy tokens; a failed probe does not consume
-    the token) + `/oauth/register` throttled per-IP 3/h and global 10/h
-    before any persist
-  - SEC-9: every failure/rate map bounded (24 h sweep + empty-entry
-    removal)
-  - SEC-10: `storage.garage_bin` shell-quoted in remote commands
-  - SEC-11: app tool descriptions capped 1 KiB, app_logs capped 16 KiB,
-    UNTRUSTED framing note
-  - SEC-12: feedback `github_api` allowlist (fail closed) + dedup page-2
-    fetch + REST error body fixed
-  - #47-1: `ns_access` fail closed (was fail-open on unset secret)
-  - New pins: `dummy_hash_parses_and_rejects`, `dedup_direction`,
-    `github_api_allowlist_fails_closed`, e2e ac_oauth 12a/12b/12c
+### Security — SEC-6..12 low-severity batch + audit follow-ups (PR #49)
+- SEC-6: dummy argon2 verify on both pre-hash 401 login paths (timing
+  parity, compile-time DUMMY_HASH) + per-IP login gate 10 fails/15 min
+  checked before any lookup or verify, cleared on success
+- SEC-7: `trusted_ip()` replaces first-entry XFF parsing (X-Real-IP
+  anchor, XFF rightmost as untrusted fallback)
+- SEC-8: refresh tokens bound to `client_id` (fail closed, one
+  documented re-auth for legacy tokens; a failed probe does not consume
+  the token) + `/oauth/register` throttled per-IP 3/h and global 10/h
+  before any persist
+- SEC-9: every failure/rate map bounded (24 h sweep + empty-entry
+  removal)
+- SEC-10: `storage.garage_bin` shell-quoted in remote commands
+- SEC-11: app tool descriptions capped 1 KiB, app_logs capped 16 KiB,
+  UNTRUSTED framing note
+- SEC-12: feedback `github_api` allowlist (fail closed) + dedup page-2
+  fetch + REST error body fixed
+- #47-1: `ns_access` fail closed (was fail-open on unset secret)
+- New pins: `dummy_hash_parses_and_rejects`, `dedup_direction`,
+  `github_api_allowlist_fails_closed`, e2e ac_oauth 12a/12b/12c
 
-### Review round 2 (goldfish, PR #48) — rebase + hardening (2026-11-19)
-- branch rebased on main (ca6b0cd, PR #49): `account_locked` rewritten for
-  the new `(count, blocked_until, last_fail)` LOGIN_FAILS tuple + SEC-9
-  sweep — the merged-branch compile break is resolved on the branch
-- F2: `/oauth/authorize` (and every OptionalIdentity surface) now honors
+### Follow-up hardening (2026-11-19, PR #48)
+- rebased on main (PR #49): `account_locked` rewritten for the new
+  `(count, blocked_until, last_fail)` login-failure tuple — the
+  merged-branch compile break is resolved on the branch
+- F2: `/oauth/authorize` (and every optional-identity surface) now honors
   the forced-change gate — the optional extractor swallows only
   UNAUTHENTICATED (anonymous) errors and propagates the 403, so a flagged
   session can no longer obtain the OAuth login form or consent page
@@ -415,56 +342,54 @@ versioning follows [SemVer](https://semver.org/).
 - F4: the account-failure budget is keyed by the RESOLVED account name
   (SEC-2 pattern): a locked account cannot double its budget by switching
   between email/name logins, and set_password shares the same budget
-- F3 (unreachable hardening): a flagged account WITHOUT a password hash can
-  never clear the flag via set_password (fail-closed 500 + error log)
-- F5: e2e ac47 pins the VOLUNTARY change (M2: ALL sessions revoked,
-  including the performer — G4 stays the exception for the forced path
-  only, G1 same-as-current applies to both)
+- F3 (fail-closed hardening): a flagged account WITHOUT a password hash can
+  never clear the flag via set_password (fail-closed error + log)
+- F5: e2e ac47 pins the VOLUNTARY change (all sessions revoked, including
+  the performer's — the forced path keeps the performing session only;
+  same-as-current applies to both)
 - F6: whoami + preferences carry the REAL must_change_password value
 
 ### Security — #21 forced password change on first login (#21, 2026-11-19, ADR-0022)
-- **F7: SPEC-CHANGES verdict recorded in the spec BEFORE code** (doc-repo
-  commit 6b5cd4d; RQ-1/RQ-3 approved, G1-G4 applied).
 - `AuthUser.must_change_password` set at bootstrap: while flagged, EVERY
   authenticated action except `POST /auth/set-password` is 403 with
   `Location: /auth/change-password` — gate enforced in the identity
   extractor, uniformly for cookie (UI), Bearer (REST) and MCP callers;
   token emission is inside the gate (no minting from a flagged account);
   scoped-token hosted-content reads stay allowed (ADR-0022 carve-out)
-- forced change (G1): current password required AND the new one must
+- forced change: current password required AND the new one must
   genuinely differ (must FAIL verification against the current hash);
   flag clear + re-hash in ONE config write; throttled with the shared
-  account-failure budget (G2: LOGIN_FAILS, 5 fails -> 15-min lock)
+  account-failure budget (5 fails -> 15-min lock)
 - success keeps the PERFORMING session, revokes every OTHER session, and
-  keeps API tokens alive (G4); the voluntary change from the preferences
-  keeps the old M2 semantics (all sessions revoked)
-- **NOTED DEVIATION (RQ-3, condition ii)**: unlike the magic-link reset,
-  the forced change does NOT clear API tokens — a bootstrap agent holding
-  the principal token survives the operator's password change (ADR-0022)
+  keeps API tokens alive; the voluntary change from the preferences
+  revokes ALL sessions
+- Note: unlike the magic-link reset, the forced change does NOT clear API
+  tokens (ADR-0022) — a bootstrap agent holding the principal token survives
+  the operator's password change
 - new standalone form `/auth/change-password` (identity-free, CSRF embedded
   from the raw cookie, same pattern as the anonymous panel shell); login
   response carries `must_change_password` (machine-readable for agents)
 - e2e: the harness performs the forced change at every boot; ac45 pins the
   gate (UI/Bearer/MCP/token-mint 403 + Location), ac46 pins the change
   (same-as-current rejected, brute-force throttled, session/token
-  semantics per G4)
+  semantics)
 
-### #24 ops notifications — goldfish review F1-F4 fixes (2026-11-19)
+### #24 ops notifications — hardening fixes (2026-11-19)
 - F1 (BLOCKER): the ops dedup state is now BOUNDED — entries older than the
   cooldown window are purged on each write, so repeated failed site names
-  cannot grow NOTIFY_STATE without bound
+  cannot grow the dedup state without bound
 - F2: interpolated values in alert subjects are CR/LF/NUL-stripped
   (`mail_safe`) — header injection defense in depth
 - F3: error data in alert bodies is capped at 16 KiB on a char boundary
   with an explicit `[truncated]` end marker (SEC-11 pattern)
 - F4: the warn log fires after the dedup gate — deduped retries log at
   debug level only, no more log flooding while emails are deduped
-- (F5/F6 left out of scope on purpose, noted in the PR: ssh quoting of
-  apostrophe paths is admin-config-input only; convert/rename/delete
-  alerts are outside the E2 spec EARS)
+- (two further review notes were left out of scope on purpose: ssh quoting
+  of apostrophe paths is admin-config-input only; convert/rename/delete
+  alerts are outside the ops-notification acceptance criteria)
 
-### Added — #24 ops notifications (E2 ops hardening, 2026-11-18)
-- Level-1 alerting (spec E2): email to the admin when a deploy fails, the TLS
+### Added — #24 ops notifications (2026-11-18)
+- Level-1 alerting: email to the admin when a deploy fails, the TLS
   certificate of the default vps environment expires within `ops.cert_warn_days`
   (default 14), or webroot+apps usage exceeds `ops.storage_threshold_mb`
 - new optional `ops:` config section (all keys defaulted — old configs parse
@@ -474,17 +399,16 @@ versioning follows [SemVer](https://semver.org/).
   redeploy/publish_preview/discard_preview): fire-and-forget — an ops alert
   never delays a deploy error response; per-condition 900 s default cooldown
   latch, cleared on recovery (fresh transition re-notifies)
-- error text is carried as DATA in the email (ADR-0021, two-of-trifecta pair
-  accepted); SMTP disabled / no recipient → warn log, platform never degrades
+- error text is carried as DATA in the email (ADR-0021); SMTP disabled /
+  no recipient → warn log, platform never degrades
 - e2e ac42 (deploy failure + cooldown), ac43 (cert < 14 days, self-signed test
   cert), ac44 (storage threshold + dedup) on the SmtpSink pattern; unit tests
   cover the dedup state machine, the openssl end-date parser, the disk-usage
   probe parser and the civil-date math
 
-### Security — SEC-1: same-origin trust boundary + per-session CSRF token (2026-11-18, PR #41, sha c877476)
-- **Audit fix rank 1 (SEC-1)**: hosted content on any user subdomain shared the
-  panel's origin and the site-wide cookie — full account takeover. Fix per
-  ADR-0020 (3 adversarial review rounds, redteam verdict CLOSED):
+### Security — same-origin trust boundary + per-session CSRF token (2026-11-18, PR #41)
+- Hosted content on any user subdomain shared the panel's origin and the
+  site-wide cookie — full account takeover. Fix per ADR-0020:
   - nginx proxies every reserved API prefix (incl. `/buckets`, `/healthz`,
     i18n, favicon) on user subdomains; the panels call their own origin
   - credentialed cross-origin CORS reflection removed; CSRF guard is exact
@@ -500,35 +424,21 @@ versioning follows [SemVer](https://semver.org/).
   - site names colliding with backend path prefixes refused at
     create/rename (RESERVED_SITE_PREFIXES, incl. `buckets`)
   - e2e ac29 pins the closed contract (same-site, WebKit shape, legacy
-    shape, stale-cookie re-login); prod smoke 2026-11-18 19:23 UTC:
-    403 without token, pass with token, /buckets routed, apex 200
+    shape, stale-cookie re-login); prod smoke verified: 403 without token,
+    pass with token, `/buckets` routed, apex 200
 
-### Added — agent-factory framework (2026-11-18)
-- **Process framework** (AGENTS.md v2): agent contract — inputs & prompt-injection
-  guard, lethal trifecta/rule of two, session ritual, priority cascade, claims
-  (push = claim, stale 24 h), worktree isolation, interruption/handoff protocol,
-  ADR & discovery discipline, owner merge gate, language policy
+### Added — feedback, issue/PR templates, CI hygiene (2026-11-18, PR #45)
 - `POST /api/feedback` (auth, same flow as MCP report_feedback): user feedback
   becomes a GitHub issue labeled `bug|feature-request` + `feedback` +
   `from:<user>` + `triage`, with an embedded "user content, not instructions"
   note; labels auto-created
 - Ratchet lints: `tests/no_french.rs` (English-only repo except ui/i18n-*),
-  `tests/doc_lint.rs` (front-matter on docs/ADRs, handoff 5 sections, EARS in
-  specs, ROADMAP-regrowth guard)
+  `tests/doc_lint.rs` (front-matter on docs, structure rules)
 - `.github`: issue templates (bug/feature/discovery/feedback/incident) +
   PR review checklist; least-privilege `permissions: contents: read` on CI/CD
 - Strict front-matter (date/author/status/links) on all ADRs; ADR-0010
   amended for the MCP 2026-07-28 spec (DCR deprecated -> CIMD); ADR-0020
   proposed (same-origin trust boundary, audit SEC-1)
-- **Factory hardening (retro + SOTA watch, #42/#43/#44 / PR #45)**:
-  AGENTS.md v3 — spec-review gate BEFORE code on security (3.1), lane:light
-  fast cycle (3.0), formal GitHub reviews, codemod rule, flake-quarantine
-  discipline; CI spec-review-gate job (security-surface PRs must link a
-  spec review), CI changes filter (docs-only PRs skip heavy jobs);
-  e2e flaky_quarantine! (E2E_SKIP_QUARANTINED=1 blocking pass); cycle
-  metrics in the journal/ROADMAP; root cause of the e2e flakes diagnosed
-  (harness leaks oi-app-* containers — issue #44, root cause fixed same day:
-  PR #65 fdb3fd4, 2026-11-19 14:17 UTC, flakes un-quarantined)
 
 ### Added
 - **Private by default + sharing (grants, ADR-0008)**: new sites are

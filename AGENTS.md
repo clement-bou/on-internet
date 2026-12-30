@@ -54,7 +54,7 @@ Do not spend on:
 - Tests: only the suites the change touches plus `cargo test --bin`, and your
   own new e2e pins. The full blocking pass belongs to the nightly
   `e2e-nightly.yml` in the private `clement-bou/on-internet-ops` repo (its own
-  runner instance on the owner's laptop; 02:40 UTC, skipped when main has not
+  runner instance on the maintainer's private runner; 02:40 UTC, skipped when main has not
   moved, flakes separated from real failures by an isolation rerun, one
   tracking issue on red — SPEC-122): the story that last merged on main owns
   a red night. Known sandbox failures here: ac68/78/79/81/82/85, plus
@@ -94,7 +94,7 @@ layers, verdict as a FORMAL review on the PR.
   (§0b). Only the owner merges, after reading the diff for
   malicious code (build.rs, proc-macros, `.cargo/config.toml`,
   `rust-toolchain*`, tests, new or bumped dependencies, `deploy/` assets): the
-  owner's laptop runner later compiles `main` for the deploy and installs
+  maintainer's private runner later compiles `main` for the deploy and installs
   `deploy/` on the VPS (PUB-1, accepted risk).
 - Formal APPROVE is impossible from the PR-author identity: the reviewer posts a
   COMMENT whose first line is `VERDICT: APPROVE` / `REQUEST CHANGES`.

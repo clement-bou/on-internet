@@ -1,16 +1,16 @@
-//! Miroir Git des sites publiés (ADR-0005) : le repo est l'interface,
-//! pas le moteur. Après chaque mutation de site, un snapshot COMPLET
+//! Git mirror of published sites (ADR-0005): the repo is the interface,
+//! not the engine. After each site mutation, a FULL snapshot
 //! (pages + manifest `sites.yaml` consommable par `on-internet apply`)
-//! est commité puis poussé — best-effort, jamais bloquant : un échec
-//! de push n'affecte pas le déploiement, le commit local sera repoussé
-//! au sync suivant.
+//! (pages + manifest `sites.yaml` consumable by `on-internet apply`) is committed then pushed — best-effort, never blocking: a push
+//! failure does not affect the deploy, the local commit will be re-pushed
+//! at the next sync.
 //!
-//! Layout du repo :
-//!   sites.yaml                        # manifest d'état désiré
+//! Repo layout:
+//!   sites.yaml                        # desired-state manifest
 //!   sites/<env>/<name>/index.html     # pages
 //!
-//! Snapshot complet à chaque sync (pas incrémental) : auto-réparant,
-//! soigne la dérive et les suppressions hors bandes.
+//! Full snapshot at each sync (not incremental): self-healing,
+//! fixes drift and out-of-band deletions.
 
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
@@ -20,7 +20,7 @@ use tokio::process::Command;
 
 use crate::store::{AppState, Config};
 
-/// Statut du dernier sync (en mémoire : le panel l'affiche).
+/// Last sync status (in memory: the panel displays it).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SyncStatus {
     pub last_sync_at: Option<i64>,
@@ -32,8 +32,8 @@ pub struct SyncStatus {
 }
 
 static STATUS: Mutex<Option<SyncStatus>> = Mutex::new(None);
-/// Une seule sync à la fois (verrou asynchrone) ; les demandes pendant
-/// une sync en cours marquent `pending` pour que la sync relance un tour.
+/// One sync at a time (async lock); requests during
+/// a running sync mark `pending` so that the sync runs one more round.
 static PENDING: AtomicBool = AtomicBool::new(false);
 static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -51,15 +51,15 @@ fn set_status(f: impl FnOnce(&mut SyncStatus)) {
     f(st);
 }
 
-/// Exécute `git` dans le workdir (ou hors workdir si None).
+/// Runs `git` in the workdir (or outside the workdir if None).
 async fn git(workdir: Option<&str>, args: &[&str], cfg: &Config) -> Result<String> {
     let mut cmd = Command::new("git");
     if let Some(dir) = workdir {
         cmd.current_dir(dir);
     }
     if let Some(key) = &cfg.git.identity_file {
-        // MEDIUM-8 : le chemin est admin-editable et finit dans une commande
-        // shell (GIT_SSH_COMMAND exécuté via sh par git) — single-quote strict.
+        // MEDIUM-8: the path is admin-editable and ends up in a
+        // shell command (GIT_SSH_COMMAND run via sh by git) — strict single-quoting.
         cmd.env(
             "GIT_SSH_COMMAND",
             format!(
@@ -83,16 +83,16 @@ async fn git(workdir: Option<&str>, args: &[&str], cfg: &Config) -> Result<Strin
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Valide un remote Git : schémas autorisés uniquement, jamais de transport
-/// `ext::` (exécution de commande arbitraire par git) ni de métacaractères
-/// shell (MEDIUM-8).
+/// Validates a Git remote: allowed schemes only, never the
+/// `ext::` transport (arbitrary command execution by git) nor
+/// shell metacharacters (MEDIUM-8).
 pub(crate) fn validate_remote(remote: &str) -> Result<()> {
     let r = remote.trim();
     let ok_scheme = r.starts_with("git@")
         || r.starts_with("ssh://")
         || r.starts_with("https://")
         || r.starts_with("http://");
-    // Charset strict : le remote finit dans des commandes git/ssh.
+    // Strict charset: the remote ends up in git/ssh commands.
     let ok_chars = !r.is_empty()
         && r.chars().all(|c| {
             c.is_ascii_alphanumeric()
@@ -100,21 +100,21 @@ pub(crate) fn validate_remote(remote: &str) -> Result<()> {
         });
     if !ok_scheme || !ok_chars || r.contains("ext::") {
         return Err(anyhow!(
-            "remote invalide : schéma attendu git@, ssh://, https:// ou http:// (sans espace ni métacaractères, sans ext::)"
+            "invalid remote: expected scheme git@, ssh://, https:// or http:// (no spaces or shell metacharacters, no ext::)"
         ));
     }
     Ok(())
 }
 
-/// Clone le remote dans workdir, ou fast-forward s'il existe déjà.
-/// Repo vide (aucun commit) : init local + remote add, le push initial
-/// créera la branche.
+/// Clones the remote into workdir, or fast-forwards if it already exists.
+/// Empty repo (no commit): local init + remote add, the initial push
+/// will create the branch.
 async fn ensure_clone(cfg: &Config) -> Result<()> {
     validate_remote(&cfg.git.remote)?;
     let dir = cfg.git.resolved_workdir();
     if Path::new(&format!("{dir}/.git")).exists() {
         git(Some(dir), &["fetch", "origin"], cfg).await?;
-        // fast-forward si la branche existe côté remote
+        // fast-forward if the branch exists on the remote
         let _ = git(
             Some(dir),
             &["pull", "--ff-only", "origin", &cfg.git.branch],
@@ -123,7 +123,7 @@ async fn ensure_clone(cfg: &Config) -> Result<()> {
         .await;
         return Ok(());
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("création {dir}"))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
     match git(
         None,
         &["clone", "--branch", &cfg.git.branch, &cfg.git.remote, dir],
@@ -133,7 +133,7 @@ async fn ensure_clone(cfg: &Config) -> Result<()> {
     {
         Ok(_) => Ok(()),
         Err(_) => {
-            // repo vide ou branche absente : init + remote
+            // empty repo or missing branch: init + remote
             git(None, &["init", "-b", &cfg.git.branch, dir], cfg).await?;
             git(Some(dir), &["remote", "add", "origin", &cfg.git.remote], cfg).await?;
             Ok(())
@@ -141,11 +141,11 @@ async fn ensure_clone(cfg: &Config) -> Result<()> {
     }
 }
 
-/// Écrit le snapshot complet dans le workdir et retourne le manifest.
-/// Archivage : avant de réécrire le snapshot, chaque site qui vit dans le
-/// répertoire sites/ mais plus dans l'état réel est déplacé vers
-/// archive/<env>/<name>/ (page + méta owner/date). Le manifest ne liste
-/// QUE le vivant ; l'archive est consultable et restaurable.
+/// Writes the full snapshot into the workdir and returns the manifest.
+/// Archiving: before rewriting the snapshot, each site that lives in the
+/// sites/ directory but not in the real state is moved to
+/// archive/<env>/<name>/ (page + owner/date metadata). The manifest lists
+/// ONLY the live ones; the archive is browsable and restorable.
 fn archive_disappeared(dir: &str, live: &[(String, String, String)]) {
     let sites_dir = format!("{dir}/sites");
     let Ok(envs) = std::fs::read_dir(&sites_dir) else {
@@ -185,14 +185,14 @@ fn archive_disappeared(dir: &str, live: &[(String, String, String)]) {
                 }
                 let src = page_entry.path().join("index.html");
                 if src.exists() {
-                    // Site statique : page + méta partent à l'identique.
+                    // Static site: page + metadata move as-is.
                     if std::fs::rename(&src, format!("{dst}/index.html")).is_err() {
                         continue;
                     }
                     let _ = std::fs::rename(page_entry.path().join("meta.json"), format!("{dst}/meta.json"));
                 } else if page_entry.path().join("meta.json").exists() {
-                    // kind=app (ADR-0011) : pas d'index.html — le dossier
-                    // complet (sources + méta) part à l'archive.
+                    // kind=app (ADR-0011): no index.html — the whole folder
+                    // (sources + metadata) goes to the archive.
                     if std::fs::rename(page_entry.path().join("meta.json"), format!("{dst}/meta.json")).is_err() {
                         continue;
                     }
@@ -220,20 +220,20 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
     let sites_dir = format!("{dir}/sites");
 
     let sites = crate::deploy::list_sites(cfg).await?;
-    // archivage des sites disparus depuis le précédent snapshot
+    // archiving of sites disappeared since the previous snapshot
     let live: Vec<(String, String, String)> = sites
         .iter()
         .map(|s| (s.environment.clone(), s.user.clone(), s.name.clone()))
         .collect();
     archive_disappeared(dir, &live);
-    // reset du répertoire sites : le snapshot fait foi (auto-réparation)
+    // reset of the sites directory: the snapshot is authoritative (self-healing)
     let _ = std::fs::remove_dir_all(&sites_dir);
     std::fs::create_dir_all(&sites_dir)?;
     let mut manifest = String::from("# Managed by on-internet — desired state of published sites.\n# Restore with: on-internet apply -f sites.yaml\nsites:\n");
     for site in &sites {
-        // kind=app (ADR-0011) : le snapshot embarque le DOSSIER SOURCES
-        // complet (récupéré du VPS) — le miroir Git est le backup de code
-        // des apps autant que le contenu des pages statiques.
+        // kind=app (ADR-0011): the snapshot embeds the full SOURCES FOLDER
+        // (fetched from the VPS) — the Git mirror is the code backup
+        // of apps as much as the content of static pages.
         if site.kind == crate::domain::KIND_APP {
             let Some(env) = cfg.environments.get(&site.environment) else {
                 continue;
@@ -243,7 +243,7 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
             }
             let Some(files) = crate::providers::vps::app_files(env, &site.user, &site.name).await?
             else {
-                tracing::warn!("app {}/{} : sources introuvables, snapshot méta seule", site.user, site.name);
+                tracing::warn!("app {}/{} : sources not found, meta snapshot only", site.user, site.name);
                 continue;
             };
             let site_dir = format!("{sites_dir}/{}/{}/{}/", site.environment, site.user, site.name);
@@ -282,8 +282,8 @@ async fn write_snapshot(cfg: &Config) -> Result<usize> {
         std::fs::create_dir_all(&site_dir)?;
         std::fs::write(format!("{site_dir}index.html"), &html)?;
 
-        // Méta complète (owner, visibilité, grants, url_style) : la perte du
-        // webroot ne doit perdre ni les partages ni les préférences.
+        // Full metadata (owner, visibility, grants, url_style): losing the
+        // webroot must lose neither the shares nor the preferences.
         let mut shares: Vec<String> = Vec::new();
         if let Some(env) = cfg.environments.get(&site.environment) {
             if env.type_.as_str() == "vps" && !env.host.is_empty() {
@@ -417,8 +417,8 @@ pub(crate) async fn commit_storage_section(
     Ok(Some(hash))
 }
 
-/// Snapshot + commit + push. Retourne le hash court du commit (None si
-/// aucun changement).
+/// Snapshot + commit + push. Returns the short commit hash (None if
+/// no change).
 async fn run_sync(cfg: &Config) -> Result<Option<String>> {
     ensure_clone(cfg).await?;
     let count = write_snapshot(cfg).await?;
@@ -449,7 +449,7 @@ async fn run_sync(cfg: &Config) -> Result<Option<String>> {
     Ok(Some(hash))
 }
 
-/// Applique le résultat d'un run au statut affiché.
+/// Applies a run's result to the displayed status.
 fn record(res: Result<Option<String>>) {
     match res {
         Ok(Some(hash)) => set_status(|s| {
@@ -471,25 +471,25 @@ fn record(res: Result<Option<String>>) {
     }
 }
 
-/// Test de connexion : ls-remote du remote avec la clé configurée.
-/// Repo vide autorisé (premier push créera la branche).
+/// Connection test: ls-remote of the remote with the configured key.
+/// Empty repo allowed (first push will create the branch).
 pub async fn test_connection(cfg: &Config) -> Result<String, String> {
     if cfg.git.remote.is_empty() {
-        return Err("remote Git vide".to_string());
+        return Err("empty Git remote".to_string());
     }
     validate_remote(&cfg.git.remote).map_err(|e| e.to_string())?;
     match git(None, &["ls-remote", "--heads", &cfg.git.remote], cfg).await {
         Ok(out) => Ok(if out.is_empty() {
-            "repo joignable, vide (le premier sync créera la branche)".to_string()
+            "repo reachable, empty (the first sync will create the branch)".to_string()
         } else {
-            format!("repo joignable — {} branche(s)", out.lines().count())
+            format!("repo reachable — {} branch(es)", out.lines().count())
         }),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Déclenche une sync en tâche de fond (après chaque mutation de site).
-/// Non bloquant : le déploiement n'attend jamais le Git.
+/// Triggers a background sync (after each site mutation).
+/// Non-blocking: the deploy never waits for Git.
 pub fn schedule_sync(state: &AppState) {
     {
         let cfg = state.cfg.read().expect("lock config");
@@ -510,13 +510,13 @@ pub fn schedule_sync(state: &AppState) {
     });
 }
 
-/// Sync immédiat et attendu (bouton "Sync now" du panel admin).
+/// Immediate, awaited sync ("Sync now" button of the admin panel).
 pub async fn sync_now(state: &AppState) -> SyncStatus {
     {
         let cfg = state.cfg.read().expect("lock config");
         if !cfg.git.enabled || cfg.git.remote.is_empty() {
             let mut st = status();
-            st.last_error = Some("git sync désactivé (enabled=false ou remote vide)".to_string());
+            st.last_error = Some("git sync disabled (enabled=false or empty remote)".to_string());
             st.last_result = "error".to_string();
             return st;
         }
@@ -534,29 +534,29 @@ pub async fn sync_now(state: &AppState) -> SyncStatus {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ArchivedSite {
     pub name: String,
-    /// Namespace du site (username du propriétaire, ADR-0009).
+    /// Site namespace (owner's username, ADR-0009).
     pub user: String,
     pub environment: String,
     pub owner: Option<String>,
     pub archived_at: Option<i64>,
 }
 
-/// Site archivé (page + méta), lu depuis le workdir du miroir.
-/// MEDIUM-6 : env et name sont validés AVANT tout accès disque (l'env doit
-/// être un environnement connu, le nom suivre les règles de nommage) —
-/// sinon `../` remontait hors de l'archive.
+/// Archived site (page + metadata), read from the mirror's workdir.
+/// MEDIUM-6: env and name are validated BEFORE any disk access (env must
+/// be a known environment, name must follow the naming rules) —
+/// otherwise `../` escaped the archive.
 fn read_archived(cfg: &Config, env: &str, user: &str, name: &str) -> Result<(Option<String>, ArchivedSite)> {
     if !cfg.environments.contains_key(env) {
-        return Err(anyhow!("environnement inconnu: {env}"));
+        return Err(anyhow!("unknown environment: {env}"));
     }
     crate::domain::validate_name(name)?;
     crate::domain::validate_name(user)?;
     let dir = cfg.git.resolved_workdir();
     let path = format!("{dir}/archive/{env}/{user}/{name}");
     if !std::path::Path::new(&path).is_dir() {
-        return Err(anyhow!("site {user}/{name} introuvable dans l'archive"));
+        return Err(anyhow!("site {user}/{name} not found in the archive"));
     }
-    // Statique : index.html ; app (ADR-0011) : le dossier sources.
+    // Static: index.html ; app (ADR-0011): the sources folder.
     let html = std::fs::read_to_string(format!("{path}/index.html")).ok();
     let meta: Option<serde_json::Value> = std::fs::read_to_string(format!("{path}/meta.json"))
         .ok()
@@ -571,7 +571,7 @@ fn read_archived(cfg: &Config, env: &str, user: &str, name: &str) -> Result<(Opt
     Ok((html, archived))
 }
 
-/// Tous les sites archivés, tous environnements.
+/// All archived sites, all environments.
 pub fn list_archive(cfg: &Config) -> Vec<ArchivedSite> {
     let dir = cfg.git.resolved_workdir();
     let mut out = Vec::new();
@@ -607,7 +607,7 @@ pub fn list_archive(cfg: &Config) -> Vec<ArchivedSite> {
     out
 }
 
-/// Entrée d'archive par (user, name), tous environnements confondus.
+/// Archive entry by (user, name), all environments mixed.
 pub fn find_archived(cfg: &Config, user: &str, name: &str) -> Option<ArchivedSite> {
     if crate::domain::validate_name(name).is_err() || crate::domain::validate_name(user).is_err() {
         return None;
@@ -617,10 +617,10 @@ pub fn find_archived(cfg: &Config, user: &str, name: &str) -> Option<ArchivedSit
         .find(|a| a.name == name && a.user == user)
 }
 
-/// Restaure un site archivé : owner/admin, passe le quota et l'admission
-/// comme une création. Retire l'entrée d'archive si le déploiement réussit.
-/// Collecte les fichiers d'une archive d'app (récursif, chemins relatifs),
-/// hors meta.json/archived.json (les entrées de gestion de l'archive).
+/// Restores an archived site: owner/admin, goes through the quota and admission
+/// like a creation. Removes the archive entry if the deploy succeeds.
+/// Collects the files of an app archive (recursive, relative paths),
+/// excluding meta.json/archived.json (the archive's management entries).
 fn collect_archived_files(
     dir: &std::path::Path,
     prefix: &str,
@@ -654,19 +654,19 @@ pub async fn restore_archived(
     let cfg = state.cfg.read().expect("lock config").clone();
     let (html, _archived) = read_archived(&cfg, env, user, name)?;
     if !identity.is_admin() && user != identity.name {
-        return Err(anyhow!("accès refusé : archive appartenant à un autre utilisateur"));
+        return Err(anyhow!("access denied: archive belongs to another user"));
     }
     crate::domain::validate_name(name)?;
     crate::access::check_quota(&cfg, identity, crate::domain::KIND_STATIC).await?;
-    // Méta d'archive (grants, visibilité) : restaurée si présente.
+    // Archive metadata (grants, visibility): restored if present.
     let meta: Option<crate::providers::vps::VpsMeta> = std::fs::read_to_string(
         format!("{}/archive/{env}/{user}/{name}/meta.json", cfg.git.resolved_workdir()),
     )
     .ok()
     .and_then(|raw| serde_json::from_str(&raw).ok());
-    // kind=app (ADR-0011) : restaurer les SOURCES archivées (dossier
-    // complet hors meta.json/archived.json) ; le runtime rebuild le
-    // conteneur. Statique : index.html requis.
+    // kind=app (ADR-0011): restore the archived SOURCES (whole folder
+    // except meta.json/archived.json); the runtime rebuilds the
+    // container. Static: index.html required.
     let is_app = meta.as_ref().and_then(|m| m.kind.as_deref()) == Some(crate::domain::KIND_APP);
     let files = if is_app {
         let dir = format!("{}/archive/{env}/{user}/{name}", cfg.git.resolved_workdir());
@@ -680,7 +680,7 @@ pub async fn restore_archived(
     if !is_app {
         let page = html.as_deref().filter(|h| !h.is_empty());
         if page.is_none() {
-            return Err(anyhow!("archive incomplète : pas d'index.html"));
+            return Err(anyhow!("incomplete archive: no index.html"));
         }
     }
     let info = crate::deploy::create_site(
@@ -704,7 +704,7 @@ pub async fn restore_archived(
             let _ = crate::deploy::set_site_shares(&cfg, env, user, name, m.shares.clone()).await;
         }
     }
-    // déploiement réussi : l'entrée d'archive est consommée
+    // deploy succeeded: the archive entry is consumed
     let _ = std::fs::remove_dir_all(format!(
         "{}/archive/{env}/{user}/{name}",
         cfg.git.resolved_workdir()
@@ -713,7 +713,7 @@ pub async fn restore_archived(
     Ok(info)
 }
 
-/// Purge définitive d'une entrée d'archive (owner/admin).
+/// Definitive purge of an archive entry (owner/admin).
 pub fn purge_archived(
     cfg: &Config,
     identity: &crate::authx::Identity,
@@ -723,7 +723,7 @@ pub fn purge_archived(
 ) -> Result<bool> {
     let (_, _archived) = read_archived(cfg, env, user, name)?;
     if !identity.is_admin() && user != identity.name {
-        return Err(anyhow!("accès refusé : archive appartenant à un autre utilisateur"));
+        return Err(anyhow!("access denied: archive belongs to another user"));
     }
     let path = format!("{}/archive/{env}/{user}/{name}", cfg.git.resolved_workdir());
     Ok(std::fs::remove_dir_all(path).is_ok())
@@ -743,12 +743,12 @@ mod tests {
 
     #[test]
     fn validate_remote_rejects_dangerous() {
-        // ext:: = exécution de commande arbitraire par git (MEDIUM-8).
+        // ext:: = arbitrary command execution by git (MEDIUM-8).
         assert!(validate_remote("ext::sh -c id").is_err());
-        // Espaces / métacaractères shell.
+        // Spaces / shell metacharacters.
         assert!(validate_remote("git@github.com:a b.git").is_err());
         assert!(validate_remote("git@github.com:a;id.git").is_err());
-        // Schéma inconnu ou vide.
+        // Unknown or empty scheme.
         assert!(validate_remote("ftp://example.com/x.git").is_err());
         assert!(validate_remote("/local/path.git").is_err());
         assert!(validate_remote("").is_err());

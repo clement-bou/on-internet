@@ -1,11 +1,11 @@
-//! Tests end-to-end : une instance RÉELLE du binaire par test (config
-//! temporaire, port aléatoire), le provider vps AUTHENTIQUE over SSH vers
-//! 127.0.0.1 (webroot temporaire — assertions sur disque), un SMTP fake
-//! in-process qui capture les magic links. Aucun mock de serveur.
+//! End-to-end tests: one REAL instance of the binary per test (temporary
+//! config, random port), the AUTHENTIC vps provider over SSH to
+//! 127.0.0.1 (temporary webroot — on-disk assertions), an in-process fake SMTP
+//! that captures the magic links. No server mock.
 //!
-//! Prérequis machine : sshd local joignable en BatchMode pour l'utilisateur
-//! courant (`ssh -o BatchMode=yes 127.0.0.1 true`).
-//! Run : cargo test --test e2e
+//! Machine prerequisite: a local sshd reachable in BatchMode for the current
+//! user (`ssh -o BatchMode=yes 127.0.0.1 true`).
+//! Run: cargo test --test e2e
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -38,10 +38,10 @@ fn rand_hex(n: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect::<String>()[..n].to_string()
 }
 
-/// Prérequis machine : sshd local joignable en BatchMode pour l'utilisateur
-/// courant. En son absence (runners CI par exemple), les tests e2e se
-/// SKIPPROUVENT proprement au lieu d'échouer : ils testent le vrai chemin
-/// SSH du provider vps.
+/// Machine prerequisite: a local sshd reachable in BatchMode for the current
+/// user. Without it (CI runners for example), the e2e tests
+/// SKIP cleanly instead of failing: they exercise the real vps provider
+/// SSH path.
 fn ssh_ready() -> bool {
     std::process::Command::new("ssh")
         .args([
@@ -220,7 +220,7 @@ impl Drop for PodmanLock {
 macro_rules! e2e_skip_if_no_ssh {
     () => {
         if !ssh_ready() {
-            eprintln!("skip: sshd local non joignable (run `cargo test --test e2e -- --nocapture` sur une machine avec sshd)");
+            eprintln!("skip: local sshd not reachable (run `cargo test --test e2e -- --nocapture` on a machine with sshd)");
             return;
         }
     };
@@ -233,15 +233,15 @@ fn whoami() -> String {
         .to_string()
 }
 
-// ---------- SMTP fake : capture des emails (magic links) ----------
+// ---------- fake SMTP: captures emails (magic links) ----------
 
 #[derive(Clone)]
 struct SmtpSink {
     port: u16,
     messages: Arc<Mutex<Vec<String>>>,
-    /// Liens déjà RETOURNÉS par wait_link : chaque appel renvoie un lien
-    /// neuf (sinon un test qui attend un 2e magic link récupère le 1er,
-    /// déjà consommé — cf. ac12 reset après invitation).
+    /// Links already RETURNED by wait_link: each call returns a fresh
+    /// link (otherwise a test waiting for a 2nd magic link gets the 1st,
+    /// already consumed — cf. ac12 reset after invitation).
     seen: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -315,7 +315,7 @@ impl SmtpSink {
         panic!("no email containing {marker:?} reached the fake SMTP sink");
     }
 
-    /// Attend un email contenant un magic link et le retourne (URL complète).
+    /// Waits for an email containing a magic link and returns it (full URL).
     async fn wait_link(&self, what: &str) -> String {
         for _ in 0..100 {
             for body in self.bodies() {
@@ -329,11 +329,11 @@ impl SmtpSink {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("aucun email avec lien '{what}' reçu par le SMTP fake");
+        panic!("no email with link '{what}' received by the fake SMTP");
     }
 }
 
-/// Décode quoted-printable (lettre encode les bodies en QP : =3D, soft breaks).
+/// Decodes quoted-printable (lettre encodes bodies as QP: =3D, soft breaks).
 fn qp_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -376,7 +376,7 @@ fn extract_link(body: &str, marker: &str) -> Option<String> {
     (!url.is_empty()).then_some(url)
 }
 
-// ---------- Instance réelle ----------
+// ---------- Real instance ----------
 
 /// Ops-notifications knobs for the #24 e2e tests.
 #[derive(Clone, Copy)]
@@ -452,14 +452,14 @@ impl Instance {
         Self::start_inner(tag, false, 90 * 24 * 3600, 5 * 3600, None, true).await
     }
 
-    /// `git_mirror = true` : active le miroir git vers un bare repo local
-    /// exposé en ssh://127.0.0.1 (valide validate_remote).
+    /// `git_mirror = true`: enables the git mirror to a local bare repo
+    /// exposed at ssh://127.0.0.1 (validates validate_remote).
     async fn start_with(tag: &str, git_mirror: bool) -> Instance {
         Self::start_with_ttl(tag, git_mirror, 90 * 24 * 3600).await
     }
 
-    /// Variante avec TTL de tokens court : pour tester la fin de vie
-    /// OBLIGATOIRE des tokens d'agents (issue #11) sans attendre 90 jours.
+    /// Variant with a short token TTL: to test the MANDATORY expiry
+    /// of agent tokens (issue #11) without waiting 90 days.
     async fn start_with_session_idle(tag: &str, session_idle: i64) -> Instance {
         Self::start_inner(tag, false, 90 * 24 * 3600, session_idle, None, false).await
     }
@@ -480,10 +480,10 @@ impl Instance {
         // #44: env-gated preflight prune of orphaned oi-app-* artifacts left
         // by killed runs (SIGKILL bypasses Drop) — solo/full-suite runs only.
         prune_orphan_podman();
-        // IMPORTANT : le webroot est écrit PAR SSH — le sshd de 127.0.0.1
-        // vit sur la machine hôte alors que ce test peut tourner dans un
-        // sandbox au /tmp privé. On travaille donc sous le projet (montage
-        // partagé des deux côtés), pas dans /tmp.
+        // IMPORTANT: the webroot is written OVER SSH — the sshd on 127.0.0.1
+        // lives on the host machine while this test may run in a
+        // private /tmp sandbox. So we work under the project (mount
+        // shared on both sides), not in /tmp.
         let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
         let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
         // #44: salt of THIS instance's webroot (the exact string written as
@@ -503,7 +503,7 @@ impl Instance {
                 .iter()
                 .map(|k| std::path::Path::new(&std::env::var("HOME").unwrap()).join(k))
                 .find(|p| p.exists())
-                .expect("aucune clé SSH par défaut pour le test git");
+                .expect("no default SSH key for the git test");
             (
                 true,
                 format!("ssh://{user}@127.0.0.1{}", repo.display()),
@@ -596,8 +596,8 @@ git:
         let cfg_path = dir.join("config.yaml");
         std::fs::write(&cfg_path, cfg).unwrap();
 
-        // tracing écrit sur STDOUT : on le capture aussi (le secret test :
-        // le token bootstrap est dans un fichier 0600, pas dans les logs).
+        // tracing writes to STDOUT: we capture that too (the secret test:
+        // the bootstrap token is in a 0600 file, not in the logs).
         let stdout_path = dir.join("stdout.log");
         let stdout_file = std::fs::File::create(&stdout_path).unwrap();
         let stderr_path = dir.join("stderr.log");
@@ -608,7 +608,7 @@ git:
             .stdout(stdout_file)
             .stderr(stderr_file)
             .spawn()
-            .expect("lancement du binaire on-internet");
+            .expect("launching the on-internet binary");
 
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
@@ -621,14 +621,14 @@ git:
                 }
             }
             if let Ok(Some(_)) = child.try_wait() {
-                    panic!("le binaire est mort avant d'écouter (voir {stderr_path:?})");
+                    panic!("the binary died before listening (see {stderr_path:?})");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(up, "healthz jamais atteint");
         let bootstrap_path = dir.join("config.yaml.bootstrap-token");
         let admin_token = std::fs::read_to_string(&bootstrap_path)
-            .expect("token bootstrap attendu dans <config>.bootstrap-token")
+            .expect("bootstrap token expected in <config>.bootstrap-token")
             .trim()
             .to_string();
         assert!(!admin_token.is_empty());
@@ -723,9 +723,9 @@ git:
 
     // ---------- helpers disque ----------
 
-    // v3 (ADR-0009) : un site vit dans le NAMESPACE de son owner —
-    // disque webroot/<user>/<page>. La quasi-totalité des tests déploie
-    // avec le token admin bootstrap (namespace "admin").
+    // v3 (ADR-0009): a site lives in its owner's NAMESPACE —
+    // on disk webroot/<user>/<page>. Almost all tests deploy
+    // with the admin bootstrap token (namespace "admin").
     fn webroot(&self, site: &str) -> std::path::PathBuf {
         self.webroot_as("admin", site)
     }
@@ -870,8 +870,8 @@ async fn create_site(i: &Instance, token: &str, name: &str, html: &str, public: 
     i.req("POST", "/sites").await.bearer_auth(token).json(&body).send().await.unwrap()
 }
 
-/// Invite un user par email, consomme le lien reçu, retourne
-/// (nom, mot_de_passe, cookie de session post-accept).
+/// Invites a user by email, consumes the received link, returns
+/// (name, password, post-accept session cookie).
 async fn invited_user(i: &Instance, name: &str, email: &str) -> (String, String, String) {
     let res = i
         .admin("POST", "/auth/invites")
@@ -880,7 +880,7 @@ async fn invited_user(i: &Instance, name: &str, email: &str) -> (String, String,
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 201, "invite doit réussir");
+    assert_eq!(res.status(), 201, "invite must succeed");
     let link = i.smtp.wait_link("/auth/accept?token=").await;
     let token = link.split("token=").nth(1).unwrap().to_string();
     let password = format!("Passw0rd!{name}");
@@ -891,8 +891,8 @@ async fn invited_user(i: &Instance, name: &str, email: &str) -> (String, String,
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "accept doit créer la session");
-    let cookie = session_cookie(&res).expect("cookie de session attendu");
+    assert_eq!(res.status(), 200, "accept must create the session");
+    let cookie = session_cookie(&res).expect("session cookie expected");
     (name.to_string(), password, cookie)
 }
 
@@ -903,30 +903,30 @@ async fn ac01_bootstrap_and_token_secrecy() {
     e2e_skip_if_no_ssh!();
 
     let i = Instance::start("boot").await;
-    // healthz déjà validé par le harnais (panique sinon) ; whoami via le token.
+    // healthz already validated by the harness (panics otherwise); whoami via the token.
     let res = i.get(&i.admin_token, "/auth/whoami").await;
     assert_eq!(res.status(), 200);
     let me: Value = res.json().await.unwrap();
     assert_eq!(me["role"], "admin");
 
-    // Le token bootstrap n'apparaît JAMAIS dans stderr (INFO-15).
+    // The bootstrap token NEVER appears in stderr (INFO-15).
     let stderr = std::fs::read_to_string(i.dir.join("stderr.log")).unwrap();
-    assert!(!stderr.contains(&i.admin_token), "le token admin a fui dans stderr");
+    assert!(!stderr.contains(&i.admin_token), "the admin token leaked into stderr");
 
-    // Le fichier token est en 0600.
+    // The token file is 0600.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = std::fs::metadata(i.dir.join("config.yaml.bootstrap-token")).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
-        // Mot de passe bootstrap : fichier 0600, jamais dans stderr, et le
-        // login admin par IDENTIFIANTS fonctionne dès la première minute (#12).
+        // Bootstrap password: 0600 file, never in stderr, and admin
+        // login with CREDENTIALS works from the first minute (#12).
         let pw_path = i.dir.join("config.yaml.bootstrap-password");
         let password = std::fs::read_to_string(&pw_path).unwrap().trim().to_string();
-        assert!(!password.is_empty(), "mot de passe bootstrap attendu");
+        assert!(!password.is_empty(), "bootstrap password expected");
         let perms = std::fs::metadata(&pw_path).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
-        assert!(!stderr.contains(&password), "le mot de passe admin a fui dans stderr");
+        assert!(!stderr.contains(&password), "the admin password leaked into stderr");
         // #12 (still true under #21): admin log-in by credentials works
         // from minute one. Since the harness performs the FORCED change
         // of the bootstrap password at boot (global #21 invariant), the
@@ -946,7 +946,7 @@ async fn ac01_bootstrap_and_token_secrecy() {
     }
 }
 
-// ---------- AC-02 : invitation de bout en bout ----------
+// ---------- AC-02: end-to-end invitation ----------
 
 #[tokio::test]
 async fn ac02_invite_accept_login_logout() {
@@ -963,13 +963,13 @@ async fn ac02_invite_accept_login_logout() {
     assert_eq!(res.status(), 201);
     let out: Value = res.json().await.unwrap();
     assert_eq!(out["emailed_to"], "alice@test.local");
-    // Le lien n'est JAMAIS dans la réponse (AC-3.5 pour les shares, même règle).
+    // The link is NEVER in the response (AC-3.5 for shares, same rule).
     assert!(serde_json::to_string(&out).unwrap().find("token=").is_none());
 
     let link = i.smtp.wait_link("/auth/accept?token=").await;
     let token = link.split("token=").nth(1).unwrap().to_string();
 
-    // accept-info : email pré-rempli (password managers).
+    // accept-info: pre-filled email (password managers).
     let res = i
         .req("GET", &format!("/auth/accept-info?token={token}"))
         .await
@@ -981,7 +981,7 @@ async fn ac02_invite_accept_login_logout() {
     assert_eq!(info["purpose"], "invite");
     assert_eq!(info["email"], "alice@test.local");
 
-    // accept : mot de passe + session.
+    // accept: password + session.
     let res = i
         .req("POST", "/auth/accept")
         .await
@@ -995,7 +995,7 @@ async fn ac02_invite_accept_login_logout() {
     assert_eq!(me["name"], "alice");
     assert_eq!(me["role"], "user");
 
-    // whoami avec le cookie.
+    // whoami with the cookie.
     let res = i.req("GET", "/auth/whoami").await.header("cookie", &cookie).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let me: Value = res.json().await.unwrap();
@@ -1011,7 +1011,7 @@ async fn ac02_invite_accept_login_logout() {
         .unwrap();
     assert_eq!(res.status(), 410);
 
-    // login par email + mauvais mot de passe.
+    // login by email + wrong password.
     let res = i
         .req("POST", "/auth/login")
         .await
@@ -1023,7 +1023,7 @@ async fn ac02_invite_accept_login_logout() {
     let res = i
         .req("POST", "/auth/login")
         .await
-        .json(&serde_json::json!({ "login": "alice@test.local", "password": "mauvais" }))
+        .json(&serde_json::json!({ "login": "alice@test.local", "password": "wrong" }))
         .send()
         .await
         .unwrap();
@@ -1031,17 +1031,17 @@ async fn ac02_invite_accept_login_logout() {
     let res = i
         .req("POST", "/auth/login")
         .await
-        .json(&serde_json::json!({ "login": "inconnu@test.local", "password": "x" }))
+        .json(&serde_json::json!({ "login": "unknown@test.local", "password": "x" }))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), 401);
 
-    // logout révoque la session serveur.
+    // logout revokes the server session.
     let res = i.req("POST", "/auth/logout").await.header("cookie", &cookie).header("x-oi-csrf", &csrf_for(&i, &cookie)).send().await.unwrap();
     assert_eq!(res.status(), 204);
     let res = i.req("GET", "/auth/whoami").await.header("cookie", &cookie).send().await.unwrap();
-    assert_eq!(res.status(), 401, "la session révoquée doit être morte");
+    assert_eq!(res.status(), 401, "the revoked session must be dead");
 }
 
 // ---------- AC-03 : throttle login ----------
@@ -1052,12 +1052,12 @@ async fn ac03_login_throttle() {
 
     let i = Instance::start("throttle").await;
     let (_, password, _) = invited_user(&i, "bob", "bob@test.local").await;
-    let bad = serde_json::json!({ "login": "bob@test.local", "password": "faux" });
+    let bad = serde_json::json!({ "login": "bob@test.local", "password": "wrong" });
     for _ in 0..5 {
         let res = i.req("POST", "/auth/login").await.json(&bad).send().await.unwrap();
         assert_eq!(res.status(), 401);
     }
-    // 6e tentative : blocage (même avec le BON mot de passe).
+    // 6th attempt: lockout (even with the RIGHT password).
     let res = i
         .req("POST", "/auth/login")
         .await
@@ -1065,7 +1065,7 @@ async fn ac03_login_throttle() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 429, "blocage attendu après 5 échecs");
+    assert_eq!(res.status(), 429, "blocking expected after 5 failures");
 }
 
 // ---------- AC-04 : tokens agent ----------
@@ -1085,12 +1085,12 @@ async fn ac04_agent_tokens_lifecycle() {
     assert_eq!(res.status(), 201);
     let created: Value = res.json().await.unwrap();
     let principal = created["token"].as_str().unwrap().to_string();
-    assert!(!principal.is_empty(), "token retourné une seule fois");
+    assert!(!principal.is_empty(), "token returned only once");
 
-    // Le token principal fonctionne.
+    // The main token works.
     let res = i.get(&principal, "/auth/whoami").await;
     assert_eq!(res.status(), 200);
-    // Un mauvais token -> 401.
+    // A bad token -> 401.
     let res = i.get("f00f00f00f00f00f", "/auth/whoami").await;
     assert_eq!(res.status(), 401);
 
@@ -1106,7 +1106,7 @@ async fn ac04_agent_tokens_lifecycle() {
     let t1: Value = res.json().await.unwrap();
     let t1_token = t1["token"].as_str().unwrap().to_string();
 
-    // Rotation : ancien mort, nouveau vivant.
+    // Rotation: old dead, new live.
     let res = i
         .admin("POST", "/users/carol/tokens/agent-1/rotate")
         .await
@@ -1117,11 +1117,11 @@ async fn ac04_agent_tokens_lifecycle() {
     let t2: Value = res.json().await.unwrap();
     let t2_token = t2["token"].as_str().unwrap().to_string();
     let res = i.get(&t1_token, "/auth/whoami").await;
-    assert_eq!(res.status(), 401, "l'ancien token doit être révoqué");
+    assert_eq!(res.status(), 401, "the old token must be revoked");
     let res = i.get(&t2_token, "/auth/whoami").await;
     assert_eq!(res.status(), 200);
 
-    // révocation.
+    // revocation.
     let res = i
         .admin("DELETE", "/users/carol/tokens/agent-1")
         .await
@@ -1132,12 +1132,12 @@ async fn ac04_agent_tokens_lifecycle() {
     let res = i.get(&t2_token, "/auth/whoami").await;
     assert_eq!(res.status(), 401);
 
-    // Le principal survit toujours.
+    // The main token always survives.
     let res = i.get(&principal, "/auth/whoami").await;
     assert_eq!(res.status(), 200);
 }
 
-// ---------- AC-05 : cycle de vie d'un site (provider vps réel) ----------
+// ---------- AC-05: site lifecycle (real vps provider) ----------
 
 #[tokio::test]
 async fn ac05_site_lifecycle() {
@@ -1147,16 +1147,16 @@ async fn ac05_site_lifecycle() {
     let name = "e2e-site";
     let html = "<h1>hello e2e</h1>";
 
-    // privé par défaut (ADR-0008).
+    // private by default (ADR-0008).
     let res = create_site(&i, &i.admin_token, name, html, None).await;
     assert_eq!(res.status(), 200);
     let info: Value = res.json().await.unwrap();
-    assert_eq!(info["public"], false, "privé par défaut");
+    assert_eq!(info["public"], false, "private by default");
     assert_eq!(info["owner"], "admin");
     assert_eq!(i.html_on_disk(name), html);
     assert_eq!(i.meta_on_disk(name)["public"], false);
 
-    // list contient le site.
+    // list contains the site.
     let res = i.get(&i.admin_token, "/sites").await;
     let sites: Value = res.json().await.unwrap();
     assert!(sites.as_array().unwrap().iter().any(|s| s["name"] == name));
@@ -1167,7 +1167,7 @@ async fn ac05_site_lifecycle() {
     let st: Value = res.json().await.unwrap();
     assert_eq!(st["name"], name);
 
-    // édition sans recréation : le fichier sur disque change.
+    // edit without recreation: the on-disk file changes.
     let res = i
         .req("PUT", &format!("/sites/{name}"))
         .await
@@ -1185,7 +1185,7 @@ async fn ac05_site_lifecycle() {
     let h: Value = res.json().await.unwrap();
     assert_eq!(h["html"], "<h1>v2</h1>");
 
-    // renommage : ancien répertoire parti, nouveau avec le même contenu.
+    // rename: old directory gone, new one with the same content.
     let res = i
         .req("POST", &format!("/sites/{name}/rename"))
         .await
@@ -1198,7 +1198,7 @@ async fn ac05_site_lifecycle() {
     assert!(!i.webroot(name).exists());
     assert_eq!(i.html_on_disk("e2e-site-v2"), "<h1>v2</h1>");
 
-    // visibilité publique.
+    // public visibility.
     let res = i
         .req("PUT", "/sites/e2e-site-v2/visibility")
         .await
@@ -1210,7 +1210,7 @@ async fn ac05_site_lifecycle() {
     assert_eq!(res.status(), 204);
     assert_eq!(i.meta_on_disk("e2e-site-v2")["public"], true);
 
-    // suppression + recréation possible (pas de 409 fantôme).
+    // deletion + recreation possible (no phantom 409).
     let res = i.req("DELETE", "/sites/e2e-site-v2").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 204);
     assert!(!i.webroot("e2e-site-v2").exists());
@@ -1246,9 +1246,9 @@ async fn ac06_quota_enforced() {
     let r1 = create_site(&i, &token, "limited-a", "<h1>a</h1>", None).await;
     assert_eq!(r1.status(), 200);
     let r2 = create_site(&i, &token, "limited-b", "<h1>b</h1>", None).await;
-    assert_eq!(r2.status(), 403, "quota de 1 site atteint");
+    assert_eq!(r2.status(), 403, "quota of 1 site reached");
 
-    // L'admin (illimité) n'est pas concerné.
+    // The admin (unlimited) is not affected.
     let r3 = create_site(&i, &i.admin_token, "admin-a", "<h1>a</h1>", None).await;
     assert_eq!(r3.status(), 200);
 }
@@ -1264,32 +1264,32 @@ async fn ac07_git_mirror_archive_restore() {
     let res = create_site(&i, &i.admin_token, name, "<h1>mirrored</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
 
-    // Sync : commit poussé dans le bare repo, page + méta snapshotées.
+    // Sync: commit pushed to the bare repo, page + meta snapshotted.
     let res = i.admin("POST", "/admin/git/sync").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let workdir = i.dir.join("repo-work");
     assert!(workdir.join("sites/vps-test").join("admin").join(name).join("index.html").exists(), "snapshot local");
-    let meta = std::fs::read_to_string(workdir.join("sites/vps-test").join("admin").join(name).join("meta.json")).expect("meta.json dans le miroir");
+    let meta = std::fs::read_to_string(workdir.join("sites/vps-test").join("admin").join(name).join("meta.json")).expect("meta.json in the mirror");
     assert!(meta.contains("\"public\":false"));
     let log = Command::new("git")
         .current_dir(i.dir.join("repo.git"))
         .args(["log", "--oneline", "main"])
         .output()
         .unwrap();
-    assert!(log.status.success() && !log.stdout.is_empty(), "le bare repo doit avoir un commit");
+    assert!(log.status.success() && !log.stdout.is_empty(), "the bare repo must have a commit");
 
-    // Suppression -> sync -> archivé.
+    // Deletion -> sync -> archived.
     let res = i.req("DELETE", &format!("/sites/{name}")).await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 204);
     let _ = i.admin("POST", "/admin/git/sync").await.send().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let res = i.get(&i.admin_token, "/archive").await;
     let archive: Value = res.json().await.unwrap();
-    assert!(archive.as_array().unwrap().iter().any(|a| a["name"] == name), "site archivé");
-    assert!(workdir.join("archive/vps-test").join("admin").join(name).join("index.html").exists(), "page archivée");
+    assert!(archive.as_array().unwrap().iter().any(|a| a["name"] == name), "site archived");
+    assert!(workdir.join("archive/vps-test").join("admin").join(name).join("index.html").exists(), "page archived");
 
-    // Restauration : le site revient sur le webroot.
+    // Restore: the site comes back on the webroot.
     let res = i
         .req("POST", &format!("/archive/{name}/restore"))
         .await
@@ -1299,8 +1299,8 @@ async fn ac07_git_mirror_archive_restore() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
-    assert_eq!(i.html_on_disk(name), "<h1>mirrored</h1>", "contenu restauré");
-    assert_eq!(i.meta_on_disk(name)["public"], false, "visibilité restaurée");
+    assert_eq!(i.html_on_disk(name), "<h1>mirrored</h1>", "content restored");
+    assert_eq!(i.meta_on_disk(name)["public"], false, "visibility restored");
 }
 
 // ---------- AC-08 : MCP ----------
@@ -1329,7 +1329,7 @@ async fn ac08_mcp_flow() {
     let res = rpc(&i, serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
     assert_eq!(res.status(), 200);
     let r: Value = res.json().await.unwrap();
-    let tools = r["result"]["tools"].as_array().expect("liste de tools");
+    let tools = r["result"]["tools"].as_array().expect("list of tools");
     assert!(tools.iter().any(|t| t["name"] == "create_site"));
 
     // create_site via MCP (public).
@@ -1346,7 +1346,7 @@ async fn ac08_mcp_flow() {
     assert_eq!(info["name"], "mcp-site");
     assert_eq!(i.html_on_disk("mcp-site"), "<h1>via mcp</h1>");
 
-    // account_info : sites_count cohérent.
+    // account_info: sites_count consistent.
     let res = rpc(&i, serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": { "name": "account_info", "arguments": {} }
@@ -1357,16 +1357,16 @@ async fn ac08_mcp_flow() {
     let info: Value = serde_json::from_str(text).unwrap();
     assert!(info["sites"].as_u64().unwrap() >= 1);
 
-    // tool inconnu : erreur JSON-RPC.
+    // unknown tool: JSON-RPC error.
     let res = rpc(&i, serde_json::json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
         "params": { "name": "nope_tool", "arguments": {} }
     }))
     .await;
     let r: Value = res.json().await.unwrap();
-    assert!(r["result"]["isError"] == true || r["error"].is_object(), "tool inconnu -> erreur");
+    assert!(r["result"]["isError"] == true || r["error"].is_object(), "unknown tool -> error");
 
-    // invite_user via MCP (admin) : user créé + email reçu.
+    // invite_user via MCP (admin): user created + email received.
     let res = rpc(&i, serde_json::json!({
         "jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": { "name": "invite_user", "arguments": { "name": "dave", "email": "dave@test.local" } }
@@ -1383,10 +1383,10 @@ async fn ac08_mcp_flow() {
     .await;
     let r: Value = res.json().await.unwrap();
     assert!(r["result"]["isError"] != true);
-    assert!(!i.webroot("mcp-site").exists(), "site supprimé via MCP");
+    assert!(!i.webroot("mcp-site").exists(), "site deleted via MCP");
 }
 
-// ---------- AC-09 : régressions sécurité ----------
+// ---------- AC-09: security regressions ----------
 
 #[tokio::test]
 async fn ac09_security_regressions() {
@@ -1394,7 +1394,7 @@ async fn ac09_security_regressions() {
 
     let i = Instance::start("secu").await;
 
-    // Injection shell dans le nom : 400, et RIEN créé hors webroot.
+    // Shell injection in the name: 400, and NOTHING created outside the webroot.
     for bad in ["a'; id #", "../evil", "a b", "A"] {
         let res = i
             .req("POST", "/sites")
@@ -1404,10 +1404,10 @@ async fn ac09_security_regressions() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 400, "nom {bad:?} doit être rejeté");
+        assert_eq!(res.status(), 400, "nom {bad:?} must be rejected");
     }
     let entries = std::fs::read_dir(i.dir.join("www")).map(|d| d.count()).unwrap_or(0);
-    assert_eq!(entries, 0, "aucun répertoire ne doit exister dans le webroot");
+    assert_eq!(entries, 0, "no directory must exist in the webroot");
 
     // /mcp : content-type strict (415) + CSRF cookie same-site (403).
     let res = i
@@ -1443,24 +1443,24 @@ async fn ac09_security_regressions() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "Origin cross-site doit être bloqué");
+    assert_eq!(res.status(), 403, "cross-site Origin must be blocked");
 
-    // Gate site-access : sans secret -> 403, mauvais secret -> 403,
-    // bon secret + site public -> 200, site privé anonyme -> 403.
+    // site-access gate: no secret -> 403, bad secret -> 403,
+    // good secret + public site -> 200, anonymous private site -> 403.
     let res = create_site(&i, &i.admin_token, "pub", "<h1>pub</h1>", Some(true)).await;
     assert_eq!(res.status(), 200);
     let res = create_site(&i, &i.admin_token, "priv", "<h1>priv</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
     let res = i.req("GET", "/auth/site-access?site=pub&user=admin").await.send().await.unwrap();
-    assert_eq!(res.status(), 403, "sans header interne");
+    assert_eq!(res.status(), 403, "without internal header");
     let res = i
         .req("GET", "/auth/site-access?site=pub&user=admin")
         .await
-        .header("x-oi-internal-auth", "faux")
+        .header("x-oi-internal-auth", "wrong")
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "mauvais secret");
+    assert_eq!(res.status(), 403, "wrong secret");
     let res = i
         .req("GET", "/auth/site-access?site=pub&user=admin")
         .await
@@ -1468,7 +1468,7 @@ async fn ac09_security_regressions() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "site public via le bon secret");
+    assert_eq!(res.status(), 200, "public site with the right secret");
     let res = i
         .req("GET", "/auth/site-access?site=priv&user=admin")
         .await
@@ -1476,14 +1476,14 @@ async fn ac09_security_regressions() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "site privé anonyme");
+    assert_eq!(res.status(), 403, "anonymous private site");
 
-    // CRITICAL-2 : recréer un site existant -> 409, contenu NON écrasé.
+    // CRITICAL-2: recreating an existing site -> 409, content NOT overwritten.
     let res = create_site(&i, &i.admin_token, "pub", "<h1>PIRATE</h1>", Some(true)).await;
     assert_eq!(res.status(), 409);
-    assert_eq!(i.html_on_disk("pub"), "<h1>pub</h1>", "le contenu doit survivre");
+    assert_eq!(i.html_on_disk("pub"), "<h1>pub</h1>", "the content must survive");
 
-    // En-têtes de sécurité sur toutes les réponses.
+    // Security headers on all responses.
     let res = i.req("GET", "/healthz").await.send().await.unwrap();
     let h = res.headers();
     assert_eq!(h.get("x-frame-options").unwrap(), "DENY");
@@ -1501,7 +1501,7 @@ async fn ac10_multi_user_isolation() {
     let i = Instance::start("isolation").await;
     let (_carol_name, _pw, carol_cookie) = invited_user(&i, "carol", "carol@test.local").await;
 
-    // Carol crée un token (via sa session) et un site privé.
+    // Carol creates a token (via her session) and a private site.
     let res = i
         .req("POST", "/users/carol/tokens")
         .await
@@ -1516,7 +1516,7 @@ async fn ac10_multi_user_isolation() {
     let res = create_site(&i, &carol_token, "carol-secret", "<h1>a carol</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
 
-    // L'admin voit le site de carol ; carol voit le sien.
+    // The admin sees carol's site; carol sees her own.
     let res = i.get(&i.admin_token, "/sites").await;
     let sites: Value = res.json().await.unwrap();
     assert!(sites.as_array().unwrap().iter().any(|s| s["name"] == "carol-secret"));
@@ -1524,9 +1524,9 @@ async fn ac10_multi_user_isolation() {
     let sites: Value = res.json().await.unwrap();
     let names: Vec<&str> = sites.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"carol-secret"));
-    assert_eq!(sites.as_array().unwrap().len(), 1, "carol ne doit voir QUE ses sites");
+    assert_eq!(sites.as_array().unwrap().len(), 1, "carol must see ONLY her sites");
 
-    // Un autre user ne voit pas les sites d'autrui et ne peut pas les opérer.
+    // Another user cannot see others' sites nor operate them.
     let res = i
         .admin("POST", "/users")
         .await
@@ -1537,11 +1537,11 @@ async fn ac10_multi_user_isolation() {
     let m: Value = res.json().await.unwrap();
     let mallory_token = m["token"].as_str().unwrap().to_string();
     let res = create_site(&i, &mallory_token, "carol-secret", "<h1>PIRATE</h1>", None).await;
-    // v3 (ADR-0009) : les namespaces sont distincts — mallory PEUT avoir un
-    // site homonyme dans SON namespace, sans toucher celui de carol.
-    assert_eq!(res.status(), 200, "mallory peut créer un site homonyme dans son namespace");
+    // v3 (ADR-0009): namespaces are distinct — mallory CAN have a
+    // same-named site in HER namespace, without touching carol's.
+    assert_eq!(res.status(), 200, "mallory can create a homonymous site in their namespace");
     let res = i.get(&mallory_token, "/sites/carol-secret").await;
-    assert_eq!(res.status(), 200, "statut de SON site homonyme");
+    assert_eq!(res.status(), 200, "status of THEIR homonymous site");
     let res = i
         .req("DELETE", "/sites/carol-secret")
         .await
@@ -1549,14 +1549,14 @@ async fn ac10_multi_user_isolation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 204, "mallory supprime SON site homonyme");
-    // Le site de carol est intact (ni écrasé ni supprimé).
+    assert_eq!(res.status(), 204, "mallory deletes THEIR homonymous site");
+    // Carol's site is intact (neither overwritten nor deleted).
     let res = i.get(&mallory_token, "/sites/carol-secret").await;
-    assert_eq!(res.status(), 404, "après suppression : plus rien dans SON namespace");
+    assert_eq!(res.status(), 404, "after deletion: nothing left in THEIR namespace");
     let carol_html = std::fs::read_to_string(i.webroot_as("carol", "carol-secret").join("index.html")).unwrap();
-    assert_eq!(carol_html, "<h1>a carol</h1>", "le site doit survivre");
+    assert_eq!(carol_html, "<h1>a carol</h1>", "the site must survive");
 
-    // Accès privé : owner -> 200 via site-access, inconnu -> 403.
+    // Private access: owner -> 200 via site-access, stranger -> 403.
     let res = i
         .req("GET", "/auth/site-access?site=carol-secret&user=carol")
         .await
@@ -1565,7 +1565,7 @@ async fn ac10_multi_user_isolation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "l'owner doit accéder à son site privé");
+    assert_eq!(res.status(), 200, "the owner must access their private site");
     let res = i
         .req("GET", "/auth/site-access?site=carol-secret&user=carol")
         .await
@@ -1573,8 +1573,8 @@ async fn ac10_multi_user_isolation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "l'anonyme doit être refusé");
-    // admin via bearer ? site-access lit le cookie OU bearer — admin tout puissant.
+    assert_eq!(res.status(), 403, "the anonymous caller must be refused");
+    // admin via bearer? site-access reads the cookie OR bearer — admin all-powerful.
     let res = i
         .req("GET", "/auth/site-access?site=carol-secret&user=carol")
         .await
@@ -1583,17 +1583,17 @@ async fn ac10_multi_user_isolation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "l'admin voit tout");
+    assert_eq!(res.status(), 200, "the admin sees everything");
 }
 
-// ---------- AC-11 : validation des entrées ----------
+// ---------- AC-11: input validation ----------
 
 #[tokio::test]
 async fn ac11_invite_validation() {
     e2e_skip_if_no_ssh!();
 
     let i = Instance::start("validation").await;
-    // CRLF dans l'email (injection d'en-tête) -> 400.
+    // CRLF in the email (header injection) -> 400.
     let res = i
         .admin("POST", "/auth/invites")
         .await
@@ -1621,7 +1621,7 @@ async fn ac11_invite_validation() {
         .unwrap();
     assert_eq!(res.status(), 409);
 
-    // create_user avec nom invalide -> 400.
+    // create_user with invalid name -> 400.
     let res = i
         .admin("POST", "/users")
         .await
@@ -1641,7 +1641,7 @@ async fn ac12_password_reset_revokes_tokens() {
     let i = Instance::start("reset").await;
     let (_, pw_a, _) = invited_user(&i, "dave", "dave@test.local").await;
 
-    // Dave a un token agent.
+    // Dave has an agent token.
     let res = i
         .admin("POST", "/users/dave/tokens")
         .await
@@ -1654,7 +1654,7 @@ async fn ac12_password_reset_revokes_tokens() {
     let res = i.get(&dave_token, "/auth/whoami").await;
     assert_eq!(res.status(), 200);
 
-    // Reset : email -> lien -> nouveau mot de passe.
+    // Reset: email -> link -> new password.
     let res = i
         .admin("POST", "/auth/resets")
         .await
@@ -1675,7 +1675,7 @@ async fn ac12_password_reset_revokes_tokens() {
         .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Ancien mot de passe mort, le nouveau vit ; les tokens API sont révoqués (M2).
+    // Old password dead, the new one alive; API tokens are revoked (M2).
     let res = i
         .req("POST", "/auth/login")
         .await
@@ -1693,13 +1693,13 @@ async fn ac12_password_reset_revokes_tokens() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let res = i.get(&dave_token, "/auth/whoami").await;
-    assert_eq!(res.status(), 401, "le reset doit révoquer les tokens API");
+    assert_eq!(res.status(), 401, "the reset must revoke the API tokens");
 }
 
-// ---------- AC-13 : Bearer périmé ne masque pas une session cookie ----------
-// Régression prod : un token agent roté laissé dans localStorage faisait
-// échouer TOUS les appels de la UI malgré une session cookie valide
-// (« Authentification requise » alors que l'utilisateur est connecté).
+// ---------- AC-13: expired Bearer does not mask a cookie session ----------
+// Prod regression: a rotated agent token left in localStorage made
+// ALL UI calls fail despite a valid cookie session
+// ("Authentication required" while the user is signed in).
 
 #[tokio::test]
 async fn ac13_stale_bearer_falls_back_to_cookie() {
@@ -1717,8 +1717,8 @@ async fn ac13_stale_bearer_falls_back_to_cookie() {
         .unwrap();
     assert_eq!(res.status(), 200);
 
-    // Bearer INVALIDE + cookie valide : l'identité doit tomber sur le
-    // cookie — c'est le fix.
+    // INVALID Bearer + valid cookie: the identity must fall back to the
+    // cookie — that is the fix.
     let res = i
         .req("GET", "/auth/whoami")
         .await
@@ -1727,11 +1727,11 @@ async fn ac13_stale_bearer_falls_back_to_cookie() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "un Bearer périmé ne doit pas masquer une session valide");
+    assert_eq!(res.status(), 200, "an expired Bearer must not mask a valid session");
     let me: Value = res.json().await.unwrap();
     assert_eq!(me["name"], name);
 
-    // Bearer invalide SANS cookie : refus, comme avant (agents).
+    // Invalid Bearer WITHOUT cookie: refusal, as before (agents).
     let res = i
         .req("GET", "/auth/whoami")
         .await
@@ -1744,7 +1744,7 @@ async fn ac13_stale_bearer_falls_back_to_cookie() {
 
 // ---------- AC-OAUTH : flow authorization code + PKCE (clients type claude.ai) ----------
 
-/// base64url sans padding (PKCE S256), identique à src/oauth.rs.
+/// base64url without padding (PKCE S256), same as src/oauth.rs.
 fn b64url_test(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -1762,24 +1762,24 @@ fn b64url_test(data: &[u8]) -> String {
     out
 }
 
-/// Flow complet comme un client MCP OAuth : well-known → DCR → authorize
-/// (login + consentement) → token (PKCE) → le token minté EST un token
-/// d'agent utilisable sur /mcp ; refresh roté à usage unique.
+/// Full flow like an MCP OAuth client: well-known → DCR → authorize
+/// (login + consent) → token (PKCE) → the minted token IS an
+/// agent token usable on /mcp; refresh rotated, single use.
 #[tokio::test]
 async fn ac_oauth_authorization_code_flow() {
-    // Pas de sshd requis : aucun déploiement dans ce test.
+    // No sshd required: no deployment in this test.
     use sha2::Digest as _;
     let i = Instance::start("oauth").await;
     let (name, password, _cookie) = invited_user(&i, "mar-ortiz", "mar@example.com").await;
 
-    // Client sans suivi de redirects : le callback est externe (claude.ai).
+    // Client without redirect following: the callback is external (claude.ai).
     let no_redirect = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
 
-    // 1) Well-known : discovery du resource server et de l'AS.
+    // 1) Well-known: discovery of the resource server and the AS.
     let res = i.req("GET", "/.well-known/oauth-protected-resource").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let wk: Value = res.json().await.unwrap();
@@ -1804,12 +1804,12 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 201, "DCR doit réussir");
+    assert_eq!(res.status(), 201, "DCR must succeed");
     let reg: Value = res.json().await.unwrap();
     let client_id = reg["client_id"].as_str().unwrap().to_string();
     let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
 
-    // 3) Authorize sans session → formulaire de login (params préservés).
+    // 3) Authorize without session → login form (params preserved).
     let verifier = rand_hex(64);
     let challenge = b64url_test(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
     let auth_url = format!(
@@ -1819,13 +1819,13 @@ async fn ac_oauth_authorization_code_flow() {
     let res = i.req("GET", &auth_url).await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let body = res.text().await.unwrap();
-    assert!(body.contains("/oauth/login"), "doit afficher le formulaire de login");
-    // 2FA en SECOND temps : pas de champ TOTP tant que le compte ne l'exige pas.
-    assert!(!body.contains("totp_code"), "pas de champ 2FA à l'étape 1");
+    assert!(body.contains("/oauth/login"), "must show the login form");
+    // 2FA in a SECOND step: no TOTP field until the account requires it.
+    assert!(!body.contains("totp_code"), "no 2FA field at step 1");
 
-    // 4) Popup cross-site AVEC cookie de session : le garde CSRF doit
-    //    laisser passer /oauth/login (login OAuth légitimement cross-site,
-    //    l'autorisation vient du mot de passe, pas du cookie).
+    // 4) Cross-site popup WITH session cookie: the CSRF guard must
+    //    let /oauth/login through (OAuth login legitimately cross-site,
+    //    authorization comes from the password, not the cookie).
     let res = no_redirect
         .post(format!("{}/oauth/login", i.base))
         .header("sec-fetch-site", "cross-site")
@@ -1839,8 +1839,8 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 401, "cookie + cross-site sur /oauth/login : 401 attendu, pas 403 CSRF");
-    // Le même contexte cross-site sur un endpoint d'API normal reste bloqué.
+    assert_eq!(res.status(), 401, "cookie + cross-site on /oauth/login: 401 expected, not 403 CSRF");
+    // The same cross-site context on a normal API endpoint stays blocked.
     let res = no_redirect
         .post(format!("{}/auth/preferences", i.base))
         .header("sec-fetch-site", "cross-site")
@@ -1849,11 +1849,11 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "le garde CSRF doit toujours couvrir les endpoints d'API");
+    assert_eq!(res.status(), 403, "the CSRF guard must still cover the API endpoints");
 
 
 
-    // 4) Mauvais mot de passe → 401 (re-render, pas de session).
+    // 4) Wrong password → 401 (re-render, no session).
     let res = no_redirect
         .post(format!("{}/oauth/login", i.base))
         .form(&[
@@ -1867,7 +1867,7 @@ async fn ac_oauth_authorization_code_flow() {
         .unwrap();
     assert_eq!(res.status(), 401);
 
-    // 5) Bon mot de passe → 303 + Set-Cookie + retour au consentement.
+    // 5) Good password → 303 + Set-Cookie + back to consent.
     let res = no_redirect
         .post(format!("{}/oauth/login", i.base))
         .form(&[
@@ -1880,10 +1880,10 @@ async fn ac_oauth_authorization_code_flow() {
         .await
         .unwrap();
     assert_eq!(res.status(), 303, "login OAuth doit rediriger");
-    let cookie = session_cookie(&res).expect("cookie de session après login OAuth");
+    let cookie = session_cookie(&res).expect("session cookie after OAuth login");
     assert_eq!(res.headers().get("location").unwrap(), auth_url.as_str());
 
-    // 6) Authorize avec session → consentement.
+    // 6) Authorize with session → consent.
     let res = i
         .client
         .get(format!("{}{}", i.base, auth_url))
@@ -1893,17 +1893,17 @@ async fn ac_oauth_authorization_code_flow() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let body = res.text().await.unwrap();
-    assert!(body.contains("/oauth/approve"), "doit afficher le consentement");
-    assert!(body.contains("Claude (test)"), "le nom du client doit être affiché");
-    // Token de consentement signé embarqué dans la page (pattern
-    // synchronizer) : seul un client qui a LU cette page peut approver.
+    assert!(body.contains("/oauth/approve"), "must show the consent");
+    assert!(body.contains("Claude (test)"), "the client name must be displayed");
+    // Signed consent token embedded in the page (pattern
+    // synchronizer): only a client that READ this page can approve.
     let consent = body
         .split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
-    assert!(!consent.is_empty(), "token de consentement attendu dans la page");
-    // Approve en popup cross-site : le token de consentement signé
-    // (émis seulement dans la page de consentement) fait foi — les
-    // en-têtes navigateurs sont inutilisables en popup (Origin: null).
-    // Bon token → 303 ; token forgé → 403.
+    assert!(!consent.is_empty(), "consent token expected in the page");
+    // Approve in a cross-site popup: the signed consent token
+    // (issued only in the consent page) is authoritative — the
+    // browser headers are unusable in a popup (Origin: null).
+    // Good token → 303; forged token → 403.
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header("sec-fetch-site", "cross-site")
@@ -1917,7 +1917,7 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 303, "approve popup cross-site avec consent valide doit passer");
+    assert_eq!(res.status(), 303, "cross-site popup approve with valid consent must pass");
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header("sec-fetch-site", "cross-site")
@@ -1931,9 +1931,9 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "approve avec consent forgé doit être bloqué");
+    assert_eq!(res.status(), 403, "approve with forged consent must be blocked");
 
-    // 7) Approbation → 303 vers le callback avec code + state.
+    // 7) Approval → 303 to the callback with code + state.
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
@@ -1952,9 +1952,9 @@ async fn ac_oauth_authorization_code_flow() {
     let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
     assert!(location.contains("state=st123"));
 
-    // 8) Token avec mauvais verifier → invalid_grant. Le code est consommé
-    //    même à échec (usage unique strict, RFC 6749) : un nouveau cycle
-    //    authorize/approve est nécessaire pour l'échange nominal.
+    // 8) Token with wrong verifier → invalid_grant. The code is consumed
+    //    even on failure (strict single use, RFC 6749): a new cycle
+    //    authorize/approve is needed for the nominal exchange.
     let res = i
         .req("POST", "/oauth/token")
         .await
@@ -1970,7 +1970,7 @@ async fn ac_oauth_authorization_code_flow() {
     let err: Value = res.json().await.unwrap();
     assert_eq!(err["error"], "invalid_grant");
 
-    // Second cycle approve → code neuf (l'ancien est mort même raté).
+    // Second approve cycle → new code (the old one is dead even if failed).
     let res = no_redirect
         .post(format!("{}/oauth/approve", i.base))
         .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
@@ -1987,7 +1987,7 @@ async fn ac_oauth_authorization_code_flow() {
     let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
     let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
 
-    // 9) Token avec le bon verifier → access token UTILISABLE sur /mcp.
+    // 9) Token with the right verifier → access token USABLE on /mcp.
     let res = i
         .req("POST", "/oauth/token")
         .await
@@ -1999,13 +1999,13 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "échange code→token doit réussir");
+    assert_eq!(res.status(), 200, "code→token exchange must succeed");
     let tok: Value = res.json().await.unwrap();
     let access = tok["access_token"].as_str().unwrap().to_string();
     let refresh = tok["refresh_token"].as_str().unwrap().to_string();
     assert_eq!(tok["token_type"], "Bearer");
 
-    // Le code est à usage unique.
+    // The code is single-use.
     let res = i
         .req("POST", "/oauth/token")
         .await
@@ -2017,9 +2017,9 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "code déjà consommé");
+    assert_eq!(res.status(), 400, "code already consumed");
 
-    // 10) Le token minté est un token d'agent : MCP initialize passe.
+    // 10) The minted token is an agent token: MCP initialize passes.
     let res = i
         .req("POST", "/mcp")
         .await
@@ -2033,16 +2033,16 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_ne!(res.status(), 401, "le token OAuth doit authentifier le MCP");
+    assert_ne!(res.status(), 401, "the OAuth token must authenticate the MCP");
     assert_eq!(res.status(), 200);
 
-    // 11) Le token est visible dans la liste du user, nommé d'après le client.
+    // 11) The token is visible in the user's list, named after the client.
     let res = i.admin("GET", &format!("/users/{name}/tokens")).await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let tokens: Value = res.json().await.unwrap();
     let names: Vec<String> = tokens.as_array().unwrap().iter()
         .map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert!(names.iter().any(|n| n == "claude-test"), "token nommé claude-test attendu: {names:?}");
+    assert!(names.iter().any(|n| n == "claude-test"), "token named claude-test expected: {names:?}");
 
     // 12a) SEC-8/F5: refresh WITHOUT client_id -> invalid_request (fail
     // closed, the bearer must identify the client it was issued to).
@@ -2067,11 +2067,11 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "refresh doit réussir");
+    assert_eq!(res.status(), 200, "refresh must succeed");
     let tok2: Value = res.json().await.unwrap();
     let access2 = tok2["access_token"].as_str().unwrap().to_string();
     let refresh2 = tok2["refresh_token"].as_str().unwrap().to_string();
-    assert_ne!(access2, access, "l'access token doit être roté");
+    assert_ne!(access2, access, "the access token must be rotated");
 
     // 12b) SEC-8/F5: refresh with the WRONG client_id -> invalid_grant,
     // fail closed: a stolen refresh token cannot be rotated under a
@@ -2107,7 +2107,7 @@ async fn ac_oauth_authorization_code_flow() {
     let tok3: Value = res.json().await.unwrap();
     let access3 = tok3["access_token"].as_str().unwrap().to_string();
 
-    // Le refresh réutilisée (vol/bug) → invalid_grant.
+    // The reused refresh (theft/bug) → invalid_grant.
     let res = i
         .req("POST", "/oauth/token")
         .await
@@ -2119,7 +2119,7 @@ async fn ac_oauth_authorization_code_flow() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "refresh token à usage unique");
+    assert_eq!(res.status(), 400, "single-use refresh token");
 
     // The token from the LAST rotation works on /mcp; all previous access
     // tokens are revoked by their successive rotations.
@@ -2168,7 +2168,7 @@ async fn ac_oauth_authorization_code_flow() {
     assert_eq!(res.status(), 401, "old access must be revoked by the rotation");
 }
 
-/// urlencode minimal pour les query params du test.
+/// minimal urlencode for the test's query params.
 fn urlencode(s: &str) -> String {
     s.bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -2176,20 +2176,20 @@ fn urlencode(s: &str) -> String {
     }).collect()
 }
 
-// ---------- AC-cookie : cookies de session dupliqués (host-only + Domain) ----------
+// ---------- AC-cookie: duplicated session cookies (host-only + Domain) ----------
 //
-// Régression prod : un navigateur ayant un vieux cookie host-only
+// Prod regression: a browser with an old host-only cookie
 // `on-internet_session` (d'avant l'attribut Domain) envoie DEUX valeurs
-// homonymes ; l'ancien parser ne lisait que la première (morte) → 401
-// partout après un login pourtant réussi. Le parser doit essayer toutes
-// les valeurs, dans n'importe quel ordre.
+// homonyms; the old parser only read the first (dead) → 401
+// everywhere after a successful login. The parser must try all
+// values, in any order.
 #[tokio::test]
 async fn ac_duplicate_session_cookies_authenticate() {
     let i = Instance::start("dupcookies").await;
     let (_name, _pw, cookie) = invited_user(&i, "dup-cookies", "dup@test.local").await;
     let fresh = cookie.split('=').nth(1).unwrap().to_string();
 
-    // Stale host-only devant + frais derrière (l'ordre navigateur typique).
+    // Stale host-only first + fresh behind (the typical browser order).
     for header_val in [
         format!("on-internet_session=deadbeef; on-internet_session={fresh}"),
         format!("on-internet_session={fresh}; on-internet_session=deadbeef"),
@@ -2201,15 +2201,15 @@ async fn ac_duplicate_session_cookies_authenticate() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 200, "cookie valide caché derrière un mort: {header_val}");
+        assert_eq!(res.status(), 200, "valid cookie hidden behind a dead one: {header_val}");
         let me: Value = res.json().await.unwrap();
         assert_eq!(me["name"], "dup-cookies");
     }
 
-    // Logout avec les deux cookies : les DEUX sessions sont révoquées, et
-    // la réponse posse deux clears (host-only + Domain).
+    // Logout with both cookies: BOTH sessions are revoked, and
+    // the response carries two clears (host-only + Domain).
     let fresh2 = {
-        // seconde session pour vérifier la révocation multiple
+        // second session to check multiple revocation
         let res = i
             .req("POST", "/auth/login")
             .await
@@ -2249,21 +2249,21 @@ async fn ac_duplicate_session_cookies_authenticate() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 401, "session révoquée au logout");
+        assert_eq!(res.status(), 401, "session revoked at logout");
     }
 }
 
 // ---------- AC-APP : contrat kind=app (ADR-0011, phase 1) ----------
 //
-// Le runtime conteneur n'est pas livré : le CONTRAT d'API est figé et
-// défendu — un dossier projet valide est ACCEPTÉ puis refusé proprement
-// (422 actionnable), un dossier invalide est rejeté en 400 AVANT toute
-// exécution future (traversal, Dockerfile manquant, bornes).
+// The container runtime is not shipped: the API CONTRACT is frozen and
+// defended — a valid project folder is ACCEPTED then cleanly refused
+// (actionable 422), an invalid folder is rejected with 400 BEFORE any
+// future execution (traversal, missing Dockerfile, bounds).
 #[tokio::test]
 async fn ac_app_kind_contract() {
     e2e_skip_if_no_ssh!();
-    // git_mirror = true : le test vérifie AUSSI le snapshot Git des sources
-    // d'app (backup de code, ADR-0005/0011).
+    // git_mirror = true: the test ALSO checks the Git snapshot of the sources
+    // of the app (code backup, ADR-0005/0011).
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start_with("appkind", true).await;
 
@@ -2271,8 +2271,8 @@ async fn ac_app_kind_contract() {
         "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
         "src/main.rs": "fn main() {}",
     });
-    // Dossier VALIDE : avec podman -> déploiement réel ; sans podman ->
-    // échec PROPRE avec rollback (aucun site à moitié créé).
+    // VALID folder: with podman -> real deployment; without podman ->
+    // CLEAN failure with rollback (no half-created site).
     let res = i
         .req("POST", "/sites")
         .await
@@ -2282,35 +2282,35 @@ async fn ac_app_kind_contract() {
         .await
         .unwrap();
     if podman_ready() {
-        assert_eq!(res.status(), 200, "kind=app doit se déployer quand podman est là");
+        assert_eq!(res.status(), 200, "kind=app must deploy when podman is there");
         let app: Value = res.json().await.unwrap();
         assert_eq!(app["kind"], "app");
-        // Les sources vivent hors webroot (jamais servies en statique).
-        assert!(i.dir.join("apps/admin/todo-app/Dockerfile").exists(), "sources écrites");
-        assert!(!i.dir.join("www/admin/todo-app/index.html").exists(), "pas d'index.html pour une app");
-        // Le conteneur tourne et le statut le reflète.
+        // Sources live outside the webroot (never served statically).
+        assert!(i.dir.join("apps/admin/todo-app/Dockerfile").exists(), "sources written");
+        assert!(!i.dir.join("www/admin/todo-app/index.html").exists(), "no index.html for an app");
+        // The container runs and the status reflects it.
         let res = i.get(&i.admin_token, "/sites/todo-app").await;
         assert_eq!(res.status(), 200);
         let st: Value = res.json().await.unwrap();
-        assert_eq!(st["ready_replicas"], 1, "conteneur vivant");
-        // Miroir Git : les SOURCES partent dans le repo (backup de code).
+        assert_eq!(st["ready_replicas"], 1, "live container");
+        // Git mirror: the SOURCES go into the repo (code backup).
         let _ = i.admin("POST", "/admin/git/sync").await.send().await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
         let workdir = i.dir.join("repo-work");
-        assert!(workdir.join("sites/vps-test/admin/todo-app/Dockerfile").exists(), "sources dans le miroir");
-        // Suppression : conteneur + sources + méta.
+        assert!(workdir.join("sites/vps-test/admin/todo-app/Dockerfile").exists(), "sources in the mirror");
+        // Deletion: container + sources + meta.
         let res = i.req("DELETE", "/sites/todo-app").await.bearer_auth(&i.admin_token).send().await.unwrap();
         assert_eq!(res.status(), 204);
-        assert!(!i.dir.join("apps/admin/todo-app").exists(), "sources supprimées");
+        assert!(!i.dir.join("apps/admin/todo-app").exists(), "sources deleted");
     } else {
-        // Pas de podman : le déploiement échoue mais NE LAISSE RIEN.
-        assert_eq!(res.status(), 500, "build impossible sans podman");
+        // No podman: the deployment fails but LEAVES NOTHING.
+        assert_eq!(res.status(), 500, "build fails without podman");
         let res = i.get(&i.admin_token, "/sites/todo-app").await;
-        assert_ne!(res.status(), 200, "aucun site à moitié créé (rollback)");
-        assert!(!i.dir.join("apps/admin/todo-app").exists(), "sources rollbackées");
+        assert_ne!(res.status(), 200, "no half-created site (rollback)");
+        assert!(!i.dir.join("apps/admin/todo-app").exists(), "sources rolled back");
     }
 
-    // Sans dossier -> 400 (files requis pour app).
+    // No folder -> 400 (files required for app).
     let res = i
         .req("POST", "/sites")
         .await
@@ -2321,7 +2321,7 @@ async fn ac_app_kind_contract() {
         .unwrap();
     assert_eq!(res.status(), 400);
 
-    // Dockerfile manquant -> 400.
+    // Missing Dockerfile -> 400.
     let res = i
         .req("POST", "/sites")
         .await
@@ -2333,7 +2333,7 @@ async fn ac_app_kind_contract() {
         .unwrap();
     assert_eq!(res.status(), 400);
 
-    // Traversal dans les chemins -> 400, AVANT toute écriture.
+    // Traversal in paths -> 400, BEFORE any write.
     let res = i
         .req("POST", "/sites")
         .await
@@ -2343,9 +2343,9 @@ async fn ac_app_kind_contract() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "chemin ../ doit être rejeté");
+    assert_eq!(res.status(), 400, "../ path must be rejected");
 
-    // Kind inconnu -> 400.
+    // Unknown kind -> 400.
     let res = i
         .req("POST", "/sites")
         .await
@@ -2356,11 +2356,11 @@ async fn ac_app_kind_contract() {
         .unwrap();
     assert_eq!(res.status(), 400);
 
-    // static par défaut : inchangé (pas de kind -> HTML pur).
+    // static by default: unchanged (no kind -> pure HTML).
     let res = create_site(&i, &i.admin_token, "classic", "<h1>classic</h1>", None).await;
-    assert_eq!(res.status(), 200, "le chemin statique ne doit pas changer");
+    assert_eq!(res.status(), 200, "the static path must not change");
 
-    // MCP : kind=app via l'agent -> erreur isError actionnable.
+    // MCP: kind=app via the agent -> actionable isError.
     let res = i
         .client
         .post(format!("{}/mcp", i.base))
@@ -2378,22 +2378,22 @@ async fn ac_app_kind_contract() {
     let r: Value = res.json().await.unwrap();
     let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
     if !podman_ready() {
-        assert!(r["result"]["isError"] == true, "sans podman, kind=app doit être isError via MCP");
+        assert!(r["result"]["isError"] == true, "without podman, kind=app must be isError via MCP");
     } else {
-        assert!(r["result"]["isError"] != true, "avec podman, kind=app doit réussir via MCP");
+        assert!(r["result"]["isError"] != true, "with podman, kind=app must succeed via MCP");
     }
 }
 
-// ---------- AC-QUOTA-TOKENS : borne de tokens d'agents ----------
+// ---------- AC-QUOTA-TOKENS: agent token cap ----------
 //
-// Sans borne, un user (ou un client OAuth qui se reconnecte en boucle)
-// minte des tokens à l'infini — chaque token est un identifiant vivant.
+// Without a cap, a user (or an OAuth client reconnecting in a loop)
+// mints tokens forever — each token is a living credential.
 #[tokio::test]
 async fn ac_token_quota_enforced() {
     let i = Instance::start("tokenquota").await;
     let (_, _pw, _cookie) = invited_user(&i, "tok-user", "tok@test.local").await;
-    // Un token d'invité existe déjà (« principal ») — le quota par défaut
-    // est de 10 : on crée jusqu'à 10 au total, le suivant est refusé.
+    // A guest token already exists (« principal ») — the default quota
+    // is 10: we create up to 10 in total, the next one is refused.
     let admin_created = i
         .admin("GET", "/users/tok-user/tokens").await.send().await.unwrap();
     let existing: Value = admin_created.json().await.unwrap();
@@ -2410,7 +2410,7 @@ async fn ac_token_quota_enforced() {
         status = res.status().as_u16();
         if status == 201 { created += 1; }
     }
-    assert_eq!(created, 10, "10 tokens créés au total (quota par défaut)");
+    assert_eq!(created, 10, "10 tokens created in total (default quota)");
     let res = i
         .admin("POST", "/users/tok-user/tokens")
         .await
@@ -2418,10 +2418,10 @@ async fn ac_token_quota_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 429, "le 11e token doit être refusé");
+    assert_eq!(res.status(), 429, "the 11th token must be refused");
     let body = res.text().await.unwrap();
-    assert!(body.contains("quota"), "message explicite: {body}");
-    // La révocation libère de la place.
+    assert!(body.contains("quota"), "explicit message: {body}");
+    // Revocation frees up room.
     let res = i.admin("DELETE", "/users/tok-user/tokens/tok-0").await.send().await.unwrap();
     assert_eq!(res.status(), 204);
     let res = i
@@ -2431,24 +2431,24 @@ async fn ac_token_quota_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 201, "révoquer libère un slot");
+    assert_eq!(res.status(), 201, "revoking frees a slot");
 }
 
-/// Issue #11 : AUCUN token d'agent n'est permanent. La fin de vie est
-/// fixée à la création (auth.token_ttl_secs), le bearer expiré est refusé
-/// fail-closed, et le rollout RENOUVELLE le bail (nouveau couple
-/// valeur/date) — c'est le moyen prévu de prolonger un agent.
+/// Issue #11: NO agent token is permanent. The end of life is
+/// set at creation (auth.token_ttl_secs), the expired bearer is refused
+/// fail-closed, and the rollout RENEWS the lease (new
+/// value/date pair) — this is the intended way to extend an agent.
 #[tokio::test]
 async fn ac14_token_ttl_enforced() {
     e2e_skip_if_no_ssh!();
-    // TTL court (6 s) pour tester sans attendre 90 jours.
+    // Short TTL (6 s) to test without waiting 90 days.
     let i = Instance::start_with_ttl("tokenttl", false, 6).await;
 
-    // Token frais : accepté.
+    // Fresh token: accepted.
     let res = i.get(&i.admin_token, "/sites").await;
-    assert_eq!(res.status(), 200, "token frais accepté");
+    assert_eq!(res.status(), 200, "fresh token accepted");
 
-    // Rollout AVANT expiration : renouvelle la fin de vie.
+    // Rollout BEFORE expiry: renews the end of life.
     let res = i
         .req("POST", "/users/admin/tokens/principal/rotate")
         .await
@@ -2456,56 +2456,56 @@ async fn ac14_token_ttl_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "rollout accepté");
+    assert_eq!(res.status(), 200, "rollout accepted");
     let rotated: Value = res.json().await.unwrap();
     let fresh = rotated["token"].as_str().unwrap_or("").to_string();
-    assert!(!fresh.is_empty(), "rollout retourne la nouvelle valeur");
+    assert!(!fresh.is_empty(), "rollout returns the new value");
 
-    // L'ancienne valeur est morte immédiatement (rotation).
+    // The old value is dead immediately (rotation).
     let res = i.get(&i.admin_token, "/sites").await;
-    assert_eq!(res.status(), 401, "ancienne valeur refusée après rollout");
+    assert_eq!(res.status(), 401, "old value refused after rollout");
 
-    // La liste expose la fin de vie (visible dans la UI).
+    // The listing exposes the end of life (visible in the UI).
     let res = i.get(&fresh, "/users/admin/tokens").await;
     assert_eq!(res.status(), 200);
     let toks: Value = res.json().await.unwrap();
     assert!(
         toks.as_array().unwrap().iter().all(|t| t["expires_at"].is_number()),
-        "expires_at exposé pour chaque token"
+        "expires_at exposed for each token"
     );
 
-    // Le token renouvelé vit… puis meurt à sa fin de vie. Pas de token
-    // permanent, pas d'exception.
+    // The renewed token lives… then dies at its end of life. No
+    // permanent token, no exception.
     tokio::time::sleep(Duration::from_secs(8)).await;
     let res = i.get(&fresh, "/sites").await;
-    assert_eq!(res.status(), 401, "token expiré refusé (fin de vie #11)");
+    assert_eq!(res.status(), 401, "expired token refused (end of life #11)");
 }
 
-/// ADR-0011 : conversion de kind IN PLACE. Upgrade static->app (files
-/// requis, rollback intégral si le build échoue), downgrade app->static
-/// (html requis, conteneur/sources supprimés, buckets conservés). L'URL
-/// et les méta survivent — c'est le même site.
+/// ADR-0011: kind conversion IN PLACE. Upgrade static->app (files
+/// required, full rollback if the build fails), downgrade app->static
+/// (html required, container/sources deleted, buckets kept). The URL
+/// and the meta survive — it is the same site.
 #[tokio::test]
 async fn ac15_site_kind_conversion() {
     e2e_skip_if_no_ssh!();
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("kindconv").await;
 
-    // 1. Site statique vivant.
+    // 1. Live static site.
     let res = i
         .req("POST", "/sites")
         .await
         .bearer_auth(&i.admin_token)
-        .json(&serde_json::json!({ "name": "conv", "html": "<h1>Statique</h1>" }))
+        .json(&serde_json::json!({ "name": "conv", "html": "<h1>Static</h1>" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "création statique");
+    assert_eq!(res.status(), 200, "static creation");
     let created: Value = res.json().await.unwrap();
-    // Contrat de sérialisation : "kind" est omis pour un statique.
-    assert!(created["kind"].is_null(), "kind omis pour un statique: {created}");
+    // Serialization contract: "kind" is omitted for a static site.
+    assert!(created["kind"].is_null(), "kind omitted for a static site: {created}");
 
-    // 2. Upgrade SANS files : 400 (contrat).
+    // 2. Upgrade WITHOUT files: 400 (contract).
     let res = i
         .req("POST", "/sites/conv/convert")
         .await
@@ -2514,7 +2514,7 @@ async fn ac15_site_kind_conversion() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400, "upgrade exige files");
+    assert_eq!(res.status(), 400, "upgrade requires files");
 
     let files = serde_json::json!({
         "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
@@ -2529,14 +2529,14 @@ async fn ac15_site_kind_conversion() {
         .await
         .unwrap();
     if podman_ready() {
-        // Upgrade réussi : kind=app, plus d'index.html, sources vivantes.
-        assert_eq!(res.status(), 200, "upgrade vers app");
+        // Upgrade succeeded: kind=app, no more index.html, live sources.
+        assert_eq!(res.status(), 200, "upgrade to app");
         let up: Value = res.json().await.unwrap();
         assert_eq!(up["kind"], "app");
-        assert!(!i.dir.join("www/admin/conv/index.html").exists(), "plus d'index.html");
-        assert!(i.dir.join("apps/admin/conv/Dockerfile").exists(), "sources présentes");
+        assert!(!i.dir.join("www/admin/conv/index.html").exists(), "no more index.html");
+        assert!(i.dir.join("apps/admin/conv/Dockerfile").exists(), "sources present");
 
-        // Re-upgrade : 409 (déjà une app).
+        // Re-upgrade: 409 (already an app).
         let res = i
             .req("POST", "/sites/conv/convert")
             .await
@@ -2545,9 +2545,9 @@ async fn ac15_site_kind_conversion() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 409, "double upgrade refusé");
+        assert_eq!(res.status(), 409, "double upgrade refused");
 
-        // Downgrade SANS html : 400.
+        // Downgrade WITHOUT html: 400.
         let res = i
             .req("POST", "/sites/conv/convert")
             .await
@@ -2556,51 +2556,51 @@ async fn ac15_site_kind_conversion() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 400, "downgrade exige html");
+        assert_eq!(res.status(), 400, "downgrade requires html");
 
-        // Downgrade : kind=static, index.html de retour, sources envolées.
+        // Downgrade: kind=static, index.html back, sources gone.
         let res = i
             .req("POST", "/sites/conv/convert")
             .await
             .bearer_auth(&i.admin_token)
-            .json(&serde_json::json!({ "kind": "static", "html": "<h1>Retour statique</h1>" }))
+            .json(&serde_json::json!({ "kind": "static", "html": "<h1>Back to static</h1>" }))
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 200, "downgrade vers statique");
+        assert_eq!(res.status(), 200, "downgrade to static");
         let down: Value = res.json().await.unwrap();
-        assert!(down["kind"].is_null(), "kind omis pour un statique: {down}");
-        assert!(i.dir.join("www/admin/conv/index.html").exists(), "index.html restauré");
-        assert!(!i.dir.join("apps/admin/conv").exists(), "sources supprimées");
+        assert!(down["kind"].is_null(), "kind omitted for a static site: {down}");
+        assert!(i.dir.join("www/admin/conv/index.html").exists(), "index.html restored");
+        assert!(!i.dir.join("apps/admin/conv").exists(), "sources deleted");
 
-        // L'URL ne bouge pas : le même site a changé de nature.
-        assert_eq!(up["url"], down["url"], "URL conservée");
+        // The URL does not move: the same site changed kind.
+        assert_eq!(up["url"], down["url"], "URL kept");
     } else {
-        // Pas de podman : échec PROPRE (422 actionnable) et ROLLBACK —
-        // le site statique est intact à l'identique.
-        assert_eq!(res.status(), 422, "échec de build : 422 avec logs, pas 500");
+        // No podman: CLEAN failure (actionable 422) and ROLLBACK —
+        // the static site is intact, byte for byte.
+        assert_eq!(res.status(), 422, "build failure: 422 with logs, not 500");
         assert!(i.dir.join("www/admin/conv/index.html").exists(), "index.html intact (rollback)");
-        assert!(!i.dir.join("apps/admin/conv").exists(), "sources rollbackées");
+        assert!(!i.dir.join("apps/admin/conv").exists(), "sources rolled back");
         let res = i.get(&i.admin_token, "/sites").await;
         let sites: Value = res.json().await.unwrap();
         let conv = sites.as_array().unwrap().iter().find(|s| s["name"] == "conv").unwrap();
-        assert!(conv["kind"].is_null(), "toujours statique après rollback: {conv}");
+        assert!(conv["kind"].is_null(), "still static after rollback: {conv}");
     }
 
-    // Nettoyage.
+    // Cleanup.
     let res = i.req("DELETE", "/sites/conv").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 204);
 }
 
-/// ADR-0012 : profils de quotas. Le profil par défaut « basic » (5 sites /
-/// 50 Mo) existe au boot ; un admin crée des profils, les assigne aux
-/// users, et le quota de SITES du profil s'applique à la création.
+/// ADR-0012: quota profiles. The default profile « basic » (5 sites /
+/// 50 MB) exists at boot; an admin creates profiles, assigns them to
+/// users, and the profile's SITE quota applies at creation.
 #[tokio::test]
 async fn ac16_profiles_quotas() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("profiles").await;
 
-    // 1. Profil par défaut « basic » : 5 sites / 50 Mo.
+    // 1. Default profile « basic »: 5 sites / 50 MB.
     let res = i.admin("GET", "/admin/profiles").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let v: Value = res.json().await.unwrap();
@@ -2611,7 +2611,7 @@ async fn ac16_profiles_quotas() {
     assert_eq!(basic["storage_mb"], 50);
     assert_eq!(basic["is_default"], true);
 
-    // 2. Créer un profil « pro » et l'assigner à un user invité.
+    // 2. Create a « pro » profile and assign it to an invited user.
     let res = i
         .admin("POST", "/admin/profiles")
         .await
@@ -2619,7 +2619,7 @@ async fn ac16_profiles_quotas() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "création du profil pro");
+    assert_eq!(res.status(), 200, "pro profile creation");
     let (_, _pw, cookie) = invited_user(&i, "pro-user", "pro@test.local").await;
     let res = i
         .admin("PUT", "/admin/users/pro-user/profile")
@@ -2628,17 +2628,17 @@ async fn ac16_profiles_quotas() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 204, "assignation du profil");
+    assert_eq!(res.status(), 204, "profile assignment");
 
-    // Lisible dans la liste des users, avec quota effectif.
+    // Readable in the user list, with effective quota.
     let res = i.admin("GET", "/users").await.send().await.unwrap();
     let users: Value = res.json().await.unwrap();
     let u = users.as_array().unwrap().iter().find(|u| u["name"] == "pro-user").unwrap();
     assert_eq!(u["profile"], "pro");
-    assert_eq!(u["max_sites_effective"], 2, "quota statique effectif = profil");
+    assert_eq!(u["max_sites_effective"], 2, "effective static quota = profile");
     assert_eq!(u["max_apps_effective"], 1, "quota apps effectif = profil");
 
-    // 3. Le quota du profil s'applique : 2 sites OK, le 3e refusé (403).
+    // 3. The profile quota applies: 2 sites OK, the 3rd refused (403).
     for n in 1..=2 {
         let res = i
             .req("POST", "/sites")
@@ -2648,7 +2648,7 @@ async fn ac16_profiles_quotas() {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 200, "site {n} dans le quota");
+        assert_eq!(res.status(), 200, "site {n} within the quota");
     }
     let res = i
         .req("POST", "/sites")
@@ -2658,15 +2658,15 @@ async fn ac16_profiles_quotas() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "3e site refusé : quota du profil atteint");
+    assert_eq!(res.status(), 403, "3rd site refused: profile quota reached");
 
-    // 4. Suppression : profil par défaut → 400 ; profil en cours d'usage → 409.
+    // 4. Deletion: default profile → 400; profile in use → 409.
     let res = i.admin("DELETE", "/admin/profiles/basic").await.send().await.unwrap();
-    assert_eq!(res.status(), 400, "profil par défaut protégé");
+    assert_eq!(res.status(), 400, "default profile protected");
     let res = i.admin("DELETE", "/admin/profiles/pro").await.send().await.unwrap();
-    assert_eq!(res.status(), 409, "profil assigné protégé");
+    assert_eq!(res.status(), 409, "assigned profile protected");
 
-    // 5. Désassignation (null) → retombe sur basic ; profil supprimable ensuite.
+    // 5. Unassignment (null) → falls back to basic; the profile is then deletable.
     let res = i
         .admin("PUT", "/admin/users/pro-user/profile")
         .await
@@ -2678,12 +2678,12 @@ async fn ac16_profiles_quotas() {
     let res = i.admin("GET", "/users").await.send().await.unwrap();
     let users: Value = res.json().await.unwrap();
     let u = users.as_array().unwrap().iter().find(|u| u["name"] == "pro-user").unwrap();
-    assert!(u["profile"].is_null(), "retour au profil par défaut");
+    assert!(u["profile"].is_null(), "back to the default profile");
     assert_eq!(u["max_sites_effective"], 5, "quota basic effectif");
     let res = i.admin("DELETE", "/admin/profiles/pro").await.send().await.unwrap();
     assert_eq!(res.status(), 204, "profil libre supprimable");
 
-    // 6. Un non-admin ne peut pas gérer les profils.
+    // 6. A non-admin cannot manage profiles.
     let res = i
         .req("GET", "/admin/profiles")
         .await
@@ -2691,18 +2691,18 @@ async fn ac16_profiles_quotas() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 403, "profils réservés aux admins");
+    assert_eq!(res.status(), 403, "profiles reserved to admins");
 }
 
-/// ADR-0013 : quota d'APPS distinct du quota statique + flags
-/// expose_mcp/expose_api posés à la création et visibles en liste.
+/// ADR-0013: APP quota distinct from the static quota + flags
+/// expose_mcp/expose_api set at creation and visible in the listing.
 #[tokio::test]
 async fn ac17_app_quota_and_exposure() {
     e2e_skip_if_no_ssh!();
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("appquota").await;
 
-    // Profil pro : 2 statiques / 1 app. Assigné à un user invité.
+    // Pro profile: 2 static / 1 app. Assigned to an invited user.
     let res = i
         .admin("POST", "/admin/profiles")
         .await
@@ -2718,17 +2718,17 @@ async fn ac17_app_quota_and_exposure() {
     assert_eq!(res.status(), 204);
 
     let files = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" });
-    // 1re app : passe le quota (puis échoue peut-être au build sans podman,
-    // mais PAS par le quota).
+    // 1st app: passes the quota (then may fail at the build without podman,
+    // but NOT because of the quota).
     let res = i
         .req("POST", "/sites")
         .await
         .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({ "name": "app1", "kind": "app", "files": files, "expose_mcp": true, "expose_api": true }))
         .send().await.unwrap();
-    assert_ne!(res.status(), 403, "1re app dans le quota (pas 403)");
+    assert_ne!(res.status(), 403, "1st app within the quota (not 403)");
 
-    // 2e app : refusée par le quota apps (même si le build réussissait).
+    // 2nd app: refused by the apps quota (even if the build succeeded).
     let res = i
         .req("POST", "/sites")
         .await
@@ -2736,22 +2736,22 @@ async fn ac17_app_quota_and_exposure() {
         .json(&serde_json::json!({ "name": "app2", "kind": "app", "files": files }))
         .send().await.unwrap();
     if podman_ready() {
-        // app1 a été créée : le quota est atteint.
-        assert_eq!(res.status(), 403, "2e app refusée : quota apps");
+        // app1 was created: the quota is reached.
+        assert_eq!(res.status(), 403, "2nd app refused: apps quota");
         let body = res.text().await.unwrap();
-        assert!(body.contains("apps"), "message explicite: {body}");
-        // Les flags d'exposition sont lus en liste.
+        assert!(body.contains("apps"), "explicit message: {body}");
+        // The exposure flags are read in the listing.
         let res = i.get(&i.admin_token, "/sites").await;
         let sites: Value = res.json().await.unwrap();
         let app1 = sites.as_array().unwrap().iter().find(|s| s["name"] == "app1").unwrap();
         assert_eq!(app1["expose_mcp"], true);
         assert_eq!(app1["expose_api"], true);
     } else {
-        // Sans podman, app1 n'existe pas : app2 passe aussi le quota.
+        // Without podman, app1 does not exist: app2 also passes the quota.
         assert_ne!(res.status(), 403);
     }
 
-    // Le quota statique reste indépendant : 2 statiques autorisés.
+    // The static quota stays independent: 2 static sites allowed.
     for n in 1..=2 {
         let res = i
             .req("POST", "/sites")
@@ -2759,7 +2759,7 @@ async fn ac17_app_quota_and_exposure() {
             .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
             .json(&serde_json::json!({ "name": format!("st{n}"), "html": "<h1>s</h1>" }))
             .send().await.unwrap();
-        assert_eq!(res.status(), 200, "statique {n} dans le quota");
+        assert_eq!(res.status(), 200, "static {n} within the quota");
     }
     let res = i
         .req("POST", "/sites")
@@ -2767,26 +2767,26 @@ async fn ac17_app_quota_and_exposure() {
         .header(reqwest::header::COOKIE, &cookie) .header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({ "name": "st3", "html": "<h1>s</h1>" }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 403, "3e statique refusée : quota statique indépendant");
+    assert_eq!(res.status(), 403, "3rd static refused: independent static quota");
 }
 
-/// ADR-0013 : l'endpoint interne /auth/site-access-bearer (utilisé par
-/// nginx pour /<site>/mcp) exige un bearer token valide d'un user ayant
-/// accès au site — même site public. Jamais de fallback cookie.
+/// ADR-0013: the internal endpoint /auth/site-access-bearer (used by
+/// nginx for /<site>/mcp) requires a valid bearer token from a user with
+/// access to the site — even a public site. Never a cookie fallback.
 #[tokio::test]
 async fn ac18_mcp_endpoint_requires_bearer() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("mcpauth").await;
 
-    // Site privé de admin.
+    // Admin's private site.
     let res = i
         .req("POST", "/sites")
         .await
         .bearer_auth(&i.admin_token)
-        .json(&serde_json::json!({ "name": "prive", "html": "<h1>p</h1>", "public": false }))
+        .json(&serde_json::json!({ "name": "private", "html": "<h1>p</h1>", "public": false }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
-    // Site public de admin.
+    // Admin's public site.
     let res = i
         .req("POST", "/sites")
         .await
@@ -2804,57 +2804,57 @@ async fn ac18_mcp_endpoint_requires_bearer() {
         r
     }
 
-    // Sans secret interne -> 403.
-    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=prive").await.send().await.unwrap();
-    assert_eq!(res.status(), 403, "secret interne requis");
-    // Secret OK, sans bearer -> 401.
-    let res = auth(&i, "prive", None).await.send().await.unwrap();
-    assert_eq!(res.status(), 401, "bearer requis, pas de fallback cookie");
+    // Without internal secret -> 403.
+    let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=private").await.send().await.unwrap();
+    assert_eq!(res.status(), 403, "internal secret required");
+    // Secret OK, without bearer -> 401.
+    let res = auth(&i, "private", None).await.send().await.unwrap();
+    assert_eq!(res.status(), 401, "bearer required, no cookie fallback");
     // Bearer admin (owner) -> 200.
-    let res = auth(&i, "prive", Some(&i.admin_token)).await.send().await.unwrap();
-    assert_eq!(res.status(), 200, "owner autorisé");
-    // Bearer invalide -> 401.
-    let res = auth(&i, "prive", Some("deadbeef")).await.send().await.unwrap();
+    let res = auth(&i, "private", Some(&i.admin_token)).await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "owner authorized");
+    // Invalid bearer -> 401.
+    let res = auth(&i, "private", Some("deadbeef")).await.send().await.unwrap();
     assert_eq!(res.status(), 401);
 
-    // Site PUBLIC : un bearer valide suffit (tout user authentifié),
-    // mais toujours PAS d'anonyme.
+    // PUBLIC site: a valid bearer is enough (any authenticated user),
+    // but still NEVER anonymous.
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=pub").await
         .header("X-OI-Internal-Auth", &i.internal_secret).send().await.unwrap();
-    assert_eq!(res.status(), 401, "même site public : anonyme refusé sur /mcp");
+    assert_eq!(res.status(), 401, "same public site: anonymous refused on /mcp");
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=pub").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {}", i.admin_token)).send().await.unwrap();
-    assert_eq!(res.status(), 200, "bearer valide accepté sur site public");
+    assert_eq!(res.status(), 200, "valid bearer accepted on public site");
 
-    // User invité (compte avec email) non partagé -> 401 sur le site privé.
+    // Invited user (account with email) not shared -> 401 on the private site.
     let (_, _pw, cookie) = invited_user(&i, "stranger", "stranger@test.local").await;
     let stranger_token = {
-        // login pour récupérer... plus simple : créer un token via admin
+        // login to retrieve... simpler: create a token via admin
         let res = i.admin("POST", "/users/stranger/tokens").await
             .json(&serde_json::json!({ "name": "t" })).send().await.unwrap();
         res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
     };
     let _ = cookie;
-    let res = auth(&i, "prive", Some(&stranger_token)).await.send().await.unwrap();
-    assert_eq!(res.status(), 401, "étranger refusé sur site privé");
+    let res = auth(&i, "private", Some(&stranger_token)).await.send().await.unwrap();
+    assert_eq!(res.status(), 401, "stranger refused on private site");
 }
 
-/// ADR-0013 : partage d'une app exposée (API/MCP) = mint d'un token SCOPÉ
-/// « site#owner#site#email » : il ouvre le site en bearer (site_access et
-/// site_access_bearer) mais ne donne JAMAIS une identity complète.
-/// Rollout = nouvelle valeur, révocation de l'ancienne ; unshare = révocation.
+/// ADR-0013: sharing an exposed app (API/MCP) = minting a SCOPED token
+/// « site#owner#site#email »: it opens the site as a bearer (site_access and
+/// site_access_bearer) but NEVER gives a full identity.
+/// Rollout = new value, revocation of the old one; unshare = revocation.
 #[tokio::test]
 async fn ac19_scoped_share_tokens() {
     e2e_skip_if_no_ssh!();
     if !podman_ready() {
-        eprintln!("skip: podman requis pour créer une app");
+        eprintln!("skip: podman required to create an app");
         return;
     }
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("scopedshare").await;
 
-    // App privée exposée MCP+API.
+    // Private app exposed MCP+API.
     let res = i
         .req("POST", "/sites")
         .await
@@ -2865,10 +2865,10 @@ async fn ac19_scoped_share_tokens() {
             "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" }
         }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "app créée");
+    assert_eq!(res.status(), 200, "app created");
 
-    // Partage par email (admin) : la réponse REST ne contient JAMAIS le
-    // token brut — seulement un lien vers la page d'accès (ADR-0013).
+    // Share by email (admin): the REST response NEVER contains the
+    // raw token — only a link to the access page (ADR-0013).
     let res = i
         .admin("POST", "/sites/mcpapp/shares")
         .await
@@ -2876,11 +2876,11 @@ async fn ac19_scoped_share_tokens() {
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
-    assert!(body.get("access_token").is_none(), "jamais de token brut dans la réponse API");
-    let access_url = body["access_url"].as_str().expect("access_url pour app exposée").to_string();
-    assert!(access_url.contains("/share/access?token="), "lien page d'accès: {access_url}");
-    // Le lien est aussi dans l'email envoyé (extraction dédiée : le marqueur
-    // est au milieu de l'URL, extract_link cherche "http" après le marqueur).
+    assert!(body.get("access_token").is_none(), "never a raw token in the API response");
+    let access_url = body["access_url"].as_str().expect("access_url for exposed app").to_string();
+    assert!(access_url.contains("/share/access?token="), "access page link: {access_url}");
+    // The link is also in the sent email (dedicated extraction: the marker
+    // is in the middle of the URL, extract_link looks for "http" after the marker).
     let mut emailed = String::new();
     for _ in 0..100 {
         for body in i.smtp.bodies() {
@@ -2899,11 +2899,11 @@ async fn ac19_scoped_share_tokens() {
         if !emailed.is_empty() { break; }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(emailed.contains("/share/access?token="), "lien d'accès dans l'email");
+    assert!(emailed.contains("/share/access?token="), "access link in the email");
 
-    // La page publique s'ouvre (200 HTML) avec le magic link.
+    // The public page opens (200 HTML) with the magic link.
     let raw_magic = emailed.split("token=").nth(1).unwrap().to_string();
-    // percent-decode (le token signé contient des # encodés %23 dans l'URL)
+    // percent-decode (the signed token contains # encoded as %23 in the URL)
     let mut magic = String::new();
     let bytes = raw_magic.as_bytes();
     let mut k = 0;
@@ -2918,47 +2918,47 @@ async fn ac19_scoped_share_tokens() {
     let res = i.req("GET", &format!("/share/access?token={}", magic.replace('#', "%23"))).await.send().await.unwrap();
     assert_eq!(res.status(), 200, "page /share/access ouverte");
     let html = res.text().await.unwrap();
-    assert!(html.contains("API/MCP access"), "page d'accès rendue");
+    assert!(html.contains("API/MCP access"), "access page rendered");
 
-    // Révélation UNIQUEMENT par rollout via la page (magic en body) :
-    // retourne une map canal -> token (jamais via l'API agent).
+    // Reveal ONLY via rollout through the page (magic in body):
+    // returns a channel -> token map (never via the agent API).
     let res = i.req("POST", "/share/access/rollout").await
         .json(&serde_json::json!({ "token": magic })).send().await.unwrap();
-    assert_eq!(res.status(), 200, "rollout via la page publique");
+    assert_eq!(res.status(), 200, "rollout via the public page");
     let toks = res.json::<Value>().await.unwrap()["tokens"].clone();
     let scoped = toks["mcp"].as_str().expect("token canal mcp").to_string();
     let scoped_api = toks["api"].as_str().expect("token canal api").to_string();
 
-    // Le token scopé ouvre le site en bearer (endpoint interne MCP).
+    // The scoped token opens the site as a bearer (internal MCP endpoint).
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
-    assert_eq!(res.status(), 200, "token scopé accepté sur /mcp");
-    // … mais PAS via l'endpoint générique (canal api séparé) :
+    assert_eq!(res.status(), 200, "scoped token accepted on /mcp");
+    // … but NOT via the generic endpoint (separate api channel):
     let res = i.req("GET", "/auth/site-access?user=admin&site=mcpapp").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
-    assert_eq!(res.status(), 403, "le token mcp ne ouvre pas le canal api");
-    // … et le token api ouvre le site en bearer :
+    assert_eq!(res.status(), 403, "the mcp token does not open the api channel");
+    // … and the api token opens the site as a bearer:
     let res = i.req("GET", "/auth/site-access?user=admin&site=mcpapp").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped_api}")).send().await.unwrap();
-    assert_eq!(res.status(), 200, "token scopé api accepté sur le site");
-    // … mais pas /mcp :
+    assert_eq!(res.status(), 200, "scoped api token accepted on the site");
+    // … but not /mcp:
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=mcpapp").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped_api}")).send().await.unwrap();
-    assert_eq!(res.status(), 401, "le token api n'ouvre pas /mcp");
-    // … mais sur un AUTRE site : refusé.
+    assert_eq!(res.status(), 401, "the api token does not open /mcp");
+    // … but on ANOTHER site: refused.
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=autre").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("Authorization", format!("Bearer {scoped}")).send().await.unwrap();
-    assert_eq!(res.status(), 401, "scope limité à son site");
-    // … et JAMAIS une identity complète : l'API générale refuse le token scopé.
+    assert_eq!(res.status(), 401, "scope limited to its site");
+    // … and NEVER a full identity: the general API refuses the scoped token.
     let res = i.get(&scoped, "/sites").await;
-    assert_eq!(res.status(), 401, "token scopé ≠ compte : API refusée");
+    assert_eq!(res.status(), 401, "scoped token ≠ account: API refused");
 
-    // Rollout : nouvelle valeur OK, ancienne révoquée.
+    // Rollout: new value OK, old one revoked.
     let res = i.admin("POST", "/sites/mcpapp/shares/rollout").await
         .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -2969,23 +2969,23 @@ async fn ac19_scoped_share_tokens() {
             .header("X-OI-Internal-Auth", &i.internal_secret)
             .header("Authorization", format!("Bearer {tok}")).send().await.unwrap().status().as_u16()
     }
-    assert_eq!(chk(&i, &newtok).await, 200, "nouveau token scopé accepté");
-    assert_eq!(chk(&i, &scoped).await, 401, "ancien token scopé révoqué");
+    assert_eq!(chk(&i, &newtok).await, 200, "new scoped token accepted");
+    assert_eq!(chk(&i, &scoped).await, 401, "old scoped token revoked");
 
-    // Unshare : le token scopé est révoqué.
+    // Unshare: the scoped token is revoked.
     let res = i.admin("DELETE", "/sites/mcpapp/shares").await
         .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 204);
-    assert_eq!(chk(&i, &newtok).await, 401, "unshare révoque le token scopé");
+    assert_eq!(chk(&i, &newtok).await, 401, "unshare revokes the scoped token");
 }
 
-/// ADR-0014 : slot preview d'une app. update_site(preview:true) build sur
-/// /<name>-pv/ sans toucher au live ; publish_preview promeut ; discard vide.
+/// ADR-0014: preview slot of an app. update_site(preview:true) builds on
+/// /<name>-pv/ without touching the live; publish_preview promotes; discard empties.
 #[tokio::test]
 async fn ac20_app_preview_workflow() {
     e2e_skip_if_no_ssh!();
     if !podman_ready() {
-        eprintln!("skip: podman requis");
+        eprintln!("skip: podman required");
         return;
     }
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
@@ -3001,11 +3001,11 @@ async fn ac20_app_preview_workflow() {
         .bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "name": "pvapp", "kind": "app", "files": files_v1 }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "app live créée");
+    assert_eq!(res.status(), 200, "live app created");
     assert!(i.dir.join("apps/admin/pvapp/Dockerfile").exists());
-    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "pas de slot preview au départ");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "no preview slot at first");
 
-    // Itération sur le preview : le live ne bouge pas.
+    // Iterating on the preview: the live does not move.
     let files_v2 = serde_json::json!({
         "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n",
         "src/main.rs": "fn main() { println!(\"v2-preview\"); }",
@@ -3016,17 +3016,17 @@ async fn ac20_app_preview_workflow() {
         .bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "preview": true, "files": files_v2 }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 204, "preview déployé");
-    assert!(i.dir.join("apps/admin/pvapp-pv/Dockerfile").exists(), "sources preview à part");
+    assert_eq!(res.status(), 204, "preview deployed");
+    assert!(i.dir.join("apps/admin/pvapp-pv/Dockerfile").exists(), "separate preview sources");
     let live_src = std::fs::read_to_string(i.dir.join("apps/admin/pvapp/src/main.rs")).unwrap();
-    assert!(live_src.contains("v1"), "le live est intact: {live_src}");
-    // Le flag preview est visible en liste.
+    assert!(live_src.contains("v1"), "the live is intact: {live_src}");
+    // The preview flag is visible in the listing.
     let res = i.get(&i.admin_token, "/sites").await;
     let sites: Value = res.json().await.unwrap();
     let s = sites.as_array().unwrap().iter().find(|s| s["name"] == "pvapp").unwrap();
-    assert_eq!(s["preview"], true, "preview visible dans /sites");
+    assert_eq!(s["preview"], true, "preview visible in /sites");
 
-    // Publish : le live prend les sources preview, le slot est vidé.
+    // Publish: the live takes the preview sources, the slot is emptied.
     let res = i
         .req("POST", "/sites/pvapp/publish-preview")
         .await
@@ -3035,11 +3035,11 @@ async fn ac20_app_preview_workflow() {
     assert_eq!(res.status(), 204, "publish ok");
     let live_src = std::fs::read_to_string(i.dir.join("apps/admin/pvapp/src/main.rs")).unwrap();
     assert!(live_src.contains("v2-preview"), "live = sources preview: {live_src}");
-    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot preview vidé");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "preview slot emptied");
     let res = i.get(&i.admin_token, "/sites").await;
     let sites: Value = res.json().await.unwrap();
     let s = sites.as_array().unwrap().iter().find(|s| s["name"] == "pvapp").unwrap();
-    assert!(!s["preview"].as_bool().unwrap_or(false), "plus de preview après publish");
+    assert!(!s["preview"].as_bool().unwrap_or(false), "no more preview after publish");
 
     // Discard : nouveau preview puis discard.
     let res = i
@@ -3056,13 +3056,13 @@ async fn ac20_app_preview_workflow() {
         .bearer_auth(&i.admin_token)
         .send().await.unwrap();
     assert_eq!(res.status(), 204, "discard ok");
-    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot vidé après discard");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot emptied after discard");
 }
 
-/// ADR-0008/0009 : un lien de partage propose TOUJOURS les deux choix —
-/// créer un compte avec l'email du lien, OU se connecter avec un compte
-/// existant (use_current_session) — le grant couvre alors aussi l'email
-/// du compte connecté.
+/// ADR-0008/0009: a share link ALWAYS offers both choices —
+/// create an account with the link's email, OR sign in with an existing
+/// account (use_current_session) — the grant then also covers the email
+/// of the signed-in account.
 #[tokio::test]
 async fn ac21_share_login_with_existing_account() {
     e2e_skip_if_no_ssh!();
@@ -3079,13 +3079,13 @@ async fn ac21_share_login_with_existing_account() {
         .req("POST", "/sites")
         .await
         .header("cookie", &alice_cookie).header("x-oi-csrf", &csrf_for(&i, &alice_cookie))
-        .json(&serde_json::json!({ "name": "prive", "html": "<h1>privé</h1>", "public": false }))
+        .json(&serde_json::json!({ "name": "private", "html": "<h1>private</h1>", "public": false }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
 
-    // Partage vers un email SANS compte.
+    // Share to an email WITHOUT an account.
     let res = i
-        .admin("POST", "/sites/prive/shares?user=alice")
+        .admin("POST", "/sites/private/shares?user=alice")
         .await
         .json(&serde_json::json!({ "email": "bob@external.example" }))
         .send().await.unwrap();
@@ -3097,28 +3097,28 @@ async fn ac21_share_login_with_existing_account() {
     let info: Value = res.json().await.unwrap();
     assert_eq!(info["existing_account"], false);
 
-    // « Se connecter avec mon compte » : session alice + use_current_session.
+    // "Sign in with my account": alice's session + use_current_session.
     let res = i
         .req("POST", "/auth/share-accept")
         .await
         .header("cookie", &alice_cookie).header("x-oi-csrf", &csrf_for(&i, &alice_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "accept avec session courante");
+    assert_eq!(res.status(), 200, "accept with current session");
     let body: Value = res.json().await.unwrap();
-    assert!(body["redirect"].as_str().unwrap().contains("prive"), "redirect vers la page: {body}");
+    assert!(body["redirect"].as_str().unwrap().contains("private"), "redirect to the page: {body}");
 
-    // Le grant couvre l'email du compte connecté : alice a accès au site privé.
+    // The grant covers the signed-in account's email: alice has access to the private site.
     let res = i
-        .req("GET", "/auth/site-access?user=alice&site=prive")
+        .req("GET", "/auth/site-access?user=alice&site=private")
         .await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .header("cookie", &alice_cookie)
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "alice a accès via son compte connecté");
+    assert_eq!(res.status(), 200, "alice has access via her signed-in account");
 
-    // use_current_session SANS session -> 401.
-    let res = i.admin("POST", "/sites/prive/shares?user=alice").await
+    // use_current_session WITHOUT a session -> 401.
+    let res = i.admin("POST", "/sites/private/shares?user=alice").await
         .json(&serde_json::json!({ "email": "bob2@external.example" })).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let link2 = i.smtp.wait_link("/auth/share?token=").await;
@@ -3128,13 +3128,13 @@ async fn ac21_share_login_with_existing_account() {
         .await
         .json(&serde_json::json!({ "token": token2, "use_current_session": true }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 401, "sans session, use_current_session refusé");
+    assert_eq!(res.status(), 401, "without session, use_current_session refused");
 }
 
-/// E2E MCP EXHAUSTIF : tout le catalogue d'outils piloté via le protocole
-/// JSON-RPC sur /mcp (le chemin réel des agents), avec ses contrats :
-/// catalogue complet, quotas/profils/preview/conversion/partage par
-/// canaux (JAMAIS de token en retour), feedback, isolations.
+/// EXHAUSTIVE E2E MCP: the whole tool catalog driven over the
+/// JSON-RPC protocol on /mcp (the agents' real path), with its contracts:
+/// complete catalog, quotas/profiles/preview/conversion/sharing by
+/// channels (NEVER a token in return), feedback, isolations.
 #[tokio::test]
 async fn ac22_mcp_full_catalog() {
     e2e_skip_if_no_ssh!();
@@ -3156,7 +3156,7 @@ async fn ac22_mcp_full_catalog() {
     }
     let text = |v: &Value| v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
 
-    // ---- 1. tools/list : catalogue complet (les nouveaux outils inclus).
+    // ---- 1. tools/list: complete catalog (the new tools included).
     let tools: Value = client.post(&url).bearer_auth(&tok)
         .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .send().await.unwrap().json().await.unwrap();
@@ -3173,18 +3173,18 @@ async fn ac22_mcp_full_catalog() {
         assert!(names.iter().any(|n| n == expected), "outil MCP manquant: {expected} (catalogue: {names:?})");
     }
 
-    // ---- 2. create_site static via MCP (icône auto + privé par défaut).
+    // ---- 2. create_site static via MCP (auto icon + private by default).
     let r = call(&client, &url, &tok, "create_site", serde_json::json!({
         "name": "mcp-static", "html": "<h1>via mcp</h1>", "icon": "\u{1F310}", "public": true
     })).await;
     assert!(!text(&r).contains("isError"), "create_site static: {r}");
     assert!(text(&r).contains("mcp-static"));
 
-    // ---- 3. account_info : profil basic + quotas splittés.
+    // ---- 3. account_info: basic profile + split quotas.
     let r = call(&client, &url, &tok, "account_info", serde_json::json!({})).await;
     let t = text(&r);
-    assert!(t.contains("\"profile\""), "account_info avec profil: {t}");
-    assert!(t.contains("max_sites_static") && t.contains("max_apps"), "quotas splittés: {t}");
+    assert!(t.contains("\"profile\""), "account_info with profile: {t}");
+    assert!(t.contains("max_sites_static") && t.contains("max_apps"), "split quotas: {t}");
 
     // ---- 4. profils admin via MCP : create/list/update/set_user_profile.
     let r = call(&client, &url, &tok, "create_profile", serde_json::json!({ "name": "pro-mcp", "max_sites_static": 3, "max_apps": 1, "storage_mb": 20 })).await;
@@ -3195,7 +3195,7 @@ async fn ac22_mcp_full_catalog() {
     assert!(!text(&r).contains("isError"), "update_profile: {r}");
     let r = call(&client, &url, &tok, "set_user_profile", serde_json::json!({ "user": "admin", "profile": "pro-mcp" })).await;
     assert!(!text(&r).contains("isError"), "set_user_profile: {r}");
-    // et retour au défaut.
+    // and back to the default.
     let _ = call(&client, &url, &tok, "set_user_profile", serde_json::json!({ "user": "admin", "profile": null })).await;
     let _ = call(&client, &url, &tok, "delete_profile", serde_json::json!({ "name": "pro-mcp" })).await;
 
@@ -3207,36 +3207,36 @@ async fn ac22_mcp_full_catalog() {
             "expose_mcp": true, "expose_api": true, "public": false
         })).await;
         assert!(!text(&r).contains("isError"), "create_site app: {r}");
-        // Preview via MCP : le live reste intact.
+        // Preview via MCP: the live stays intact.
         let files2 = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n", "v.txt": "v2" });
         let r = call(&client, &url, &tok, "update_site", serde_json::json!({ "name": "mcp-app", "files": files2, "preview": true })).await;
         assert!(!text(&r).contains("isError"), "update_site preview: {r}");
-        assert!(i.dir.join("apps/admin/mcp-app-pv/v.txt").exists(), "slot preview créé");
+        assert!(i.dir.join("apps/admin/mcp-app-pv/v.txt").exists(), "preview slot created");
         let r = call(&client, &url, &tok, "publish_preview", serde_json::json!({ "name": "mcp-app" })).await;
         assert!(!text(&r).contains("isError"), "publish_preview: {r}");
         assert!(i.dir.join("apps/admin/mcp-app/v.txt").exists(), "live = preview");
-        assert!(!i.dir.join("apps/admin/mcp-app-pv").exists(), "slot vidé");
+        assert!(!i.dir.join("apps/admin/mcp-app-pv").exists(), "slot emptied");
         // delete via MCP.
         let r = call(&client, &url, &tok, "delete_site", serde_json::json!({ "name": "mcp-app" })).await;
         assert!(!text(&r).contains("isError"), "delete_site: {r}");
     }
 
-    // ---- 6. share_site par canaux : JAMAIS de token en retour, un lien.
+    // ---- 6. share_site by channels: NEVER a token in return, a link.
     let r = call(&client, &url, &tok, "share_site", serde_json::json!({ "name": "mcp-static", "email": "mar@example.com", "channels": ["ui", "api", "mcp"] })).await;
     let t = text(&r);
     assert!(!t.contains("isError"), "share_site: {t}");
-    assert!(t.contains("emailed_to"), "retour share: {t}");
+    assert!(t.contains("emailed_to"), "share result: {t}");
     assert!(!t.contains("access_token") || !t.contains("\"token\": \""),
-        "AUCUN token brut dans une réponse MCP (ADR-0013): {t}");
+        "NO raw token in an MCP response (ADR-0013): {t}");
     let _ = call(&client, &url, &tok, "unshare_site", serde_json::json!({ "name": "mcp-static", "email": "mar@example.com" })).await;
 
-    // ---- 7. convert_site via MCP (statique -> app) puis retour.
+    // ---- 7. convert_site via MCP (static -> app) then back.
     if podman_ready() {
         let files = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" });
         let r = call(&client, &url, &tok, "convert_site", serde_json::json!({ "name": "mcp-static", "kind": "app", "files": files })).await;
         assert!(!text(&r).contains("isError"), "convert_site: {r}");
-        let r = call(&client, &url, &tok, "convert_site", serde_json::json!({ "name": "mcp-static", "kind": "static", "html": "<h1>retour</h1>" })).await;
-        assert!(!text(&r).contains("isError"), "convert_site retour: {r}");
+        let r = call(&client, &url, &tok, "convert_site", serde_json::json!({ "name": "mcp-static", "kind": "static", "html": "<h1>back</h1>" })).await;
+        assert!(!text(&r).contains("isError"), "convert_site back: {r}");
     }
 
     // ---- 8. report_feedback: clean error while not configured.
@@ -3246,7 +3246,7 @@ async fn ac22_mcp_full_catalog() {
     assert!(text(&r).contains("feedback not configured") || text(&r).contains("isError"),
         "report_feedback not configured = clean error: {r}");
 
-    // ---- 9. rapport aux admin tools : un non-admin est refusé.
+    // ---- 9. admin tools report: a non-admin is refused.
     let (_, _pw, cookie) = invited_user(&i, "plain", "plain@test.local").await;
     let r = i.client.post(&url).header("cookie", &cookie).header("x-oi-csrf", &csrf_for(&i, &cookie))
         .json(&serde_json::json!({
@@ -3254,25 +3254,25 @@ async fn ac22_mcp_full_catalog() {
             "params": { "name": "create_profile", "arguments": { "name": "x" } }
         })).send().await.unwrap();
     let v: Value = r.json().await.unwrap();
-    assert!(text(&v).contains("isError") || text(&v).contains("admin"), "outils admin refusés aux non-admin: {v}");
+    assert!(text(&v).contains("isError") || text(&v).contains("admin"), "admin tools refused to non-admins: {v}");
 }
 
-/// AC-23 : canaux de partage persistés + self-service du granté.
-/// Après consommation du lien email, le granté voit ses canaux (ui/api/mcp)
-/// dans /sites/shared, peut révéler ses tokens scopés depuis le panel
-/// (POST /sites/shared/{owner}/{name}/rollout — jamais via une réponse
-/// agent), et account_info (MCP) liste ses partages reçus SANS token.
+/// AC-23: persisted sharing channels + grantee self-service.
+/// After consuming the email link, the grantee sees their channels (ui/api/mcp)
+/// in /sites/shared, can reveal their scoped tokens from the panel
+/// (POST /sites/shared/{owner}/{name}/rollout — never via an
+/// agent response), and account_info (MCP) lists their received shares WITHOUT a token.
 #[tokio::test]
 async fn ac23_shared_channels_self_service() {
     e2e_skip_if_no_ssh!();
     if !podman_ready() {
-        eprintln!("skip: podman requis pour créer une app");
+        eprintln!("skip: podman required to create an app");
         return;
     }
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("sharedself").await;
 
-    // App privée exposée API+MCP.
+    // Private app exposed API+MCP.
     let res = i
         .req("POST", "/sites")
         .await
@@ -3283,18 +3283,18 @@ async fn ac23_shared_channels_self_service() {
             "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" }
         }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "app créée");
+    assert_eq!(res.status(), 200, "app created");
 
-    // Grantee avec un compte existant.
+    // Grantee with an existing account.
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
-    // Partage avec canaux ui+api+mcp (REST).
+    // Share with ui+api+mcp channels (REST).
     let res = i
         .admin("POST", "/sites/teamapp/shares")
         .await
         .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui", "api", "mcp"] }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "share avec canaux");
+    assert_eq!(res.status(), 200, "share with channels");
     let link = i.smtp.wait_link("/auth/share?token=").await;
     let token = pct_decode(link.split("token=").nth(1).unwrap());
     let res = i
@@ -3303,48 +3303,48 @@ async fn ac23_shared_channels_self_service() {
         .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "accept avec session mar");
+    assert_eq!(res.status(), 200, "accept with mar's session");
 
-    // /sites/shared : canaux persistés + kind RÉEL (pas static par défaut).
+    // /sites/shared: persisted channels + REAL kind (not static by default).
     let res = i.req("GET", "/sites/shared").await.header("cookie", &mar_cookie).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let list: Value = res.json().await.unwrap();
-    let entry = list.as_array().unwrap().iter().find(|s| s["name"] == "teamapp").expect("teamapp partagé").clone();
-    assert_eq!(entry["kind"], "app", "kind réel: {entry}");
+    let entry = list.as_array().unwrap().iter().find(|s| s["name"] == "teamapp").expect("teamapp shared").clone();
+    assert_eq!(entry["kind"], "app", "real kind: {entry}");
     let chans = entry["channels"].as_array().unwrap();
     for c in ["ui", "api", "mcp"] {
-        assert!(chans.iter().any(|x| x == c), "canal {c} accordé: {entry}");
+        assert!(chans.iter().any(|x| x == c), "channel {c} granted: {entry}");
     }
 
-    // Self-service : rollout par le GRANTÉ (panel only, ADR-0013).
+    // Self-service: rollout by the GRANTEE (panel only, ADR-0013).
     let res = i
         .req("POST", "/sites/shared/admin/teamapp/rollout")
         .await
         .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "rollout granté");
+    assert_eq!(res.status(), 200, "rollout granted");
     let body: Value = res.json().await.unwrap();
     let tok_api = body["tokens"]["api"].as_str().expect("token api").to_string();
     let tok_mcp = body["tokens"]["mcp"].as_str().expect("token mcp").to_string();
-    assert!(tok_api.len() > 20 && tok_mcp.len() > 20, "tokens révélés: {body}");
+    assert!(tok_api.len() > 20 && tok_mcp.len() > 20, "tokens revealed: {body}");
 
-    // Les tokens scopés ouvrent les endpoints internes.
+    // The scoped tokens open the internal endpoints.
     let res = i
         .req("GET", "/auth/site-access?user=admin&site=teamapp")
         .await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&tok_api)
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "token api ouvre le site");
+    assert_eq!(res.status(), 200, "api token opens the site");
     let res = i
         .req("GET", "/auth/site-access-bearer?user=admin&site=teamapp")
         .await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&tok_mcp)
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "token mcp accepté");
+    assert_eq!(res.status(), 200, "mcp token accepted");
 
-    // Rotation : un second rollout révoque l'ancienne valeur.
+    // Rotation: a second rollout revokes the old value.
     let res = i
         .req("POST", "/sites/shared/admin/teamapp/rollout")
         .await
@@ -3360,18 +3360,18 @@ async fn ac23_shared_channels_self_service() {
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&tok_api)
         .send().await.unwrap();
-    assert!(res.status() == 401 || res.status() == 403, "ancien token révoqué (reçu {})", res.status());
+    assert!(res.status() == 401 || res.status() == 403, "old token revoked (got {})", res.status());
 
-    // Isolation : un autre user sans grant -> 403.
+    // Isolation: another user without a grant -> 403.
     let (_, _pw, nemo_cookie) = invited_user(&i, "nemo", "nemo@example.com").await;
     let res = i
         .req("POST", "/sites/shared/admin/teamapp/rollout")
         .await
         .header("cookie", &nemo_cookie).header("x-oi-csrf", &csrf_for(&i, &nemo_cookie))
         .send().await.unwrap();
-    assert_eq!(res.status(), 403, "non-granté refusé");
+    assert_eq!(res.status(), 403, "non-granted refused");
 
-    // Site statique partagé ui seul : rien à révéler.
+    // Static site shared ui only: nothing to reveal.
     let res = i
         .req("POST", "/sites")
         .await
@@ -3399,10 +3399,10 @@ async fn ac23_shared_channels_self_service() {
         .await
         .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .send().await.unwrap();
-    assert!(res.status() == 400 || res.status() == 403, "statique ui-only : pas de tokens");
+    assert!(res.status() == 400 || res.status() == 403, "ui-only static: no tokens");
 
-    // MCP account_info (session cookie) : partages reçus avec canaux,
-    // et AUCUN token scopé dans la réponse.
+    // MCP account_info (session cookie): received shares with channels,
+    // and NO scoped token in the response.
     let res = i
         .req("POST", "/mcp")
         .await
@@ -3415,14 +3415,14 @@ async fn ac23_shared_channels_self_service() {
     assert_eq!(res.status(), 200, "account_info via session");
     let v: Value = res.json().await.unwrap();
     let text = v["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(text.contains("teamapp"), "account_info liste les partages reçus: {text}");
+    assert!(text.contains("teamapp"), "account_info lists received shares: {text}");
     assert!(text.contains("api") && text.contains("mcp"), "canaux visibles: {text}");
-    assert!(!text.contains(&tok_api2), "AUCUN token scopé dans account_info (ADR-0013)");
+    assert!(!text.contains(&tok_api2), "NO scoped token in account_info (ADR-0013)");
 }
 
-/// AC-24 : update_share — éditer les canaux d'un grant existant sans
-/// re-partager (REST PATCH + MCP), persistance côté grantee, et diff des
-/// tokens scopés (mint api/mcp ajoutés, révocation retirés) sur app exposée.
+/// AC-24: update_share — edit the channels of an existing grant without
+/// re-sharing (REST PATCH + MCP), persistence on the grantee side, and diff of
+/// scoped tokens (api/mcp minted added, revoked removed) on an exposed app.
 #[tokio::test]
 async fn ac24_update_share_channels() {
     e2e_skip_if_no_ssh!();
@@ -3430,7 +3430,7 @@ async fn ac24_update_share_channels() {
     let i = Instance::start("updshare").await;
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
-    // Site privé + grantee.
+    // Private site + grantee.
     let res = create_site(&i, &i.admin_token, "doc", "<h1>doc</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
     let res = i.admin("POST", "/sites/doc/shares").await
@@ -3445,7 +3445,7 @@ async fn ac24_update_share_channels() {
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
 
-    // Liste des shares : canaux présents.
+    // Share list: channels present.
     let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
     let body: Value = res.json().await.unwrap();
     let entry = body["shares"].as_array().unwrap().iter().find(|s| s["email"] == "mar@example.com").unwrap();
@@ -3465,13 +3465,13 @@ async fn ac24_update_share_channels() {
     let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
     let body: Value = res.json().await.unwrap();
     let chans = body["shares"][0]["channels"].as_array().unwrap();
-    assert_eq!(chans.len(), 3, "3 canaux après update: {body}");
+    assert_eq!(chans.len(), 3, "3 channels after update: {body}");
     let res = i.req("GET", "/sites/shared").await.header("cookie", &mar_cookie).send().await.unwrap();
     let list: Value = res.json().await.unwrap();
     let e = list.as_array().unwrap().iter().find(|s| s["name"] == "doc").unwrap();
-    assert_eq!(e["channels"].as_array().unwrap().len(), 3, "vu par le grantee: {e}");
+    assert_eq!(e["channels"].as_array().unwrap().len(), 3, "seen by the grantee: {e}");
 
-    // Retour à ui seul via REST PATCH.
+    // Back to ui only via REST PATCH.
     let res = i.admin("PATCH", "/sites/doc/shares").await
         .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
         .send().await.unwrap();
@@ -3480,7 +3480,7 @@ async fn ac24_update_share_channels() {
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["shares"][0]["channels"].as_array().unwrap().len(), 1);
 
-    // QR code SVG de l'URL du site.
+    // QR code SVG of the site's URL.
     let res = i.req("GET", "/sites/doc/qr.svg").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200, "qr.svg 200");
@@ -3488,15 +3488,15 @@ async fn ac24_update_share_channels() {
     let body = res.text().await.unwrap();
     assert!(body.contains("<svg"), "QR SVG valide");
 
-    // Erreur : email non partagé.
+    // Error: email not shared.
     let r = i.client.post(&url).bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "update_share", "arguments": { "name": "doc", "email": "ghost@example.com", "channels": ["ui"] } } }))
         .send().await.unwrap();
     let v: Value = r.json().await.unwrap();
-    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "email inconnu = erreur: {v}");
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "unknown email = error: {v}");
 
-    // --- App exposée (podman) : diff des tokens scopés ---
+    // --- Exposed app (podman): diff of scoped tokens ---
     if podman_ready() {
         let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
             .json(&serde_json::json!({ "name": "apidoc", "kind": "app", "public": false,
@@ -3516,7 +3516,7 @@ async fn ac24_update_share_channels() {
             .send().await.unwrap();
         assert_eq!(res.status(), 200);
 
-        // Ajout du canal api -> token scopé minté (accepté en bearer).
+        // Adding the api channel -> scoped token minted (accepted as bearer).
         let res = i.admin("PATCH", "/sites/apidoc/shares").await
             .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui", "api"] }))
             .send().await.unwrap();
@@ -3524,19 +3524,19 @@ async fn ac24_update_share_channels() {
         let res = i.req("GET", "/auth/site-access?user=admin&site=apidoc").await
             .header("X-OI-Internal-Auth", &i.internal_secret)
             .header("Authorization", "Bearer placeholder").send().await.unwrap();
-        assert!(res.status() == 401 || res.status() == 403, "placeholder refusé: {}", res.status());
-        // Le token scopé a été minté : on le retrouve via le rollout du grantee.
+        assert!(res.status() == 401 || res.status() == 403, "placeholder refused: {}", res.status());
+        // The scoped token was minted: we find it again via the grantee's rollout.
         let res = i.req("POST", "/sites/shared/admin/apidoc/rollout").await
             .header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie)).send().await.unwrap();
         assert_eq!(res.status(), 200);
         let body: Value = res.json().await.unwrap();
-        let tok_api = body["tokens"]["api"].as_str().expect("token api minté par update_share").to_string();
+        let tok_api = body["tokens"]["api"].as_str().expect("api token minted by update_share").to_string();
         let res = i.req("GET", "/auth/site-access?user=admin&site=apidoc").await
             .header("X-OI-Internal-Auth", &i.internal_secret)
             .bearer_auth(&tok_api).send().await.unwrap();
-        assert_eq!(res.status(), 200, "token api actif après ajout de canal");
+        assert_eq!(res.status(), 200, "api token active after adding a channel");
 
-        // Retrait du canal api -> token révoqué.
+        // Removing the api channel -> token revoked.
         let res = i.admin("PATCH", "/sites/apidoc/shares").await
             .json(&serde_json::json!({ "email": "mar@example.com", "channels": ["ui"] }))
             .send().await.unwrap();
@@ -3544,7 +3544,7 @@ async fn ac24_update_share_channels() {
         let res = i.req("GET", "/auth/site-access?user=admin&site=apidoc").await
             .header("X-OI-Internal-Auth", &i.internal_secret)
             .bearer_auth(&tok_api).send().await.unwrap();
-        assert!(res.status() == 401 || res.status() == 403, "token api révoqué après retrait du canal: {}", res.status());
+        assert!(res.status() == 401 || res.status() == 403, "api token revoked after removing the channel: {}", res.status());
     }
 }
 
@@ -3555,7 +3555,7 @@ async fn ac25_home_dashboard() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("home").await;
 
-    // Owner : overview OK, sections présentes.
+    // Owner: overview OK, sections present.
     let res = i.req("GET", "/api/me/overview").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200, "overview owner");
@@ -3564,38 +3564,38 @@ async fn ac25_home_dashboard() {
         assert!(v.get(k).is_some(), "section manquante: {k}");
     }
     assert_eq!(v["user"]["name"], "admin");
-    assert!(v["secrets"].as_array().unwrap().is_empty(), "jamais de valeurs de secret");
+    assert!(v["secrets"].as_array().unwrap().is_empty(), "never any secret values");
 
-    // Un autre user ne voit PAS le dashboard d'admin.
+    // Another user does NOT see the admin's dashboard.
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let res = i.req("GET", "/api/me/overview?user=admin").await
         .header("cookie", &mar_cookie).send().await.unwrap();
     assert_eq!(res.status(), 403, "non-owner non-admin = 403");
-    // Son propre overview fonctionne.
+    // Their own overview works.
     let res = i.req("GET", "/api/me/overview").await
         .header("cookie", &mar_cookie).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let v: Value = res.json().await.unwrap();
     assert_eq!(v["user"]["name"], "mar");
 
-    // Page /home : HTML avec données embarquées.
+    // /home page: HTML with embedded data.
     let res = i.req("GET", "/home").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
-    // /home doit être embarquable en iframe (onglet Home du panel) :
-    // pas de X-Frame-Options DENY, CSP frame-ancestors same-site wildcard.
+    // /home must be embeddable in an iframe (Home tab of the panel):
+    // no X-Frame-Options DENY, CSP frame-ancestors same-site wildcard.
     let hdrs = res.headers().clone();
-    assert!(hdrs.get("x-frame-options").is_none(), "pas de XFO DENY sur /home");
+    assert!(hdrs.get("x-frame-options").is_none(), "no XFO DENY on /home");
     let csp = hdrs.get("content-security-policy").unwrap().to_str().unwrap();
     assert!(csp.contains("frame-ancestors") && csp.contains("*."), "CSP frame-ancestors wildcard: {csp}");
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__HOME_DATA__"), "données embarquées");
-    assert!(html.contains("\"user\""), "JSON présent");
-    assert!(!html.contains("/*__HOME_DATA__*/"), "placeholder remplacé");
-    assert!(!html.contains("/*__API_BASE__*/"), "placeholder API base remplacé");
-    assert!(html.contains("/i18n-a.js"), "src i18n avec slash");
+    assert!(html.contains("window.__HOME_DATA__"), "embedded data");
+    assert!(html.contains("\"user\""), "JSON present");
+    assert!(!html.contains("/*__HOME_DATA__*/"), "placeholder replaced");
+    assert!(!html.contains("/*__API_BASE__*/"), "API base placeholder replaced");
+    assert!(html.contains("/i18n-a.js"), "i18n src with slash");
 
-    // ns-access interne : avec le secret + identité owner => 200 ; sans identité => 403.
+    // internal ns-access: with the secret + owner identity => 200; without identity => 403.
     let res = i.req("GET", "/auth/ns-access?user=admin").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&i.admin_token).send().await.unwrap();
@@ -3606,9 +3606,9 @@ async fn ac25_home_dashboard() {
     assert_eq!(res.status(), 403, "ns-access non-owner = 403");
     let res = i.req("GET", "/auth/ns-access?user=admin").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
-    assert_eq!(res.status(), 403, "sans secret interne = 403");
+    assert_eq!(res.status(), 403, "without internal secret = 403");
 
-    // MCP me_overview dans le catalogue + réponse structurée, sans secrets.
+    // MCP me_overview in the catalog + structured response, no secrets.
     let url = format!("{}/mcp", i.base);
     let r = i.client.post(&url).bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -3616,28 +3616,28 @@ async fn ac25_home_dashboard() {
         .send().await.unwrap();
     let v: Value = r.json().await.unwrap();
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(txt.contains("\"user\"") && txt.contains("\"resources\""), "me_overview structuré: {txt}");
+    assert!(txt.contains("\"user\"") && txt.contains("\"resources\""), "structured me_overview: {txt}");
 }
 
-/// AC-26 : rename d'app (#22) — conteneur recréé sous le nouveau nom,
-/// nouveau réseau interne, ancien nom libéré ; le rename statique marche toujours.
+/// AC-26: app rename (#22) — container recreated under the new name,
+/// new internal network, old name freed; the static rename still works.
 #[tokio::test]
 async fn ac26_app_rename() {
     e2e_skip_if_no_ssh!();
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("apprename").await;
 
-    // Rename statique (régression) via REST.
+    // Static rename (regression) via REST.
     let res = create_site(&i, &i.admin_token, "page1", "<h1>p1</h1>", Some(true)).await;
     assert_eq!(res.status(), 200);
     let res = i.admin("POST", "/sites/page1/rename").await
         .json(&serde_json::json!({ "new_name": "page2" })).send().await.unwrap();
-    assert_eq!(res.status(), 200, "rename statique: {res:?}");
+    assert_eq!(res.status(), 200, "static rename: {res:?}");
     let v: Value = res.json().await.unwrap();
     assert!(v["url"].as_str().unwrap().contains("page2"), "url maj: {v}");
 
     if !podman_ready() {
-        eprintln!("skip: podman requis pour le rename d'app");
+        eprintln!("skip: podman required for the app rename");
         return;
     }
     // App + rename via MCP.
@@ -3645,7 +3645,7 @@ async fn ac26_app_rename() {
         .json(&serde_json::json!({ "name": "oldapp", "kind": "app", "public": true,
             "files": { "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n" } }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "app créée");
+    assert_eq!(res.status(), 200, "app created");
     let url = format!("{}/mcp", i.base);
     let r = i.client.post(&url).bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -3654,15 +3654,15 @@ async fn ac26_app_rename() {
     let v: Value = r.json().await.unwrap();
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "rename app MCP: {v}");
-    assert!(txt.contains("newapp"), "réponse contient le nouveau nom: {txt}");
+    assert!(txt.contains("newapp"), "response contains the new name: {txt}");
 
-    // Le nouveau nom existe, l'ancien est parti.
+    // The new name exists, the old one is gone.
     let res = i.req("GET", "/sites/newapp").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200, "nouveau nom dispo");
     let res = i.req("GET", "/sites/oldapp").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert!(res.status() == 404 || res.status() == 403, "ancien nom parti: {}", res.status());
 
-    // Conflit de nom.
+    // Name conflict.
     let res = create_site(&i, &i.admin_token, "taken", "<h1>t</h1>", Some(true)).await;
     assert_eq!(res.status(), 200);
     let r = i.client.post(&url).bearer_auth(&i.admin_token)
@@ -3670,42 +3670,42 @@ async fn ac26_app_rename() {
             "params": { "name": "rename_site", "arguments": { "name": "newapp", "new_name": "taken" } } }))
         .send().await.unwrap();
     let v: Value = r.json().await.unwrap();
-    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "conflit = erreur: {v}");
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "conflict = error: {v}");
 }
 
-/// AC-27 : split user panel / admin panel — /panel sert le panel avec
-/// __API_BASE__ injecté (owner/admin only), / reste le panel relatif,
-/// les cards ont un aperçu live (data-prev), l'onglet Home existe.
+/// AC-27: split user panel / admin panel — /panel serves the panel with
+/// __API_BASE__ injected (owner/admin only), / stays the relative panel,
+/// the cards have a live preview (data-prev), the Home tab exists.
 #[tokio::test]
 async fn ac27_user_panel_split() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("panel").await;
 
-    // / : panel avec base vide (pas de placeholder restant).
+    // /: panel with empty base (no placeholder left).
     let res = i.req("GET", "/").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
-    assert!(!html.contains("/*__API_BASE__*/"), "placeholder remplacé sur /");
-    assert!(html.contains("window.__API_BASE__ = \"\""), "base vide sur /");
-    assert!(html.contains("window.__PANEL_KIND__ = \"admin\""), "kind admin sur /");
+    assert!(!html.contains("/*__API_BASE__*/"), "placeholder replaced on /");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "empty base on /");
+    assert!(html.contains("window.__PANEL_KIND__ = \"admin\""), "admin kind on /");
 
-    // /panel en owner : base = public_url.
+    // /panel as owner: base = public_url.
     let res = i.req("GET", "/panel").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__API_BASE__ = \"\""), "base API same-origin (ADR-0020): {}", &html[html.find("__API_BASE__").unwrap()..][..80]);
     assert!(!html.contains("/*__API_BASE__*/"));
-    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "panel user kind injecté");
-    assert!(!html.contains("data-tab=\"home\""), "plus d'onglet Home : le dashboard est servi en page entière à <user>.<domain>/");
-    assert!(html.contains("data-prev"), "aperçu live dans les cards");
+    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "user panel kind injected");
+    assert!(!html.contains("data-tab=\"home\""), "no more Home tab: the dashboard is served as a full page at <user>.<domain>/");
+    assert!(html.contains("data-prev"), "live preview in the cards");
 
-    // /panel ANONYME : 200 (page de login du sous-domaine user — nginx sert
-    // /panel SANS auth_request, donc le shell doit être servi sans session ;
-    // l'UI retombe sur son écran de login, les appels API restent 401).
+    // /panel ANONYMOUS: 200 (login page of the user subdomain — nginx serves
+    // /panel WITHOUT auth_request, so the shell must be served without a session;
+    // the UI falls back to its login screen, API calls stay 401).
     let res = i.req("GET", "/panel").await.send().await.unwrap();
-    assert_eq!(res.status(), 200, "panel anonyme = page de login, pas 401");
+    assert_eq!(res.status(), 200, "anonymous panel = login page, not 401");
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonyme: kind user (page de login)");
+    assert!(html.contains("window.__PANEL_KIND__ = \"user\""), "anonymous: user kind (login page)");
     assert!(html.contains("window.__API_BASE__ = \"\""), "anonymous: same-origin base (ADR-0020), login POSTs to its own origin");
     // ADR-0020: static assets (i18n, favicon) are SAME-ORIGIN root-relative
     // — nginx proxies /i18n-*.js and /favicon.* on user subdomains since the
@@ -3713,27 +3713,27 @@ async fn ac27_user_panel_split() {
     assert!(html.contains("src=\"/i18n-a.js\""), "i18n root-relative (same-origin, ADR-0020)");
     assert!(html.contains("href=\"/favicon.svg\""), "favicon root-relative (same-origin, ADR-0020)");
 
-    // /panel?user=autre en non-admin -> panel sans base (403 côté nginx, ici on teste la logique API).
+    // /panel?user=other as non-admin -> panel without base (403 from nginx, here we test the API logic).
     let (_, _pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
     let res = i.req("GET", "/panel?user=admin").await.header("cookie", &mar_cookie).send().await.unwrap();
     let html = res.text().await.unwrap();
-    assert!(html.contains("window.__API_BASE__ = \"\""), "non-owner: pas de base injectée (403 géré par nginx)");
+    assert!(html.contains("window.__API_BASE__ = \"\""), "non-owner: no base injected (403 handled by nginx)");
 
-    // Un admin connecté voit le panel de N'IMPORTE QUEL user sans re-login
-    // (même session, admin = user aussi).
+    // A signed-in admin sees ANY user's panel without re-login
+    // (same session, admin = user too).
     let res = i.req("GET", "/panel?user=mar").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let html = res.text().await.unwrap();
     assert!(html.contains("window.__API_BASE__ = \"\""), "admin -> panel user: base same-origin (ADR-0020)");
-    // et ns-access autorise l'admin sur le namespace d'autrui
+    // and ns-access authorizes the admin on someone else's namespace
     let res = i.req("GET", "/auth/ns-access?user=mar").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&i.admin_token).send().await.unwrap();
-    assert_eq!(res.status(), 200, "admin autorisé sur le namespace d'un user");
+    assert_eq!(res.status(), 200, "admin authorized on a user's namespace");
 }
 
-/// AC-28 : CORS same-site — le user panel (<user>.<domain>/) appelle l'API
+/// AC-28: same-site CORS — the user panel (<user>.<domain>/) calls the API
 /// ADR-0020 (SEC-1): credentialed cross-origin CORS NO LONGER EXISTS.
 /// Panels are same-origin consumers; nobody gets an ACAO reflection with
 /// credentials — not even a sibling same-registrable-domain origin.
@@ -3865,47 +3865,47 @@ async fn ac29_csrf_same_origin_only() {
     assert_eq!(res.status(), 401, "stale-cookie login reaches the credentials check (401), not CSRF 403");
 }
 
-/// AC-30 : namespaces réservés (admin/api/www interdits comme username),
-/// set_user_role (admin only, dernier admin protégé), create_token self-service MCP.
+/// AC-30: reserved namespaces (admin/api/www forbidden as username),
+/// set_user_role (admin only, last admin protected), self-service MCP create_token.
 #[tokio::test]
 async fn ac30_reserved_namespaces_role_and_self_tokens() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("reserved").await;
 
     let (_, _pw, _c) = invited_user(&i, "mar", "mar@example.com").await;
-    // Username réservé refusé à la création (invite admin) et au rename.
+    // Reserved username refused at creation (admin invite) and at rename.
     for bad in ["admin", "api", "www"] {
         let res = i.admin("POST", "/auth/invites").await
             .json(&serde_json::json!({ "name": bad, "email": format!("{bad}@example.com") }))
             .send().await.unwrap();
-        assert!(res.status() == 400 || res.status() == 422, "username réservé {bad} refusé: {}", res.status());
+        assert!(res.status() == 400 || res.status() == 422, "reserved username {bad} refused: {}", res.status());
     }
     let res = i.admin("PUT", "/users/mar/username").await
         .json(&serde_json::json!({ "new_name": "admin", "step_up": pw_proof(&i.admin_password) }))
         .send().await.unwrap();
-    assert!(res.status() == 400 || res.status() == 422, "rename vers admin refusé: {}", res.status());
+    assert!(res.status() == 400 || res.status() == 422, "rename to admin refused: {}", res.status());
 
-    // set_user_role via REST (admin) : mar -> admin, puis retour.
+    // set_user_role via REST (admin): mar -> admin, then back.
     let res = i.admin("PUT", "/admin/users/mar/role").await
         .json(&serde_json::json!({ "role": "admin" })).send().await.unwrap();
     assert_eq!(res.status(), 204, "role mar -> admin: {}", res.status());
     let res = i.admin("PUT", "/admin/users/mar/role").await
         .json(&serde_json::json!({ "role": "user" })).send().await.unwrap();
     assert_eq!(res.status(), 204, "role mar -> user: {}", res.status());
-    // non-admin ne peut pas changer un rôle
+    // non-admin cannot change a role
     let res = i.client.put(format!("{}/admin/users/admin/role", i.base)).bearer_auth(&i.admin_token)
-        .header("X-OI-Test-NonAdmin", "1") // pas de vrai non-admin token ici ; test MCP ci-dessous
+        .header("X-OI-Test-NonAdmin", "1") // no real non-admin token here; MCP test below
         .json(&serde_json::json!({ "role": "user" })).send().await.unwrap();
-    // (le vrai test non-admin passe par MCP avec le cookie mar)
+    // (the real non-admin test goes through MCP with mar's cookie)
 
-    // MCP : set_user_role admin OK, non-admin refusé ; create_token self OK.
+    // MCP: set_user_role admin OK, non-admin refused; self create_token OK.
     let url = format!("{}/mcp", i.base);
     async fn mcp_call(client: &reqwest::Client, url: &str, tok: &str, name: &str, args: serde_json::Value) -> Value {
         client.post(url).bearer_auth(tok)
             .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
             .send().await.unwrap().json::<Value>().await.unwrap()
     }
-    // mar a un compte ; on se loggue pour avoir un cookie -> non, MCP = bearer. On crée un token pour mar via admin d'abord.
+    // mar has an account; we log in to get a cookie -> no, MCP = bearer. We first create a token for mar via admin.
     let res = i.admin("POST", "/users/mar/tokens").await
         .json(&serde_json::json!({ "name": "mar-agent" })).send().await.unwrap();
     assert_eq!(res.status(), 201);
@@ -3914,46 +3914,46 @@ async fn ac30_reserved_namespaces_role_and_self_tokens() {
     let v = mcp_call(&i.client, &url, &i.admin_token, "set_user_role", serde_json::json!({ "name": "mar", "role": "admin" })).await;
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "set_user_role admin: {v}");
     let v = mcp_call(&i.client, &url, &mar_tok, "set_user_role", serde_json::json!({ "name": "mar", "role": "user" })).await;
-    // mar est admin maintenant -> autorisé ; on teste le refus avec un vrai non-admin: on repasse mar en user d'abord
+    // mar is admin now -> authorized; we test the refusal with a real non-admin: we switch mar back to user first
     let _ = mcp_call(&i.client, &url, &i.admin_token, "set_user_role", serde_json::json!({ "name": "mar", "role": "user" })).await;
     let v = mcp_call(&i.client, &url, &mar_tok, "set_user_role", serde_json::json!({ "name": "admin", "role": "user" })).await;
-    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "non-admin ne change pas un rôle: {v}");
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "non-admin does not change a role: {v}");
 
     // create_token self-service via MCP
     let v = mcp_call(&i.client, &url, &mar_tok, "create_token", serde_json::json!({ "name": "vibe-mobile" })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(txt.contains("\"token\""), "create_token self retourne le token une fois: {txt}");
-    // non-admin ne peut pas créer un token pour un autre
+    assert!(txt.contains("\"token\""), "self create_token returns the token once: {txt}");
+    // non-admin cannot create a token for someone else
     let v = mcp_call(&i.client, &url, &mar_tok, "create_token", serde_json::json!({ "name": "x", "user": "admin" })).await;
-    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "create_token pour autrui refusé sans admin: {v}");
-    // rotate/revoke self autorisés
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "create_token for someone else refused without admin: {v}");
+    // self rotate/revoke authorized
     let v = mcp_call(&i.client, &url, &mar_tok, "rotate_user_token", serde_json::json!({ "name": "mar", "token_name": "vibe-mobile" })).await;
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "rotate self OK: {v}");
     let v = mcp_call(&i.client, &url, &mar_tok, "revoke_user_token", serde_json::json!({ "name": "mar", "token_name": "vibe-mobile" })).await;
     assert!(!v["result"]["isError"].as_bool().unwrap_or(false), "revoke self OK: {v}");
-    // ... et sur un autre user refusé
+    // ... and on another user refused
     let v = mcp_call(&i.client, &url, &mar_tok, "revoke_user_token", serde_json::json!({ "name": "admin", "token_name": "x" })).await;
-    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "revoke autrui refusé: {v}");
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "revoke of someone else refused: {v}");
 }
 
-/// AC-31 : changement d'email self-service (PUT /auth/email) — les grants
-/// des sites partagés à l'ancienne adresse sont re-pointés vers la
-/// nouvelle : le user ne perd pas ses accès.
+/// AC-31: self-service email change (PUT /auth/email) — the grants
+/// of sites shared to the old address are re-pointed to the
+/// new one: the user keeps their access.
 #[tokio::test]
 async fn ac31_self_email_change() {
     e2e_skip_if_no_ssh!();
     let i = Instance::start("email").await;
     let (_, pw, mar_cookie) = invited_user(&i, "mar", "mar@example.com").await;
 
-    // Email invalide -> 400 ; email inchangé -> 204 (no-op).
+    // Invalid email -> 400; unchanged email -> 204 (no-op).
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
-        .json(&serde_json::json!({ "email": "pas-un-email" })).send().await.unwrap();
-    assert_eq!(res.status(), 400, "email invalide rejeté");
+        .json(&serde_json::json!({ "email": "not-an-email" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "invalid email rejected");
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "mar@example.com" })).send().await.unwrap();
     assert_eq!(res.status(), 204, "email identique = no-op");
 
-    // Site privé partagé à mar@example.com, accepté dans la session mar.
+    // Private site shared to mar@example.com, accepted in mar's session.
     let res = create_site(&i, &i.admin_token, "doc", "<h1>doc</h1>", Some(false)).await;
     assert_eq!(res.status(), 200);
     let res = i.admin("POST", "/sites/doc/shares").await
@@ -3965,34 +3965,34 @@ async fn ac31_self_email_change() {
     let res = i.req("POST", "/auth/share-accept").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "token": token, "use_current_session": true }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "grant appliqué");
+    assert_eq!(res.status(), 200, "grant applied");
 
     // Changement d'email : mar -> mar2@example.com.
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "mar2@example.com", "step_up": pw_proof(&pw) })).send().await.unwrap();
     assert_eq!(res.status(), 204, "changement d'email 204");
 
-    // Le grant de doc est re-pointé vers la nouvelle adresse...
+    // doc's grant is re-pointed to the new address...
     let res = i.admin("GET", "/sites/doc/shares").await.send().await.unwrap();
     let body: Value = res.json().await.unwrap();
     let emails: Vec<&str> = body["shares"].as_array().unwrap().iter().map(|s| s["email"].as_str().unwrap()).collect();
-    assert!(emails.contains(&"mar2@example.com"), "grant re-pointé: {emails:?}");
+    assert!(emails.contains(&"mar2@example.com"), "grant re-pointed: {emails:?}");
     assert!(!emails.contains(&"mar@example.com"), "ancienne adresse absente: {emails:?}");
-    // ... et mar voit toujours le site dans ses shares reçus.
+    // ... and mar still sees the site in their received shares.
     let res = i.req("GET", "/sites/shared").await.header("cookie", &mar_cookie).send().await.unwrap();
     let list: Value = res.json().await.unwrap();
-    assert!(list.as_array().unwrap().iter().any(|s| s["name"] == "doc"), "accès conservé après email change: {list}");
+    assert!(list.as_array().unwrap().iter().any(|s| s["name"] == "doc"), "access kept after email change: {list}");
 
-    // Un autre user possède déjà cette adresse -> 409.
+    // Another user already owns this address -> 409.
     let (_, _pw, _nemo_cookie) = invited_user(&i, "nemo", "nemo@example.com").await;
     let res = i.req("PUT", "/auth/email").await.header("cookie", &mar_cookie).header("x-oi-csrf", &csrf_for(&i, &mar_cookie))
         .json(&serde_json::json!({ "email": "nemo@example.com", "step_up": pw_proof(&pw) })).send().await.unwrap();
-    assert_eq!(res.status(), 409, "email déjà pris par un autre compte");
+    assert_eq!(res.status(), 409, "email already taken by another account");
 }
 
-/// AC-32 : magic login contextuel MCP (ADR-0018) — tool ui_link génère un
-/// lien one-shot (5 min) ; le GET ouvre une session cookie et redirige vers
-/// next (validé, pas d'open redirect) ; le replay est refusé.
+/// AC-32: contextual MCP magic login (ADR-0018) — the ui_link tool generates a
+/// one-shot link (5 min); the GET opens a cookie session and redirects to
+/// next (validated, no open redirect); replay is refused.
 #[tokio::test]
 async fn ac32_ui_link_magic_login() {
     e2e_skip_if_no_ssh!();
@@ -4004,48 +4004,48 @@ async fn ac32_ui_link_magic_login() {
             .send().await.unwrap().json::<Value>().await.unwrap()
     }
 
-    // Tool : lien généré pour l'appelant.
+    // Tool: link generated for the caller.
     let v = mcp_call(&i.client, &url, &i.admin_token, "ui_link", serde_json::json!({})).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(v["result"].get("isError").is_none(), "ui_link ok: {v}");
     assert!(txt.contains("/auth/mcp-login?token="), "lien one-shot: {txt}");
     let link = serde_json::from_str::<Value>(txt).unwrap()["url"].as_str().unwrap().to_string();
 
-    // Open redirect : un next externe est refusé par le tool.
+    // Open redirect: an external next is refused by the tool.
     let v = mcp_call(&i.client, &url, &i.admin_token, "ui_link", serde_json::json!({ "next": "https://evil.example.com/" })).await;
-    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "next externe refusé: {v}");
-    // ... mais un chemin relatif est accepté et propagé.
+    assert!(v["result"]["isError"].as_bool().unwrap_or(false), "external next refused: {v}");
+    // ... but a relative path is accepted and propagated.
     let v = mcp_call(&i.client, &url, &i.admin_token, "ui_link", serde_json::json!({ "next": "/panel" })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     let link2 = serde_json::from_str::<Value>(txt).unwrap()["url"].as_str().unwrap().to_string();
-    assert!(link2.contains("&next=%2Fpanel"), "next relatif encodé: {link2}");
+    assert!(link2.contains("&next=%2Fpanel"), "encoded relative next: {link2}");
 
-    // Consommation : 303 + cookie de session + Location = next.
+    // Consumption: 303 + session cookie + Location = next.
     let noredir = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let res = noredir.get(&link2).send().await.unwrap();
-    assert_eq!(res.status(), 303, "redirection après magic login");
+    assert_eq!(res.status(), 303, "redirect after magic login");
     assert_eq!(res.headers().get("location").unwrap(), "/panel");
     let cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
-    assert!(cookie.contains("on-internet_session="), "cookie de session posé: {cookie}");
+    assert!(cookie.contains("on-internet_session="), "session cookie set: {cookie}");
     let sess = cookie.split(';').next().unwrap().to_string();
 
-    // La session fonctionne (whoami) ...
+    // The session works (whoami) ...
     let res = i.req("GET", "/auth/whoami").await.header("cookie", &sess).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let me: Value = res.json().await.unwrap();
-    assert_eq!(me["name"], "admin", "session = l'appelant du tool");
+    assert_eq!(me["name"], "admin", "session = the tool caller");
 
-    // ... et le lien est ONE-SHOT : replay -> 401.
+    // ... and the link is ONE-SHOT: replay -> 401.
     let res = noredir.get(&link2).send().await.unwrap();
-    assert_eq!(res.status(), 401, "replay refusé");
-    // Un lien plus ancien (link) est invalidé par la génération de link2.
+    assert_eq!(res.status(), 401, "replay refused");
+    // An older link is invalidated by generating link2.
     let res = noredir.get(&link).send().await.unwrap();
-    assert_eq!(res.status(), 401, "lien précédent invalidé");
+    assert_eq!(res.status(), 401, "previous link invalidated");
 }
 
-/// AC-33 : exposition pro-active des apps — la plateforme détecte MCP/UI/API
-/// depuis le dossier projet à la création, liste les fonctions MCP de l'app
-/// (app_tools), et le toggle expose_mcp coupe VRAIMENT l'endpoint machine.
+/// AC-33: proactive app exposure — the platform detects MCP/UI/API
+/// from the project folder at creation, lists the app's MCP functions
+/// (app_tools), and the expose_mcp toggle REALLY cuts the machine endpoint.
 #[tokio::test]
 async fn ac33_proactive_exposure_and_app_tools() {
     e2e_skip_if_no_ssh!();
@@ -4061,7 +4061,7 @@ async fn ac33_proactive_exposure_and_app_tools() {
             .send().await.unwrap().json::<Value>().await.unwrap()
     }
 
-    // 1. Création SANS flags : la plateforme détecte l'exposition dans le code.
+    // 1. Creation WITHOUT flags: the platform detects the exposure in the code.
     let server_py = "# minimal MCP server: implements tools/list\nimport json\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers()\n        self.wfile.write(b'<html><body>expo</body></html>')\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length', 0)); body = self.rfile.read(n)\n        try: m = json.loads(body)\n        except Exception: m = {}\n        resp = json.dumps({'jsonrpc':'2.0','id':m.get('id',1),'result':{'tools':[{'name':'list_todos','description':'List the todos'}]}}).encode()\n        self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(resp))); self.end_headers()\n        self.wfile.write(resp)\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n";
     let files = serde_json::json!({
         "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
@@ -4072,32 +4072,32 @@ async fn ac33_proactive_exposure_and_app_tools() {
     })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     let created: Value = serde_json::from_str(txt).unwrap_or(Value::Null);
-    assert!(created["exposure"]["mcp"].as_bool().unwrap_or(false), "MCP détecté depuis le code: {created}");
-    assert!(created["exposure"]["ui"].as_bool().unwrap_or(false), "UI détectée: {created}");
-    assert!(created["exposure"]["auto_detected"].as_bool().unwrap_or(false), "détection pro-active signalée: {created}");
+    assert!(created["exposure"]["mcp"].as_bool().unwrap_or(false), "MCP detected from the code: {created}");
+    assert!(created["exposure"]["ui"].as_bool().unwrap_or(false), "UI detected: {created}");
+    assert!(created["exposure"]["auto_detected"].as_bool().unwrap_or(false), "proactive detection flagged: {created}");
 
-    // 2. app_tools : la plateforme interroge le conteneur et liste les fonctions.
+    // 2. app_tools: the platform queries the container and lists the functions.
     let v = mcp_call(&i.client, &url, &i.admin_token, "app_tools", serde_json::json!({ "name": "expo-app" })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     let tools: Value = serde_json::from_str(txt).unwrap_or(Value::Null);
-    assert!(tools["count"].as_i64().unwrap_or(0) >= 1, "au moins une fonction listée: {tools}");
-    assert!(txt.contains("list_todos"), "le tool list_todos est rapporté: {txt}");
+    assert!(tools["count"].as_i64().unwrap_or(0) >= 1, "at least one function listed: {tools}");
+    assert!(txt.contains("list_todos"), "the list_todos tool is reported: {txt}");
 
-    // 3. Toggle off via REST : le gate /mcp de l'app devient 404.
+    // 3. Toggle off via REST: the app's /mcp gate becomes 404.
     let res = i.req("PUT", "/sites/expo-app").await.bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "expose_mcp": false })).send().await.unwrap();
     assert_eq!(res.status(), 204, "toggle expose_mcp off");
     let res = i.req("GET", "/auth/site-access-bearer?user=admin&site=expo-app").await
         .header("X-OI-Internal-Auth", &i.internal_secret)
         .bearer_auth(&i.admin_token).send().await.unwrap();
-    assert_eq!(res.status(), 404, "gate MCP mort après coupure: {}", res.status());
+    assert_eq!(res.status(), 404, "MCP gate dead after cut: {}", res.status());
 
-    // 4. app_tools refuse après coupure.
+    // 4. app_tools refuses after the cut.
     let v = mcp_call(&i.client, &url, &i.admin_token, "app_tools", serde_json::json!({ "name": "expo-app" })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(txt.contains("n'expose pas le MCP") || txt.contains("isError"), "app_tools refusé: {txt}");
+    assert!(txt.contains("does not expose MCP") || txt.contains("isError"), "app_tools refused: {txt}");
 
-    // Nettoyage.
+    // Cleanup.
     let _ = mcp_call(&i.client, &url, &i.admin_token, "delete_site", serde_json::json!({ "name": "expo-app" })).await;
 }
 
@@ -4111,16 +4111,16 @@ async fn ac34_forgot_password_self_service() {
     let (_, pw_a, _) = invited_user(&i, "erin", "erin@test.local").await;
     let baseline = i.smtp.bodies().len(); // l'invite d'erin
 
-    // Anti-énumération : login inconnu → même 200 générique, aucun email.
+    // Anti-enumeration: unknown login → same generic 200, no email.
     let res = i.req("POST", "/auth/forgot-password").await
-        .json(&serde_json::json!({ "login": "inconnu@test.local" })).send().await.unwrap();
+        .json(&serde_json::json!({ "login": "unknown@test.local" })).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let v: Value = res.json().await.unwrap();
-    assert_eq!(v["ok"], true, "réponse générique");
+    assert_eq!(v["ok"], true, "generic response");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(i.smtp.bodies().len(), baseline, "aucun email pour un compte inconnu");
+    assert_eq!(i.smtp.bodies().len(), baseline, "no email for an unknown account");
 
-    // Self-service par EMAIL : magic link → nouveau mot de passe.
+    // Self-service by EMAIL: magic link → new password.
     let res = i.req("POST", "/auth/forgot-password").await
         .json(&serde_json::json!({ "login": "erin@test.local" })).send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -4131,7 +4131,7 @@ async fn ac34_forgot_password_self_service() {
         .json(&serde_json::json!({ "token": token, "password": pw_b })).send().await.unwrap();
     assert_eq!(res.status(), 200);
 
-    // Ancien mot de passe mort, le nouveau vit.
+    // Old password dead, the new one alive.
     let res = i.req("POST", "/auth/login").await
         .json(&serde_json::json!({ "login": "erin@test.local", "password": pw_a })).send().await.unwrap();
     assert_eq!(res.status(), 401);
@@ -4139,15 +4139,15 @@ async fn ac34_forgot_password_self_service() {
         .json(&serde_json::json!({ "login": "erin@test.local", "password": pw_b })).send().await.unwrap();
     assert_eq!(res.status(), 200);
 
-    // Anti-bombing silencieux : re-demande immédiate → 200 générique
-    // mais AUCUN second email (cooldown par identifiant).
+    // Silent anti-bombing: immediate re-request → generic 200
+    // but NO second email (cooldown per identifier).
     let res = i.req("POST", "/auth/forgot-password").await
         .json(&serde_json::json!({ "login": "erin@test.local" })).send().await.unwrap();
-    assert_eq!(res.status(), 200, "le refus rate-limit est silencieux");
+    assert_eq!(res.status(), 200, "the rate-limit refusal is silent");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(i.smtp.bodies().len(), baseline + 1, "cooldown : pas de 2e email");
+    assert_eq!(i.smtp.bodies().len(), baseline + 1, "cooldown: no 2nd email");
 
-    // Par NOM d'utilisateur aussi (l'utilisateur a oublié son email).
+    // By USERNAME too (the user forgot their email).
     let res = i.req("POST", "/auth/forgot-password").await
         .json(&serde_json::json!({ "login": "erin" })).send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -4162,18 +4162,18 @@ async fn ac34_forgot_password_self_service() {
     assert_eq!(res.status(), 200);
 }
 
-// ---------- AC-35 : redeploy_site depuis les sources stockées (#34) ----------
+// ---------- AC-35: redeploy_site from the stored sources (#34) ----------
 
 #[tokio::test]
 async fn ac35_redeploy_from_stored_sources() {
     e2e_skip_if_no_ssh!();
     if !podman_ready() {
-        eprintln!("skip: podman requis pour redeploy_site");
+        eprintln!("skip: podman required for redeploy_site");
         return;
     }
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
     let i = Instance::start("redeploy").await;
-    // App qui répond sur 8080 (le healthcheck sonde le port).
+    // App answering on 8080 (the healthcheck probes the port).
     let files = serde_json::json!({
         "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
         "server.py": "from http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/plain'); self.end_headers(); self.wfile.write(b'v1')\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n",
@@ -4181,42 +4181,42 @@ async fn ac35_redeploy_from_stored_sources() {
     let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "name": "rdapp", "kind": "app", "public": true, "files": files }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "app créée: {res:?}");
+    assert_eq!(res.status(), 200, "app created: {res:?}");
 
-    // MCP redeploy_site : AUCUN files — rebuild depuis les sources stockées.
-    // Le healthcheck intégré fait échouer l'appel si le conteneur crashe.
+    // MCP redeploy_site: NO files — rebuild from the stored sources.
+    // The built-in healthcheck fails the call if the container crashes.
     let url = format!("{}/mcp", i.base);
     let r = i.client.post(&url).bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "redeploy_site", "arguments": { "name": "rdapp" } } }))
         .send().await.unwrap().json::<Value>().await.unwrap();
     let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
-    assert!(t.contains("redeployed"), "redeploy sans files doit marcher: {r}");
+    assert!(t.contains("redeployed"), "redeploy without files must work: {r}");
 
-    // Site statique : refus propre (409 actionnable), pas un 500.
+    // Static site: clean refusal (actionable 409), not a 500.
     let res = create_site(&i, &i.admin_token, "rdpage", "<h1>p</h1>", None).await;
     assert_eq!(res.status(), 200);
     let res = i.req("POST", "/sites/rdpage/redeploy").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
-    assert_eq!(res.status(), 409, "redeploy d'un site statique refusé: {res:?}");
+    assert_eq!(res.status(), 409, "redeploy of a static site refused: {res:?}");
 
-    // Site inexistant : 404.
+    // Unknown site: 404.
     let res = i.req("POST", "/sites/ghost/redeploy").await
         .bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 404);
 
-    // Nettoyage.
+    // Cleanup.
     let _ = i.req("DELETE", "/sites/rdapp").await.bearer_auth(&i.admin_token).send().await;
     let _ = i.req("DELETE", "/sites/rdpage").await.bearer_auth(&i.admin_token).send().await;
 }
 
-// ---------- AC-36 : get_site_files + update partielle (#36) ----------
+// ---------- AC-36: get_site_files + partial update (#36) ----------
 
 #[tokio::test]
 async fn ac36_get_files_and_partial_update() {
     e2e_skip_if_no_ssh!();
     if !podman_ready() {
-        eprintln!("skip: podman requis pour ac36");
+        eprintln!("skip: podman required for ac36");
         return;
     }
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
@@ -4230,20 +4230,20 @@ async fn ac36_get_files_and_partial_update() {
     let res = i.req("POST", "/sites").await.bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "name": "srcapp", "kind": "app", "public": true, "files": files }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "app créée: {res:?}");
+    assert_eq!(res.status(), 200, "app created: {res:?}");
 
-    // 1. Lecture des sources : présentes, secret redacté.
+    // 1. Reading the sources: present, secret redacted.
     let res = i.req("GET", "/sites/srcapp/files").await.bearer_auth(&i.admin_token).send().await.unwrap();
     assert_eq!(res.status(), 200, "get files: {res:?}");
     let v: Value = res.json().await.unwrap();
     let files_out = v["files"].as_object().unwrap();
-    assert!(files_out.contains_key("Dockerfile") && files_out.contains_key("server.py"), "fichiers présents: {v}");
+    assert!(files_out.contains_key("Dockerfile") && files_out.contains_key("server.py"), "files present: {v}");
     let server_out = files_out["server.py"].as_str().unwrap();
-    assert!(!server_out.contains("sk-live-abcdef1234567890"), "secret NON redacté: {server_out}");
-    assert!(server_out.contains("***REDACTED***"), "pas de marque de redaction: {server_out}");
-    assert!(v["redacted"].as_array().unwrap().len() >= 1, "liste des redactions: {v}");
+    assert!(!server_out.contains("sk-live-abcdef1234567890"), "secret NOT redacted: {server_out}");
+    assert!(server_out.contains("***REDACTED***"), "no redaction marker: {server_out}");
+    assert!(v["redacted"].as_array().unwrap().len() >= 1, "redaction list: {v}");
 
-    // 2. Update PARTIELLE : un seul fichier envoyé, fusionné avec le stocké.
+    // 2. PARTIAL update: a single file sent, merged with the stored one.
     let res = i.req("PUT", "/sites/srcapp").await.bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "files": { "index.html": "<h1>v2</h1>" }, "partial": true }))
         .send().await.unwrap();
@@ -4251,11 +4251,11 @@ async fn ac36_get_files_and_partial_update() {
     let res = i.req("GET", "/sites/srcapp/files").await.bearer_auth(&i.admin_token).send().await.unwrap();
     let v: Value = res.json().await.unwrap();
     let files_out = v["files"].as_object().unwrap();
-    assert_eq!(files_out["index.html"].as_str().unwrap(), "<h1>v2</h1>", "index.html remplacé");
-    assert!(files_out.contains_key("server.py"), "server.py conservé par la fusion");
-    assert!(files_out.contains_key("Dockerfile"), "Dockerfile conservé par la fusion");
+    assert_eq!(files_out["index.html"].as_str().unwrap(), "<h1>v2</h1>", "index.html replaced");
+    assert!(files_out.contains_key("server.py"), "server.py kept by the merge");
+    assert!(files_out.contains_key("Dockerfile"), "Dockerfile kept by the merge");
 
-    // 3. Update COMPLÈTE (sans partial) : remplacement intégral.
+    // 3. FULL update (without partial): complete replacement.
     let res = i.req("PUT", "/sites/srcapp").await.bearer_auth(&i.admin_token)
         .json(&serde_json::json!({ "files": {
             "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
@@ -4263,30 +4263,30 @@ async fn ac36_get_files_and_partial_update() {
             "index.html": "<h1>v3</h1>"
         } }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 204, "update complète: {res:?}");
+    assert_eq!(res.status(), 204, "full update: {res:?}");
     let res = i.req("GET", "/sites/srcapp/files").await.bearer_auth(&i.admin_token).send().await.unwrap();
     let v: Value = res.json().await.unwrap();
     assert_eq!(v["files"]["index.html"].as_str().unwrap(), "<h1>v3</h1>");
 
-    // 4. Un autre user (non owner, non admin) ne peut PAS lire les sources.
+    // 4. Another user (non-owner, non-admin) CANNOT read the sources.
     let (_, _, _) = invited_user(&i, "frank", "frank@test.local").await;
     let res = i.admin("POST", "/users/frank/tokens").await
         .json(&serde_json::json!({ "name": "t" })).send().await.unwrap();
     let frank_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
     let res = i.req("GET", "/sites/srcapp/files?user=admin").await.bearer_auth(&frank_tok).send().await.unwrap();
-    assert_eq!(res.status(), 403, "un non-owner ne lit pas les sources: {res:?}");
+    assert_eq!(res.status(), 403, "a non-owner cannot read the sources: {res:?}");
 
-    // Nettoyage.
+    // Cleanup.
     let _ = i.req("DELETE", "/sites/srcapp").await.bearer_auth(&i.admin_token).send().await;
 }
 
-// ---------- AC-37 : update partielle ne coupe pas l'exposition détectée (#36 fix) ----------
+// ---------- AC-37: partial update does not cut the detected exposure (#36 fix) ----------
 
 #[tokio::test]
 async fn ac37_partial_update_keeps_detected_exposure() {
     e2e_skip_if_no_ssh!();
     if !podman_ready() {
-        eprintln!("skip: podman requis pour ac37");
+        eprintln!("skip: podman required for ac37");
         return;
     }
     let _podman_lock = PodmanLock::acquire().await; // #44: serialize podman-heavy tests on the shared host
@@ -4297,7 +4297,7 @@ async fn ac37_partial_update_keeps_detected_exposure() {
             .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
             .send().await.unwrap().json::<Value>().await.unwrap()
     }
-    // App avec marqueur MCP dans server.py (tools/list) — détection auto à la création.
+    // App with MCP marker in server.py (tools/list) — auto detection at creation.
     let server_py = "# minimal MCP server: implements tools/list\nimport json\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers(); self.wfile.write(b'<html>v1</html>')\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length', 0)); body = self.rfile.read(n)\n        try: m = json.loads(body)\n        except Exception: m = {}\n        resp = json.dumps({'jsonrpc':'2.0','id':m.get('id',1),'result':{'tools':[{'name':'list_todos'}]}}).encode()\n        self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(resp))); self.end_headers(); self.wfile.write(resp)\nHTTPServer(('0.0.0.0',8080),H).serve_forever()\n";
     let files = serde_json::json!({
         "Dockerfile": "FROM python:3-alpine\nCOPY server.py /server.py\nEXPOSE 8080\nCMD [\"python\",\"/server.py\"]\n",
@@ -4308,7 +4308,7 @@ async fn ac37_partial_update_keeps_detected_exposure() {
         "name": "partapp", "kind": "app", "files": files, "public": false
     })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(txt.contains("\"mcp\": true") || txt.contains("\"mcp\":true"), "MCP auto-détecté à la création: {txt}");
+    assert!(txt.contains("\"mcp\": true") || txt.contains("\"mcp\":true"), "MCP auto-detected at creation: {txt}");
 
     // Gate MCP active.
     async fn gate_status(i: &Instance) -> reqwest::StatusCode {
@@ -4316,24 +4316,24 @@ async fn ac37_partial_update_keeps_detected_exposure() {
             .header("X-OI-Internal-Auth", &i.internal_secret)
             .bearer_auth(&i.admin_token).send().await.unwrap().status()
     }
-    assert_eq!(gate_status(&i).await, 200, "gate MCP active après création");
+    assert_eq!(gate_status(&i).await, 200, "MCP gate active after creation");
 
-    // Update PARTIELLE : un seul fichier (index.html), AUCUN flag d'exposition.
+    // PARTIAL update: a single file (index.html), NO exposure flag.
     let v = mcp_call(&i.client, &url, &i.admin_token, "update_site", serde_json::json!({
         "name": "partapp", "html": "", "files": { "index.html": "<html>v2 automne</html>" }, "partial": true
     })).await;
     let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(!txt.contains("isError"), "update partielle: {txt}");
 
-    // RÉGRESSION : avant le fix, la détection tournait sur index.html seul
-    // (pas de marqueur MCP) -> expose_mcp remis à false -> gate 404.
-    assert_eq!(gate_status(&i).await, 200, "gate MCP TOUJOURS active après update partielle (fix #36)");
+    // REGRESSION: before the fix, detection ran on index.html alone
+    // (no MCP marker) -> expose_mcp reset to false -> gate 404.
+    assert_eq!(gate_status(&i).await, 200, "MCP gate STILL active after partial update (fix #36)");
 
-    // Nettoyage.
+    // Cleanup.
     let _ = mcp_call(&i.client, &url, &i.admin_token, "delete_site", serde_json::json!({ "name": "partapp" })).await;
 }
 
-// ---------- AC-38 : reconnexion OAuth révoque les anciens tokens du même client (#35) ----------
+// ---------- AC-38: OAuth reconnect revokes the same client's old tokens (#35) ----------
 
 #[tokio::test]
 async fn ac38_reconnect_revokes_previous_client_tokens() {
@@ -4347,7 +4347,7 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
         .build()
         .unwrap();
 
-    // DCR : un client.
+    // DCR: one client.
     let res = i.req("POST", "/oauth/register").await
         .json(&serde_json::json!({ "client_name": "Claude (test)", "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"] }))
         .send().await.unwrap();
@@ -4356,7 +4356,7 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
     let client_id = reg["client_id"].as_str().unwrap().to_string();
     let redirect_uri = "https://claude.ai/api/mcp/auth_callback".to_string();
 
-    // Un cycle complet authorize -> approve -> token, retourne l'access token.
+    // One full cycle authorize -> approve -> token, returns the access token.
     async fn cycle(
         i: &Instance,
         no_redirect: &reqwest::Client,
@@ -4372,7 +4372,7 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
             "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=st&code_challenge={}&code_challenge_method=S256",
             urlencode(client_id), urlencode(redirect_uri), urlencode(&challenge),
         );
-        // login OAuth (bon mot de passe) -> cookie de session
+        // OAuth login (good password) -> session cookie
         let res = no_redirect
             .post(format!("{}/oauth/login", i.base))
             .form(&[
@@ -4384,13 +4384,13 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
             .send().await.unwrap();
         assert_eq!(res.status(), 303);
         let c = session_cookie(&res).expect("cookie session oauth");
-        // authorize avec session -> page de consentement
+        // authorize with session -> consent page
         let res = i.client.get(format!("{}{}", i.base, auth_url))
             .header(reqwest::header::COOKIE, &c).send().await.unwrap();
         assert_eq!(res.status(), 200);
         let body = res.text().await.unwrap();
         let consent = body.split("name=\"consent\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
-        // approve -> 303 callback avec code
+        // approve -> 303 callback with code
         let res = no_redirect.post(format!("{}/oauth/approve", i.base))
             .header(reqwest::header::COOKIE, &c) .header("x-oi-csrf", &csrf_for(&i, &c))
             .form(&[
@@ -4403,7 +4403,7 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
         assert_eq!(res.status(), 303);
         let location = res.headers().get("location").unwrap().to_str().unwrap().to_string();
         let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
-        // échange du code -> access token
+        // code exchange -> access token
         let res = i.req("POST", "/oauth/token").await
             .form(&[
                 ("grant_type", "authorization_code"), ("code", code.as_str()),
@@ -4411,7 +4411,7 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
                 ("code_verifier", verifier.as_str()),
             ])
             .send().await.unwrap();
-        assert_eq!(res.status(), 200, "échange du code: {res:?}");
+        assert_eq!(res.status(), 200, "code exchange: {res:?}");
         res.json::<Value>().await.unwrap()["access_token"].as_str().unwrap().to_string()
     }
 
@@ -4419,18 +4419,18 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
     // Cycle 1 -> access1
     let access1 = cycle(&i, &no_redirect, &cookie, &password, &client_id, &redirect_uri).await;
     let res = i.get(&access1, "/auth/whoami").await;
-    assert_eq!(res.status(), 200, "access1 valide après le 1er cycle");
+    assert_eq!(res.status(), 200, "access1 valid after the 1st cycle");
 
-    // Cycle 2 (même client_id = reconnexion) -> access2
+    // Cycle 2 (same client_id = reconnect) -> access2
     let access2 = cycle(&i, &no_redirect, &cookie, &password, &client_id, &redirect_uri).await;
     let res = i.get(&access2, "/auth/whoami").await;
     assert_eq!(res.status(), 200, "access2 valide");
 
-    // #35 : l'ancien token du même client est révoqué.
+    // #35: the same client's old token is revoked.
     let res = i.get(&access1, "/auth/whoami").await;
-    assert_eq!(res.status(), 401, "l'ancien token du client doit être révoqué à la reconnexion");
+    assert_eq!(res.status(), 401, "the client's old token must be revoked on reconnect");
 
-    // Le compte garde UN SEUL token pour ce client (pas d'accumulation).
+    // The account keeps a SINGLE token for this client (no accumulation).
     let res = i.admin("GET", "/users/oscar/tokens").await.send().await.unwrap();
     assert_eq!(res.status(), 200);
     let v: Value = res.json().await.unwrap();
@@ -4438,15 +4438,15 @@ async fn ac38_reconnect_revokes_previous_client_tokens() {
         .or_else(|| v["tokens"].as_array().cloned())
         .unwrap_or_default();
     let n_client = toks.iter().filter(|t| t["name"].as_str().unwrap_or("").contains("claude")).count();
-    assert_eq!(n_client, 1, "un seul token pour le client après reconnexion: {toks:?}");
+    assert_eq!(n_client, 1, "a single token for the client after reconnect: {toks:?}");
 }
 
-// ---------- AC-39 : timeout d'inactivité des sessions UI (#37) ----------
+// ---------- AC-39: UI session idle timeout (#37) ----------
 
 #[tokio::test]
 async fn ac39_session_idle_timeout() {
-    // Pas de sshd requis : aucune app déployée dans ce test.
-    // Idle TTL à 2 s pour tester sans attendre 5 h.
+    // No sshd required: no app deployed in this test.
+    // Idle TTL at 2 s to test without waiting 5 h.
     let i = Instance::start_with_session_idle("sessidle", 2).await;
     let (_, pw, _) = invited_user(&i, "idle", "idle@test.local").await;
 
@@ -4454,24 +4454,24 @@ async fn ac39_session_idle_timeout() {
         .json(&serde_json::json!({ "login": "idle@test.local", "password": pw }))
         .send().await.unwrap();
     assert_eq!(res.status(), 200);
-    let cookie = session_cookie(&res).expect("cookie de session");
+    let cookie = session_cookie(&res).expect("session cookie");
 
     // Session active -> whoami 200.
     let res = i.req("GET", "/auth/whoami").await
         .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
     assert_eq!(res.status(), 200, "session active: {res:?}");
 
-    // Après 3 s d'inactivité (> idle 2 s) -> 401, même cookie présent.
+    // After 3 s of inactivity (> idle 2 s) -> 401, even with the cookie present.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let res = i.req("GET", "/auth/whoami").await
         .header(reqwest::header::COOKIE, &cookie).send().await.unwrap();
-    assert_eq!(res.status(), 401, "session idle expirée côté serveur: {res:?}");
+    assert_eq!(res.status(), 401, "idle session expired server-side: {res:?}");
 
-    // Re-login fonctionne (la session expirée n'est pas un blocage).
+    // Re-login works (the expired session is not a blocker).
     let res = i.req("POST", "/auth/login").await
         .json(&serde_json::json!({ "login": "idle@test.local", "password": pw }))
         .send().await.unwrap();
-    assert_eq!(res.status(), 200, "re-login après expiration idle");
+    assert_eq!(res.status(), 200, "re-login after idle expiry");
     let cookie2 = session_cookie(&res).unwrap();
     let res = i.req("GET", "/auth/whoami").await
         .header(reqwest::header::COOKIE, &cookie2).send().await.unwrap();
@@ -7875,7 +7875,7 @@ fn e2e_ssh_gate_strict(name: &str) -> bool {
         panic!("E2E_REQUIRE_SSH=1: sshd local not reachable - refusing to skip {name}");
     }
     e2e_note_skip(name);
-    eprintln!("skip (census-recorded): sshd local non joignable - {name}");
+    eprintln!("skip (census-recorded): local sshd not reachable - {name}");
     false
 }
 

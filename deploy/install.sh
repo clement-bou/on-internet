@@ -1,13 +1,13 @@
 #!/bin/sh
-# install.sh — déploie les assets durcis de on-internet sur le VPS.
+# install.sh — deploys the hardened on-internet assets on the VPS.
 #
 #   sudo ./install.sh
 #
-# - lit (ou génère) auth_request_secret dans /opt/on-internet/config.yaml
-# - installe les vhosts nginx avec le secret substitué (placeholder
-#   __INTERNAL_AUTH_SECRET__ dans deploy/nginx/*.conf)
-# - installe l'unit systemd durcie + logrotate
-# - recharge nginx et redémarre on-internet
+# - reads (or generates) auth_request_secret in /opt/on-internet/config.yaml
+# - installs the nginx vhosts with the secret substituted (placeholder
+#   __INTERNAL_AUTH_SECRET__ in deploy/nginx/*.conf)
+# - installs the hardened systemd unit + logrotate
+# - reloads nginx and restarts on-internet
 set -eu
 
 CONFIG=/opt/on-internet/config.yaml
@@ -15,21 +15,21 @@ SITES_AVAILABLE=/etc/nginx/sites-available
 SITES_ENABLED=/etc/nginx/sites-enabled
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
-[ "$(id -u)" = "0" ] || { echo "à exécuter en root (sudo)" >&2; exit 1; }
-[ -f "$CONFIG" ] || { echo "config introuvable: $CONFIG" >&2; exit 1; }
+[ "$(id -u)" = "0" ] || { echo "must run as root (sudo)" >&2; exit 1; }
+[ -f "$CONFIG" ] || { echo "config not found: $CONFIG" >&2; exit 1; }
 
-# --- 1. Secret partagé app <-> nginx (endpoint interne /auth/site-access) ---
+# --- 1. Secret shared between app and nginx (internal endpoint /auth/site-access) ---
 SECRET=$(grep -E '^auth_request_secret: ' "$CONFIG" | head -1 | sed 's/^auth_request_secret: *//' | tr -d '"'"'"' \r')
 if [ -z "$SECRET" ]; then
     SECRET=$(openssl rand -hex 32)
     printf '\nauth_request_secret: %s\n' "$SECRET" >> "$CONFIG"
     chmod 0600 "$CONFIG"
-    echo "secret généré et ajouté à $CONFIG (auth_request_secret)"
+    echo "secret generated and added to $CONFIG (auth_request_secret)"
 else
-    echo "secret existant réutilisé"
+    echo "existing secret reused"
 fi
 
-# --- 2. Vhosts nginx (substitution du placeholder, secret = hex donc sûr pour sed) ---
+# --- 2. Nginx vhosts (placeholder substitution, the secret is hex so sed-safe) ---
 for v in apex api subdomains; do
     sed "s|__INTERNAL_AUTH_SECRET__|$SECRET|g" "$SRC_DIR/nginx/on-internet-$v.conf" > "$SITES_AVAILABLE/on-internet-$v"
     chmod 0644 "$SITES_AVAILABLE/on-internet-$v"
@@ -44,8 +44,8 @@ systemctl reload nginx
 install -m 0644 "$SRC_DIR/on-internet.service" /etc/systemd/system/on-internet.service
 systemctl daemon-reload
 
-# --- 4. Logrotate : logs de sites en 0640 (LOW-10) ---
+# --- 4. Logrotate: site logs at 0640 (LOW-10) ---
 install -m 0644 "$SRC_DIR/logrotate-on-internet" /etc/logrotate.d/on-internet
 
 systemctl restart on-internet
-echo "OK — on-internet redémarré (sandbox actif), nginx rechargé."
+echo "OK — on-internet restarted (sandbox active), nginx reloaded."

@@ -1,6 +1,6 @@
-//! Envoi des magic links par email (ADR-0003 : livraison des invites,
-//! resets — et plus tard des liens de partage grants). Sans SMTP actif,
-//! les liens restent affichés à l'admin (fallback actuel).
+//! Sending magic links by email (ADR-0003: delivery of invites,
+//! resets — and later share links for grants). Without active SMTP,
+//! the links stay displayed to the admin (current fallback).
 
 use anyhow::{anyhow, Context, Result};
 use lettre::message::header::ContentType;
@@ -10,8 +10,8 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::store::Config;
 
-/// Envoie un email texte + HTML (le lien HTML est cliquable et ne peut pas
-/// être coupé par le client mail ; la version texte reste le fallback).
+/// Sends a text + HTML email (the HTML link is clickable and cannot be
+/// cut off by the mail client; the text version remains the fallback).
 pub async fn send(cfg: &Config, to: &str, subject: &str, body: &str) -> Result<()> {
     send_multipart(cfg, to, subject, body, None).await
 }
@@ -25,11 +25,11 @@ pub async fn send_multipart(
 ) -> Result<()> {
     let smtp = &cfg.smtp;
     if !smtp.enabled || smtp.host.is_empty() {
-        return Err(anyhow!("SMTP désactivé"));
+        return Err(anyhow!("SMTP disabled"));
     }
     let builder = Message::builder()
-        .from(smtp.from.parse().with_context(|| format!("adresse from invalide: {}", smtp.from))?)
-        .to(to.parse().with_context(|| format!("adresse destinataire invalide: {to}"))?)
+        .from(smtp.from.parse().with_context(|| format!("invalid from address: {}", smtp.from))?)
+        .to(to.parse().with_context(|| format!("invalid recipient address: {to}"))?)
         .subject(subject);
     let email = match html_body {
         Some(html) => builder.multipart(MultiPart::alternative_plain_html(
@@ -42,19 +42,19 @@ pub async fn send_multipart(
     };
     let transport = if smtp.encryption == "tls" {
         AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)
-            .with_context(|| format!("hôte SMTP invalide: {}", smtp.host))?
+            .with_context(|| format!("invalid SMTP host: {}", smtp.host))?
     } else if smtp.encryption == "none" {
-        // Sans TLS : uniquement pour un relais de confiance (postfix local
-        // en self-host, SMTP de test). Jamais sur un réseau non maîtrisé.
+        // No TLS: only for a trusted relay (local postfix
+        // in self-host, test SMTP). Never on an untrusted network.
         AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host)
     } else {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)
-            .with_context(|| format!("hôte SMTP invalide: {}", smtp.host))?
+            .with_context(|| format!("invalid SMTP host: {}", smtp.host))?
     }
     .port(smtp.port);
-    // Sans identifiants : jamais d'AUTH (relais local de confiance) —
-    // lettre échouerait sinon avec « no compatible authentication
-    // mechanism » face à un serveur qui n'annonce pas AUTH.
+    // No credentials: never AUTH (trusted local relay) —
+    // the send would otherwise fail with "no compatible authentication
+    // mechanism" against a server that does not advertise AUTH.
     let transport = if smtp.username.is_empty() {
         transport.build()
     } else {
@@ -62,12 +62,12 @@ pub async fn send_multipart(
             .credentials(Credentials::new(smtp.username.clone(), smtp.password.clone()))
             .build()
     };
-    transport.send(email).await.map_err(|e| anyhow!("envoi SMTP: {e}"))?;
+    transport.send(email).await.map_err(|e| anyhow!("SMTP send: {e}"))?;
     Ok(())
 }
 
-/// Échappe les 5 caractères spéciaux HTML (l'URL et les libellés passent
-/// dans un attribut href et du texte : defense in depth).
+/// Escapes the 5 special HTML characters (the URL and labels go
+/// into an href attribute and as text: defense in depth).
 fn esc_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -76,7 +76,7 @@ fn esc_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Gabarit HTML commun : carte blanche, bouton, lien de secours en dur.
+/// Common HTML template: white card, button, hardcoded fallback link.
 fn email_html(title: &str, intro: &str, button_label: &str, url: &str, outro: &str) -> String {
     let (title, intro, button_label, url, outro) = (
         esc_html(title),
@@ -100,7 +100,7 @@ fn email_html(title: &str, intro: &str, button_label: &str, url: &str, outro: &s
     )
 }
 
-/// Email d'invitation : présente le produit et porte le magic link.
+/// Invitation email: presents the product and carries the magic link.
 pub async fn send_invite(cfg: &Config, to: &str, url: &str) -> Result<()> {
     let text = format!(
         "Welcome to on-internet!\n\nYou have been invited to deploy static sites with your AI agent.\n\nOpen this link to create your account (valid for 24 hours, single use):\n\n<{url}>\n\nIf you did not expect this invitation, ignore this email.\n"
@@ -115,11 +115,11 @@ pub async fn send_invite(cfg: &Config, to: &str, url: &str) -> Result<()> {
     send_multipart(cfg, to, "Your on-internet invitation", &text, Some(html)).await
 }
 
-/// Email de partage (grants, ADR-0008) : « on t'a partagé une page ».
+/// Share email (grants, ADR-0008): "a page has been shared with you".
 pub async fn send_share(cfg: &Config, to: &str, site_name: &str, url: &str, access_url: &str) -> Result<()> {
     let subject = format!("A page has been shared with you: {site_name}");
-    // Le token d'accès API/MCP n'est JAMAIS dans l'email ni dans une API :
-    // un lien vers la page plateforme, qui le révèle par rollout (ADR-0013).
+    // The API/MCP access token is NEVER in the email nor in an API:
+    // a link to the platform page, which reveals it via rollout (ADR-0013).
     let token_section = format!("\n\nThis site also exposes an API/MCP endpoint. Get its access token on the platform (never shared in clear):\n\n<{access_url}>\n\nThe page lets you reveal/renew a token scoped to this site only. Example once you have it: curl -H \"Authorization: Bearer <token>\" https://<owner>.on-internet.cloud/{site_name}/mcp\n");
     let text = format!(
         "A private page \"{site_name}\" has been shared with you on on-internet.\n\nOpen this link to view it (valid for 24 hours, single use — it will sign you in or let you create your account):\n\n<{url}>\n{token_section}\nIf you did not expect this, ignore this email.\n"
@@ -135,7 +135,7 @@ pub async fn send_share(cfg: &Config, to: &str, site_name: &str, url: &str, acce
     send_multipart(cfg, to, &subject, &text, Some(html)).await
 }
 
-/// Email de réinitialisation de mot de passe.
+/// Password reset email.
 pub async fn send_reset(cfg: &Config, to: &str, url: &str) -> Result<()> {
     let text = format!(
         "A password reset was requested for your on-internet account.\n\nOpen this link to set a new password (valid for 1 hour, single use):\n\n<{url}>\n\nIf you did not request this, ignore this email.\n"

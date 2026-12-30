@@ -1,6 +1,6 @@
 //! Serveur MCP (Model Context Protocol) — transport Streamable HTTP, stateless.
-//! Spec : 2025-03-26 / 2025-06-18. Un seul endpoint POST /mcp, JSON-RPC 2.0.
-//! L'auth réutilise les tokens Bearer du panel (header Authorization).
+//! Spec: 2025-03-26 / 2025-06-18. Single POST /mcp endpoint, JSON-RPC 2.0.
+//! Auth reuses the panel's Bearer tokens (Authorization header).
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -620,12 +620,12 @@ fn tools_definition() -> Value {
     ])
 }
 
-/// Traite un message JSON-RPC. Retourne None pour les notifications.
+/// Handles a JSON-RPC message. Returns None for notifications.
 async fn handle_message(state: &AppState, msg: &Value, identity: &Identity) -> Option<Value> {
     let method = msg.get("method")?.as_str()?;
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
 
-    // Notifications : pas de réponse (le transport répondra 202)
+    // Notifications: no response (the transport will answer 202)
     if id.is_null() {
         return None;
     }
@@ -665,11 +665,11 @@ async fn handle_message(state: &AppState, msg: &Value, identity: &Identity) -> O
 }
 
 
-/// Détection pro-active de l'exposition d'une app (ADR-0013 étendu) : la
-/// plateforme analyse le dossier projet pour déceler ce que le code
-/// expose — un server MCP, des routes API, une UI web — et infère les
-/// flags expose_mcp / expose_api quand l'agent ne les a pas donnés.
-/// Retourne (ui, api, mcp).
+/// Proactive detection of app exposure (extended ADR-0013): the
+/// platform analyzes the project folder to figure out what the code
+/// exposes — an MCP server, API routes, a web UI — and infers the
+/// expose_mcp / expose_api flags when the agent did not provide them.
+/// Returns (ui, api, mcp).
 pub(crate) fn detect_exposure(files: &std::collections::BTreeMap<String, String>) -> (bool, bool, bool) {
     let mut has_ui = false;
     let mut has_api = false;
@@ -742,7 +742,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let public = args.get("public").and_then(|v| v.as_bool());
             let icon = args.get("icon").and_then(|v| v.as_str()).filter(|i| !i.trim().is_empty());
             let html = args.get("html").and_then(|v| v.as_str()).unwrap_or("");
-            // Dossier projet (kind=app) : { chemin: contenu }.
+            // Project folder (kind=app): { path: content }.
             let files: Option<std::collections::BTreeMap<String, String>> = args
                 .get("files")
                 .and_then(|v| v.as_object())
@@ -751,9 +751,9 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                         .collect()
                 });
-            // v3 : le site naît dans le NAMESPACE de l'appelant (ADR-0009).
-            // Pro-actif (ADR-0013 étendu) : sans flags explicites, la
-            // plateforme détecte l'exposition depuis le dossier projet.
+            // v3: the site is born in the CALLER's NAMESPACE (ADR-0009).
+            // Proactive (extended ADR-0013): without explicit flags, the
+            // platform detects exposure from the project folder.
             let (det_ui, det_api, det_mcp) = files
                 .as_ref()
                 .map(detect_exposure)
@@ -829,13 +829,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         Err(format!("invalid environment: the site lives on {}", st.environment))
                     } else {
                         let partial = args.get("partial").and_then(|v| v.as_bool()).unwrap_or(false);
-                        // Pro-actif : dossier remplacé sans flags explicites ->
-                        // l'exposition est re-synchronisée sur le nouveau code.
-                        // #36 fix : en update PARTIELLE, la détection porte sur
-                        // le dossier FUSIONNÉ (envoyé + stocké), pas sur les
-                        // seuls fichiers envoyés — sinon un partial sur
-                        // index.html seul ferait croire que l'app n'expose plus
-                        // rien et couperait le MCP (régression prod 2026-11-02).
+                        // Proactive: folder replaced without explicit flags ->
+                        // exposure is re-synced on the new code.
+                        // #36 fix: in a PARTIAL update, detection covers the
+                        // MERGED folder (sent + stored), not only the
+                        // sent files — otherwise a partial on
+                        // index.html alone would make it look like the app no longer exposes
+                        // anything and would cut off the MCP (prod regression 2026-11-02).
                         let det = match files.as_ref() {
                             Some(f) if partial => match cfg.environments.get(&st.environment) {
                                 Some(env) => {
@@ -847,8 +847,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                             }
                                             Some(detect_exposure(&merged))
                                         }
-                                        // Lecture stockée KO -> det None ->
-                                        // flags d'exposition actuels CONSERVÉS.
+                                        // Stored read failed -> det None ->
+                                        // current exposure flags KEPT.
                                         Err(_) => None,
                                     }
                                 }
@@ -940,9 +940,9 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Ok(name) = arg_str("name") else {
                 return tool_error("missing argument: name".to_string());
             };
-            // #36 — owner/admin only : require_site_access refuse tout
-            // autre propriétaire et les non-admins (les tokens scopés de
-            // partage ne donnent jamais d'Identity complète, ADR-0013).
+            // #36 — owner/admin only: require_site_access refuses any
+            // other owner and non-admins (share-scoped tokens
+            // never yield a full Identity, ADR-0013).
             match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                 Ok(_) => match crate::deploy::site_files(&cfg, &identity.name, &name).await {
                     Ok((files, redacted)) => serde_json::to_value(serde_json::json!({
@@ -1211,7 +1211,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Ok(name) = arg_str("name") else {
                 return tool_error("missing argument: name".to_string());
             };
-            // "site" absent/null = déliaison ; présent = lien.
+            // "site" absent/null = unlink; present = link.
             let site: Option<String> = match args.get("site") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -1246,7 +1246,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 let cfg = state.cfg.read().expect("lock config").clone();
                 match cfg.storage.buckets.iter().find(|b| b.name == name || b.full_name == name) {
                     Some(e) => (e.owner.clone(), e.name.clone()),
-                    None => return tool_error("bucket introuvable".to_string()),
+                    None => return tool_error("bucket not found".to_string()),
                 }
             } else {
                 (identity.name.clone(), name)
@@ -1340,8 +1340,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     .public_url
                     .clone()
                     .unwrap_or_else(|| "https://admin.on-internet.cloud".to_string());
-                // Canaux demandés (défaut ui). api/mcp => tokens scopés par canal,
-                // révélés UNIQUEMENT via le lien d'accès emailé — jamais ici.
+                // Requested channels (default ui). api/mcp => channel-scoped tokens,
+                // revealed ONLY via the emailed access link — never here.
                 let channels: Vec<String> = args.get("channels").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_else(|| vec!["ui".to_string()]);
                 for c in &channels {
                     if !["ui", "api", "mcp"].contains(&c.as_str()) {
@@ -1356,9 +1356,9 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         }
                     }
                 }
-                // ADR-0013 : JAMAIS de token brut dans une réponse MCP (l'agent
-                // le verrait). On rend l'email + un LIEN vers la page d'accès
-                // plateforme /share/access (le token n'y est révélé que par rollout).
+                // ADR-0013: NEVER a raw token in an MCP response (the agent
+                // would see it). We return the email + a LINK to the access page
+                // platform /share/access (the token is only revealed there via rollout).
                 crate::deploy::share_site(&cfg, None, &identity.name, &name, &email, &base, &channels)
                     .await
                     .map(|emailed_to| {
@@ -1939,7 +1939,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         }
         "rotate_user_token" => match (arg_str("name"), arg_str("token_name")) {
             (Ok(name), Ok(token_name)) => {
-                // self-service : un user gère SES propres tokens ; admin gère tout.
+                // self-service: a user manages THEIR OWN tokens; admin manages all.
                 if !identity.is_admin() && identity.name != name {
                     return tool_error("admin role required to manage a user's tokens".to_string());
                 }
@@ -1983,7 +1983,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "revoke_user_token" => match (arg_str("name"), arg_str("token_name")) {
             (Ok(name), Ok(token_name)) => {
-                // self-service : un user gère SES propres tokens ; admin gère tout.
+                // self-service: a user manages THEIR OWN tokens; admin manages all.
                 if !identity.is_admin() && identity.name != name {
                     return tool_error("admin role required to manage a user's tokens".to_string());
                 }
@@ -2070,7 +2070,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         },
         "account_info" => {
             let cfg = state.cfg.read().expect("lock config").clone();
-            // Usage réel du stockage du user (passe SSH ; 0 si indisponible).
+            // Actual storage usage of the user (SSH pass; 0 if unavailable).
             let used_storage = crate::storage::buckets_usage(&cfg)
                 .await
                 .unwrap_or_default()
@@ -2099,8 +2099,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .iter()
                 .filter(|s| s.owner.as_deref() == Some(identity.name.as_str()))
                 .count();
-            // Partages reçus (ADR-0013) : canaux inclus, tokens JAMAIS —
-            // un token api/mcp ne se révèle que dans le panel web.
+            // Shares received (ADR-0013): channels included, tokens NEVER —
+            // an api/mcp token is only revealed in the web panel.
             let shared = crate::deploy::shared_sites(&cfg, identity).await.unwrap_or_default();
             let shared_json: Vec<serde_json::Value> = shared
                 .iter()
@@ -2346,13 +2346,13 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     Err(e) => {
                         let reason = if e.contains("quota") {
                             "quota"
-                        } else if e.contains("existe") {
+                        } else if e.contains("already exists") {
                             "already_exists"
-                        } else if e.contains("invalide") || e.contains("invalid") || e.contains("kind") || e.contains("dossier") {
+                        } else if e.contains("invalid") || e.contains("kind") || e.contains("folder") || e.contains("directory") {
                             "invalid"
-                        } else if e.contains("introuvable") || e.contains("not found") {
+                        } else if e.contains("not found") {
                             "not_found"
-                        } else if e.contains("refus") || e.contains("forbidden") || e.contains("access") {
+                        } else if e.contains("forbidden") || e.contains("access") {
                             "forbidden"
                         } else {
                             "error"
@@ -2377,17 +2377,17 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
     }
 }
 
-/// POST /mcp — point d'entrée Streamable HTTP (stateless).
+/// POST /mcp — Streamable HTTP entry point (stateless).
 pub async fn post_mcp(
     State(state): State<AppState>,
     identity: Identity,
     headers: axum::http::HeaderMap,
     body: String,
 ) -> Response {
-    // Le endpoint accepte uniquement application/json : un navigateur ne peut
-    // pas être forcé à poster du JSON cross-site via un formulaire simple,
-    // ce qui bloque les attaques CSRF par <form> (le garde CSRF couvre le cas
-    // SameSite=Lax via les cookies de session).
+    // The endpoint only accepts application/json: a browser cannot
+    // be forced to post JSON cross-site via a simple form,
+    // which blocks CSRF attacks via <form> (the CSRF guard covers the
+    // SameSite=Lax case via the session cookies).
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -2409,7 +2409,7 @@ pub async fn post_mcp(
         }
     };
 
-    // Batch : traiter chaque message, ne répondre que pour les requêtes.
+    // Batch: process each message, answer only requests.
     let messages: Vec<Value> = match msg.is_array() {
         true => msg.as_array().cloned().unwrap_or_default(),
         false => vec![msg],
@@ -2440,14 +2440,14 @@ mod tests {
         let mut f = std::collections::BTreeMap::new();
         f.insert("server.py".to_string(), "from fastmcp import FastMCP\nmcp = FastMCP('todo')".to_string());
         let (ui, api, mcp) = detect_exposure(&f);
-        assert!(mcp && !ui && !api, "détecte le server MCP seul");
+        assert!(mcp && !ui && !api, "detects the MCP server alone");
         f.insert("index.html".to_string(), "<!DOCTYPE html><html><body>todo</body></html>".to_string());
         f.insert("app.js".to_string(), "fetch('/api/todos')".to_string());
         let (ui, api, mcp) = detect_exposure(&f);
-        assert!(ui && api && mcp, "détecte UI + API + MCP");
+        assert!(ui && api && mcp, "detects UI + API + MCP");
         let plain: std::collections::BTreeMap<String, String> =
             [("main.py".to_string(), "print('hello')".to_string())].into_iter().collect();
         let (ui, api, mcp) = detect_exposure(&plain);
-        assert!(!ui && !api && !mcp, "sans marqueurs : rien d'exposé");
+        assert!(!ui && !api && !mcp, "no markers: nothing exposed");
     }
 }

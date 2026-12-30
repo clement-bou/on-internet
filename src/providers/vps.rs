@@ -1,10 +1,10 @@
-//! Adapter VPS : déploie les sites par SSH sur un serveur distant (nginx).
-//! Le fichier index.html est poussé via stdin, aucune échappement nécessaire.
+//! VPS adapter: deploys sites over SSH to a remote server (nginx).
+//! The index.html file is pushed via stdin, no escaping needed.
 //!
-//! Modèle v3 (ADR-0009) : chaque site vit dans le NAMESPACE de son
-//! propriétaire — `webroot/<username>/<page>/`. Le sous-domaine est le
-//! username, le premier segment du chemin est la page. Deux users peuvent
-//! chacun avoir leur `portfolio`.
+//! Model v3 (ADR-0009): each site lives in its owner's NAMESPACE —
+//! `webroot/<username>/<page>/`. The subdomain is the username, the first
+//! path segment is the page. Two users can each have their own
+//! `portfolio`.
 
 use anyhow::{anyhow, Context, Result};
 use std::process::Stdio;
@@ -13,7 +13,7 @@ use tokio::process::Command;
 use crate::domain::RenameError;
 use crate::store::Environment;
 
-/// Exécute une commande SSH distante. `stdin` alimente le shell distant.
+/// Runs a remote SSH command. `stdin` feeds the remote shell.
 pub(crate) async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&str>) -> Result<String> {
     run_ssh_bytes(env, remote_cmd, stdin.map(str::as_bytes)).await
 }
@@ -40,7 +40,7 @@ pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Op
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("lancement ssh vers {}", env.host))?;
+        .with_context(|| format!("launching ssh to {}", env.host))?;
 
     if let Some(data) = stdin {
         use tokio::io::AsyncWriteExt;
@@ -80,34 +80,34 @@ fn ssh_exit_code(e: &anyhow::Error) -> Option<i32> {
     e.downcast_ref::<SshExit>().and_then(|x| x.code)
 }
 
-/// Échappe une valeur pour interpolation dans une commande shell distante
-/// entre single quotes : `'` -> `'\''`. Toute valeur interpolée dans un
-/// remote_cmd DOIT passer par ici.
+/// Escapes a value for interpolation into a remote shell command
+/// between single quotes: `'` -> `'\\''`. Any value interpolated into a
+/// remote_cmd MUST go through here.
 pub(crate) fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Garde-fou : username et nom de page sont des labels DNS-1123, jamais
-/// des chemins ni des chaînes shell. Appliqué en tête de CHAQUE fonction
-/// publique du provider : le provider ne fait confiance à aucun appelant.
+/// Guardrail: username and page name are DNS-1123 labels, never
+/// paths nor shell strings. Applied at the top of EVERY public function
+/// of the provider: the provider trusts no caller.
 fn check_ns(user: &str, name: &str) -> Result<()> {
     crate::domain::validate_name(user)?;
     crate::domain::validate_name(name)
 }
 
-/// Chemin d'un site dans le namespace de son owner : webroot/<user>/<name>.
+/// Path of a site in its owner's namespace: webroot/<user>/<name>.
 fn site_dir(env: &Environment, user: &str, name: &str) -> String {
     format!("{}/{user}/{name}", env.webroot.trim_end_matches('/'))
 }
 
-/// Chemin du namespace d'un user : webroot/<user>.
+/// Path of a user's namespace: webroot/<user>.
 fn ns_dir(env: &Environment, user: &str) -> String {
     format!("{}/{user}", env.webroot.trim_end_matches('/'))
 }
 
-/// Méta d'un site (.on-internet.json) : propriétaire, visibilité, grants
-/// (emails autorisés sur un site privé, ADR-0008) et style d'URL historique.
-/// Lue et écrite comme JSON complet.
+/// Site metadata (.on-internet.json): owner, visibility, grants
+/// (emails allowed on a private site, ADR-0008) and legacy URL style.
+/// Read and written as full JSON.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct VpsMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,44 +116,44 @@ pub struct VpsMeta {
     pub created_at: Option<i64>,
     #[serde(default = "default_public")]
     pub public: bool,
-    /// Emails grantés (accès à ce site privé). Match case-insensitive.
+    /// Granted emails (access to this private site). Case-insensitive match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<String>,
-    /// Style d'URL historique (v2) — obsolète en v3 (namespace user),
-    /// conservé pour compat méta.
+    /// Legacy (v2) URL style — obsolete in v3 (user namespace),
+    /// kept for metadata compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_style: Option<String>,
-    /// Kind d'artefact (ADR-0011) : static (défaut) ou app.
+    /// Artifact kind (ADR-0011): static (default) or app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// App : port localhost alloué au conteneur (cap 127.0.0.1:<port>:8080).
+    /// App: localhost port allocated to the container (cap 127.0.0.1:<port>:8080).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_port: Option<u16>,
-    /// App : port du slot PREVIEW (itération UI sans toucher au live) —
-    /// servi sur /<name>-pv/. None = pas de preview en cours.
+    /// App: PREVIEW slot port (UI iteration without touching live) —
+    /// served on /<name>-pv/. None = no preview in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_port: Option<u16>,
-    /// App : expose un endpoint MCP streamable-http sur /<site>/mcp (ADR-0013).
-    /// Auth : comme le reste du site (public = ouvert ; privé = session OU
-    /// bearer d'un user ayant accès au site).
+    /// App: exposes a streamable-http MCP endpoint on /<site>/mcp (ADR-0013).
+    /// Auth: same as the rest of the site (public = open; private = session OR
+    /// bearer of a user with access to the site).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose_mcp: Option<bool>,
-    /// App : déclare que l'app sert une API sous son préfixe (ADR-0013).
+    /// App: declares that the app serves an API under its prefix (ADR-0013).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose_api: Option<bool>,
-    /// Icône de site (emoji), facultative — affichée par les navigateurs
-    /// comme favicon (ADR : l'agent propose, le user change/supprime).
+    /// Site icon (emoji), optional — shown by browsers as favicon
+    /// (ADR: the agent proposes, the user changes/removes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// Partages en attente de consommation : email -> nonce (ADR-0008).
+    /// Pending share consumption: email -> nonce (ADR-0008).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_shares: std::collections::BTreeMap<String, String>,
-    /// Canaux demandés pendant le partage en attente : email -> [ui|api|mcp]
-    /// (ADR-0013). Consommés avec le nonce, déplacés vers share_channels.
+    /// Channels requested during a pending share: email -> [ui|api|mcp]
+    /// (ADR-0013). Consumed with the nonce, moved to share_channels.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_channels: std::collections::BTreeMap<String, Vec<String>>,
-    /// Canaux grantés (grant consommé) : email -> [ui|api|mcp] (ADR-0013).
-    /// Absent = grant historique, équivalent à ["ui"].
+    /// Granted channels (consumed grant): email -> [ui|api|mcp] (ADR-0013).
+    /// Absent = legacy grant, equivalent to ["ui"].
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub share_channels: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -162,8 +162,8 @@ fn default_public() -> bool {
     true
 }
 
-/// Crée un site : webroot/<user>/<name>/index.html + méta complète.
-/// Refuse si le site existe déjà (jamais d'écrasement inter-utilisateur).
+/// Creates a site: webroot/<user>/<name>/index.html + full metadata.
+/// Refuses if the site already exists (never a cross-user overwrite).
 pub async fn create_site(
     env: &Environment,
     user: &str,
@@ -184,62 +184,62 @@ pub async fn create_site(
     };
     let json = serde_json::to_string(&meta)?;
     let remote = format!(
-        "if [ -e {d}/index.html ]; then echo \"existe déjà\" >&2; exit 1; fi; mkdir -p {d} && printf '%s' {m} > {d}/.on-internet.json && cat > {d}/index.html",
+        "if [ -e {d}/index.html ]; then echo \"already exists\" >&2; exit 1; fi; mkdir -p {d} && printf '%s' {m} > {d}/.on-internet.json && cat > {d}/index.html",
         m = shq(&json)
     );
     run_ssh(env, &remote, Some(html)).await?;
     Ok(())
 }
 
-/// Écrit la méta complète d'un site (JSON généré côté serveur, échappé).
-/// Read-modify-write : les appelants lisent via site_meta, modifient,
-/// réécrivent — chaque champ (owner, shares…) est conservé.
+/// Writes a site's full metadata (server-generated JSON, escaped).
+/// Read-modify-write: callers read via site_meta, modify, rewrite —
+/// every field (owner, shares…) is preserved.
 pub async fn write_meta(env: &Environment, user: &str, name: &str, meta: &VpsMeta) -> Result<()> {
     check_ns(user, name)?;
     let d = shq(&site_dir(env, user, name));
     let json = serde_json::to_string(meta)?;
     let remote = format!(
-        // kind=app : pas d'index.html — la méta EST l'entrée du site.
-        "if [ ! -f {d}/index.html ] && ! grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null; then echo \"site {name} introuvable\" >&2; exit 1; fi; printf '%s' {m} > {d}/.on-internet.json",
+        // kind=app: no index.html — the metadata IS the site's entry.
+        "if [ ! -f {d}/index.html ] && ! grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null; then echo \"site {name} not found\" >&2; exit 1; fi; printf '%s' {m} > {d}/.on-internet.json",
         m = shq(&json)
     );
     run_ssh(env, &remote, None).await?;
     Ok(())
 }
 
-/// Méta d'un site (None si la méta ou le site est absent).
+/// Site metadata (None if the metadata or the site is absent).
 pub async fn site_meta(env: &Environment, user: &str, name: &str) -> Result<Option<VpsMeta>> {
     check_ns(user, name)?;
     let d = shq(&site_dir(env, user, name));
     let remote = format!("if [ ! -f {d}/.on-internet.json ]; then exit 3; fi; cat {d}/.on-internet.json");
     let out = match run_ssh(env, &remote, None).await {
         Ok(out) => out,
-        // exit 3 : pas de méta (site absent ou pré-ownership) -> None.
+        // exit 3: no metadata (site absent or pre-ownership) -> None.
         Err(e) if e.to_string().contains("exit status: 3") => return Ok(None),
         Err(e) => return Err(e),
     };
     if out.trim().is_empty() {
         return Ok(None);
     }
-    // JSON illisible -> Err : fail-closed en amont (un site privé dont la
-    // méta est corrompue ne devient jamais public par défaut).
+    // Unreadable JSON -> Err: fail-closed upstream (a private site whose
+    // metadata is corrupt never becomes public by default).
     let meta: VpsMeta =
-        serde_json::from_str(out.trim()).map_err(|e| anyhow!("méta illisible: {e}"))?;
+        serde_json::from_str(out.trim()).map_err(|e| anyhow!("unreadable meta: {e}"))?;
     Ok(Some(meta))
 }
 
-/// Change la visibilité d'un site (read-modify-write : owner, shares
-/// sont conservés).
+/// Changes a site's visibility (read-modify-write: owner, shares
+/// are preserved).
 pub async fn set_public(env: &Environment, user: &str, name: &str, public: bool) -> Result<()> {
     check_ns(user, name)?;
     let mut meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     meta.public = public;
     write_meta(env, user, name, &meta).await
 }
 
-/// Métriques de la machine hôte (CPU, RAM, disque du webroot, load).
+/// Host machine metrics (CPU, RAM, webroot disk, load).
 pub async fn host_metrics(env: &Environment) -> Result<(String, String, String, String, String)> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
@@ -248,7 +248,7 @@ pub async fn host_metrics(env: &Environment) -> Result<(String, String, String, 
     let out = run_ssh(env, &remote, None).await?;
     let parts: Vec<&str> = out.trim().split('|').collect();
     if parts.len() != 5 {
-        return Err(anyhow!("métriques host illisibles"));
+        return Err(anyhow!("unreadable host metrics"));
     }
     Ok((
         parts[0].to_string(),
@@ -259,10 +259,10 @@ pub async fn host_metrics(env: &Environment) -> Result<(String, String, String, 
     ))
 }
 
-/// Activité par site : dernier accès (epoch) + requêtes du jour, lues dans
-/// les logs nginx. v3 : les fichiers sont nommés <user>.<page>.access.log
-/// (le « . » n'existe ni dans les usernames ni dans les noms de pages —
-/// le nom composite est non ambigu).
+/// Per-site activity: last access (epoch) + requests today, read from
+/// the nginx logs. v3: files are named <user>.<page>.access.log
+/// (the "." occurs in neither usernames nor page names — the
+/// composite name is unambiguous).
 pub async fn site_activity(env: &Environment) -> Result<Vec<(String, Option<i64>, i64)>> {
     let remote = r#"for f in /var/log/nginx/sites/*.access.log; do [ -f "$f" ] || continue; n=$(basename "$f" .access.log); t=$(tail -1 "$f" | awk '{gsub(/^\[/,"",$4); print $4}'); dd=${t%%/*}; mon=${t#*/}; mon=${mon%%/*}; ymd=${t##*/}; y=${ymd%%:*}; hm=${ymd#*:}; mm=$(echo "$mon" | sed 's/Jan/01/;s/Feb/02/;s/Mar/03/;s/Apr/04/;s/May/05/;s/Jun/06/;s/Jul/07/;s/Aug/08/;s/Sep/09/;s/Oct/10/;s/Nov/11/;s/Dec/12/'); e=$(date -d "$y-$mm-$dd $hm" +%s 2>/dev/null || echo 0); h=$(grep -c "$(date +%d/%b/%Y)" "$f" 2>/dev/null || true); echo "$n|$e|$h"; done"#;
     let out = run_ssh(env, &remote, None).await?;
@@ -282,10 +282,10 @@ pub async fn site_activity(env: &Environment) -> Result<Vec<(String, Option<i64>
         .collect())
 }
 
-/// Site listé depuis le webroot : namespace user + page + méta extraite.
+/// Site listed from the webroot: user namespace + page + extracted metadata.
 #[derive(Debug, Clone)]
 pub struct VpsSite {
-    /// Namespace (username du propriétaire).
+    /// Namespace (owner's username).
     pub user: String,
     pub name: String,
     pub owner: Option<String>,
@@ -296,14 +296,14 @@ pub struct VpsSite {
     pub expose_mcp: Option<bool>,
     pub expose_api: Option<bool>,
     pub preview: bool,
-    /// Empreinte disque du site (KiB) : page + méta (statique),
-    /// sources + méta (app). Approximation d'un `du` — pour l'affichage
-    /// et le suivi, pas pour la facturation.
+    /// On-disk footprint of the site (KiB): page + metadata (static),
+    /// sources + metadata (app). Rough size estimate — for display
+    /// and tracking, not for billing.
     pub size_kb: u64,
 }
 
-/// Liste les sites de tous les namespaces (2 niveaux : user puis page),
-/// avec leur méta (owner, created_at, public).
+/// Lists the sites of all namespaces (2 levels: user then page),
+/// with their metadata (owner, created_at, public).
 pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let apps_root = shq(env.apps_root.trim_end_matches('/'));
@@ -344,7 +344,7 @@ pub async fn list_sites(env: &Environment) -> Result<Vec<VpsSite>> {
         .collect())
 }
 
-/// Le site existe-t-il (index.html présent) ?
+/// Does the site exist (index.html present)?
 pub async fn site_exists(env: &Environment, user: &str, name: &str) -> Result<bool> {
     check_ns(user, name)?;
     let dir = site_dir(env, user, name);
@@ -357,7 +357,7 @@ pub async fn site_exists(env: &Environment, user: &str, name: &str) -> Result<bo
     }
 }
 
-/// Retourne le HTML courant d'un site (None si absent).
+/// Returns a site's current HTML (None if absent).
 pub async fn get_site_html(env: &Environment, user: &str, name: &str) -> Result<Option<String>> {
     check_ns(user, name)?;
     let dir = site_dir(env, user, name);
@@ -366,7 +366,7 @@ pub async fn get_site_html(env: &Environment, user: &str, name: &str) -> Result<
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
-/// Met à jour le HTML d'un site (écrase le fichier, la méta est conservée).
+/// Updates a site's HTML (overwrites the file, metadata is preserved).
 pub async fn update_site(env: &Environment, user: &str, name: &str, html: &str) -> Result<()> {
     check_ns(user, name)?;
     let dir = site_dir(env, user, name);
@@ -375,7 +375,7 @@ pub async fn update_site(env: &Environment, user: &str, name: &str, html: &str) 
     Ok(())
 }
 
-/// Supprime un site. Idempotent.
+/// Deletes a site. Idempotent.
 pub async fn delete_site(env: &Environment, user: &str, name: &str) -> Result<()> {
     check_ns(user, name)?;
     let dir = site_dir(env, user, name);
@@ -569,9 +569,9 @@ pub async fn rename_abandon(env: &Environment, user: &str, from: &str, to: &str)
     let _ = regen_app_map(env).await;
 }
 
-/// Ancien username : charset relâché (les comptes legacy peuvent avoir
-/// des majuscules) mais SÉCURISÉ comme segment de chemin : pas de / ni
-/// de .. — le nom vient potentiellement d'une requête admin.
+/// Legacy username: relaxed charset (legacy accounts may contain
+/// uppercase) but SECURE as a path segment: no / nor .. — the name may
+/// come from an admin request.
 pub(crate) fn validate_ns_legacy(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 60
@@ -582,13 +582,13 @@ pub(crate) fn validate_ns_legacy(name: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(anyhow!("nom de namespace invalide: {name}"))
+        Err(anyhow!("invalid namespace name: {name}"))
     }
 }
 
-/// Préfiltre « shared with me » : pages dont la méta mentionne un email
-/// (shares[] ou pending_shares — les faux positifs pending sont filtrés
-/// par la relecture de la méta côté appelant). Un seul round-trip SSH.
+/// "Shared with me" prefilter: pages whose metadata mentions an email
+/// (shares[] or pending_shares — pending false positives are filtered by
+/// re-reading the metadata on the caller side). One SSH round-trip.
 pub async fn metas_mentioning_email(
     env: &Environment,
     email: &str,
@@ -619,19 +619,19 @@ pub async fn metas_mentioning_email(
 
 // ---------- Apps kind=app (ADR-0011) : podman rootless + nginx map ----------
 //
-// Modèle v1 : la MÉTA vit dans le webroot comme un site statique (toute la
-// mécanique existante — visibilité, grants, archive, site-access nginx —
-// fonctionne sans changement), les SOURCES vivent hors webroot (jamais
-// servies en statique) et le conteneur écoute sur 127.0.0.1:<port>:8080,
-// proxifié par nginx via une map générée. Le conteneur est jetable : les
-// données qui doivent survivre iront en object storage (phase 3).
+// Model v1: the METADATA lives in the webroot like a static site (all the
+// existing machinery — visibility, grants, archive, nginx site-access —
+// works unchanged), the SOURCES live outside the webroot (never served
+// statically) and the container listens on 127.0.0.1:<port>:8080,
+// proxied by nginx via a generated map. The container is disposable:
+// data that must survive goes to object storage (phase 3).
 
-/// Base d'allocation des ports localhost des apps.
+/// Allocation base for app localhost ports.
 const APP_BASE_PORT: u16 = 21000;
 
-/// Sel par environnement (hash du webroot) : noms de conteneurs et bases
-/// de ports distincts d'une instance à l'autre sur un MÊME hôte (les e2e
-/// font tourner plusieurs instances sur 127.0.0.1 ; en prod, un seul sel).
+/// Per-environment salt (webroot hash): container names and port bases
+/// differ from one instance to another on the SAME host (the e2e tests
+/// run several instances on 127.0.0.1; in prod, a single salt).
 fn env_salt(env: &Environment) -> u32 {
     let mut h: u32 = 2166136261;
     for b in env.webroot.trim_end_matches('/').bytes() {
@@ -639,19 +639,19 @@ fn env_salt(env: &Environment) -> u32 {
     }
     h
 }
-/// Port interne du conteneur (contrat v1 : l'app écoute sur 8080).
+/// Container-internal port (v1 contract: the app listens on 8080).
 const APP_CONTAINER_PORT: u16 = 8080;
-/// Caps par défaut du conteneur (durcies plus tard par config).
+/// Default container caps (hardened later via config).
 const APP_MEMORY: &str = "512m";
 const APP_CPUS: &str = "0.5";
-/// Alias loopback DÉDIÉE aux ports publiés des apps (F1, audit 2026-10-30)
-/// : pasta mappe 10.0.2.2 sur 127.0.0.1 UNIQUEMENT — un conteneur hostile
-/// ne peut donc plus joindre les ports des autres apps (publiés ici), ni
-/// se servir des ports publiés comme pivot. Garage (3900) reste joignable
-/// car c'est le but du mapping ; nginx (hôte) proxifie vers cette alias.
+/// DEDICATED loopback alias for the apps' published ports (F1, audit 2026-10-30)
+/// : pasta maps 10.0.2.2 onto 127.0.0.1 ONLY — a hostile container can
+/// therefore no longer reach the other apps' ports (published here), nor
+/// use the published ports as a pivot. Garage (3900) stays reachable
+/// because that is the point of the mapping; nginx (host) proxies to this alias.
 const APP_LOOPBACK: &str = "127.0.0.2";
 
-/// Racine des sources d'apps : <apps_root>/<user>/<page>/.
+/// Root of the app sources: <apps_root>/<user>/<page>/.
 fn app_dir(env: &Environment, user: &str, name: &str) -> String {
     format!("{}/{user}/{name}", env.apps_root.trim_end_matches('/'))
 }
@@ -674,13 +674,13 @@ fn legacy_app_container_name(env: &Environment, user: &str, name: &str) -> Strin
     format!("oi-app-{:08x}-{user}-{name}", env_salt(env))
 }
 
-/// Réseau INTERNE dédié à chaque app (F1+F2, audit 2026-10-30) : bridge
-/// netavark `--internal` sans uplink. Les apps ne se voient pas entre
-/// elles (bridges distincts, non routés), n'ont AUCUN egress internet
-/// en runtime (l'egres reste ouvert uniquement pendant le `podman
-/// build`, où pip/cargo doivent télécharger) et n'atteignent pas
-/// l'hôte (plus de `pasta --map-host-loopback`). Le conteneur de
-/// stockage `oi-garage` est connecté au réseau de chaque app : S3
+/// INTERNAL network dedicated to each app (F1+F2, audit 2026-10-30): netavark
+/// `--internal` bridge without uplink. Apps cannot see each other
+/// (distinct, non-routed bridges), have NO internet egress at runtime
+/// (egress stays open only during `podman build`, where pip/cargo need to
+/// download) and cannot reach the host (no more `pasta --map-host-loopback`).
+/// The `oi-garage` storage container is connected to each app's network: S3
+/// reachable via `http://oi-garage.dns.podman:3900`.
 /// joignable via `http://oi-garage.dns.podman:3900`.
 /// SEC-99 (#99): `.` join — see app_container_name.
 fn app_network_name(user: &str, name: &str) -> String {
@@ -692,8 +692,8 @@ fn legacy_app_network_name(user: &str, name: &str) -> String {
     format!("oi-net-{user}-{name}")
 }
 
-/// Slot preview : suffixe -pv sur le dossier sources, le conteneur, l'URL.
-/// Le preview hérite de la visibilité du site (auth sur le nom de base).
+/// Preview slot: -pv suffix on the sources dir, the container, the URL.
+/// The preview inherits the site's visibility (auth on the base name).
 fn pv_name(name: &str) -> String { format!("{name}-pv") }
 fn pv_app_dir(env: &Environment, user: &str, name: &str) -> String {
     app_dir(env, user, &pv_name(name))
@@ -706,8 +706,8 @@ fn legacy_pv_container(env: &Environment, user: &str, name: &str) -> String {
     format!("{}-pv", legacy_app_container_name(env, user, name))
 }
 
-/// Préfixe podman : SSH non interactif n'a pas XDG_RUNTIME_DIR, requis
-/// pour le socket rootless de l'utilisateur.
+/// Podman prefix: non-interactive SSH has no XDG_RUNTIME_DIR, required
+/// for the user's rootless socket.
 const PODMAN_PREFIX: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
 
 /// E5 (#28) config seam (ADR-0001): podman binary used by the remote
@@ -942,9 +942,9 @@ pub async fn rerun_app_container(
     Ok(())
 }
 
-/// Port localhost libre pour une nouvelle app : max(app_port)+1 (la
-/// plateforme est mono-processus, pas de course). Échoue si un port est
-/// déjà occupé par un autre service (garde-fou via podman ps).
+/// Free localhost port for a new app: max(app_port)+1 (the platform is
+/// single-process, no race). Fails if a port is already used by another
+/// service (guardrail via podman ps).
 pub async fn allocate_app_port(env: &Environment) -> Result<u16> {
     let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
@@ -952,15 +952,15 @@ pub async fn allocate_app_port(env: &Environment) -> Result<u16> {
     );
     let out = run_ssh(env, &remote, None).await?;
     let max = out.trim().parse::<u16>().unwrap_or(0);
-    // Base salée par environnement : les instances e2e parallèles ne se
-    // volent pas leurs ports ; en prod le sel est stable (un webroot).
+    // Environment-salted base: parallel e2e instances do not steal each
+    // other's ports; in prod the salt is stable (one webroot).
     let base = APP_BASE_PORT.wrapping_add((env_salt(env) % 2000) as u16);
     Ok(base.max(max.saturating_add(1)))
 }
 
-/// Écrit les fichiers sources de l'app (un aller-retour SSH par fichier,
-/// contenu par stdin — pas d'échappement). Les chemins sont re-validés
-/// ici (défense en profondeur : le provider ne fait confiance à personne).
+/// Writes the app's source files (one SSH round-trip per file, content via
+/// stdin — no escaping). Paths are re-validated here (defense in depth:
+/// the provider trusts no one).
 async fn write_app_files(
     env: &Environment,
     user: &str,
@@ -980,9 +980,9 @@ async fn write_app_files(
     Ok(())
 }
 
-/// Liste les fichiers sources d'une app (contenu décodé base64, sûr pour
-/// tout contenu binaire). Format : lignes « OI_FILE:<chemin> » suivies
-/// d'une ligne base64 par fichier. None si l'app est absente.
+/// Lists an app's source files (base64-decoded content, safe for any
+/// binary content). Format: "OI_FILE:<path>" lines followed by one base64
+/// line per file. None if the app is absent.
 pub async fn app_files(
     env: &Environment,
     user: &str,
@@ -1015,8 +1015,8 @@ pub async fn app_files(
     Ok(Some(files))
 }
 
-/// Décodeur base64 standard (alphabet RFC 4648, padding). Local et minimal :
-/// pas de crate additionnelle pour deux usages (snapshot git, debug).
+/// Standard base64 decoder (RFC 4648 alphabet, padding). Local and minimal:
+/// no extra crate for two uses (git snapshot, debug).
 pub(crate) fn b64decode(s: &str) -> Result<Vec<u8>> {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
@@ -1029,7 +1029,7 @@ pub(crate) fn b64decode(s: &str) -> Result<Vec<u8>> {
         let v = TBL
             .iter()
             .position(|t| *t == c)
-            .ok_or_else(|| anyhow!("caractère base64 invalide: position {i}"))? as u32;
+            .ok_or_else(|| anyhow!("invalid base64 character: position {i}"))? as u32;
         buf = (buf << 6) | v;
         bits += 6;
         if bits >= 8 {
@@ -1041,9 +1041,9 @@ pub(crate) fn b64decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Strip les séquences d'échappement ANSI (CSI `ESC[…m` et OSC `ESC]…BEL`)
-/// d'une sortie de build : les codes de couleur/contrôle n'apportent rien
-/// à l'agent et élargissent la surface d'obfuscation d'une injection.
+/// Strips ANSI escape sequences (CSI `ESC[…m` and OSC `ESC]…BEL`)
+/// from build output: color/control codes add nothing for the agent and
+/// widen the obfuscation surface of an injection.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -1055,7 +1055,7 @@ fn strip_ansi(s: &str) -> String {
         match chars.peek().copied() {
             Some('[') => {
                 chars.next();
-                // CSI : jusqu'au premier caractère alphabétique (lettre finale).
+                // CSI: up to the first alphabetic character (final byte).
                 for _ in 0..64 {
                     match chars.next() {
                         Some(c2) if c2.is_ascii_alphabetic() => break,
@@ -1066,7 +1066,7 @@ fn strip_ansi(s: &str) -> String {
             }
             Some(']') => {
                 chars.next();
-                // OSC : jusqu'au BEL (0x07).
+                // OSC: up to the BEL (0x07).
                 for c2 in chars.by_ref() {
                     if c2 == '\u{7}' {
                         break;
@@ -1079,11 +1079,11 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Queue de log de build remontée à l'AGENT (F4, audit 2026-10-30) :
-/// texte ARBITRAIRE imprimé par le code de l'app — vecteur connu de
-/// prompt-injection indirecte. Strip ANSI + queue bornée à 4 KiB
-/// (coupure alignée sur une frontière UTF-8, jamais au milieu d'un char)
-/// + cadrage « untrusted » explicite pour l'agent.
+/// Build log tail sent back to the AGENT (F4, audit 2026-10-30):
+/// ARBITRARY text printed by the app's own code — known vector of indirect
+/// prompt injection. ANSI-stripped + tail capped at 4 KiB (cut on a UTF-8
+/// char boundary, never in the middle of a char) + explicit "untrusted"
+/// framing for the agent.
 pub(crate) fn untrusted_build_tail(raw: &str) -> String {
     let no_ansi = strip_ansi(raw);
     const CAP: usize = 4000;
@@ -1101,11 +1101,11 @@ pub(crate) fn untrusted_build_tail(raw: &str) -> String {
     )
 }
 
-/// Build l'image puis (re)démarre le conteneur : `--restart=always`
-/// (redémarre avec l'hôte si linger est actif), caps mémoire/CPU,
-/// port publié sur 127.0.0.2 UNIQUEMENT (alias dédiée du loopback,
-/// F1 audit 2026-10-30 : pas d'exposition directe ET pas de joignabilité
-/// inter-apps via le map-host-loopback de pasta, qui ne traduit que
+/// Builds the image then (re)starts the container: `--restart=always`
+/// (restarts with the host if linger is enabled), memory/CPU caps,
+/// port published on 127.0.0.2 ONLY (dedicated loopback alias,
+/// F1 audit 2026-10-30: no direct exposure AND no inter-app reachability
+/// via pasta's map-host-loopback, which only maps
 /// 127.0.0.1).
 async fn build_run_app(
     env: &Environment,
@@ -1143,14 +1143,14 @@ async fn build_run_app(
         // non-secret pointer env (the *_FILE convention covers most frameworks)
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
     }
-    // F1+F2 (audit 2026-10-30) : réseau interne per-app. Créé si absent ;
-    // le conteneur de stockage oi-garage y est connecté s'il tourne
-    // (best effort : sans stockage configuré, l'app vit seule sur son
-    // réseau, isolée et sans egress — c'est le défaut voulu).
-    // #31 (incident prod 2026-11-01) : self-heal — Garage est connecté à
-    // TOUS les réseaux d'apps vivantes, pas seulement celui du site en
-    // cours de déploiement. Un Garage recréé (crash, restart systemd)
-    // qui aurait perdu ses attachements est réparé au prochain déploiement.
+    // F1+F2 (audit 2026-10-30): per-app internal network. Created if absent;
+    // the oi-garage storage container is connected to it if it is running
+    // (best effort: without configured storage, the app lives alone on its
+    // network, isolated and without egress — the intended default).
+    // #31 (prod incident 2026-11-01): self-heal — Garage is connected to ALL
+    // the networks of live apps, not just the one of the site being deployed.
+    // A recreated Garage (crash, systemd restart) that lost its attachments is
+    // repaired at the next deployment.
     let net = app_network_name(user, name);
     let ensure_net = format!(
         "(podman network inspect {net} >/dev/null 2>&1 || podman network create --internal {net}) \
@@ -1180,9 +1180,9 @@ async fn build_run_app(
     Ok(())
 }
 
-/// Le conteneur d'une app tourne-t-il ?
-/// Logs d'une app : `podman logs --tail N` sur son conteneur (stderr
-/// incluse) — l'outil de debug des crashs de démarrage.
+/// Is an app's container running?
+/// App logs: `podman logs --tail N` on its container (stderr included) —
+/// the debug tool for startup crashes.
 pub async fn app_container_logs(env: &Environment, user: &str, name: &str, tail: usize) -> Result<String> {
     let ctr = app_container_name(env, user, name);
     // SEC-99 (#99, ac200): a pre-SEC-99 app answers under its legacy name.
@@ -1194,9 +1194,9 @@ pub async fn app_container_logs(env: &Environment, user: &str, name: &str, tail:
     run_ssh(env, &remote, None).await
 }
 
-/// Le port loopback de l'app accepte-t-il des connexions ? (sonde TCP,
-/// indépendante du protocole de l'app : un crash loop ne répond jamais
-/// de façon stable.)
+/// Does the app's loopback port accept connections? (TCP probe,
+/// independent of the app's protocol: a crash loop never answers
+/// stably.)
 pub async fn app_port_open(env: &Environment, port: u16) -> Result<bool> {
     let remote = format!(
         "timeout 3 bash -c '</dev/tcp/127.0.0.2/{port}' 2>/dev/null && echo up || echo down"
@@ -1217,8 +1217,8 @@ pub async fn app_running(env: &Environment, user: &str, name: &str) -> Result<bo
     Ok(out.lines().any(|l| l.trim() == ctr || l.trim() == ctr_legacy))
 }
 
-/// Crée une app : méta webroot (kind=app + port), sources, build+run,
-/// map nginx régénérée en dernier (échec explicite, déploiement déjà vivant).
+/// Creates an app: webroot metadata (kind=app + port), sources, build+run,
+/// nginx map regenerated last (explicit failure, deployment already live).
 pub async fn create_app(
     env: &Environment,
     user: &str,
@@ -1231,14 +1231,14 @@ pub async fn create_app(
     expose_api: Option<bool>,
 ) -> Result<u16> {
     check_ns(user, name)?;
-    // Un nom de page est unique dans le namespace, QUEL QUE SOIT le kind.
+    // A page name is unique in the namespace, WHATEVER the kind.
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
     let exists = format!(
-        "if [ -e {d}/index.html ] || grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null || [ -d {ad} ]; then echo oui; fi"
+        "if [ -e {d}/index.html ] || grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null || [ -d {ad} ]; then echo yes; fi"
     );
-    if run_ssh(env, &exists, None).await?.trim() == "oui" {
-        return Err(anyhow!("un site avec ce nom existe déjà"));
+    if run_ssh(env, &exists, None).await?.trim() == "yes" {
+        return Err(anyhow!("a site with this name already exists"));
     }
     let port = allocate_app_port(env).await?;
     let meta = VpsMeta {
@@ -1261,9 +1261,9 @@ pub async fn create_app(
     )
     .await?;
     write_app_files(env, user, name, files).await?;
-    let _ = &s3_env; // voir build_run_app ci-dessous
-    // Rollback intégral si le build/run échoue : JAMAIS de site à moitié
-    // créé (méta sans conteneur, ou conteneur cassé).
+    let _ = &s3_env; // see build_run_app below
+    // Full rollback if the build/run fails: NEVER a half-created site
+    // (metadata without a container, or a broken container).
     if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
         let cleanup = format!(
             "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}",
@@ -1273,20 +1273,20 @@ pub async fn create_app(
             ad = shq(&app_dir(env, user, name))
         );
         let _ = run_ssh(env, &cleanup, None).await;
-        // Le stderr SSH contient le log complet du build podman : on
-        // retourne la QUEUE à l'appelant (REST 422 / MCP isError) pour
-        // que l'AGENT corrige son Dockerfile — c'est le but. Contenu
-        // cadré NON Fiable (F4) : strip ANSI + borne 4 KiB.
+        // The SSH stderr contains the full podman build log: only the TAIL is
+        // returned to the caller (REST 422 / MCP isError) so that the AGENT
+        // fixes its Dockerfile — that is the point. Content framed as NOT
+        // trustworthy (F4): ANSI-stripped + capped at 4 KiB.
         return Err(anyhow!(
-            "build/run du conteneur échoué, déploiement annulé (sources supprimées). {}", untrusted_build_tail(&e.to_string())
+            "container build/run failed, deployment canceled (sources removed). {}", untrusted_build_tail(&e.to_string())
         ));
     }
     regen_app_map(env).await?;
     Ok(port)
 }
 
-/// Met à jour les flags d'exposition (expose_mcp/expose_api) d'une app
-/// SANS rebuild (ADR-0013) : simple réécriture de la méta.
+/// Updates an app's exposure flags (expose_mcp/expose_api)
+/// WITHOUT rebuild (ADR-0013): simple metadata rewrite.
 pub async fn set_app_expose(
     env: &Environment,
     user: &str,
@@ -1297,9 +1297,9 @@ pub async fn set_app_expose(
     check_ns(user, name)?;
     let mut meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
-        return Err(anyhow!("pas une app : les flags d'exposition ne s'appliquent qu'aux apps"));
+        return Err(anyhow!("not an app: exposure flags only apply to apps"));
     }
     if let Some(m) = expose_mcp {
         meta.expose_mcp = Some(m);
@@ -1311,8 +1311,8 @@ pub async fn set_app_expose(
     Ok(())
 }
 
-/// PREVIEW (itération UI sans toucher au live) : build+run du slot -pv.
-/// Rollback propre si le build échoue (rien n'est publié).
+/// PREVIEW (UI iteration without touching live): build+run of the -pv slot.
+/// Clean rollback if the build fails (nothing is published).
 pub async fn update_app_preview(
     env: &Environment,
     user: &str,
@@ -1323,9 +1323,9 @@ pub async fn update_app_preview(
     check_ns(user, name)?;
     let mut meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
-        return Err(anyhow!("le preview ne s'applique qu'aux apps (kind=app)"));
+        return Err(anyhow!("preview only applies to apps (kind=app)"));
     }
     let port = match meta.preview_port {
         Some(p) if p > 0 => p,
@@ -1335,7 +1335,7 @@ pub async fn update_app_preview(
     write_meta(env, user, name, &meta).await?;
     let pd = shq(&pv_app_dir(env, user, name));
     run_ssh(env, &format!("rm -rf {pd} && mkdir -p {pd}"), None).await?;
-    // écrit les sources dans le dossier preview
+    // write the sources into the preview dir
     crate::domain::validate_project_files(files)?;
     for (path, content) in files {
         let dest = format!("{}/{}", pv_app_dir(env, user, name), path);
@@ -1361,20 +1361,20 @@ pub async fn update_app_preview(
     Ok(port)
 }
 
-/// PUBLISH : le contenu du slot preview devient le live (rebuild du
-/// conteneur live depuis les sources preview), puis le slot est vidé.
+/// PUBLISH: the preview slot's content becomes live (live container rebuilt
+/// from the preview sources), then the slot is emptied.
 pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
     check_ns(user, name)?;
     let meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
-        return Err(anyhow!("pas une app"));
+        return Err(anyhow!("not an app"));
     }
     if meta.preview_port.is_none() {
-        return Err(anyhow!("pas de preview en cours"));
+        return Err(anyhow!("no preview in progress"));
     }
-    // Lit les sources preview et met à jour le live avec.
+    // Read the preview sources and update live with them.
     let pd = pv_app_dir(env, user, name);
     let out = run_ssh(env, &format!("cd {pd} && find . -type f | sort"), None).await?;
     let mut files = std::collections::BTreeMap::new();
@@ -1384,17 +1384,17 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: 
         files.insert(rel.to_string(), content);
     }
     if !files.contains_key("Dockerfile") {
-        return Err(anyhow!("preview sans Dockerfile — rien à publier"));
+        return Err(anyhow!("preview without Dockerfile — nothing to publish"));
     }
-    let port = meta.app_port.ok_or_else(|| anyhow!("méta d'app sans port"))?;
+    let port = meta.app_port.ok_or_else(|| anyhow!("app meta without port"))?;
     write_app_files(env, user, name, &files).await?;
     build_run_app(env, user, name, port, s3_env, false).await?;
-    // Vide le slot preview.
+    // Empty the preview slot.
     discard_preview(env, user, name).await?;
     Ok(())
 }
 
-/// DISCARD : vide le slot preview (conteneur + sources + entrée nginx).
+/// DISCARD: empties the preview slot (container + sources + nginx entry).
 pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Result<()> {
     check_ns(user, name)?;
     let ctr = pv_container(env, user, name);
@@ -1415,10 +1415,10 @@ pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Resul
     Ok(())
 }
 
-/// Conversion static -> app (ADR-0011) : le HTML statique est remplacé par
-/// les sources + conteneur de l'app. Méta conservées (owner, public,
-/// shares, created_at, icon) — URL et partages ne bougent pas. Rollback
-/// intégral si le build échoue : le site statique revient TEL QUEL.
+/// Conversion static -> app (ADR-0011): the static HTML is replaced by
+/// the app's sources + container. Metadata preserved (owner, public,
+/// shares, created_at, icon) — URL and shares do not move. Full rollback
+/// if the build fails: the static site comes back AS IS.
 pub async fn convert_static_to_app(
     env: &Environment,
     user: &str,
@@ -1432,17 +1432,17 @@ pub async fn convert_static_to_app(
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
     let ctr = app_container_name(env, user, name);
-    // Le site doit être statique vivant : index.html présent (une app
-    // n'en a pas). Son contenu est capturé pour le rollback.
+    // The site must be a live static one: index.html present (an app has
+    // none). Its content is captured for the rollback.
     let old_html = run_ssh(env, &format!("cat {d}/index.html 2>/dev/null || true"), None).await?;
     if old_html.trim().is_empty() {
-        return Err(anyhow!("conversion : site introuvable ou déjà une app"));
+        return Err(anyhow!("conversion: site not found or already an app"));
     }
     let mut meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     if meta.kind.as_deref() == Some(crate::domain::KIND_APP) {
-        return Err(anyhow!("ce site est déjà une app"));
+        return Err(anyhow!("this site is already an app"));
     }
     let static_meta = meta.clone();
     let port = allocate_app_port(env).await?;
@@ -1453,7 +1453,7 @@ pub async fn convert_static_to_app(
     write_meta(env, user, name, &meta).await?;
     write_app_files(env, user, name, files).await?;
     if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
-        // Rollback : retour au site statique à l'identique.
+        // Rollback: back to the identical static site.
         let cleanup = format!(
             "{PODMAN_PREFIX}(podman rm -f {ctr} {} 2>/dev/null || true); rm -rf {ad}",
             legacy_app_container_name(env, user, name)
@@ -1463,20 +1463,20 @@ pub async fn convert_static_to_app(
         let _ = run_ssh(env, &restore, None).await;
         let _ = write_meta(env, user, name, &static_meta).await;
         return Err(anyhow!(
-            "conversion annulée (build échoué, site statique restauré). {}", untrusted_build_tail(&e.to_string())
+            "conversion cancelled (build failed, static site restored). {}", untrusted_build_tail(&e.to_string())
         ));
     }
-    // L'app ne sert PAS d'index.html : il disparaît (le webroot ne garde
-    // que la méta — jamais de sources servies en statique).
+    // The app does NOT serve index.html: it disappears (the webroot keeps
+    // only the metadata — sources are never served statically).
     run_ssh(env, &format!("rm -f {d}/index.html"), None).await?;
     regen_app_map(env).await?;
     Ok(())
 }
 
-/// Conversion app -> static : conteneur, image et sources supprimés, port
-/// libéré, une page statique prend le relais. Méta conservées (public,
-/// shares, icon, created_at) ; les buckets S3 restent — les données
-/// appartiennent au user, pas au site.
+/// Conversion app -> static: container, image and sources deleted, port
+/// freed, a static page takes over. Metadata preserved (public,
+/// shares, icon, created_at); the S3 buckets stay — the data belongs to
+/// the user, not to the site.
 pub async fn convert_app_to_static(
     env: &Environment,
     user: &str,
@@ -1493,9 +1493,9 @@ pub async fn convert_app_to_static(
     let net_legacy = legacy_app_network_name(user, name);
     let mut meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
-        return Err(anyhow!("ce site est déjà statique"));
+        return Err(anyhow!("this site is already static"));
     }
     // E5 (ac82): app -> static conversion removes all its grants and their
     // podman secrets (the secrets survive in the vault; store update by the
@@ -1520,7 +1520,7 @@ pub async fn convert_app_to_static(
     Ok(())
 }
 
-/// Remplace les sources d'une app et la relance (port conservé dans la méta).
+/// Replaces an app's sources and restarts it (port kept in the metadata).
 pub async fn update_app(
     env: &Environment,
     user: &str,
@@ -1533,10 +1533,10 @@ pub async fn update_app(
     check_ns(user, name)?;
     let mut meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     let port = meta
         .app_port
-        .ok_or_else(|| anyhow!("méta d'app sans port : recréez le site"))?;
+        .ok_or_else(|| anyhow!("app meta without port: recreate the site"))?;
     if let Some(m) = expose_mcp { meta.expose_mcp = Some(m); }
     if let Some(a) = expose_api { meta.expose_api = Some(a); }
     let _ = write_meta(env, user, name, &meta).await;
@@ -1547,11 +1547,11 @@ pub async fn update_app(
     Ok(())
 }
 
-/// #34 — Redéploie une app depuis les sources STOCKÉES sur l'hôte, sans
-/// renvoyer de dossier projet. Cas d'usage : l'agent a perdu les sources
-/// locales (incident 2026-11-01), ou ré-appliquer l'environnement du
-/// conteneur (S3_BUCKET après un link_bucket). Port, méta et visibilité
-/// inchangés.
+/// #34 — Redeploys an app from the sources STORED on the host, without
+/// resending a project folder. Use case: the agent lost its local sources
+/// (incident 2026-11-01), or re-apply the container environment
+/// (S3_BUCKET after a link_bucket). Port, metadata and visibility
+/// unchanged.
 pub async fn redeploy_app(
     env: &Environment,
     user: &str,
@@ -1561,15 +1561,15 @@ pub async fn redeploy_app(
     check_ns(user, name)?;
     let meta = site_meta(env, user, name)
         .await?
-        .ok_or_else(|| anyhow!("site {name} introuvable"))?;
+        .ok_or_else(|| anyhow!("site {name} not found"))?;
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
-        return Err(anyhow!("redeploy ne s'applique qu'aux apps (kind=app) — envoyez html via update_site pour un site statique"));
+        return Err(anyhow!("redeploy only applies to apps (kind=app) — send html via update_site for a static site"));
     }
     let port = meta
         .app_port
-        .ok_or_else(|| anyhow!("méta d'app sans port : recréez le site"))?;
-    // Les sources vivent côté hôte (posées par create/update). Sans
-    // Dockerfile, le build échouerait de façon opaque — message clair ici.
+        .ok_or_else(|| anyhow!("app meta without port: recreate the site"))?;
+    // The sources live host-side (written by create/update). Without a
+    // Dockerfile the build would fail opaquely — clear message here.
     let ad = shq(&app_dir(env, user, name));
     run_ssh(
         env,
@@ -1578,12 +1578,12 @@ pub async fn redeploy_app(
     )
     .await
     .map_err(|_| {
-        anyhow!("sources absentes sur l'hôte : renvoyez le dossier projet (files) via update_site, ou recréez le site")
+        anyhow!("sources missing on the host: resend the project folder (files) via update_site, or recreate the site")
     })?;
     build_run_app(env, user, name, port, s3_env, false).await
 }
 
-/// Supprime une app : conteneur, image, sources, méta webroom, map nginx.
+/// Deletes an app: container, image, sources, webroot metadata, nginx map.
 /// Idempotent.
 pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()> {
     check_ns(user, name)?;
@@ -1623,17 +1623,17 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
     Ok(())
 }
 
-/// Régénère la map nginx des upstreams d'apps : une entrée par app vivante,
-/// clé « <user>.<domaine>|<page> » -> 127.0.0.1:<port>. Nécessite
-/// subdomain_base + apps_nginx_map ; sinon no-op (e2e, envs sans nginx).
-/// L'écriture passe par sudo -n (sudoers dédié sur le VPS).
+/// Regenerates the nginx map of app upstreams: one entry per live app,
+/// key "<user>.<domain>|<page>" -> 127.0.0.1:<port>. Requires
+/// subdomain_base + apps_nginx_map; otherwise no-op (e2e, envs without nginx).
+/// Writing goes through sudo -n (dedicated sudoers on the VPS).
 pub async fn regen_app_map(env: &Environment) -> Result<()> {
     let Some(map_path) = env.apps_nginx_map.as_deref().filter(|p| !p.is_empty()) else {
         return Ok(());
     };
     let Some(domain) = env.subdomain_base.as_deref().filter(|d| !d.is_empty()) else {
         return Err(anyhow!(
-            "apps : subdomain_base requis pour le reverse-proxy nginx"
+            "apps: subdomain_base required for the nginx reverse proxy"
         ));
     };
     let root = shq(env.webroot.trim_end_matches('/'));
@@ -1665,7 +1665,7 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
         map.push_str(&format!(
             "    \"{user}.{domain}|{page}\" \"{APP_LOOPBACK}:{port}\";\n"
         ));
-        // Slot preview : servi sur /<page>-pv/
+        // Preview slot: served on /<page>-pv/
         if let Ok(pvp) = pv.trim().parse::<u16>() {
             if pvp > 0 {
                 map.push_str(&format!(
@@ -1680,13 +1680,13 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
     Ok(())
 }
 
-/// Renomme le NAMESPACE entier d'un user (username éditable, ADR-0009) :/// déplace webroot/<old> vers webroot/<new> et met à jour le champ owner
-/// de chaque méta. Les pages bougent avec, leurs URLs changent.
+/// Renames a user's whole NAMESPACE (editable username, ADR-0009): moves webroot/<old> to webroot/<new> and updates the owner field
+/// of each metadata entry. The pages move with it, their URLs change.
 ///
-/// La cible peut déjà exister SANS erreur : cas d'une migration manuelle
-/// (pages déjà déplacées sous webroot/<new> alors que l'ancien namespace
-/// n'a jamais eu de répertoire). L'erreur ne vaut que pour un VRAI
-/// conflit : les deux répertoires existent.
+/// The target may already exist WITHOUT error: manual migration case
+/// (pages already moved under webroot/<new> while the old namespace
+/// never had a directory). The error only applies to a REAL conflict:
+/// both directories exist.
 pub async fn rename_namespace(env: &Environment, old: &str, new: &str) -> Result<()> {
     validate_ns_legacy(old)?;
     crate::domain::validate_name(new)?;
@@ -1696,13 +1696,13 @@ pub async fn rename_namespace(env: &Environment, old: &str, new: &str) -> Result
         return Ok(());
     }
     let remote = format!(
-        "if [ -d {o} ] && [ -e {t} ]; then echo \"le namespace {new} existe déjà\" >&2; exit 1; fi; \
+        "if [ -d {o} ] && [ -e {t} ]; then echo \"namespace {new} already exists\" >&2; exit 1; fi; \
          if [ -d {o} ] && [ ! -e {t} ]; then mv {o} {t}; fi",
         o = shq(&old_dir),
         t = shq(&new_dir),
     );
     run_ssh(env, &remote, None).await?;
-    // Métas : owner = nouveau username (l'accès owner en dépend).
+    // Metadata: owner = new username (owner access depends on it).
     for site in list_sites(env).await? {
         if site.user != new {
             continue;
@@ -1722,11 +1722,11 @@ mod tests {
     #[test]
     fn shq_single_quotes_safely() {
         assert_eq!(shq("plain"), "'plain'");
-        // La séquence classique d'échappement : ' -> '\''
+        // The classic escape sequence: ' -> '\\''
         assert_eq!(shq("a'b"), "'a'\\''b'");
         assert_eq!(shq("'); rm -rf /; '"), "''\\''); rm -rf /; '\\'''");
-        // Invariant : le résultat est un seul mot shell entre single quotes,
-        // qui se re-évalue exactement en l'entrée (vérifié via sh -c printf).
+        // Invariant: the result is a single shell word between single quotes,
+        // which re-evaluates to exactly the input (checked via sh -c printf).
         for input in ["", "'", "''", "a'b'c", "$(id)", "`id`", "x; y", "\n", "a\"b"] {
             let q = shq(input);
             let out = std::process::Command::new("sh")
@@ -1735,7 +1735,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(out.status.success());
-            assert_eq!(String::from_utf8_lossy(&out.stdout), input, "round-trip shell pour {input:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), input, "shell round-trip for {input:?}");
         }
     }
 
@@ -1743,7 +1743,7 @@ mod tests {
     fn check_ns_accepts_labels_only() {
         assert!(check_ns("clement", "anniversaire").is_ok());
         assert!(check_ns("mar-ortiz", "a1-b2").is_ok());
-        // Injection shell / traversal / espaces / namespaces invalides : refusés.
+        // Shell injection / traversal / spaces / invalid namespaces: rejected.
         assert!(check_ns("a'; id", "x").is_err());
         assert!(check_ns("x", "a'; id #").is_err());
         assert!(check_ns("../etc", "x").is_err());

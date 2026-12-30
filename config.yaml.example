@@ -1,6 +1,6 @@
-# on-internet — configuration (exemple)
-# Copier vers config.yaml et ajuster. config.yaml contient les hashs de tokens :
-# il est dans .gitignore et ne doit JAMAIS être committe.
+# on-internet — configuration (example)
+# Copy to config.yaml and adjust. config.yaml contains the token hashes:
+# it is in .gitignore and must NEVER be committed.
 
 server:
   # Listen on loopback: prod traffic reaches the app through nginx, which
@@ -9,61 +9,61 @@ server:
   listen: "127.0.0.1:8180"
 
 kubernetes:
-  # Namespace hébergeant tous les sites gérés
+  # Namespace hosting all managed sites
   namespace: "mssf"
-  # Image servant les fichiers statiques
+  # Image serving the static files
   site_image: "nginx:alpine"
-  # IP du node k3s exposant les NodePorts (base des URLs retournées)
+  # IP of the k3s node exposing the NodePorts (base of the returned URLs)
   node_ip: "192.0.2.10"   # your k8s node IP (RFC 5737 example address)
-  # Taille max du HTML soumis (octets)
+  # Max size of submitted HTML (bytes)
   max_html_bytes: 900000
 
-# Environnement utilisé quand une requête n'en précise pas.
+# Environment used when a request does not specify one.
 default_environment: k3s-local
 
-# Cibles de déploiement disponibles (host-agnostic : kubernetes / vps).
+# Available deployment targets (host-agnostic: kubernetes / vps).
 environments:
   k3s-local:
     type: kubernetes
-    # kubeconfig: ~/.kube/config   # optionnel, pour un cluster k8s distant
-    # context: ""                  # optionnel, pour cibler un contexte précis
+    # kubeconfig: ~/.kube/config   # optional, for a remote k8s cluster
+    # context: ""                  # optional, to target a specific context
   vps-ovh:
     type: vps
     host: "203.0.113.10"        # target VPS/VM/bare-metal host (RFC 5737)
     user: deploy
     webroot: /var/www/on-internet
-    identity_file: "~/.ssh/id_on-internet"   # clé SSH dédiée, SANS passphrase (BatchMode)
+    identity_file: "~/.ssh/<deploy-key>"   # dedicated SSH key, no passphrase (BatchMode)
     subdomain_base: "example.com"    # -> final URL https://<site>.example.com
-    # Alternative sans certificat wildcard : les sites en routes du domaine
-    # principal (https://<domaine>/<site>/), prioritaire sur subdomain_base.
+    # Alternative without a wildcard certificate: sites as routes of the
+    # main domain (https://<domain>/<site>/), takes precedence over subdomain_base.
     # path_base: "https://example.com"
-    # Capacité (contrôle d'admission : le déploiement est refusé si dépassé)
+    # Capacity (admission control: deployment is refused when exceeded)
     # max_sites_per_host: 50
-    # min_free_disk_mb: 1024        # défaut : 1024
+    # min_free_disk_mb: 1024        # default: 1024
 
 auth:
-  # Durée de vie des tokens d'agents, en secondes (défaut : 90 jours).
-  # Aucun token n'est permanent : à l'expiration, l'agent doit être
-  # reconfiguré (rollout depuis la UI) ou repasser par le refresh OAuth.
+  # Lifetime of agent tokens, in seconds (default: 90 days).
+  # No token is permanent: on expiry, the agent must be
+  # reconfigured (rollout from the UI) or go through the OAuth refresh again.
   token_ttl_secs: 7776000
-  # Profils de quotas (ADR-0012) : nb max de sites + stockage object
-  # agrégé (Mo) PAR USER. Le profil par défaut s'applique aux users
-  # sans assignation explicite.
+  # Quota profiles (ADR-0012): max number of sites + aggregated object
+  # storage (MB) PER USER. The default profile applies to users
+  # without an explicit assignment.
   default_profile: basic
   profiles:
     - name: basic
-      max_sites_static: 5   # pages statiques (ADR-0013)
-      max_apps: 2           # conteneurs stateful : web + API + MCP
-      storage_mb: 50        # object storage agrégé (Mo)
+      max_sites_static: 5   # static pages (ADR-0013)
+      max_apps: 2           # stateful containers: web + API + MCP
+      storage_mb: 50        # aggregated object storage (MB)
   users:
-  # token_hash = "sha256$" + sha256 hex du token :
+  # token_hash = "sha256$" + sha256 hex of the token:
   #   printf '%s' "$TOKEN" | sha256sum
-  # Générer un token : openssl rand -hex 32
+  # Generate a token: openssl rand -hex 32
   - name: admin
-    token_hash: "sha256$<sha256-hex-du-token>"
+    token_hash: "sha256$<sha256-hex-of-token>"
     role: admin
-  - name: mon-agent
-    token_hash: "sha256$<sha256-hex-du-token>"
+  - name: my-agent
+    token_hash: "sha256$<sha256-hex-of-token>"
     role: user
 
 # Feedback (feature request / bug) posted as GitHub issues: exposed by

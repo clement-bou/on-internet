@@ -63,7 +63,7 @@ fn norm_origin(scheme: &str, authority: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Sous-commandes IaC : on-internet apply -f sites.yaml [--dry-run] [--prune]
+    // IaC subcommands: on-internet apply -f sites.yaml [--dry-run] [--prune]
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("apply") {
         let opts = cli::parse_args(&args[2..])?;
@@ -87,29 +87,29 @@ async fn main() -> Result<()> {
         let _ = CSRF_SECRET.set(authx::derived_csrf_key(&secret));
     }
 
-    // Seam d'auth : seule la méthode "local" est implémentée. Refuser
-    // explicitement les autres plutôt que les ignorer en silence.
+    // Auth seam: only the "local" method is implemented. Refuse
+    // the others explicitly rather than ignoring them silently.
     match cfg.read().expect("lock config").auth.method.as_str() {
         "local" => {}
         other => anyhow::bail!(
-            "auth.method = {other:?} : backend non implémenté (actuellement : local ; à venir : oidc, ldap)"
+            "auth.method = {other:?} : backend not implemented (currently: local ; upcoming: oidc, ldap)"
         ),
     }
 
-    // Bootstrap : admin initial si aucun user, migration des tokens legacy
-    // (token_hash -> tokens[]), et secret de session auto-généré.
+    // Bootstrap: initial admin if no user, legacy token migration
+    // (token_hash -> tokens[]), and auto-generated session secret.
     {
         let mut c = cfg.write().expect("lock config");
         let mut changed = false;
         let token_ttl = c.auth.token_ttl_secs;
-        // Profils (ADR-0012) : un déploiement pré-profils retombe sur le
-        // profil par défaut « basic » (5 sites / 50 Mo).
+        // Profiles (ADR-0012): a pre-profiles deployment falls back to the
+        // default "basic" profile (5 sites / 50 MB).
         if c.auth.profiles.is_empty() {
             c.auth.profiles = store::default_profiles_pub();
             changed = true;
         }
-        // Migration ADR-0013 : un profil v1 (max_sites seul, lu via alias)
-        // reçoit le quota d'apps par défaut de « basic » s'il n'en a pas.
+        // ADR-0013 migration: a v1 profile (max_sites only, read via alias)
+        // gets the default app quota of "basic" if it has none.
         // E5 (#28): same migration for the secrets quota (ADR-0024 §7).
         for p in &mut c.auth.profiles {
             if p.max_apps.is_none() && p.max_sites_static.is_some() {
@@ -127,15 +127,15 @@ async fn main() -> Result<()> {
         }
         if c.auth.users.is_empty() {
             let token = authx::generate_token();
-            // Connexion humaine dès la première minute (ADR-0003) : l'admin
-            // naît avec un MOT DE PASSE généré (argon2), écrit une seule fois
-            // dans un fichier 0600 — jamais dans les logs. Le token reste
-            // pour les premiers appels API/MCP et l'harnais e2e.
+            // Human login from the first minute (ADR-0003): the admin
+            // is born with a generated PASSWORD (argon2), written once
+            // in a 0600 file — never in the logs. The token stays
+            // for the first API/MCP calls and the e2e harness.
             let password = authx::generate_bootstrap_password();
             let password_hash = match authx::hash_password(&password) {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!("bootstrap admin : hash du mot de passe impossible: {e}");
+                    eprintln!("bootstrap admin: password hash failed: {e}");
                     String::new()
                 }
             };
@@ -180,22 +180,22 @@ async fn main() -> Result<()> {
 
             });
             changed = true;
-            // Ni le token ni le mot de passe ne sont jamais loggés (journald
-            // est lisible par le groupe adm) : chacun est écrit une seule
-            // fois dans un fichier 0600.
+            // Neither the token nor the password is ever logged (journald
+            // is readable by the adm group): each is written only
+            // once in a 0600 file.
             let bootstrap_path = format!("{config_path}.bootstrap-token");
             if let Err(e) = store::write_private(&bootstrap_path, &format!("{token}\n")) {
-                tracing::warn!("écriture du token bootstrap: {e}");
+                tracing::warn!("writing the bootstrap token: {e}");
             }
             let password_path = format!("{config_path}.bootstrap-password");
             if let Err(e) = store::write_private(&password_path, &format!("{password}\n")) {
-                tracing::warn!("écriture du mot de passe bootstrap: {e}");
+                tracing::warn!("writing the bootstrap password: {e}");
             }
             eprintln!("\n==========================================");
             eprintln!("ADMIN BOOTSTRAP");
-            eprintln!("Identifiants admin (écrits une seule fois dans des fichiers 0600) :");
-            eprintln!("  utilisateur : admin");
-            eprintln!("  mot de passe: {password_path}");
+            eprintln!("Admin credentials (written once to 0600 files):");
+            eprintln!("  user: admin");
+            eprintln!("  password: {password_path}");
             eprintln!("  token API/MCP: {bootstrap_path}");
             eprintln!("You MUST change this password at the first login (forced: every other action stays blocked until then, #21).");
             eprintln!("==========================================\n");
@@ -214,9 +214,9 @@ async fn main() -> Result<()> {
 });
                 changed = true;
             }
-            // Fin de vie rétroactive (issue #11) : tout token sans date
-            // (créé avant le TTL) en reçoit une selon son âge RÉEL — les
-            // tokens anciens meurent dès le boot, pas dans 90 jours.
+            // Retroactive end of life (issue #11): any token without a date
+            // (created before the TTL) gets one based on its REAL age —
+            // old tokens die at boot, not in 90 days.
             for tok in &mut user.tokens {
                 if tok.expires_at.is_none() {
                     tok.expires_at = Some(authx::AuthToken::expiry_from(
@@ -227,12 +227,12 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        // Backend de stockage (ADR-0011) : "hosted" est implémenté (Garage
-    // sur le VPS, quotas natifs) ; tout autre valeur est refusée au boot —
-    // jamais d'option silencieusement ignorée.
+        // Storage backend (ADR-0011): "hosted" is implemented (Garage
+    // on the VPS, native quotas); any other value is rejected at boot —
+    // no option silently ignored.
     if !c.storage.backend.is_empty() && c.storage.backend != "hosted" {
         eprintln!(
-            "backend de stockage non supporté : {} (implémenté : hosted)",
+            "unsupported storage backend: {} (implemented: hosted)",
             c.storage.backend
         );
         std::process::exit(1);
@@ -261,8 +261,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Client kube et namespace uniquement si un environnement kubernetes est configuré
-    // (une instance VPS-only n'a pas besoin de kubeconfig).
+    // Kube client and namespace only if a kubernetes environment is configured
+    // (a VPS-only instance does not need a kubeconfig).
     let has_kubernetes_env = cfg
         .read()
         .expect("lock config")
@@ -302,7 +302,7 @@ async fn main() -> Result<()> {
         ));
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!("on-internet écoute sur {listen} (UI : http://{listen}/)");
+    tracing::info!("on-internet listening on {listen} (UI: http://{listen}/)");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.expect("signal ctrl_c");
@@ -351,7 +351,7 @@ async fn namespace_origin_guard(
     next.run(req).await
 }
 
-/// En-têtes de sécurité sur toutes les réponses (anti-clickjacking + nosniff).
+/// Security headers on all responses (anti-clickjacking + nosniff).
 /// True when the origin shares the registrable domain of the public URL
 /// (e.g. https://site.on-internet.cloud shares on-internet.cloud with
 /// https://api.on-internet.cloud).
@@ -370,10 +370,10 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
     let label = host.split('.').next().unwrap_or("").to_ascii_lowercase();
     let platform_host = domain::RESERVED_NAMESPACES.contains(&label.as_str());
     if path == "/home" && !platform_host {
-        // Le dashboard est embarqué en iframe dans l'onglet Home du panel,
-        // servi sur api.<domaine> ET <user>.<domaine> : autoriser le same-site.
-        // frame-ancestors (CSP) prime sur X-Frame-Options dans les navigateurs
-        // modernes ; on retire XFO ici car il ne sait pas faire de wildcard.
+        // The dashboard is embedded as an iframe in the panel's Home tab,
+        // served on api.<domain> AND <user>.<domain>: allow same-site.
+        // frame-ancestors (CSP) takes precedence over X-Frame-Options in
+        // modern browsers; we drop XFO here since it cannot do wildcards.
         let registrable = host
             .rsplitn(3, '.')
             .take(2)
@@ -534,7 +534,7 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
 
         if !same_origin || !origin_ok {
             tracing::warn!(
-                "csrf_guard: requête bloquée sur {path} (sec-fetch-site={sec_fetch_site:?}, origin={:?})",
+                "csrf_guard: request blocked on {path} (sec-fetch-site={sec_fetch_site:?}, origin={:?})",
                 req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok())
             );
             return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();

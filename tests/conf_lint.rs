@@ -1,69 +1,69 @@
-//! Lint de la conf nginx template (deploy/nginx/on-internet-subdomains.conf).
+//! Lint of the nginx config template (deploy/nginx/on-internet-subdomains.conf).
 //!
-//! Raison d'être : le bug du 2026-10-31 — deux régressions de la couche
-//! nginx (Content-Length vide → 400 hyper ; include/pbloc proxy des apps
-//! perdus) sont passées au travers de TOUTE la suite e2e parce qu'elle
-//! teste la plateforme, jamais nginx. Ces assertions verrouillent les
-//! invariants critiques du template au niveau du CI.
+//! Rationale: the 2026-10-31 bug — two nginx-layer regressions (empty
+//! Content-Length → 400 hyper ; lost app proxy include/block) slipped
+//! through the WHOLE e2e suite because it tests the platform, never
+//! nginx. These assertions lock the template's critical invariants at
+//! CI level.
 
 const CONF: &str = include_str!("../deploy/nginx/on-internet-subdomains.conf");
 
 #[test]
 fn no_empty_content_length_in_auth_subrequests() {
-    // hyper (>= récent) rejette « Content-Length: » avec valeur vide par 400 :
-    // la sous-requête d'auth échoue → TOUT est refusé (même public).
+    // hyper (>= recent) rejects « Content-Length: » with an empty value by 400:
+    // the auth subrequest fails → EVERYTHING is refused (even public).
     assert!(
         !CONF.contains("proxy_set_header Content-Length \"\";"),
-        "Content-Length vide interdit : utiliser \"0\""
+        "empty Content-Length forbidden: use \"0\""
     );
     assert_eq!(
         CONF.matches("proxy_set_header Content-Length \"0\";").count(),
         4,
-        "4 sous-requêtes internes (_site_auth, _site_auth_bearer, _ns_auth, __oi_denied) attendues avec Content-Length \"0\""
+        "4 internal subrequests (_site_auth, _site_auth_bearer, _ns_auth, __oi_denied) expected with Content-Length \"0\""
     );
 }
 
 #[test]
 fn apps_map_include_present() {
-    // Sans cet include, $app_upstream est inconnu → nginx -t échoue, ou
-    // (si retiré avec le bloc) les apps ne sont plus proxifiées.
+    // Without this include, $app_upstream is unknown → nginx -t fails, or
+    // (if removed with the block) the apps are no longer proxied.
     assert!(
         CONF.contains("include /etc/nginx/on-internet-apps.map;"),
-        "l'include de la map des upstreams d'apps est requis"
+        "the apps upstream map include is required"
     );
 }
 
 #[test]
 fn app_proxy_block_present_in_root_location() {
-    // Le bloc if($app_upstream) dans location / proxifie les kind=app.
-    // 2e occurrence : le bloc :80 (redirect) précède celui du serveur 443.
+    // The if($app_upstream) block in location / proxies kind=app.
+    // 2nd occurrence: the :80 block (redirect) precedes the 443 server one.
     let root = CONF
         .split("location / {")
         .nth(2)
-        .expect("location / du serveur 443 présent");
+        .expect("location / of the 443 server present");
     let root = root.split("location = /__oi_denied").next().unwrap();
     assert!(
         root.contains("if ($app_upstream != \"\")"),
-        "le bloc proxy des apps doit exister dans location /"
+        "the apps proxy block must exist in location /"
     );
     assert!(
         root.contains("proxy_pass http://$app_upstream;"),
-        "proxy_pass vers l'upstream d'app requis"
+        "proxy_pass to the app upstream required"
     );
     assert!(
         root.contains("auth_request /_site_auth;"),
-        "auth_request requis dans location /"
+        "auth_request required in location /"
     );
     assert!(
         root.contains("error_page 403 = /__oi_denied;"),
-        "error_page 403 → interstitial requis"
+        "error_page 403 → interstitial required"
     );
 }
 
 #[test]
 fn mcp_bearer_endpoint_wired() {
-    // /<site>/mcp exige un bearer (ADR-0013) via _site_auth_bearer,
-    // et le 401 est rendu en JSON (@mcp_401).
+    // /<site>/mcp requires a bearer (ADR-0013) via _site_auth_bearer,
+    // and the 401 is rendered as JSON (@mcp_401).
     assert!(CONF.contains("location = /_site_auth_bearer"));
     assert!(CONF.contains("auth_request /_site_auth_bearer;"));
     assert!(CONF.contains("location @mcp_401"));
@@ -72,17 +72,17 @@ fn mcp_bearer_endpoint_wired() {
 
 #[test]
 fn internal_secret_placeholder() {
-    // install.sh substitue le secret ; le template ne doit JAMAIS le
-    // contenir en dur.
+    // install.sh substitutes the secret; the template must NEVER
+    // contain it in plaintext.
     assert!(CONF.contains("__INTERNAL_AUTH_SECRET__"));
     assert!(!CONF.contains("X-OI-Internal-Auth \"6929"));
 }
 
 #[test]
 fn home_dashboard_root_wired() {
-    // ADR-0016 (révisé 2026-11-01) : la racine du namespace sert le
-    // DASHBOARD /home en page entière, guardé par /_ns_auth. Le panel à
-    // onglets reste sur /panel (page de login + gestion user-scope).
+    // ADR-0016 (revised 2026-11-01): the namespace root serves the
+    // DASHBOARD /home as a full page, guarded by /_ns_auth. The tabbed
+    // panel stays on /panel (login page + user-scope management).
     assert!(CONF.contains("location = / {\n        auth_request /_ns_auth;\n        error_page 403 = /__oi_denied;\n        proxy_pass http://127.0.0.1:8180/home?user=$ns_user;"));
     assert!(CONF.contains("location = /panel {"));
     assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/panel?user=$ns_user;"));
@@ -94,8 +94,8 @@ fn home_dashboard_root_wired() {
 
 #[test]
 fn apex_entry_wired() {
-    // L'apex est la porte d'entrée publique : login (/ -> /panel), magic
-    // links (/auth/), endpoint MCP canonique (/mcp) ; le reste -> admin.
+    // The apex is the public entry point: login (/ -> /panel), magic
+    // links (/auth/), canonical MCP endpoint (/mcp); the rest -> admin.
     // E1 phase 3 (#53): the apex root now proxies to /vitrine — the public
     // vitrine for anonymous visitors, the user panel shell when logged in.
     let apex = include_str!("../deploy/nginx/on-internet-apex.conf");
@@ -108,24 +108,24 @@ fn apex_entry_wired() {
     assert!(apex.contains("location = /mcp/.well-known/oauth-authorization-server {"));
     assert!(apex.contains("location /oauth/ {"));
     assert!(apex.contains("return 301 https://admin.on-internet.cloud$request_uri;"));
-    assert!(!apex.contains("api.on-internet.cloud"), "plus de référence à l'hôte décommissionné");
+    assert!(!apex.contains("api.on-internet.cloud"), "no more reference to the decommissioned host");
 }
 
 #[test]
 fn subdomains_oauth_discovery_wired() {
-    // Apps MCP hébergées : le client découvre l'AS (apex) depuis le
-    // sous-domaine user et déroule le même flow OAuth que la plateforme.
+    // Hosted MCP apps: the client discovers the AS (apex) from the
+    // user subdomain and runs the same OAuth flow as the platform.
     assert!(CONF.contains("location = /.well-known/oauth-protected-resource {"));
     assert!(CONF.contains("proxy_pass http://127.0.0.1:8180/.well-known/oauth-protected-resource;"));
     assert!(CONF.contains("location = /.well-known/oauth-authorization-server {"));
 }
 
-/// #31 (incident prod 2026-11-01) : `podman network rm -f` sur le réseau
-/// d'une app SIGTERM oi-garage s'il y est connecté (ensure_net le connecte
-/// à chaque déploiement) → l'unité systemd le recrée SANS ses attachements
-/// → S3 down pour toutes les apps. Invariant : tout `network rm -f` dans le
-/// provider VPS est PRÉCÉDÉ d'un `network disconnect <net> oi-garage` sur
-/// la même commande, et ensure_net self-heal Garage sur tous les réseaux.
+/// #31 (prod incident 2026-11-01): `podman network rm -f` on an app's network
+/// SIGTERMs oi-garage if it is connected to it (ensure_net connects it
+/// at every deploy) → the systemd unit recreates it WITHOUT its attachments
+/// → S3 down for all apps. Invariant: every `network rm -f` in the
+/// VPS provider is PRECEDED by a `network disconnect <net> oi-garage` in
+/// the same command, and ensure_net self-heals Garage on all networks.
 const VPS_SRC: &str = include_str!("../src/providers/vps.rs");
 
 #[test]
@@ -133,7 +133,7 @@ fn network_rm_always_disconnects_garage() {
     for line in VPS_SRC.lines().filter(|l| l.contains("network rm -f")) {
         assert!(
             line.contains("network disconnect") && line.contains("oi-garage"),
-            "#31 : network rm -f sans débrancher Garage d'abord : {line}"
+            "#31: network rm -f without disconnecting Garage first: {line}"
         );
     }
 }
@@ -142,25 +142,25 @@ fn network_rm_always_disconnects_garage() {
 fn ensure_net_self_heals_garage_on_all_app_networks() {
     assert!(
         VPS_SRC.contains("grep '^oi-net-'"),
-        "#31 : ensure_net doit reconnecter Garage à tous les réseaux d'apps (self-heal)"
+        "#31: ensure_net must reconnect Garage to all app networks (self-heal)"
     );
 }
 
-/// Refonte panel admin (2026-11-03) : la navigation est une sidebar à 5
-/// pages, plus d'onglets horizontaux. Verrouille la structure.
+/// Admin panel redesign (2026-11-03): navigation is a 5-page sidebar,
+/// no more horizontal tabs. Locks the structure.
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const VITRINE_HTML: &str = include_str!("../ui/vitrine.html");
 
 #[test]
 fn admin_panel_sidebar_structure() {
     for id in ["id=\"nav\"", "id=\"page-sites\"", "id=\"page-users\"", "id=\"page-resources\"", "id=\"page-settings\"", "id=\"page-account\"", "id=\"nav-resources-btn\"", "id=\"nav-settings-btn\""] {
-        assert!(INDEX_HTML.contains(id), "manque dans index.html: {id}");
+        assert!(INDEX_HTML.contains(id), "missing from index.html: {id}");
     }
-    assert!(!INDEX_HTML.contains("id=\"tabs\""), "plus d'onglets horizontaux");
-    // le bouton reset mdp par user doit survivre à la restructure
-    assert!(INDEX_HTML.contains("data-ureset"), "bouton reset password par user disparu");
-    // placeholders « bientôt » dans les réglages
-    assert!(INDEX_HTML.contains("setup_coming_soon"), "placeholders setup manquants");
+    assert!(!INDEX_HTML.contains("id=\"tabs\""), "no more horizontal tabs");
+    // the per-user password reset button must survive the restructure
+    assert!(INDEX_HTML.contains("data-ureset"), "per-user password reset button disappeared");
+    // "coming soon" placeholders in the settings
+    assert!(INDEX_HTML.contains("setup_coming_soon"), "setup placeholders missing");
 }
 
 const APEX_CONF: &str = include_str!("../deploy/nginx/on-internet-apex.conf");
@@ -184,9 +184,9 @@ fn apex_vitrine_and_panel_phase3_structure() {
     assert!(INDEX_HTML.contains("ONBOARD.view === 'grid'"), "agent-grid step must re-render on language switch");
 }
 
-/// Les fichiers i18n sont des Object.assign/I18N mergés à la main : une
-/// virgule oubliée casse TOUT le fichier (libellés bruts, bug 2026-11-04).
-/// Verrouille l'équilibre des accolades + la présence des clés récentes.
+/// The i18n files are hand-merged Object.assign/I18N: one
+/// forgotten comma breaks the WHOLE file (raw labels, bug 2026-11-04).
+/// Locks brace balance + the presence of recent keys.
 #[test]
 fn i18n_files_balanced_and_complete() {
     let files = [
@@ -195,23 +195,23 @@ fn i18n_files_balanced_and_complete() {
         ("../ui/i18n-c.js", include_str!("../ui/i18n-c.js")),
     ];
     for (f, s) in files {
-        assert_eq!(s.matches('{').count(), s.matches('}').count(), "accolades déséquilibrées dans {f}");
+        assert_eq!(s.matches('{').count(), s.matches('}').count(), "unbalanced braces in {f}");
     }
     let c = include_str!("../ui/i18n-c.js");
-    assert_eq!(c.matches("redeploy_btn").count(), 12, "redeploy_btn présent 12x dans i18n-c.js");
+    assert_eq!(c.matches("redeploy_btn").count(), 12, "redeploy_btn present 12x in i18n-c.js");
     let a = include_str!("../ui/i18n-a.js");
-    assert_eq!(a.matches("nav_resources").count(), 12, "nav_resources présent 12x dans i18n-a.js");
-    assert_eq!(a.matches("reset_done_title").count(), 12, "reset_done_title présent 12x dans i18n-a.js");
-    assert_eq!(a.matches("continue_btn").count(), 12, "continue_btn présent 12x dans i18n-a.js");
+    assert_eq!(a.matches("nav_resources").count(), 12, "nav_resources present 12x in i18n-a.js");
+    assert_eq!(a.matches("reset_done_title").count(), 12, "reset_done_title present 12x in i18n-a.js");
+    assert_eq!(a.matches("continue_btn").count(), 12, "continue_btn present 12x in i18n-a.js");
 }
 
-/// Toute clé utilisée par l'UI (data-i18n="..." ou t('...')) doit exister
-/// dans au moins un fichier i18n — sinon elle s'affiche brute (bug labels
-/// non traduits sur /auth/accept, 2026-11-04). t() retombe sur I18N.en :
-/// une clé absente du bloc en s'affiche BRUTE (nom de variable) pour toute
-/// langue, fr excepté si la clé n'existe qu'en fr (bug 2026-11-04 :
-/// 24 clés shares/defaults/username uniquement en fr). On exige donc que
-/// chaque clé utilisée par index.html ET home.html existe dans un bloc en.
+/// Every key used by the UI (data-i18n="..." or t('...')) must exist
+/// in at least one i18n file — otherwise it renders raw (untranslated labels
+/// bug on /auth/accept, 2026-11-04). t() falls back to I18N.en:
+/// a key missing from the en block renders RAW (variable name) for every
+/// language, except fr if the key only exists in fr (bug 2026-11-04:
+/// 24 shares/defaults/username keys only in fr). We therefore require that
+/// every key used by index.html AND home.html exists in an en block.
 #[test]
 fn i18n_keys_used_by_ui_exist() {
     fn ui_keys(html: &str) -> Vec<String> {
@@ -219,16 +219,16 @@ fn i18n_keys_used_by_ui_exist() {
         let mut rest = html;
         while let Some(p) = rest.find("data-i18n=\"") {
             let after = &rest[p + 11..];
-            let end = after.find('"').expect("data-i18n sans fermeture");
+            let end = after.find('"').expect("data-i18n without closing quote");
             keys.push(after[..end].to_string());
             rest = &after[end + 1..];
         }
-        // data-i18n-placeholder="…" (index.html) et data-i18n-ph="…" (home.html)
+        // data-i18n-placeholder="…" (index.html) and data-i18n-ph="…" (home.html)
         for attr in ["data-i18n-placeholder=\"", "data-i18n-ph=\""] {
             let mut rest = html;
             while let Some(p) = rest.find(attr) {
                 let after = &rest[p + attr.len()..];
-                let end = after.find('"').expect("placeholder sans fermeture");
+                let end = after.find('"').expect("placeholder without closing quote");
                 keys.push(after[..end].to_string());
                 rest = &after[end + 1..];
             }
@@ -250,14 +250,14 @@ fn i18n_keys_used_by_ui_exist() {
         keys.dedup();
         keys
     }
-    // concatène le contenu de TOUS les blocs `en: { ... }` de chaque fichier
-    // (accolades équilibrées par i18n_files_balanced_and_complete).
+    // concatenates the content of ALL `en: { ... }` blocks of each file
+    // (braces balanced by i18n_files_balanced_and_complete).
     fn en_blocks(files: &[&str]) -> String {
         let mut out = String::new();
         for &f in files {
             let mut rest: &str = f;
-            // bloc en uniquement en tête de ligne ("\n  en: {") — sinon on
-            // matcherait "token: {", "open: {"…
+            // en block only at line start ("\n  en: {") — otherwise we
+            // would match "token: {", "open: {"…
             while let Some(off) = rest.find("\n  en: {") {
                 let start = off + 1;
                 let sub = &rest[start..];
@@ -295,7 +295,7 @@ fn i18n_keys_used_by_ui_exist() {
         .cloned()
         .collect();
     missing.sort();
-    assert!(missing.is_empty(), "clés utilisées par l'UI mais absentes du bloc en (affichage brut garanti): {missing:?}");
+    assert!(missing.is_empty(), "keys used by the UI but missing from the en block (raw display guaranteed): {missing:?}");
 }
 
 /// Parse guard for the hand-merged i18n files (goldfish review of PR #62, F1):

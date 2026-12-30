@@ -1,4 +1,4 @@
-# Manifest IaC — état désiré des sites
+# IaC manifest — desired state of the sites
 sites:
   - name: iac-landing
     environment: k3s-local

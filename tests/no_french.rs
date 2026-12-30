@@ -8,7 +8,18 @@
 //!
 //! Detection: accented Latin characters, plus a list of unambiguous French
 //! words (word-boundary matched, ambiguous short words like "or"/"y"/"a"
-//! excluded on purpose).
+//! excluded on purpose). A line carrying an explicit `no_french: allow`
+//! comment is exempt in both tests (legitimate cases, e.g. server-rendered
+//! lang_fr branches or a test feeding French input on purpose).
+//!
+//! On top of that diff ratchet, a second test scans the WHOLE tracked tree:
+//! French accented letters may not come back in comments or strings outside
+//! `ui/i18n-*.js`, in any tracked .rs/.sh/.py/.html/.js/.conf/.yaml/.toml
+//! file. Accented letters are a cheap, low-false-positive signal (unlike bare
+//! words such as "le"/"de", which also occur in English when split on
+//! punctuation). A line may opt out explicitly with a `no_french: allow`
+//! comment, e.g. a test that feeds French input on purpose; each remaining
+//! hit is reported as file:line.
 
 use std::path::Path;
 use std::process::Command;
@@ -116,7 +127,7 @@ fn no_french_outside_ui_language_versions() {
             continue;
         }
         for line in added_lines(&baseline, &f) {
-            if contains_french(&line) {
+            if !line.contains(ESCAPE_HATCH) && contains_french(&line) {
                 offenders.push(format!("{f}: {}", line.trim()));
             }
         }
@@ -125,6 +136,64 @@ fn no_french_outside_ui_language_versions() {
     assert!(
         offenders.is_empty(),
         "French text outside ui/i18n-* (baseline {baseline}):\n{}",
+        offenders.join("\n")
+    );
+}
+
+// --- Full-tree accent ratchet (PUB-3 pre-public ratchet) -------------------
+//
+// French accented letters in tracked source files outside ui/i18n-*.js.
+// Extension test: any dot component of the file name, so config.yaml.example
+// counts as .yaml and i18n-a.js counts as .js (then excluded by the ui rule).
+const FRENCH_ACCENTS: &str = "àâäéèêëîïôöùûüçœæÀÂÄÉÈÊËÎÏÔÖÙÛÜÇŒÆ";
+const SCANNED_EXTS: &[&str] = &["rs", "sh", "py", "html", "js", "conf", "yaml", "yml", "toml", "md", "css"];
+const ESCAPE_HATCH: &str = "no_french: allow";
+
+fn is_scanned_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut parts = name.split('.');
+    parts.next(); // file stem
+    parts.any(|ext| SCANNED_EXTS.contains(&ext))
+}
+
+fn has_french_accent(line: &str) -> bool {
+    line.chars().any(|c| FRENCH_ACCENTS.contains(c))
+}
+
+#[test]
+fn no_french_accents_anywhere_outside_ui_language_versions() {
+    let listed = git(&["ls-files"]).unwrap_or_default();
+    let mut offenders: Vec<String> = Vec::new();
+    for f in listed.lines() {
+        if f.starts_with("target/")
+            || f.starts_with(".git/")
+            || is_ui_language_version(f)
+            || f == "tests/no_french.rs"
+            || !is_scanned_file(f)
+        {
+            continue;
+        }
+        let content = match std::fs::read_to_string(f) {
+            Ok(c) => c,
+            Err(_) => continue, // not a text file we can read
+        };
+        if content.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains(ESCAPE_HATCH) {
+                continue;
+            }
+            if has_french_accent(line) {
+                offenders.push(format!("{}:{}: {}", f, idx + 1, line.trim()));
+            }
+        }
+    }
+    offenders.sort();
+    assert!(
+        offenders.is_empty(),
+        "French accented letters outside ui/i18n-*.js ({} hits; a legitimate line gets a `{ESCAPE_HATCH}` comment):\n{}",
+        offenders.len(),
         offenders.join("\n")
     );
 }
