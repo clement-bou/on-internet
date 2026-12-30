@@ -5,12 +5,12 @@
 //!   argv option), refuses group/world-readable token files, scenario
 //!   registry covers the spec ACs (acV3-acV8 + happy path), redaction, and
 //!   an offline --selftest mode (executed here when python3 is present).
-//! - .github/workflows/validation.yml: nightly schedule, self-hosted,
-//!   non-blocking (continue-on-error), always-uploaded report artifact,
-//!   drift tracking issue, and NO validator-token secret in CI.
+//! - PUB-1 (#139) acP7b: the nightly drift workflow (`validation.yml`) is
+//!   owned by the private on-internet-ops repo since PR-B deleted it from
+//!   this repo, so there is no workflow shape left to pin here any more.
 //! - AGENTS.md carries the section 3.4 validation lane.
 //! - doc-repo sibling artifacts (when ../on-internet-doc is present, as in
-//!   the local DoD; CI clones it via DOC_REPO_READ_PAT): spec EARS ACs,
+//!   the local DoD; the public CI never has the sibling, acP3): spec EARS ACs,
 //!   runbook, validations/TEMPLATE.md front-matter. doc_lint covers the
 //!   front-matter ratchet too; this test pins the F10-specific content.
 
@@ -20,7 +20,6 @@ use std::process::Command;
 const MCP_VAL: &str = include_str!("../scripts/validation/mcp_val.py");
 const UI_VAL: &str = include_str!("../scripts/validation/ui_val.md");
 const VAL_README: &str = include_str!("../scripts/validation/README.md");
-const WORKFLOW: &str = include_str!("../.github/workflows/validation.yml");
 const AGENTS: &str = include_str!("../AGENTS.md");
 
 #[test]
@@ -81,32 +80,6 @@ fn ui_val_driver_is_deterministic_asserts_only() {
     }
     assert!(VAL_README.contains("mcp_val.py") && VAL_README.contains("ui_val.md"),
         "scripts/validation/README.md must index both layers");
-}
-
-#[test]
-fn nightly_workflow_is_nonblocking_and_secretless() {
-    assert!(WORKFLOW.contains("schedule:"), "nightly schedule missing");
-    assert!(WORKFLOW.contains("cron:"), "cron entry missing");
-    assert!(WORKFLOW.contains("workflow_dispatch"), "manual dispatch missing");
-    assert!(WORKFLOW.contains("runs-on: [self-hosted, linux]"), "self-hosted runner required");
-    assert!(WORKFLOW.contains("continue-on-error: true"), "must be non-blocking");
-    assert!(WORKFLOW.contains("upload-artifact"), "report artifact missing");
-    assert!(WORKFLOW.contains("if: always()"), "artifact must upload even on failure");
-    assert!(WORKFLOW.contains("issues: write"), "drift tracking issue permission missing");
-    assert!(WORKFLOW.contains("gh issue"), "drift must be reported on an issue");
-    // drift probe set: healthz, TLS cert, /mcp unauth shape, nginx + service
-    for needle in ["healthz", "openssl s_client", "/mcp", "nginx -t", "is-active"] {
-        assert!(WORKFLOW.contains(needle), "workflow missing drift check: {needle}");
-    }
-    // NO validator token in CI: the nightly never authenticates to /mcp
-    assert!(!WORKFLOW.contains("OI_VAL_TOKEN"), "validator token must never appear in CI");
-    assert!(WORKFLOW.contains("never authenticates to /mcp"),
-        "no-auth-in-CI note missing");
-    // round-1 redteam fix: the deploy ssh key written on the PERSISTENT
-    // self-hosted runner must be removed at job end (trap + cleanup step)
-    assert!(WORKFLOW.contains("trap 'rm -f"), "ssh-key trap missing");
-    assert!(WORKFLOW.contains("rm -f -- \"$HOME/.ssh/id_ed25519\""),
-        "ssh-key cleanup step missing");
 }
 
 #[test]

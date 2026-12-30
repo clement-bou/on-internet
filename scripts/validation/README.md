@@ -19,8 +19,9 @@ account + token lifecycle, owner steps):
   on the ADR-0014 preview slot else prod synthetic-only, deterministic
   asserts only (URL / accessibility-tree element / zero console errors /
   screenshots), LLM drives never judges.
-- Nightly drift on main: `../.github/workflows/validation.yml`
-  (non-blocking, no secrets in CI).
+- Nightly drift on main now lives in the private `clement-bou/on-internet-ops`
+  repo (`validation.yml` there, on its own runner instance — non-blocking,
+  no secrets in CI); PUB-1 PR-B deleted it from this repo.
 
 Never put a token, password, or secret-looking value in any file here, in a
 report, log, or PR. The validation session holds a secret plus untrusted

@@ -3,7 +3,7 @@ date: 2026-11-21
 author: clement-bou (owner decision)
 status: accepted
 supersedes: [AGENTS.md section 4 line "Merge = owner manual every time"]
-links: [issue #57, issue #56, ../on-internet-doc/ops/branch-protection-checklist.md, ../on-internet-doc/ops/deploy-gate-checklist.md, ../on-internet-doc/journal/2026-11-21-policy-change.md, ../on-internet-doc/journal/2026-11-21-deploy-gate-free-plan.md, ../on-internet/AGENTS.md, ../on-internet/.github/workflows/cd.yml]
+links: [issue #57, issue #56, ../on-internet-doc/ops/branch-protection-checklist.md, ../on-internet-doc/ops/deploy-gate-checklist.md, ../on-internet-doc/journal/2026-11-21-policy-change.md, ../on-internet-doc/journal/2026-11-21-deploy-gate-free-plan.md, ../on-internet/AGENTS.md]
 ---
 
 # ADR-0023 — Agent-autonomous merge; deploy owner-gated via GitHub protected environment
@@ -87,3 +87,12 @@ The merge rule of the Decision section is unchanged: agents MAY merge
 autonomously once CI green + required APPROVE reviews posted + spec-review
 order verified; agents MUST NOT deploy — on the free plan that is enforced
 mechanically by the workflow trigger, not by an environment reviewer.
+
+## Note 2026-12-30 — the deploy workflow left this repo
+
+PUB-1 PR-B (#147) deleted `.github/workflows/cd.yml` from this public repo:
+the deploy workflow now lives in the private `clement-bou/on-internet-ops`
+repo (owner-triggered `workflow_dispatch` only, on its own runner instance).
+Every `cd.yml` reference in the sections above is therefore historical — it
+describes the workflow as it was when this ADR was written, not a file that
+exists in this tree today.

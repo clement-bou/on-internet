@@ -96,9 +96,9 @@ $ scripts/dev-app.sh promote todo-app                   # prints the manual prod
   `http://127.0.0.2:<port>/<name>/` — byte-for-byte the request production
   nginx forwards (site path prefix included).
 - `promote` automates nothing toward production: it prints the owner-gated
-  path (deploy the same folder through the normal prod seams; `cd.yml` is
-  workflow_dispatch). The stack holds no production credential, so nothing
-  here can reach the VPS.
+  path (deploy the same folder through the normal prod seams; the `cd`
+  workflow in clement-bou/on-internet-ops is workflow_dispatch). The stack
+  holds no production credential, so nothing here can reach the VPS.
 - Warm redeploys are seconds to tens of seconds; the first deploy of a
   project pulls its base image (a one-off cost).
 
