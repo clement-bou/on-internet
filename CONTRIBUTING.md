@@ -11,7 +11,7 @@ or VPS).
   before you write code.
 - CI runs on GitHub-hosted runners; a maintainer approves the workflow run
   for first-time contributors.
-- Before opening a PR, run `cargo test --bin on-internet --test conf_lint --test no_french`
+- Before opening a PR, run `cargo test --bin on-internet --test conf_lint --test no_french --test public_ci_lint`
   and `cargo clippy`, and make sure both are green.
 
 ## Language

@@ -28,7 +28,13 @@
 //!   `runs-on` (missing, null or empty);
 //! - a top-level key is outside the known workflow keys, or a job key is
 //!   outside the known job keys (job keys are matched case-insensitively, so
-//!   `Permissions:`/`Runs-On:` cannot slip past as ignored case variants).
+//!   `Permissions:`/`Runs-On:` cannot slip past as ignored case variants);
+//! - two keys of the same mapping (workflow root or a job) are equal ignoring
+//!   ASCII case (`runs-on` + `Runs-On`): which one GitHub applies is then
+//!   ambiguous, so the lint fails instead of reading the first match;
+//! - a job's `environment` is not a plain string or a `name`/`url` mapping —
+//!   it carries no runner choice, but its shape is still validated, never
+//!   ignored.
 //!
 //! Every message cites "PUB-1 acP7".
 
@@ -89,6 +95,9 @@ fn lint(yaml_text: &str) -> Vec<String> {
             out.push(msg(&format!("unknown top-level key `{key}` (allowed: {})", ROOT_KEYS.join(", "))));
         }
     }
+    // PR-B r4 red-team: two root keys equal ignoring ASCII case are ambiguous
+    // (which one wins depends on the reader) — fail instead of guessing.
+    lint_duplicate_keys("top level", root, &mut out);
     lint_triggers(root, &mut out);
     lint_top_permissions(root, &mut out);
     let jobs = match root.get("jobs") {
@@ -109,11 +118,11 @@ fn lint(yaml_text: &str) -> Vec<String> {
             // PR-B r3: job keys are matched case-insensitively and unknown
             // keys fail closed, so `Permissions: write-all` or `Runs-On:` at
             // job level cannot slip past as an ignored case variant.
-            const JOB_KEYS: [&str; 19] = [
+            const JOB_KEYS: [&str; 20] = [
                 "name", "runs-on", "permissions", "uses", "needs", "if", "steps",
                 "env", "defaults", "timeout-minutes", "strategy", "matrix",
                 "container", "services", "continue-on-error", "outputs",
-                "secrets", "concurrency", "with",
+                "secrets", "concurrency", "with", "environment",
             ];
             for k in job.keys() {
                 let key = scalar_key(k);
@@ -124,6 +133,13 @@ fn lint(yaml_text: &str) -> Vec<String> {
                     )));
                 }
             }
+            // PR-B r4 red-team: `job_get` reads the FIRST case-insensitive
+            // match, so two job keys equal ignoring ASCII case (`runs-on` +
+            // `Runs-On`) would silently pick one — fail on the duplicate.
+            lint_duplicate_keys(&format!("job `{name}`"), job, &mut out);
+            // PR-B r4: `environment` is a valid job key and carries no
+            // runner choice, but its value is still validated fail-closed.
+            lint_environment(&name, job_get(job, "environment"), &mut out);
             // PR-B review F2: a reusable-workflow call lets the callee pick the
             // runner; a job without runs-on is never checked -> both rejected.
             if job_get(job, "uses").is_some() {
@@ -144,6 +160,55 @@ fn job_get<'a>(job: &'a Mapping, key: &str) -> Option<&'a Value> {
     job.iter()
         .find(|(k, _)| scalar_key(k).eq_ignore_ascii_case(key))
         .map(|(_, v)| v)
+}
+
+/// PR-B r4 red-team: two keys of the same mapping that are equal ignoring
+/// ASCII case (`runs-on` + `Runs-On`) are ambiguous — parsers and readers
+/// disagree on which one wins — so the lint fails instead of letting
+/// `job_get` read the first match.
+fn lint_duplicate_keys(scope: &str, m: &Mapping, out: &mut Vec<String>) {
+    let keys: Vec<&Value> = m.keys().collect();
+    for (i, k1) in keys.iter().enumerate() {
+        for k2 in &keys[i + 1..] {
+            let (a, b) = (scalar_key(k1), scalar_key(k2));
+            if a.eq_ignore_ascii_case(&b) {
+                out.push(msg(&format!(
+                    "{scope}: duplicate key `{a}` — `{a}` and `{b}` differ only by ASCII case, so which one applies is ambiguous"
+                )));
+            }
+        }
+    }
+}
+
+/// PR-B r4: `environment` is a valid GitHub job key and carries no runner
+/// choice, but its value is still validated fail-closed — a plain string
+/// (environment name) or a mapping of only scalar `name`/`url` entries;
+/// anything else is rejected, never ignored.
+fn lint_environment(job: &str, env: Option<&Value>, out: &mut Vec<String>) {
+    let Some(e) = env else { return };
+    match e {
+        Value::String(_) => {}
+        Value::Mapping(m) => {
+            for (k, v) in m {
+                let key = scalar_key(k);
+                if !key.eq_ignore_ascii_case("name") && !key.eq_ignore_ascii_case("url") {
+                    out.push(msg(&format!(
+                        "job `{job}`: `environment` mapping key `{key}` is not one of name/url"
+                    )));
+                }
+                if !matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null) {
+                    out.push(msg(&format!(
+                        "job `{job}`: `environment.{key}` must be a scalar, got {}",
+                        type_name(v)
+                    )));
+                }
+            }
+        }
+        other => out.push(msg(&format!(
+            "job `{job}`: `environment` must be a string or a name/url mapping, got {}",
+            type_name(other)
+        ))),
+    }
 }
 
 fn msg(m: &str) -> String {
@@ -437,7 +502,11 @@ fn real_workflow_files_are_clean() {
 fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read dir {}: {e}", dir.display()));
-    for entry in entries.flatten() {
+    for entry in entries {
+        // PR-B r4 N3: a directory entry that cannot be read must fail the
+        // ratchet, never be skipped — otherwise a workflow file could go
+        // unlinted while the suite stays green.
+        let entry = entry.unwrap_or_else(|e| panic!("cannot read entry in {}: {e}", dir.display()));
         let path = entry.path();
         if path.is_dir() {
             collect_yaml_files(&path, out);
@@ -627,9 +696,62 @@ fn fixture_job_write_all_fails() {
 
 #[test]
 fn fixture_merge_key_fails() {
-    let y = "name: fixture\non: push\npermissions:\n  contents: read\nbase: &base\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    permissions:\n      <<: *base\n    steps:\n      - run: echo ok\n";
+    // PR-B r4 N2: the merge key sits under the job's `defaults:` — an allowed
+    // key whose value nothing else lints — so the ONLY messages this fixture
+    // can produce are the two merge-key nets (raw `<<:` scan + parsed tree).
+    // Delete both nets and this fixture is clean, which is exactly what the
+    // all-messages assertion below proves.
+    let y = "name: fixture\non: push\npermissions:\n  contents: read\ndefaults: &base\n  run:\n    shell: bash\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    defaults:\n      <<: *base\n    steps:\n      - run: echo ok\n";
     let p = fails(y);
-    assert!(p.iter().any(|m| m.contains("<<")), "{p:?}");
+    assert_any(&p, "YAML merge key");
+    assert!(
+        p.iter().all(|m| m.contains("YAML merge key")),
+        "the fixture must fail BECAUSE of the merge key, got {p:?}"
+    );
+}
+
+#[test]
+fn fixture_duplicate_job_keys_differing_only_by_case_fail() {
+    // `job_get` reads the first match, so without the duplicate check this
+    // fixture would silently pass on the good `runs-on` and ignore `Runs-On`.
+    let y = BASE.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-24.04\n    Runs-On: [self-hosted]");
+    let p = fails(&y);
+    assert_any(&p, "duplicate key `runs-on`");
+}
+
+#[test]
+fn fixture_duplicate_root_keys_differing_only_by_case_fail() {
+    let y = BASE.replace(
+        "permissions:\n  contents: read",
+        "permissions:\n  contents: read\nPermissions:\n  contents: read",
+    );
+    let p = fails(&y);
+    assert_any(&p, "duplicate key `permissions`");
+}
+
+#[test]
+fn fixture_environment_key_is_validated_fail_closed() {
+    // valid shapes pass: a plain string, or a name/url mapping
+    let y = BASE.replace("    steps:", "    environment: production\n    steps:");
+    assert!(lint(&y).is_empty(), "{:?}", lint(&y));
+    let y = BASE.replace(
+        "    steps:",
+        "    environment:\n      name: production\n      url: https://example.invalid\n    steps:",
+    );
+    assert!(lint(&y).is_empty(), "{:?}", lint(&y));
+    // fail-closed on the value: a list, an unknown sub-key, a non-scalar sub-value
+    let y = BASE.replace("    steps:", "    environment: [production]\n    steps:");
+    assert_any(&fails(&y), "`environment` must be a string or a name/url mapping");
+    let y = BASE.replace(
+        "    steps:",
+        "    environment:\n      name: production\n      bogus: 1\n    steps:",
+    );
+    assert_any(&fails(&y), "not one of name/url");
+    let y = BASE.replace(
+        "    steps:",
+        "    environment:\n      name: [production]\n    steps:",
+    );
+    assert_any(&fails(&y), "must be a scalar");
 }
 
 #[test]
