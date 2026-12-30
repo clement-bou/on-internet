@@ -212,7 +212,7 @@ async fn create_site_impl(
             .await?;
             // Santé post-déploiement : un crash au démarrage échoue AVEC
             // les logs — jamais de faux succès suivi d'un 502 mystérieux.
-            app_healthcheck_or_logs(target.env, ns_user, name, port).await?;
+            app_healthcheck_or_logs(target.env, ns_user, name, port, s3_env).await?;
             let mut info = SiteInfo {
                 name: name.to_string(),
                 user: ns_user.to_string(),
@@ -538,7 +538,7 @@ async fn update_site_impl(
                 // Santé post-déploiement : crash au démarrage -> erreur AVEC les logs.
                 if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
                     if let Some(port) = m.app_port {
-                        app_healthcheck_or_logs(env, user, name, port).await?;
+                        app_healthcheck_or_logs(env, user, name, port, s3_env).await?;
                     }
                 }
                 return Ok(());
@@ -611,7 +611,7 @@ async fn redeploy_site_impl(
     crate::providers::vps::redeploy_app(env, user, name, s3_env).await?;
     if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
         if let Some(port) = m.app_port {
-            app_healthcheck_or_logs(env, user, name, port).await?;
+            app_healthcheck_or_logs(env, user, name, port, s3_env).await?;
         }
     }
     crate::access::invalidate_meta(&env_name, user, name);
@@ -1119,6 +1119,21 @@ pub async fn app_mcp_tools(
 }
 
 
+/// SEC-130 (#130): the credential pairs among an app's injected S3 env —
+/// the key material the platform granted THIS app, nothing else. Values
+/// only, key material only: the non-credential values (endpoint, region,
+/// bucket) stay readable in relayed logs, and the /run/secrets/S3_* file
+/// names are names, never values — an app printing its secret path stays
+/// understandable, an app echoing its key material does not.
+fn s3_credential_pairs(s3_env: Option<&[(String, String)]>) -> Vec<(String, String)> {
+    s3_env
+        .unwrap_or(&[])
+        .iter()
+        .filter(|(k, _)| k == "S3_ACCESS_KEY" || k == "S3_SECRET_KEY")
+        .cloned()
+        .collect()
+}
+
 /// Logs d'une app (debug des crashs) : kind=app requis, `podman logs
 /// --tail N`. Le complément d'app_tools pour diagnostiquer une app qui
 /// ne démarre pas.
@@ -1140,8 +1155,18 @@ pub async fn app_logs(
     let mut logs = crate::providers::vps::app_container_logs(env, user, name, tail).await?;
     // E5 (ac85): relayed app output is UNTRUSTED and may echo a granted
     // secret — redact every current granted value (raw + base64) before
-    // returning it to the agent.
-    logs = crate::secrets::with(|s| s.redact_for_site(user, name, &logs)).unwrap_or(logs);
+    // returning it to the agent. SEC-130 (#130): the same filter covers the
+    // S3 credential VALUES the platform injected into this app — resolved
+    // read-only (no minting) from the same source of truth the deploy
+    // path injects; an app echoing its S3_SECRET_KEY leaves only
+    // [redacted:S3_SECRET_KEY] behind, never the value.
+    let s3_creds = s3_credential_pairs(
+        crate::storage::existing_app_s3_env(cfg, user, name)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    logs = crate::secrets::with(|s| s.redact_for_site(user, name, &logs, &s3_creds)).unwrap_or(logs);
     // SEC-11/F7: container output is UNTRUSTED app/user content. Cap the
     // total payload at 16 KiB (keep the tail) with an explicit marker so
     // a hostile app cannot flood the agent context through log output.
@@ -1177,6 +1202,7 @@ pub async fn app_healthcheck_or_logs(
     user: &str,
     name: &str,
     port: u16,
+    s3_env: Option<&[(String, String)]>,
 ) -> Result<()> {
     for _ in 0..4 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1188,7 +1214,11 @@ pub async fn app_healthcheck_or_logs(
         .await
         .unwrap_or_default();
     // E5 (ac85): the deploy-failure log tail is redacted like app_logs.
-    let logs = crate::secrets::with(|s| s.redact_for_site(user, name, &logs)).unwrap_or(logs);
+    // SEC-130 (#130): with the very S3 pairs this deploy flow injects into
+    // the app (its own grant) — the error message carrying them is quoted
+    // in issues and reviews and must not outlive the app.
+    let s3_creds = s3_credential_pairs(s3_env);
+    let logs = crate::secrets::with(|s| s.redact_for_site(user, name, &logs, &s3_creds)).unwrap_or(logs);
     Err(anyhow!(
         "l'app ne repond pas sur son port apres le deploiement (crash au demarrage ?) - logs du conteneur :\n{logs}"
     ))
@@ -1730,4 +1760,31 @@ pub async fn purge_user_secrets(cfg: &Config, owner: &str) -> (Vec<crate::secret
         }
     }
     crate::secrets::with_mut(|s| s.purge_user(owner)).unwrap_or((Vec::new(), Vec::new()))
+}
+
+#[cfg(test)]
+mod sec130_tests {
+    /// SEC-130 (#130, ac208): only the key material of an app's injected
+    /// S3 env is handed to the redaction filter — the endpoint, region and
+    /// bucket values stay readable in relayed logs, and nothing matches
+    /// when the app holds no S3 grant.
+    #[test]
+    fn s3_credential_pairs_keeps_key_material_only() {
+        let s3_env = vec![
+            ("S3_ENDPOINT".to_string(), "http://oi-garage.dns.podman:3900".to_string()),
+            ("S3_ACCESS_KEY".to_string(), "GKfake0000000000aa".to_string()),
+            ("S3_SECRET_KEY".to_string(), "fakeSecret0123456789abcdef".to_string()),
+            ("S3_REGION".to_string(), "on-internet".to_string()),
+            ("S3_BUCKET".to_string(), "admin-app-data".to_string()),
+        ];
+        let pairs = super::s3_credential_pairs(Some(&s3_env));
+        let names: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, vec!["S3_ACCESS_KEY", "S3_SECRET_KEY"], "key material only: {pairs:?}");
+        assert!(
+            pairs.contains(&("S3_SECRET_KEY".to_string(), "fakeSecret0123456789abcdef".to_string())),
+            "the secret value is handed in: {pairs:?}"
+        );
+        assert!(super::s3_credential_pairs(None).is_empty(), "no grant -> nothing to redact");
+        assert!(super::s3_credential_pairs(Some(&[])).is_empty(), "empty env -> nothing to redact");
+    }
 }
