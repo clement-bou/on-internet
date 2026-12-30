@@ -280,9 +280,7 @@ pub(crate) async fn create_site(
             } else if msg.starts_with("invalid name") || msg.starts_with("unknown environment") {
                 // Validation errors: safe to return as-is.
                 Err((StatusCode::BAD_REQUEST, msg))
-            } else if msg.starts_with("dynamic apps")
-                || msg.starts_with("container build/run")
-            {
+            } else if msg.starts_with("container build/run") {
                 // kind=app (ADR-0011): actionable 422, not a 500 —
                 // the build message embeds the podman log tail
                 // so the agent can fix its delivery.
@@ -527,7 +525,6 @@ pub(crate) async fn convert_site(
             } else if msg.starts_with("upgrade to app")
                 || msg.starts_with("downgrade to static")
                 || msg.starts_with("unknown kind")
-                || msg.starts_with("conversion: site not found")
                 || msg.contains("project directory")
             {
                 Err((StatusCode::BAD_REQUEST, msg))
