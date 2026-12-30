@@ -6,7 +6,6 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
-
 ### Changed — landing page in five languages (PUB-5)
 - The landing page copy is translated into French, Spanish, German and
   Portuguese (browser language, or the new language menu in the nav;

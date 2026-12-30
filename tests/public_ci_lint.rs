@@ -5,9 +5,10 @@
 //! is the ratchet that stops us from re-adding one (or any other unsafe shape)
 //! by mistake. It parses every `*.yml`/`*.yaml` under `.github/workflows/`
 //! (comments are ignored by the YAML parser) and fails when:
-//! - any job's `runs-on` (string, list, or mapping with `labels`/`group`)
-//!   contains `self-hosted` or the label `framework`, or contains `${{` at all
-//!   (no dynamic runner selection on the public repo);
+//! - a job's `runs-on` is not exactly one of the hosted runner labels in
+//!   `HOSTED_RUNNERS` (today: `ubuntu-24.04`): any other label, any list, any
+//!   mapping (`labels:`/`group:`), and any `${{ }}` expression are rejected —
+//!   each of those shapes could select a self-hosted or dynamic runner;
 //! - any trigger key under `on:` is outside the acP5 allowlist
 //!   (push, pull_request, workflow_dispatch, schedule) — `on` may be a
 //!   string, a list or a mapping; serde_yaml may parse the bare key `on` as
@@ -16,14 +17,18 @@
 //! - the top-level `permissions` is anything but exactly `contents: read`, or
 //!   any permission value is `write`/`write-all` (a job may only add
 //!   pull-requests/issues/actions/contents, each `read`);
-//! - any mapping uses the YAML merge key `<<` (a raw scan of `<<:` outside
-//!   comments also fires inside a `run: |` body: fail-closed on purpose);
+//! - any mapping uses the YAML merge key `<<` (the parsed tree keeps `<<` as
+//!   a plain key and rejects it; a raw scan of `<<:` outside comments is a
+//!   second, fail-closed net — it also fires inside a `run: |` block body,
+//!   except on lines whose first non-space character is `#`, which
+//!   `strip_comment` drops);
 //! - any value carries a YAML tag (`!x`): GitHub ignores unknown tags while
 //!   the walks below would skip the tagged node;
 //! - a job calls a reusable workflow (job-level `uses:`), or has no usable
 //!   `runs-on` (missing, null or empty);
-//! - a top-level key is outside the known workflow keys (so a case variant
-//!   such as `Jobs:` cannot hide the job block from these rules).
+//! - a top-level key is outside the known workflow keys, or a job key is
+//!   outside the known job keys (job keys are matched case-insensitively, so
+//!   `Permissions:`/`Runs-On:` cannot slip past as ignored case variants).
 //!
 //! Every message cites "PUB-1 acP7".
 
@@ -37,6 +42,11 @@ const ALLOWED_TRIGGERS: [&str; 4] = ["push", "pull_request", "workflow_dispatch"
 /// job-level mapping REPLACES the top-level one, so a job that needs any extra
 /// scope must restate `contents: read` (only `read` values pass anyway).
 const ALLOWED_JOB_PERMISSIONS: [&str; 4] = ["pull-requests", "issues", "actions", "contents"];
+/// acP1a runner allowlist (PR-B r3): a job's `runs-on` must be exactly one of
+/// these GitHub-hosted labels. Any other label, a list, a mapping
+/// (`labels:`/`group:`) or a `${{ }}` expression can select a self-hosted or
+/// dynamic runner, so only the plain allowed scalar passes.
+const HOSTED_RUNNERS: [&str; 1] = ["ubuntu-24.04"];
 
 /// Lint one workflow file's YAML text. Pure function: returns one message per
 /// violation (empty = clean), each citing "PUB-1 acP7". A document that is not
@@ -96,18 +106,44 @@ fn lint(yaml_text: &str) -> Vec<String> {
                 out.push(msg(&format!("job `{name}` is not a mapping")));
                 continue;
             };
+            // PR-B r3: job keys are matched case-insensitively and unknown
+            // keys fail closed, so `Permissions: write-all` or `Runs-On:` at
+            // job level cannot slip past as an ignored case variant.
+            const JOB_KEYS: [&str; 19] = [
+                "name", "runs-on", "permissions", "uses", "needs", "if", "steps",
+                "env", "defaults", "timeout-minutes", "strategy", "matrix",
+                "container", "services", "continue-on-error", "outputs",
+                "secrets", "concurrency", "with",
+            ];
+            for k in job.keys() {
+                let key = scalar_key(k);
+                if !JOB_KEYS.iter().any(|allowed| allowed.eq_ignore_ascii_case(&key)) {
+                    out.push(msg(&format!(
+                        "job `{name}`: unknown job key `{key}` (allowed: {})",
+                        JOB_KEYS.join(", ")
+                    )));
+                }
+            }
             // PR-B review F2: a reusable-workflow call lets the callee pick the
             // runner; a job without runs-on is never checked -> both rejected.
-            if job.get("uses").is_some() {
+            if job_get(job, "uses").is_some() {
                 out.push(msg(&format!("job `{name}`: job-level `uses:` (reusable workflow) is not allowed in a public workflow")));
-            } else if job.get("runs-on").is_none() {
+            } else if job_get(job, "runs-on").is_none() {
                 out.push(msg(&format!("job `{name}`: missing `runs-on`")));
             }
-            lint_runs_on(&name, job.get("runs-on"), &mut out);
-            lint_job_permissions(&name, job.get("permissions"), &mut out);
+            lint_runs_on(&name, job_get(job, "runs-on"), &mut out);
+            lint_job_permissions(&name, job_get(job, "permissions"), &mut out);
         }
     }
     out
+}
+
+/// Case-insensitive job-key lookup: `Runs-On:` is `runs-on` (PR-B r3), never
+/// an ignored variant.
+fn job_get<'a>(job: &'a Mapping, key: &str) -> Option<&'a Value> {
+    job.iter()
+        .find(|(k, _)| scalar_key(k).eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
 }
 
 fn msg(m: &str) -> String {
@@ -189,31 +225,43 @@ fn lint_top_permissions(root: &Mapping, out: &mut Vec<String>) {
 
 fn lint_runs_on(job: &str, runs_on: Option<&Value>, out: &mut Vec<String>) {
     let Some(r) = runs_on else { return };
-    // string, list, or mapping (labels/group): check every scalar in it
     let mut scalars = Vec::new();
     collect_strings(r, &mut scalars);
     if scalars.is_empty() {
         out.push(msg(&format!("job `{job}`: missing `runs-on`")));
+        return;
     }
-    for s in scalars {
-        if s.contains("${{") {
-            out.push(msg(&format!(
-                "job `{job}`: runs-on `{s}` is a `${{ }}` expression — dynamic runner selection is forbidden on the public repo"
-            )));
-        }
-        if s.to_lowercase().contains("self-hosted") {
-            out.push(msg(&format!(
-                "job `{job}`: runs-on `{s}` references `self-hosted` — no self-hosted runner may be used on the public repo"
-            )));
-        }
-        for label in s.split(',') {
-            let label = label.trim().to_lowercase();
-            if label.contains("framework") {
+    // PR-B r3: `runs-on` is an ALLOWLIST, not a denylist — the job must run
+    // on exactly one GitHub-hosted label. A list, a mapping (`labels:` /
+    // `group:`) or a `${{ }}` expression can all select a self-hosted runner,
+    // so only the plain allowed scalar passes.
+    match r {
+        Value::String(s) if HOSTED_RUNNERS.contains(&s.as_str()) => {}
+        Value::String(s) => {
+            if s.contains("${{") {
                 out.push(msg(&format!(
-                    "job `{job}`: runs-on label `{label}` is the owner's self-hosted runner `framework` — forbidden on the public repo"
+                    "job `{job}`: runs-on `{s}` is a `${{ }}` expression — dynamic runner selection is forbidden on the public repo"
+                )));
+            } else if s.to_lowercase().contains("self-hosted") {
+                out.push(msg(&format!(
+                    "job `{job}`: runs-on `{s}` references `self-hosted` — no self-hosted runner may be used on the public repo"
+                )));
+            } else if s.split(',').any(|label| label.trim().to_lowercase().contains("framework")) {
+                out.push(msg(&format!(
+                    "job `{job}`: runs-on `{s}` names the owner's self-hosted runner `framework` — forbidden on the public repo"
+                )));
+            } else {
+                out.push(msg(&format!(
+                    "job `{job}`: runs-on `{s}` is not an allowed GitHub-hosted runner (allowed: {})",
+                    HOSTED_RUNNERS.join(", ")
                 )));
             }
         }
+        other => out.push(msg(&format!(
+            "job `{job}`: `runs-on` must be exactly the scalar `{}` — a list or mapping (`labels:`/`group:`) can select a self-hosted runner, got {}",
+            HOSTED_RUNNERS.join(", "),
+            type_name(other)
+        ))),
     }
 }
 
@@ -426,26 +474,61 @@ fn on_key_parsed_as_boolean_true_is_handled() {
 
 #[test]
 fn fixture_self_hosted_string_fails() {
-    fails(&with_runs_on("self-hosted"));
+    assert_any(&fails(&with_runs_on("self-hosted")), "self-hosted");
+    // case variant still trips the specific message
+    assert_any(&fails(&with_runs_on("Self-Hosted")), "self-hosted");
 }
 
 #[test]
 fn fixture_self_hosted_list_fails() {
-    fails(&with_runs_on("[self-hosted, linux, x64]"));
+    // a list can mix a hosted label with a self-hosted one: rejected as a list
+    assert_any(&fails(&with_runs_on("[self-hosted, linux, x64]")), "scalar");
 }
 
 #[test]
 fn fixture_framework_label_fails() {
-    fails(&with_runs_on("[ubuntu-24.04, framework]"));
-    // mapping form with labels
-    fails(&with_runs_on("{labels: [ubuntu-24.04, framework]}"));
-    // mapping form with a self-hosted group
-    fails(&with_runs_on("{group: self-hosted-pool, labels: ubuntu-24.04}"));
+    assert_any(&fails(&with_runs_on("framework")), "framework");
+    // list and mapping forms are rejected as non-scalar shapes outright
+    assert_any(&fails(&with_runs_on("[ubuntu-24.04, framework]")), "scalar");
+    assert_any(&fails(&with_runs_on("{labels: [ubuntu-24.04, framework]}")), "scalar");
+    assert_any(&fails(&with_runs_on("{group: self-hosted-pool, labels: ubuntu-24.04}")), "scalar");
+}
+
+#[test]
+fn fixture_runs_on_allowlist() {
+    // the one allowed hosted label passes
+    let ok = with_runs_on("ubuntu-24.04");
+    assert!(lint(&ok).is_empty(), "{:?}", lint(&ok));
+    // any other label is rejected, even plausible or case variants
+    for label in ["linux", "Linux", "X64", "x64", "laptop", "ubuntu-latest", "ubuntu-24.04-arm"] {
+        assert_any(&fails(&with_runs_on(label)), "not an allowed");
+    }
+    // a list is rejected even when every label looks hosted
+    assert_any(&fails(&with_runs_on("[Linux, X64]")), "scalar");
+    // a mapping (group or labels) is rejected
+    assert_any(&fails(&with_runs_on("{group: Default}")), "scalar");
+    assert_any(&fails(&with_runs_on("{labels: ubuntu-24.04}")), "scalar");
+    // an expression is rejected
+    assert_any(&fails(&with_runs_on("${{ matrix.os }}")), "expression");
 }
 
 #[test]
 fn fixture_runs_on_expression_fails() {
-    fails(&with_runs_on("${{ matrix.os }}"));
+    assert_any(&fails(&with_runs_on("${{ matrix.os }}")), "expression");
+    assert_any(&fails(&with_runs_on("${{ github.runner_os }}")), "expression");
+}
+
+#[test]
+fn fixture_case_variant_job_keys_fail() {
+    // `Permissions:` at job level is recognised (case-insensitive) and rejected
+    let y = BASE.replace("    steps:", "    Permissions: write-all\n    steps:");
+    assert_any(&fails(&y), "write-all");
+    // `Runs-On:` is recognised as runs-on, not ignored
+    let y = BASE.replace("runs-on: ubuntu-24.04", "Runs-On: [self-hosted]");
+    assert_any(&fails(&y), "runs-on");
+    // an unknown job key fails closed
+    let y = BASE.replace("    steps:", "    Bogus-Key: 1\n    steps:");
+    assert_any(&fails(&y), "unknown job key");
 }
 
 #[test]
@@ -501,7 +584,9 @@ fn fixture_job_without_runs_on_fails() {
 fn fixture_duplicate_runs_on_fails() {
     // GitHub keeps the last value, the lint must never read a different one
     let y = BASE.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-24.04\n    runs-on: [self-hosted]");
-    fails(&y);
+    let p = fails(&y);
+    // either the parser rejects the duplicate key or the lint rejects the list
+    assert!(p.iter().any(|m| m.contains("does not parse") || m.contains("runs-on")), "{p:?}");
 }
 
 #[test]
@@ -517,7 +602,7 @@ fn fixture_empty_runs_on_fails() {
 
 #[test]
 fn fixture_multiple_documents_fail() {
-    fails(&format!("{BASE}---\n{}", with_runs_on("self-hosted")));
+    assert_any(&fails(&format!("{BASE}---\n{}", with_runs_on("self-hosted"))), "does not parse");
 }
 
 #[test]
