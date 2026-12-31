@@ -11,6 +11,7 @@ mod domain;
 mod git;
 mod lake;
 mod lake_runtime;
+mod lake_sql;
 mod mail;
 mod manifest;
 mod nsorigin;
