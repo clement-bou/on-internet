@@ -332,6 +332,11 @@ pub struct StorageConfig {
     /// Max bucket size (MB) — enforced at the S3 level (hard limit).
     #[serde(default = "default_bucket_quota_mb")]
     pub bucket_quota_mb: u64,
+    /// E5 (#19, ADR-0026 §4, owner answer Q4): default allocation of a new
+    /// lake bucket, in MB. Absent = half the remaining box with a floor of
+    /// 8 MiB. Lake-only — plain buckets keep the regime above untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lake_bucket_quota_mb: Option<u64>,
     /// Registry: ownership and creation date of each bucket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buckets: Vec<BucketEntry>,
@@ -375,10 +380,49 @@ pub struct AppS3KeyEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key: Option<String>,
     pub created_at: i64,
+    /// E5 (#19, ac236): the slot this key serves (the preview key of the
+    /// same (owner, site) coexists with the live one). Old rows deserialize
+    /// as `live`.
+    #[serde(default)]
+    pub slot: BucketSlot,
 }
 
 fn default_app_s3_endpoint() -> String {
     "http://oi-garage.dns.podman:3900".to_string()
+}
+
+/// E5 (#19, ADR-0026 §2): the registry class of a bucket. Identity is the
+/// registry row — kind and slot are NEVER parsed back out of a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketKind {
+    /// Pre-E5 plain S3 bucket (`<owner>.<name>`, create_bucket path).
+    Plain,
+    /// Live DuckLake bucket (`lake.<owner>.<site>.<salt6>`).
+    Lake,
+    /// Preview DuckLake bucket (`lakepv.<owner>.<site>.<salt6>`).
+    LakePv,
+}
+
+impl Default for BucketKind {
+    fn default() -> Self {
+        Self::Plain
+    }
+}
+
+/// E5 (#19, ADR-0026 §2): the slot a bucket or key belongs to. Old rows
+/// deserialize as `live` (serde default) with no behavior change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketSlot {
+    Live,
+    Preview,
+}
+
+impl Default for BucketSlot {
+    fn default() -> Self {
+        Self::Live
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +438,19 @@ pub struct BucketEntry {
     /// user master key only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// E5 (#19, ac236): registry class of the bucket. Old rows deserialize
+    /// as `plain` — behavior unchanged.
+    #[serde(default)]
+    pub kind: BucketKind,
+    /// E5 (#19, ac236): slot of the bucket (live lake vs preview). Old rows
+    /// deserialize as `live`.
+    #[serde(default)]
+    pub slot: BucketSlot,
+    /// E5 (#19, ADR-0026 §4): allocation held by a lake bucket against the
+    /// owner's storage box, in bytes. 0 = none (plain buckets, admins,
+    /// box-less profiles).
+    #[serde(default)]
+    pub quota_bytes: u64,
 }
 
 fn default_garage_bin() -> String {
@@ -840,6 +897,16 @@ impl AuthConfig {
             .or_else(|| self.profile_of(&self.default_profile))
             .or_else(|| self.profiles.first())
     }
+
+    /// r3 (bug review HIGH, ac240): does the user's EFFECTIVE profile
+    /// resolve to `name`? Quota resolution goes through `profile_for_user`
+    /// (assigned, else the default, else the first profile) — the ac240
+    /// re-clamp selection must use the SAME resolution, never the raw
+    /// `profile` field (a user with `profile: null` on the default
+    /// profile must be re-clamped when the default shrinks).
+    pub fn user_effective_profile_is(&self, user: &crate::authx::AuthUser, name: &str) -> bool {
+        self.profile_for_user(user).is_some_and(|p| p.name == name)
+    }
 }
 
 /// Effective STATIC site quota: the legacy per-user override wins,
@@ -928,5 +995,30 @@ mod profile_tests {
         let u4 = user(Some("nope"), None);
         assert_eq!(effective_max_sites_static(&c2, &u4), Some(5));
         assert_eq!(effective_max_apps(&c, &u4), Some(2));
+    }
+
+    /// r3 (bug review HIGH, ac240): the re-clamp user selection resolves
+    /// the EFFECTIVE profile — the same resolution as the quota
+    /// (assigned, else the default), never the raw `profile` field: a
+    /// `profile: null` user on the default profile IS re-clamped when the
+    /// default shrinks.
+    #[test]
+    fn effective_profile_selection_follows_quota_resolution() {
+        let c = cfg();
+        let unassigned = user(None, None);
+        assert!(
+            c.auth.user_effective_profile_is(&unassigned, "basic"),
+            "a profile:null user lives on the default profile"
+        );
+        assert!(!c.auth.user_effective_profile_is(&unassigned, "pro"));
+        let mut c2 = c.clone();
+        c2.auth.profiles.push(Profile { name: "pro".into(), max_sites_static: None, max_apps: None, storage_mb: Some(10), max_secrets: None });
+        let assigned = user(Some("pro"), None);
+        assert!(c2.auth.user_effective_profile_is(&assigned, "pro"));
+        assert!(!c2.auth.user_effective_profile_is(&assigned, "basic"));
+        // An UNKNOWN assigned profile falls back to the default — the
+        // quota resolution does, so the selection must too.
+        let dangling = user(Some("nope"), None);
+        assert!(c2.auth.user_effective_profile_is(&dangling, "basic"));
     }
 }

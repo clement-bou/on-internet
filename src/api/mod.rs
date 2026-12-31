@@ -6,6 +6,7 @@ pub mod admin;
 pub mod buckets;
 pub mod home;
 pub mod auth_routes;
+pub mod lake;
 pub mod metrics;
 pub mod secrets;
 pub mod sites;
@@ -642,6 +643,9 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/{name}/rename", post(sites::rename_site))
         .route("/sites/{name}/convert", post(sites::convert_site))
         .route("/sites/{name}/redeploy", post(sites::redeploy_site))
+        // E5 DuckLake (#19, ac210): enable the per-app lake — MCP = REST
+        // parity via api::lake::enable_lake_core.
+        .route("/sites/{name}/lake", post(lake::enable_lake))
         .route("/sites/{name}/files", get(sites::site_files))
         .route("/sites/{name}/publish-preview", post(sites::publish_preview_site))
         .route("/sites/{name}/discard-preview", post(sites::discard_preview_site))
@@ -773,6 +777,9 @@ mod sec_batch2_ratchet {
             owner: "mia".into(),
             created_at: 0,
             site: None,
+            kind: crate::store::BucketKind::Plain,
+            slot: crate::store::BucketSlot::Live,
+            quota_bytes: 0,
         });
         assert!(super::name_owns_leftovers(&cfg, "mia"), "bucket leftover");
         cfg.storage.buckets.clear();
@@ -782,6 +789,7 @@ mod sec_batch2_ratchet {
             access_key: "GK".into(),
             secret_key: None,
             created_at: 0,
+            slot: crate::store::BucketSlot::Live,
         });
         assert!(super::name_owns_leftovers(&cfg, "mia"), "app key leftover");
         cfg.storage.app_keys.clear();

@@ -326,8 +326,16 @@ pub async fn check_quota(cfg: &Config, identity: &Identity, kind: &str) -> Resul
 }
 
 /// PR #73 round-1 MED-1: number of per-app S3 keys owned by a user.
+/// r3 (bug review MED): the LIVE slot only — a preview key of the same
+/// (owner, site) is a slot of the SAME app, not another app: counting it
+/// burned the app-key cap (a previewed lake app was refused its next
+/// create_site with "quota reached").
 pub fn app_key_count(cfg: &Config, user: &str) -> usize {
-    cfg.storage.app_keys.iter().filter(|k| k.owner == user).count()
+    cfg.storage
+        .app_keys
+        .iter()
+        .filter(|k| k.owner == user && k.slot == crate::store::BucketSlot::Live)
+        .count()
 }
 
 #[cfg(test)]
@@ -343,6 +351,7 @@ mod s6_tests {
                 access_key: format!("GK{i}"),
                 secret_key: None,
                 created_at: 0,
+                slot: crate::store::BucketSlot::Live,
             });
         }
         cfg
@@ -371,10 +380,28 @@ mod s6_tests {
             access_key: "GKX".into(),
             secret_key: None,
             created_at: 0,
+            slot: Default::default(),
         });
         assert_eq!(app_key_count(&cfg, "mia"), 2);
         assert_eq!(app_key_count(&cfg, "admin"), 1);
         assert_eq!(app_key_count(&cfg, "nobody"), 0);
+    }
+
+    /// r3 (bug review MED): the app-key cap counts the LIVE slot only — a
+    /// preview key is a slot of the SAME app, not another app.
+    #[test]
+    fn app_key_count_counts_the_live_slot_only() {
+        let mut cfg = cfg_with_keys("mia", 1);
+        // The preview key of that same app must not burn a second slot.
+        cfg.storage.app_keys.push(crate::store::AppS3KeyEntry {
+            owner: "mia".into(),
+            site: "app-0".into(),
+            access_key: "GKPV".into(),
+            secret_key: None,
+            created_at: 1,
+            slot: crate::store::BucketSlot::Preview,
+        });
+        assert_eq!(app_key_count(&cfg, "mia"), 1, "a preview key is not another app");
     }
 }
 

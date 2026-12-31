@@ -1691,7 +1691,18 @@ pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<
         }));
     }
     if let Some(pv) = meta.preview_port.filter(|p| *p > 0) {
-        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, s3.as_deref(), true).await;
+        // E5 (#19, r2 reviews finding 1): the PREVIEW container re-runs with
+        // the PREVIEW key's env — never the live one. A preview without a
+        // registered key re-runs without S3 mounts; a key without a stored
+        // secret fails closed (the container is not re-run).
+        let pv_s3 = match crate::storage::existing_preview_app_s3_env(cfg, owner, site) {
+            Ok(s3) => s3,
+            Err(e) => {
+                outcomes.push(serde_json::json!({ "site": site, "container": "preview", "ok": false, "error": e.to_string() }));
+                return outcomes;
+            }
+        };
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, pv_s3.as_deref(), true).await;
         outcomes.push(serde_json::json!({
             "site": site, "container": "preview", "ok": r.is_ok(),
             "error": r.err().map(|e| e.to_string()),
@@ -1757,6 +1768,8 @@ pub async fn purge_user_secrets(cfg: &Config, owner: &str) -> (Vec<crate::secret
             let _ = crate::providers::vps::remove_app_podman_secrets(env, owner, site).await;
             // E5-S1b (ac92): sweep the S3 podman secrets of every site too.
             let _ = crate::providers::vps::remove_s3_podman_secrets(env, owner, site).await;
+            // E5 (#19, r2): the preview slot's secrets go with the user too.
+            let _ = crate::providers::vps::remove_pv_s3_podman_secrets(env, owner, site).await;
         }
     }
     crate::secrets::with_mut(|s| s.purge_user(owner)).unwrap_or((Vec::new(), Vec::new()))

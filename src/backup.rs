@@ -678,6 +678,9 @@ mod tests {
             owner: "admin".into(),
             created_at: 1,
             site: None,
+            kind: crate::store::BucketKind::Plain,
+            slot: crate::store::BucketSlot::Live,
+            quota_bytes: 0,
         });
         let mut usage = BTreeMap::new();
         usage.insert("admin-data".to_string(), 12_300_000u64);

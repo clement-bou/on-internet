@@ -6777,6 +6777,31 @@ exit 0
 /// optionally, `podman_bin` pointed at the fake podman (ac78 argv/stdin
 /// recording).
 async fn start_secrets_instance(tag: &str, git_mirror: bool, fake_podman: bool) -> Instance {
+    start_secrets_instance_inner(tag, git_mirror, fake_podman, "").await
+}
+
+/// E5 variant: same harness plus a `storage:` block carrying a NON-EMPTY
+/// `app_s3_endpoint` — real podman refuses an empty S3_ENDPOINT secret
+/// ("secret data must be larger than 0"), app_s3_env injects the field
+/// verbatim once storage is enabled, and PUT /admin/storage cannot set it
+/// (no such field in StorageAdminUpdate). Storage itself stays DISABLED at
+/// boot (garage_config absent); bug89_enable_storage turns it on as usual.
+async fn start_secrets_instance_s3(tag: &str, git_mirror: bool, fake_podman: bool) -> Instance {
+    start_secrets_instance_inner(
+        tag,
+        git_mirror,
+        fake_podman,
+        "storage:\n  app_s3_endpoint: http://127.0.0.1:3900\n",
+    )
+    .await
+}
+
+async fn start_secrets_instance_inner(
+    tag: &str,
+    git_mirror: bool,
+    fake_podman: bool,
+    storage_yaml: &str,
+) -> Instance {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
     let salt = env_salt(&dir.join("www").display().to_string());
@@ -6831,7 +6856,7 @@ secrets:
   backend: builtin
   store_file: {store_file}
   key_file: {key_file}
-smtp:
+{storage_yaml}smtp:
   enabled: true
   host: 127.0.0.1
   port: {smtp_port}
@@ -6858,6 +6883,7 @@ git:
         workdir = dir.join("repo-work").display(),
         store_file = dir.join("secrets.json").display(),
         key_file = dir.join("secrets.key").display(),
+        storage_yaml = storage_yaml,
         smtp_port = smtp.port,
         podman_bin = if podman_bin.is_empty() { "podman".to_string() } else { podman_bin },
     );
@@ -11738,4 +11764,470 @@ async fn ac207_failed_approval_keeps_the_request() {
     assert_eq!(res.status(), 201, "ac207: the request survived the refusal: {}", res.status());
     let out: Value = res.json().await.unwrap();
     assert_eq!(out["email"], "friend207@example.test");
+}
+
+// ---------- E5-S1b DuckLake (#19, ADR-0026): ac210-ac215, ac239 ----------
+
+/// Raw registry rows from config.yaml. Lake rows are NOT exposed over the
+/// plain-bucket REST surface (r1 review finding 3: lakes are out of
+/// `GET /buckets` and there is no lake-listing route in increment 1), so
+/// the E5 pins read the registry on disk — the ac155b pattern.
+fn registry_rows(i: &Instance, key: &str) -> Vec<serde_yaml::Value> {
+    let raw = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    let cfg: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+    cfg["storage"][key].as_sequence().cloned().unwrap_or_default()
+}
+
+/// The first row whose `field` equals `value`, if any.
+fn registry_row<'a>(rows: &'a [serde_yaml::Value], field: &str, value: &str) -> Option<&'a serde_yaml::Value> {
+    rows.iter().find(|r| r[field].as_str() == Some(value))
+}
+
+/// ac214 — cross-user refusal at API/MCP: WHEN any lake tool or REST route
+/// names a site or bucket of another user, THE SYSTEM SHALL answer 404
+/// (not found — existence not leaked), audit `lake_access_denied`, and
+/// the caller being an admin SHALL NOT change the answer. (fake podman ok)
+#[tokio::test]
+async fn ac214_cross_user_refusal_at_api_mcp() {
+    if !e2e_ssh_gate_strict("ac214_cross_user_refusal_at_api_mcp") { return; }
+    let i = start_secrets_instance("e5-ac214", false, true).await;
+    bug89_enable_storage(&i).await;
+    // alice owns a lake app; bob and the harness admin are strangers to it.
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "ac214alice" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac214: create alice");
+    let alice_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    mcp_create_app(&i, &alice_tok, "ac214app").await;
+    let res = i.req("POST", "/sites/ac214app/lake").await
+        .bearer_auth(&alice_tok)
+        .json(&serde_json::json!({}))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac214: alice enables her own lake");
+    // bob: another user of the same instance.
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "ac214bob" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac214: create bob");
+    let bob_tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    // REST: bob on alice's site answers EXACTLY like bob on a missing site.
+    let res = i.req("POST", "/sites/ac214app/lake").await
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({}))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404, "ac214: bob on alice's site: {}", res.status());
+    let foreign_body = res.text().await.unwrap();
+    let res = i.req("POST", "/sites/ac214nosuch/lake").await
+        .bearer_auth(&bob_tok)
+        .json(&serde_json::json!({}))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404, "ac214: bob on a missing site");
+    let missing_body = res.text().await.unwrap();
+    // the two 404s differ ONLY by the site name they name — compare with the
+    // name normalized to a placeholder (existence not leaked).
+    let norm = |b: &str| b.replace("ac214app", "<site>").replace("ac214nosuch", "<site>");
+    assert_eq!(norm(&foreign_body), norm(&missing_body), "ac214: the two 404s are identical up to the site name (existence not leaked)");
+    assert!(foreign_body.contains("site ac214app not found"), "ac214: the shared not-found text: {foreign_body}");
+    // the caller being an admin changes nothing.
+    let res = i.admin("POST", "/sites/ac214app/lake").await
+        .json(&serde_json::json!({}))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 404, "ac214: the admin gets the same 404");
+    // MCP: the same refusal text over the tool.
+    let v = mcp_tool(&i, &bob_tok, "enable_lake", serde_json::json!({ "site": "ac214app" })).await;
+    assert!(mcp_is_error(&v), "ac214: MCP enable_lake on another user's site is an error");
+    assert!(mcp_text(&v).contains("site ac214app not found"), "ac214: MCP carries the same text: {}", mcp_text(&v));
+    // the audit is the only witness of the cross-user attempt (the sweep
+    // runs in a spawned task — poll until it lands).
+    let mut audited = false;
+    for _ in 0..24 {
+        let res = i.admin("GET", "/admin/audit?type=lake_access_denied").await.send().await.unwrap();
+        let page: Value = res.json().await.unwrap();
+        if page["events"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            audited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(audited, "ac214: lake_access_denied is audited");
+}
+
+/// ac210 — lake enable: WHEN the owner calls enable_lake (or deploys with
+/// `lake: true`) on a `kind=app` site, THE SYSTEM SHALL create the lake bucket
+/// on the dedicated lake creation path, grant rw to the app's per-app key ONLY,
+/// register it in `storage.buckets` (owner, site, kind=lake, slot=live, quota_bytes
+/// allocation per ADR-0026 §4), and answer with metadata only (bucket name,
+/// quota, state); idempotent second call returns same with created=false. (fake
+/// podman ok for the REST surface test)
+#[tokio::test]
+async fn ac210_lake_enable_metadata_only_idempotent() {
+    if !e2e_ssh_gate_strict("ac210_lake_enable_metadata_only_idempotent") { return; }
+    let i = start_secrets_instance("e5-ac210", false, true).await;
+    bug89_enable_storage(&i).await;
+    // the owner: a non-admin user (the basic profile box of 50 MB decides
+    // the default allocation — the ledger math of ac216, pinned live here).
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "ac210mia" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac210: create the owner");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    mcp_create_app(&i, &tok, "ac210app").await;
+    // REST: the first call creates and answers METADATA ONLY.
+    let res = i.req("POST", "/sites/ac210app/lake").await
+        .bearer_auth(&tok)
+        .json(&serde_json::json!({}))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac210: first enable_lake creates");
+    let body: Value = res.json().await.unwrap();
+    let bucket = body["bucket"].as_str().unwrap().to_string();
+    assert!(bucket.starts_with("lake.ac210mia.ac210app."), "ac210: salted lake name on the dedicated path: {bucket}");
+    assert!(bucket.chars().count() <= 63, "ac210: S3 name cap: {bucket}");
+    assert_eq!(body["site"].as_str(), Some("ac210app"), "ac210: site field");
+    assert_eq!(body["owner"].as_str(), Some("ac210mia"), "ac210: owner field");
+    assert_eq!(body["kind"].as_str(), Some("lake"), "ac210: registry identity in the answer");
+    assert_eq!(body["slot"].as_str(), Some("live"), "ac210: live slot");
+    assert_eq!(body["state"].as_str(), Some("enabled"), "ac210: state field");
+    assert_eq!(body["quota_bytes"].as_u64(), Some(25 * 1024 * 1024), "ac210: default = half the remaining box (50 MB basic profile): {body}");
+    assert_eq!(body["created"], true, "ac210: first call reports created=true");
+    for forbidden in ["access_key", "secret_key"] {
+        assert!(body.get(forbidden).is_none(), "ac210: NEVER a credential in the answer: {body}");
+    }
+    // the store saw the dedicated lake path, the rw grant for the app's OWN
+    // key (plus the owner's master key — r3 bug review MED, like
+    // create_bucket), and the hard quota applied live.
+    let g = bug89_log(&i, "garage.argv.log");
+    assert!(g.contains(&format!("bucket create {bucket}")), "ac210: the lake bucket is created: {g}");
+    assert!(g.contains(&format!("bucket allow --read --write {bucket} --key GK-oi-app-ac210mia.ac210app")), "ac210: rw granted to the app's own key ONLY: {g}");
+    assert!(g.contains(&format!("bucket set-quotas {bucket} --max-size {} --max-objects none", 25 * 1024 * 1024)), "ac210: the allocation is enforced live: {g}");
+    // idempotent: the same call again returns the SAME lake, created=false.
+    let res = i.req("POST", "/sites/ac210app/lake").await
+        .bearer_auth(&tok)
+        .json(&serde_json::json!({}))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac210: idempotent second call");
+    let body2: Value = res.json().await.unwrap();
+    assert_eq!(body2["created"], false, "ac210: created=false on the idempotent call");
+    assert_eq!(body2["bucket"].as_str(), Some(bucket.as_str()), "ac210: same bucket on the idempotent call");
+    // a DIFFERENT quota_mb is an explicit conflict, never a silent correction.
+    let res = i.req("POST", "/sites/ac210app/lake").await
+        .bearer_auth(&tok)
+        .json(&serde_json::json!({ "quota_mb": 4 }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 409, "ac210: a different quota_mb conflicts");
+    let conflict = res.text().await.unwrap();
+    assert!(conflict.contains("already holds a lake"), "ac210: the conflict names the current allocation: {conflict}");
+    // MCP = REST: the same metadata-only answer over the tool.
+    let v = mcp_tool(&i, &tok, "enable_lake", serde_json::json!({ "site": "ac210app" })).await;
+    assert!(!mcp_is_error(&v), "ac210: MCP enable_lake: {}", mcp_text(&v));
+    let m: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    assert_eq!(m["bucket"].as_str(), Some(bucket.as_str()), "ac210: MCP answers the same lake");
+    assert_eq!(m["created"], false, "ac210: MCP idempotent call returns created=false");
+    for forbidden in ["access_key", "secret_key"] {
+        assert!(m.get(forbidden).is_none(), "ac210: MCP never returns credentials: {m}");
+    }
+    // audit: lake_create for the creating call, source=rest.
+    let res = i.admin("GET", "/admin/audit?type=lake_create").await.send().await.unwrap();
+    let page: Value = res.json().await.unwrap();
+    assert!(page["events"].as_array().unwrap().iter().any(|e| e["action"] == "lake_create" && e["target"] == "ac210mia/ac210app"),
+        "ac210: lake_create audited: {page}");
+}
+
+/// ac211 — single-writer key scoping: WHEN any key other than the app's own
+/// (a sibling app's key of the same owner) GETs, PUTs or LISTs the lake
+/// bucket, THE SYSTEM's store SHALL refuse it (403 / no listing). The
+/// harness Garage is the logging CLI (bug89 pattern): the refusal is pinned
+/// at the GRANT surface — the only `bucket allow` on the lake bucket names
+/// the app's OWN key; the sibling's key is never granted there, and an
+/// ungranted key is refused by the store. (real podman)
+#[tokio::test]
+async fn ac211_sibling_app_key_refused_on_lake_bucket() {
+    if !e2e_ssh_gate_strict("ac211_sibling_app_key_refused_on_lake_bucket") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac211: no rootless podman — skipping"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let i = start_secrets_instance_s3("e5-ac211", false, false).await;
+    bug89_enable_storage(&i).await;
+    // two sibling apps of the SAME owner (admin)
+    mcp_create_app_real(&i, &i.admin_token, "ac211a").await;
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": "ac211a" })).await;
+    assert!(!mcp_is_error(&v), "ac211: enable_lake on app1: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let lake1 = lake["bucket"].as_str().unwrap().to_string();
+    assert!(lake1.starts_with("lake.admin.ac211a."), "ac211: salted lake name: {lake1}");
+    mcp_create_app_real(&i, &i.admin_token, "ac211b").await;
+    // both apps hold their OWN per-app key (F3): same owner, distinct keys
+    let keys = registry_rows(&i, "app_keys");
+    let k1 = registry_row(&keys, "site", "ac211a").expect("ac211: app1 key registered");
+    let k2 = registry_row(&keys, "site", "ac211b").expect("ac211: app2 key registered");
+    assert_eq!(k1["slot"].as_str(), Some("live"), "ac211: app1 key serves the live slot");
+    assert_eq!(k2["slot"].as_str(), Some("live"), "ac211: app2 key serves the live slot");
+    let key1 = k1["access_key"].as_str().unwrap();
+    let key2 = k2["access_key"].as_str().unwrap();
+    assert_ne!(key1, key2, "ac211: the two sibling apps hold distinct keys");
+    // the lake row: registry identity (kind/slot), owner, link
+    let rows = registry_rows(&i, "buckets");
+    let lake_row = registry_row(&rows, "full_name", &lake1).expect("ac211: lake bucket registered");
+    assert_eq!(lake_row["owner"].as_str(), Some("admin"));
+    assert_eq!(lake_row["kind"].as_str(), Some("lake"));
+    assert_eq!(lake_row["slot"].as_str(), Some("live"));
+    assert_eq!(lake_row["site"].as_str(), Some("ac211a"));
+    // single-writer scoping: the grants on the lake bucket are the app's
+    // own key and the owner's MASTER key (r3 bug review MED — the master
+    // key alone can manage the lake, ac211) — the sibling's key never got
+    // one, so the store refuses its GET/PUT/LIST.
+    let g = bug89_log(&i, "garage.argv.log");
+    let allows: Vec<&str> = g.lines()
+        .filter(|l| l.starts_with("bucket allow") && l.contains(&lake1))
+        .collect();
+    assert_eq!(allows.len(), 2, "ac211: exactly two grants on the lake bucket (app key + master key): {g}");
+    assert!(allows.iter().any(|l| l.contains(key1)), "ac211: one grant names the app's own key: {g}");
+    assert!(allows.iter().any(|l| l.contains("GK-admin")), "ac211: one grant names the owner's master key: {g}");
+    assert!(g.lines().all(|l| !(l.starts_with("bucket allow") && l.contains(&lake1) && l.contains(key2))),
+        "ac211: the sibling app's key is never granted on the lake bucket: {g}");
+}
+
+/// ac213 — cross-user refusal at Garage: WHEN an app of user B writes to,
+/// reads from, or lists user A's lake bucket with B's app key, THE SYSTEM's
+/// store SHALL refuse every operation (403, no listing, no existence oracle
+/// beyond the refusal). Harness Garage = the logging CLI: the refusal is
+/// pinned at the GRANT surface — B's key is never granted on A's lake
+/// bucket. (real podman)
+#[tokio::test]
+async fn ac213_cross_user_key_refused_on_lake_bucket() {
+    if !e2e_ssh_gate_strict("ac213_cross_user_key_refused_on_lake_bucket") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac213: no rootless podman — skipping"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let i = start_secrets_instance_s3("e5-ac213", false, false).await;
+    bug89_enable_storage(&i).await;
+    // user A with a lake app, user B with an app of his own
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "ac213alice" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac213: create alice");
+    let tok_a = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "ac213bob" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac213: create bob");
+    let tok_b = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    mcp_create_app_real(&i, &tok_a, "ac213a").await;
+    let v = mcp_tool(&i, &tok_a, "enable_lake", serde_json::json!({ "site": "ac213a" })).await;
+    assert!(!mcp_is_error(&v), "ac213: alice enables her lake: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let lake_a = lake["bucket"].as_str().unwrap().to_string();
+    assert!(lake_a.starts_with("lake.ac213alice.ac213a."), "ac213: salted lake name: {lake_a}");
+    mcp_create_app_real(&i, &tok_b, "ac213b").await;
+    // the keys of the two users are distinct and registry-scoped
+    let keys = registry_rows(&i, "app_keys");
+    let ka = registry_row(&keys, "site", "ac213a").expect("ac213: alice's app key");
+    let kb = registry_row(&keys, "site", "ac213b").expect("ac213: bob's app key");
+    assert_eq!(ka["owner"].as_str(), Some("ac213alice"));
+    assert_eq!(kb["owner"].as_str(), Some("ac213bob"));
+    let key_a = ka["access_key"].as_str().unwrap();
+    let key_b = kb["access_key"].as_str().unwrap();
+    assert_ne!(key_a, key_b, "ac213: distinct per-user keys");
+    // the lake belongs to alice — never to bob
+    let rows = registry_rows(&i, "buckets");
+    let lake_row = registry_row(&rows, "full_name", &lake_a).expect("ac213: the lake bucket is registered");
+    assert_eq!(lake_row["owner"].as_str(), Some("ac213alice"), "ac213: the lake owner is alice");
+    // B's app key never received a grant on A's lake bucket: the store
+    // refuses every operation it attempts there (403, no listing).
+    // r3 bug review MED: A's MASTER key is granted too (like create_bucket).
+    let g = bug89_log(&i, "garage.argv.log");
+    let allows: Vec<&str> = g.lines()
+        .filter(|l| l.starts_with("bucket allow") && l.contains(&lake_a))
+        .collect();
+    assert_eq!(allows.len(), 2, "ac213: exactly two grants on alice's lake bucket (app key + master key): {g}");
+    assert!(allows.iter().any(|l| l.contains(key_a)), "ac213: one grant names alice's own app key: {g}");
+    assert!(allows.iter().any(|l| l.contains("GK-ac213alice")), "ac213: one grant names alice's master key: {g}");
+    assert!(g.lines().all(|l| !(l.contains(&lake_a) && l.contains(key_b))),
+        "ac213: bob's key is never granted (nor denied-as-a-member) on alice's lake bucket: {g}");
+}
+
+/// ac212 — preview isolation: WHEN a preview is deployed for an app with a
+/// lake, THE SYSTEM SHALL create `lakepv.<owner>.<site>.<salt6>` with its
+/// own key `oi-pv-<owner>.<site>` registered at (owner, site, slot=preview),
+/// grant the preview key rw on the preview bucket ONLY, refuse it on the
+/// live lake bucket, and discard SHALL release the preview bucket, key and
+/// allocation without touching the live lake. Harness Garage = the logging
+/// CLI: the refusals are pinned at the GRANT surface (rw on lakepv only,
+/// an explicit `bucket deny` on the live lake). (real podman)
+#[tokio::test]
+async fn ac212_preview_isolation_and_cleanup() {
+    if !e2e_ssh_gate_strict("ac212_preview_isolation_and_cleanup") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac212: no rootless podman — skipping"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let i = start_secrets_instance_s3("e5-ac212", false, false).await;
+    bug89_enable_storage(&i).await;
+    let files = serde_json::json!({
+        "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
+        "main.py": "print('e5 ac212 preview')\n",
+    });
+    mcp_create_app_real(&i, &i.admin_token, "ac212app").await;
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": "ac212app" })).await;
+    assert!(!mcp_is_error(&v), "ac212: enable_lake: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let live = lake["bucket"].as_str().unwrap().to_string();
+    assert!(live.starts_with("lake.admin.ac212app."), "ac212: live lake name: {live}");
+    // first PREVIEW deploy: the preview lake is created lazily
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "ac212app", "preview": true, "files": files
+    })).await;
+    assert!(!mcp_is_error(&v), "ac212: preview deploy: {}", mcp_text(&v));
+    // the preview lake bucket, registered by its row identity
+    let rows = registry_rows(&i, "buckets");
+    let pv = rows.iter()
+        .find(|b| b["full_name"].as_str().unwrap_or("").starts_with("lakepv.admin.ac212app."))
+        .expect("ac212: the preview lake bucket is created at the first preview deploy");
+    assert_eq!(pv["kind"].as_str(), Some("lakepv"), "ac212: preview bucket kind is lakepv");
+    assert_eq!(pv["slot"].as_str(), Some("preview"), "ac212: preview bucket slot is preview");
+    assert_eq!(pv["site"].as_str(), Some("ac212app"), "ac212: preview bucket linked to the site");
+    assert_eq!(pv["owner"].as_str(), Some("admin"), "ac212: preview bucket owner");
+    let pv_name = pv["full_name"].as_str().unwrap().to_string();
+    assert_ne!(pv_name, live, "ac212: the preview lake is a DISTINCT bucket");
+    // the preview key, registered at (owner, site, slot=preview) — the
+    // access key is the REAL GK id parsed from `key create`'s output (r3
+    // bug review HIGH); `oi-pv-admin.ac212app` is only the alias.
+    let keys = registry_rows(&i, "app_keys");
+    let pvk = keys.iter()
+        .find(|k| k["access_key"].as_str() == Some("GK-oi-pv-admin.ac212app"))
+        .expect("ac212: the preview key is registered");
+    assert_eq!(pvk["slot"].as_str(), Some("preview"), "ac212: preview key slot");
+    assert_eq!(pvk["site"].as_str(), Some("ac212app"), "ac212: preview key site");
+    assert_eq!(pvk["owner"].as_str(), Some("admin"), "ac212: preview key owner");
+    assert_eq!(pvk["secret_key"].as_str(), Some("sec-oi-pv-admin.ac212app"), "ac212: the preview key stores Garage's own secret");
+    // grants: rw on the preview bucket ONLY, explicit refusal on the live lake
+    let g = bug89_log(&i, "garage.argv.log");
+    assert!(g.contains(&format!("bucket allow --read --write {pv_name} --key GK-oi-pv-admin.ac212app")),
+        "ac212: the preview key is granted rw on the preview bucket: {g}");
+    assert!(g.contains(&format!("bucket deny --read --write {live} --key GK-oi-pv-admin.ac212app")),
+        "ac212: the preview key is explicitly refused on the live lake (--read --write, r2): {g}");
+    assert!(g.lines().all(|l| !(l.starts_with("bucket allow") && l.contains(&live) && l.contains("oi-pv-admin.ac212app"))),
+        "ac212: the preview key never holds an allow on the live lake: {g}");
+    // discard: the preview lake is released, the live lake is untouched
+    let mark = g.len();
+    let v = mcp_tool(&i, &i.admin_token, "discard_preview", serde_json::json!({ "name": "ac212app" })).await;
+    assert!(!mcp_is_error(&v), "ac212: discard preview: {}", mcp_text(&v));
+    let rows = registry_rows(&i, "buckets");
+    assert!(rows.iter().all(|b| b["full_name"].as_str() != Some(pv_name.as_str())),
+        "ac212: the preview lake bucket is released (allocation freed)");
+    assert!(registry_row(&rows, "full_name", &live).is_some(),
+        "ac212: the live lake still exists after the discard");
+    let keys = registry_rows(&i, "app_keys");
+    assert!(keys.iter().all(|k| k["access_key"].as_str() != Some("GK-oi-pv-admin.ac212app")),
+        "ac212: the preview key is released");
+    let g = bug89_log(&i, "garage.argv.log");
+    let tail = &g[mark..];
+    assert!(tail.contains(&format!("bucket delete --yes {pv_name}")), "ac212: the preview bucket is deleted from the store: {tail}");
+    assert!(tail.contains("key delete --yes GK-oi-pv-admin.ac212app"), "ac212: the preview key is deleted from the store: {tail}");
+    assert!(!tail.contains(&format!("bucket delete --yes {live}")), "ac212: the discard never touches the live lake: {tail}");
+}
+
+/// ac215 — deleted app loses all grants and links: WHEN an app with a lake
+/// is deleted, THE SYSTEM SHALL delete its garage key (retry pattern),
+/// UNLINK every bucket linked to the site (site=None — grants follow the
+/// registry link) and KEEP the bucket and data ownerless; a re-created app
+/// of the same name SHALL get a new salted bucket and its fresh key SHALL be
+/// refused on the old bucket. Harness Garage = the logging CLI: the refusal
+/// is pinned at the GRANT surface — no `bucket allow` ever lands on the old
+/// bucket after the re-create. (real podman)
+#[tokio::test]
+async fn ac215_delete_app_unlinks_lake_fresh_key_refused() {
+    if !e2e_ssh_gate_strict("ac215_delete_app_unlinks_lake_fresh_key_refused") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac215: no rootless podman — skipping"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let i = start_secrets_instance_s3("e5-ac215", false, false).await;
+    bug89_enable_storage(&i).await;
+    mcp_create_app_real(&i, &i.admin_token, "ac215app").await;
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": "ac215app" })).await;
+    assert!(!mcp_is_error(&v), "ac215: enable_lake: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let old_lake = lake["bucket"].as_str().unwrap().to_string();
+    let mark = bug89_log(&i, "garage.argv.log").len();
+    // delete the app
+    let v = mcp_tool(&i, &i.admin_token, "delete_site", serde_json::json!({ "name": "ac215app" })).await;
+    assert!(!mcp_is_error(&v), "ac215: delete the app: {}", mcp_text(&v));
+    // the garage key dies with the site (store first, registry after)
+    let g = bug89_log(&i, "garage.argv.log");
+    assert!(g[mark..].contains("key delete --yes GK-oi-app-admin.ac215app"),
+        "ac215: the app's garage key is revoked: {g}");
+    let keys = registry_rows(&i, "app_keys");
+    assert!(registry_row(&keys, "site", "ac215app").is_none(), "ac215: the app key row is purged");
+    // UNLINK: the lake bucket survives the delete, ownerless (site=None)
+    let rows = registry_rows(&i, "buckets");
+    let old_row = registry_row(&rows, "full_name", &old_lake)
+        .expect("ac215: the lake bucket survives the delete (data kept, ownerless)");
+    assert!(old_row.get("site").is_none(), "ac215: the old bucket is unlinked (site=None)");
+    assert_eq!(old_row["owner"].as_str(), Some("admin"), "ac215: the ownerless bucket keeps its owner for the master key");
+    // re-create the app of the same name: a fresh key, a NEW salted lake
+    mcp_create_app_real(&i, &i.admin_token, "ac215app").await;
+    let g = bug89_log(&i, "garage.argv.log");
+    assert!(g[mark..].contains("key create oi-app-admin.ac215app"), "ac215: the re-created app mints a fresh key: {g}");
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": "ac215app" })).await;
+    assert!(!mcp_is_error(&v), "ac215: enable_lake on the re-created app: {}", mcp_text(&v));
+    let lake2: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let new_lake = lake2["bucket"].as_str().unwrap().to_string();
+    assert_ne!(new_lake, old_lake, "ac215: the re-created app gets a NEW salted bucket");
+    assert!(new_lake.starts_with("lake.admin.ac215app."), "ac215: the new lake is on the lake path: {new_lake}");
+    let rows = registry_rows(&i, "buckets");
+    let new_row = registry_row(&rows, "full_name", &new_lake).expect("ac215: the new lake bucket is registered");
+    assert_eq!(new_row["site"].as_str(), Some("ac215app"), "ac215: the new bucket is linked to the site");
+    // the fresh key is never granted on the OLD bucket: grants follow the
+    // registry link, and the old bucket is unlinked — the store refuses it.
+    let g = bug89_log(&i, "garage.argv.log");
+    let allows_old: Vec<&str> = g.lines()
+        .filter(|l| l.starts_with("bucket allow") && l.contains(&old_lake))
+        .collect();
+    // r3 bug review MED: the owner's MASTER key was granted on the lake
+    // too — the old bucket got exactly TWO grants ever (the deleted app's
+    // own key and the master key), never a foreign one.
+    assert_eq!(allows_old.len(), 2, "ac215: the old bucket got exactly TWO grants ever (app key + master key): {g}");
+    assert!(allows_old.iter().any(|l| l.contains("GK-oi-app-admin.ac215app")), "ac215: the deleted app's own key granted once: {g}");
+    assert!(allows_old.iter().any(|l| l.contains("GK-admin")), "ac215: the owner's master key granted once: {g}");
+    assert!(!g[mark..].contains(&format!("bucket allow --read --write {old_lake}")),
+        "ac215: no grant ever lands on the old bucket after the re-create: {g}");
+    assert!(g[mark..].contains(&format!("bucket allow --read --write {new_lake} --key GK-oi-app-admin.ac215app")),
+        "ac215: the fresh key is granted on the NEW salted bucket: {g}");
+}
+
+/// ac239 — over-cap write surfaces: WHEN a write exceeds a lake bucket's
+/// Garage hard quota, Garage refuses it (S3 403). The harness store is the
+/// logging CLI (no real S3 endpoint), so the pin is the enforcement surface
+/// the 403 comes FROM: the exact hard quota applied LIVE on the store
+/// (`bucket set-quotas --max-size <bytes>`), on a BOXED non-admin user with
+/// a small quota_mb (admins are exempt, ac241), plus the r1 finding-1
+/// refusal of quota_mb 0.
+#[tokio::test]
+async fn ac239_over_quota_write_gets_403() {
+    if !e2e_ssh_gate_strict("ac239_over_quota_write_gets_403") { return; }
+    let i = start_secrets_instance("e5-ac239", false, true).await;
+    bug89_enable_storage(&i).await;
+    // a NON-ADMIN user: the basic profile box (50 MB) bounds the allocation
+    // (an admin would get no Garage quota at all — ac241).
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "ac239mia" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac239: create the non-admin owner");
+    let tok = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    mcp_create_app(&i, &tok, "ac239app").await;
+    let v = mcp_tool(&i, &tok, "enable_lake", serde_json::json!({ "site": "ac239app", "quota_mb": 1 })).await;
+    assert!(!mcp_is_error(&v), "ac239: enable_lake with a small quota: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    assert_eq!(lake["quota_bytes"].as_u64(), Some(1024 * 1024), "ac239: the explicit 1 MB is the allocation: {lake}");
+    let bucket = lake["bucket"].as_str().unwrap().to_string();
+    // the hard quota the store will enforce: an over-cap write is refused
+    // (S3 403) because THIS cap is live on the bucket.
+    let g = bug89_log(&i, "garage.argv.log");
+    assert!(g.contains(&format!("bucket set-quotas {bucket} --max-size 1048576 --max-objects none")),
+        "ac239: the 1 MB Garage hard quota is applied live: {g}");
+    // r1 finding 1: an explicit quota_mb 0 is an error, never "no quota" —
+    // on a FRESH site of the same owner.
+    mcp_create_app(&i, &tok, "ac239b").await;
+    let v = mcp_tool(&i, &tok, "enable_lake", serde_json::json!({ "site": "ac239b", "quota_mb": 0 })).await;
+    assert!(mcp_is_error(&v), "ac239: quota_mb 0 is refused, not read as 'no quota'");
+    assert!(mcp_text(&v).contains("quota_mb"), "ac239: the refusal names the argument: {}", mcp_text(&v));
+    // the refused call left nothing behind: no lake, no bucket in the store
+    let g = bug89_log(&i, "garage.argv.log");
+    assert!(!g.contains("lake.ac239mia.ac239b."), "ac239: the refused enable created no bucket: {g}");
+    let rows = registry_rows(&i, "buckets");
+    assert!(rows.iter().all(|b| b["site"].as_str() != Some("ac239b")), "ac239: the refused enable registered nothing");
 }

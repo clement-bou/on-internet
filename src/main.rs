@@ -9,6 +9,7 @@ mod deploy;
 mod feedback;
 mod domain;
 mod git;
+mod lake;
 mod mail;
 mod manifest;
 mod nsorigin;
