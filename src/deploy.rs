@@ -137,6 +137,28 @@ pub async fn create_site(
 
 /// webroot/<user>/<name>. Visibility: explicit or the owner's default
 /// (private — safe default).
+/// ac217 (E5 inc2): the lake file contract of a deploy response — present
+/// iff the s3 env carries LAKE_BUCKET. Pure data for the agent: the
+/// credentials themselves never leave the podman secret files.
+fn lake_contract(s3_env: Option<&[(String, String)]>) -> Option<crate::domain::LakeContract> {
+    let bucket = s3_env?
+        .iter()
+        .find(|(k, _)| k == "LAKE_BUCKET")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())?;
+    Some(crate::domain::LakeContract {
+        bucket,
+        catalog: crate::lake_runtime::LAKE_CATALOG_PATH.to_string(),
+        secrets: vec![
+            "/run/secrets/LAKE_BUCKET".to_string(),
+            "/run/secrets/S3_ENDPOINT".to_string(),
+            "/run/secrets/S3_ACCESS_KEY".to_string(),
+            "/run/secrets/S3_SECRET_KEY".to_string(),
+        ],
+        note: "S3_ENDPOINT is a URL: a DuckDB S3 secret takes ENDPOINT as host:port without the scheme plus USE_SSL false for http, URL_STYLE path. /bin/sh (POSIX) + glibc base image required, running as ROOT in the container (no USER directive — /lake and the 0400 secret files are owned by uid 0); the pinned lake runtime (litestream/duckdb/sqlite3 + extension cache) is mounted read-only at /opt/oi-lake — never INSTALL extensions; S3_BUCKET remains a plain linked bucket, the lake appears only as LAKE_BUCKET (disjoint contracts)".to_string(),
+    })
+}
+
 async fn create_site_impl(
     cfg: &Config,
     requested_env: Option<&str>,
@@ -206,6 +228,7 @@ async fn create_site_impl(
                 owner,
                 public,
                 s3_env,
+                &cfg.storage.lake_runtime_dir,
                 expose_mcp,
                 expose_api,
             )
@@ -227,6 +250,7 @@ async fn create_site_impl(
                 preview: false,
                 size_bytes: None,
                 channels: None,
+                lake: lake_contract(s3_env),
             };
             info.environment = target.name.to_string();
             if let Some(icon) = icon.filter(|i| !i.is_empty()) {
@@ -287,6 +311,7 @@ async fn create_site_impl(
                 preview: false,
         size_bytes: None,
                 channels: None,
+                lake: None,
             }
         }
         other => return Err(anyhow!("unknown environment type: {other}")),
@@ -314,7 +339,7 @@ async fn publish_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &
     if env.type_ != ENV_VPS || env.host.is_empty() {
         return Err(anyhow!("publish preview: VPS environment required"));
     }
-    crate::providers::vps::publish_preview(env, user, name, s3_env).await?;
+    crate::providers::vps::publish_preview(env, user, name, s3_env, &cfg.storage.lake_runtime_dir).await?;
     crate::access::invalidate_meta(&env_name, user, name);
     Ok(())
 }
@@ -379,6 +404,7 @@ pub async fn convert_site(
         preview: false,
         size_bytes: None,
                 channels: None,
+                lake: if to_kind == crate::domain::KIND_APP { lake_contract(s3_env) } else { None },
     };
     match to_kind {
         crate::domain::KIND_APP => {
@@ -395,7 +421,7 @@ pub async fn convert_site(
             if env.host.is_empty() {
                 return Err(anyhow!("environment {}: host not configured", info.environment));
             }
-            crate::providers::vps::convert_static_to_app(env, ns_user, name, files, s3_env, expose_mcp, expose_api).await?;
+            crate::providers::vps::convert_static_to_app(env, ns_user, name, files, s3_env, &cfg.storage.lake_runtime_dir, expose_mcp, expose_api).await?;
         }
         crate::domain::KIND_STATIC => {
             if html.trim().is_empty() {
@@ -507,7 +533,7 @@ async fn update_site_impl(
                         anyhow!("app preview: send files (full project directory)")
                     })?;
                     crate::domain::validate_project_files(files)?;
-                    let port = crate::providers::vps::update_app_preview(env, user, name, files, s3_env).await?;
+                    let port = crate::providers::vps::update_app_preview(env, user, name, files, s3_env, &cfg.storage.lake_runtime_dir).await?;
                     crate::access::invalidate_meta(&env_name, user, name);
                     tracing::info!("preview {user}/{name} on port {port}");
                     return Ok(());
@@ -534,7 +560,7 @@ async fn update_site_impl(
                     files.clone()
                 };
                 crate::domain::validate_project_files(&files)?;
-                crate::providers::vps::update_app(env, user, name, &files, s3_env, expose_mcp, expose_api).await?;
+                crate::providers::vps::update_app(env, user, name, &files, s3_env, &cfg.storage.lake_runtime_dir, expose_mcp, expose_api).await?;
                 // Post-deploy health: startup crash -> error WITH the logs.
                 if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
                     if let Some(port) = m.app_port {
@@ -608,7 +634,7 @@ async fn redeploy_site_impl(
     if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
         return Err(anyhow!("redeploy: requires a VPS environment"));
     }
-    crate::providers::vps::redeploy_app(env, user, name, s3_env).await?;
+    crate::providers::vps::redeploy_app(env, user, name, s3_env, &cfg.storage.lake_runtime_dir).await?;
     if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
         if let Some(port) = m.app_port {
             app_healthcheck_or_logs(env, user, name, port, s3_env).await?;
@@ -712,6 +738,7 @@ pub async fn list_sites(cfg: &Config) -> Result<Vec<SiteInfo>> {
                             preview: site.preview,
                             size_bytes: Some(site.size_kb * 1024),
                             channels: None,
+                            lake: None,
                         });
                     }
                 }
@@ -934,17 +961,19 @@ async fn rename_site_task(
         }
         other => return Err(RenameError::Other(anyhow!("unknown environment type: {other}"))),
     };
-    let finished = finish_rename(state, env, user, from, to, app_port).await;
-    crate::git::schedule_sync(state);
-    if let Err(e) = finished {
-        tracing::warn!("rename {user}/{from} -> {to}: moved, then failed: {e:#}");
-        if app_port.is_some() {
-            crate::providers::vps::rename_abandon(env, user, from, to).await;
+    let s3_env = match finish_rename(state, env, user, from, to, app_port).await {
+        Ok(s3) => s3,
+        Err(e) => {
+            tracing::warn!("rename {user}/{from} -> {to}: moved, then failed: {e:#}");
+            if app_port.is_some() {
+                crate::providers::vps::rename_abandon(env, user, from, to).await;
+            }
+            return Err(RenameError::State(format!(
+                "the site was renamed to {to}, but the rename could not be completed: redeploy {to}"
+            )));
         }
-        return Err(RenameError::State(format!(
-            "the site was renamed to {to}, but the rename could not be completed: redeploy {to}"
-        )));
-    }
+    };
+    crate::git::schedule_sync(state);
     Ok(SiteInfo {
         name: to.to_string(),
         user: user.to_string(),
@@ -959,11 +988,15 @@ async fn rename_site_task(
         expose_mcp: None,
         expose_api: None,
         preview: false,
+        // inc2 r1 (bug LOW): a renamed LAKE app answers with its lake
+        // contract (the s3 env carries LAKE_BUCKET after the rename).
+        lake: lake_contract(s3_env.as_deref()),
     })
 }
 
 /// BUG-101 steps 3-4: carry grants, bucket links and key over to the new
 /// name, then (apps) replace the container, then revoke the old key.
+/// Returns the renamed app's s3 env (its lake contract, if any).
 async fn finish_rename(
     state: &AppState,
     env: &Environment,
@@ -971,17 +1004,27 @@ async fn finish_rename(
     from: &str,
     to: &str,
     app_port: Option<u16>,
-) -> Result<()> {
+) -> Result<Option<Vec<(String, String)>>> {
     if app_port.is_some() {
         // E5 (ac82): the site rename carries its secret grants over.
         crate::secrets::with_mut(|s| s.rename_site_grants(user, from, to)).transpose()?;
     }
     let s3_env = crate::storage::rename_site_storage(state, user, from, to).await?;
     if let Some(port) = app_port {
-        crate::providers::vps::rename_container(env, user, from, to, port, s3_env.as_deref()).await?;
+        let lake_runtime_dir = state
+            .cfg
+            .read()
+            .expect("lock config")
+            .storage
+            .lake_runtime_dir
+            .clone();
+        crate::providers::vps::rename_container(env, user, from, to, port, s3_env.as_deref(), &lake_runtime_dir).await?;
     }
     let _ = crate::storage::delete_app_key(state, user, from).await;
-    Ok(())
+    // inc2 r1 (bug LOW): the renamed app's s3 env travels back to the
+    // caller — a renamed LAKE app must return its lake contract, not
+    // `lake: None` (the agent would lose the catalog/secrets contract).
+    Ok(s3_env)
 }
 
 /// Changes a site's visibility (owner/admin via the API).
@@ -1550,6 +1593,7 @@ pub async fn shared_sites(cfg: &Config, identity: &crate::authx::Identity) -> Re
                 preview: false,
                 size_bytes: None,
                 channels: Some(channels),
+                lake: None,
             });
         }
     }
@@ -1684,7 +1728,7 @@ pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<
         _ => return outcomes,
     };
     if let Some(port) = meta.app_port {
-        let r = crate::providers::vps::rerun_app_container(env, owner, site, port, s3.as_deref(), false).await;
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, port, s3.as_deref(), false, &cfg.storage.lake_runtime_dir).await;
         outcomes.push(serde_json::json!({
             "site": site, "container": "live", "ok": r.is_ok(),
             "error": r.err().map(|e| e.to_string()),
@@ -1702,7 +1746,7 @@ pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<
                 return outcomes;
             }
         };
-        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, pv_s3.as_deref(), true).await;
+        let r = crate::providers::vps::rerun_app_container(env, owner, site, pv, pv_s3.as_deref(), true, &cfg.storage.lake_runtime_dir).await;
         outcomes.push(serde_json::json!({
             "site": site, "container": "preview", "ok": r.is_ok(),
             "error": r.err().map(|e| e.to_string()),

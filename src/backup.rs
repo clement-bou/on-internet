@@ -266,10 +266,46 @@ pub(crate) fn storage_section(
     usage: &BTreeMap<String, u64>,
 ) -> serde_yaml::Value {
     use serde_yaml::{Mapping, Value};
+    // E5 increment 2 (ac244): the manifest carries the lake registry rows
+    // separately from plain buckets — an E4 restore must know which sites
+    // had a lake (and which slot) to re-check them against the registry.
+    let lakes: Vec<Value> = cfg
+        .storage
+        .buckets
+        .iter()
+        .filter(|b| matches!(b.kind, crate::store::BucketKind::Lake | crate::store::BucketKind::LakePv))
+        .map(|b| {
+            let mut l = Mapping::new();
+            l.insert(Value::String("full_name".into()), Value::String(b.full_name.clone()));
+            l.insert(Value::String("owner".into()), Value::String(b.owner.clone()));
+            l.insert(
+                Value::String("site".into()),
+                b.site.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            l.insert(Value::String("kind".into()), Value::String(match b.kind {
+                crate::store::BucketKind::Plain => "plain",
+                crate::store::BucketKind::Lake => "lake",
+                crate::store::BucketKind::LakePv => "lakepv",
+            }.to_string()));
+            l.insert(Value::String("slot".into()), Value::String(match b.slot {
+                crate::store::BucketSlot::Live => "live",
+                crate::store::BucketSlot::Preview => "preview",
+            }.to_string()));
+            l.insert(
+                Value::String("size_bytes".into()),
+                usage.get(&b.full_name).copied().map(Value::from).unwrap_or(Value::Null),
+            );
+            Value::Mapping(l)
+        })
+        .collect();
+    // Plain buckets only — a lake row lives in `lakes:` above, never in
+    // both sections (a restore re-checking `buckets:` must not see lake
+    // registry rows twice).
     let buckets: Vec<Value> = cfg
         .storage
         .buckets
         .iter()
+        .filter(|b| !matches!(b.kind, crate::store::BucketKind::Lake | crate::store::BucketKind::LakePv))
         .map(|b| {
             let mut m = Mapping::new();
             m.insert(Value::String("full_name".into()), Value::String(b.full_name.clone()));
@@ -290,6 +326,7 @@ pub(crate) fn storage_section(
     );
     m.insert(Value::String("snapshot_dir".into()), Value::String(dest.to_string()));
     m.insert(Value::String("buckets".into()), Value::Sequence(buckets));
+    m.insert(Value::String("lakes".into()), Value::Sequence(lakes));
     Value::Mapping(m)
 }
 
@@ -696,6 +733,55 @@ mod tests {
         // round-trips through YAML (quoting-safe) and the manifest ignores it
         let raw = serde_yaml::to_string(&v).unwrap();
         assert!(raw.contains("storage") || raw.contains("snapshot"));
+        // ac244: a plain-only registry yields an EMPTY lakes section (the
+        // key is present — an E4 restore checks it against the registry).
+        assert!(v["lakes"].as_sequence().unwrap().is_empty());
+    }
+
+    #[test]
+    fn storage_section_carries_lake_rows_with_kind_and_slot() {
+        let mut cfg: Config = serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap();
+        cfg.storage.buckets.push(crate::store::BucketEntry {
+            full_name: "lake.admin.todo-ab12cd".into(),
+            name: "todo".into(),
+            owner: "admin".into(),
+            created_at: 1,
+            site: Some("todo".into()),
+            kind: crate::store::BucketKind::Lake,
+            slot: crate::store::BucketSlot::Live,
+            quota_bytes: 64 * 1024 * 1024,
+        });
+        cfg.storage.buckets.push(crate::store::BucketEntry {
+            full_name: "lakepv.admin.todo-ef3456".into(),
+            name: "todo".into(),
+            owner: "admin".into(),
+            created_at: 2,
+            site: Some("todo".into()),
+            kind: crate::store::BucketKind::LakePv,
+            slot: crate::store::BucketSlot::Preview,
+            quota_bytes: 8 * 1024 * 1024,
+        });
+        let mut usage = BTreeMap::new();
+        usage.insert("lake.admin.todo-ab12cd".to_string(), 1_000u64);
+        let v = storage_section(&cfg, "s", 0, "d", &usage);
+        let lakes = v["lakes"].as_sequence().unwrap();
+        assert_eq!(lakes.len(), 2);
+        assert_eq!(lakes[0]["full_name"], "lake.admin.todo-ab12cd");
+        assert_eq!(lakes[0]["owner"], "admin");
+        assert_eq!(lakes[0]["site"], "todo");
+        assert_eq!(lakes[0]["kind"], "lake");
+        assert_eq!(lakes[0]["slot"], "live");
+        assert_eq!(lakes[0]["size_bytes"], serde_yaml::Value::from(1_000u64));
+        assert_eq!(lakes[1]["kind"], "lakepv");
+        assert_eq!(lakes[1]["slot"], "preview");
+        assert!(lakes[1]["size_bytes"].is_null());
+        // lake rows never leak into the plain buckets section
+        let buckets = v["buckets"].as_sequence().unwrap();
+        assert!(buckets.is_empty());
+        // round-trips through YAML
+        let raw = serde_yaml::to_string(&v).unwrap();
+        assert!(raw.contains("lakepv.admin.todo-ef3456"));
+        assert!(raw.contains("lakes:"));
     }
 
     #[test]

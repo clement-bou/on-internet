@@ -99,6 +99,28 @@ pub struct SiteInfo {
     /// the current user for this site (ui/api/mcp). None elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<String>>,
+    /// E5 increment 2 (#19, ac217): an app with a per-site lake — the
+    /// runtime's file contract, in the deploy response.
+    /// None = no lake (static site, app without a lake).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lake: Option<LakeContract>,
+}
+
+/// Lake runtime contract (ac217): what the app sees INSIDE its
+/// container. Plain data for the agent — credentials are NEVER
+/// here (0400 files under /run/secrets, no --env, no argv).
+#[derive(Debug, Serialize)]
+pub struct LakeContract {
+    /// The lake bucket (LAKE_BUCKET secret — S3_BUCKET stays a "plain"
+    /// linked bucket; the two contracts are disjoint).
+    pub bucket: String,
+    /// Container path of the DuckLake catalog (env OI_LAKE_CATALOG).
+    pub catalog: String,
+    /// Secret files read by the runtime (0400, the app's runtime uid).
+    pub secrets: Vec<String>,
+    /// Image requirement: POSIX /bin/sh + glibc base (the pinned duckdb
+    /// must be able to run); extensions loaded from the ro mount.
+    pub note: String,
 }
 
 fn is_static_kind(k: &str) -> bool {

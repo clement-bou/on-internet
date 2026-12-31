@@ -38,19 +38,67 @@ fn rand_hex(n: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect::<String>()[..n].to_string()
 }
 
+/// E5 increment 2 (#19): OPT-IN ssh connection multiplexing for the e2e
+/// harness AND the server under test: one ControlMaster per host instead
+/// of one fresh logind session per podman command. The dir lives in a
+/// process-wide OnceLock (inc2 r2, bug LOW 13): the test worker threads
+/// read it, and every spawned server gets it via `.env(
+/// "OI_SSH_CONTROL_DIR", ...)` — no `set_var` from a worker thread (it
+/// races the `getenv` in the spawned server's own ssh_mux_args). Called
+/// once for the whole test process, BEFORE any ssh command or server
+/// spawn; a caller-provided OI_SSH_CONTROL_DIR is used as is.
+fn ssh_control_dir() -> &'static str {
+    static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Ok(d) = std::env::var("OI_SSH_CONTROL_DIR") {
+            if !d.trim().is_empty() {
+                return d.trim().to_string();
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("oi-e2e-ssh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir.display().to_string()
+    })
+}
+
+/// The multiplexing options built from the OnceLock control dir — the
+/// exact argv src/providers/vps.rs::ssh_mux_args builds (harness and
+/// server must share ONE ControlMaster, so the options match to the
+/// byte; the server side reads the OI_SSH_CONTROL_DIR we pass it via
+/// `.env`, unset there means no extra option — the default,
+/// byte-identical).
+fn ssh_mux_args() -> Vec<String> {
+    vec![
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={}/%C", ssh_control_dir()),
+        "-o".to_string(),
+        "ControlPersist=120".to_string(),
+    ]
+}
+
 /// Machine prerequisite: a local sshd reachable in BatchMode for the current
 /// user. Without it (CI runners for example), the e2e tests
 /// SKIP cleanly instead of failing: they exercise the real vps provider
 /// SSH path.
 fn ssh_ready() -> bool {
-    std::process::Command::new("ssh")
-        .args([
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "127.0.0.1",
-            "true",
-        ])
+    ssh_control_dir();
+    let mut c = std::process::Command::new("ssh");
+    c.args([
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=accept-new",
+    ]);
+    for a in ssh_mux_args() {
+        c.arg(a);
+    }
+    c.args(["127.0.0.1", "true"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -60,14 +108,17 @@ fn ssh_ready() -> bool {
 /// provider tests use (rootless podman needs XDG_RUNTIME_DIR, set inline).
 /// #44: also used by the container teardown / preflight prune paths.
 fn ssh_host_out(snippet: &str) -> Option<String> {
-    std::process::Command::new("ssh")
-        .args([
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "127.0.0.1",
-            snippet,
-        ])
+    ssh_control_dir();
+    let mut c = std::process::Command::new("ssh");
+    c.args([
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=accept-new",
+    ]);
+    for a in ssh_mux_args() {
+        c.arg(a);
+    }
+    c.args(["127.0.0.1", snippet])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -477,6 +528,11 @@ impl Instance {
     }
 
     async fn start_inner(tag: &str, git_mirror: bool, token_ttl: i64, session_idle: i64, ops: Option<OpsCfg>, keep_flagged: bool) -> Instance {
+        // E5 increment 2 (#19): arm the ssh ControlMaster BEFORE anything
+        // else — the server Instance below gets the control dir via
+        // `.env` (inc2 r2, bug LOW 13: no set_var from a worker thread),
+        // so its own ssh calls share the same multiplexed connection.
+        ssh_control_dir();
         // #44: env-gated preflight prune of orphaned oi-app-* artifacts left
         // by killed runs (SIGKILL bypasses Drop) — solo/full-suite runs only.
         prune_orphan_podman();
@@ -604,6 +660,7 @@ git:
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
             .env("ON_INTERNET_CONFIG", &cfg_path)
+            .env("OI_SSH_CONTROL_DIR", ssh_control_dir())
             .env("RUST_LOG", "on_internet=debug,info")
             .stdout(stdout_file)
             .stderr(stderr_file)
@@ -5060,6 +5117,7 @@ async fn ac50_panel_skeletons_and_onboarding_i18n_pins() {
 /// dir lives on the shared mount, so ssh 127.0.0.1 executes it). This drives
 /// the REAL REST bucket endpoints the storage-card UI calls.
 async fn start_storage_instance(tag: &str) -> Instance {
+    ssh_control_dir(); // the spawned server gets OI_SSH_CONTROL_DIR via .env below
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
     let _ = std::fs::remove_dir_all(&dir);
@@ -5149,6 +5207,7 @@ storage:
     let stderr_file = std::fs::File::create(dir.join("stderr.log")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
         .env("ON_INTERNET_CONFIG", &cfg_path)
+        .env("OI_SSH_CONTROL_DIR", ssh_control_dir())
         .env("RUST_LOG", "on_internet=debug,info")
         .stdout(stdout_file)
         .stderr(stderr_file)
@@ -6700,6 +6759,9 @@ DIR={dir}
 printf '%s\n' "$*" >> "$DIR/podman.argv.log"
 ST="$DIR/podman.state"
 touch "$ST.ctr" "$ST.secrets"
+# E5 inc2 (ac217): route `podman image inspect -f <fmt> <img>` to the inspect
+# branch below so it answers the lake runtime ORIGINAL-entrypoint probe.
+if [ "$1 $2" = "image inspect" ]; then set -- inspect "$3" "$4" "$5"; fi
 case "$1" in
   secret)
     case "$2" in
@@ -6755,7 +6817,9 @@ while True:
     fmt=""; prev=""
     for a in "$@"; do if [ "$prev" = "-f" ]; then fmt="$a"; fi; prev="$a"; done
     last=""; for a in "$@"; do last="$a"; done
-    if [ "$fmt" = '{{{{.ImageName}}}}' ]; then echo "img-$last"; else echo "{{}}"; fi
+    if [ "$fmt" = '{{{{.ImageName}}}}' ]; then echo "img-$last"
+    elif [ "$fmt" = '{{{{json .Config.Entrypoint}}}}|{{{{json .Config.Cmd}}}}|{{{{json .Config.User}}}}' ]; then echo 'null|["python3","/app/app.py"]|""'
+    else echo "{{}}"; fi
     exit 0 ;;
   logs)
     cat "$DIR/canned-logs.txt" 2>/dev/null || true
@@ -6802,6 +6866,7 @@ async fn start_secrets_instance_inner(
     fake_podman: bool,
     storage_yaml: &str,
 ) -> Instance {
+    ssh_control_dir(); // the spawned server gets OI_SSH_CONTROL_DIR via .env below
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq(&format!("oi-e2e-{tag}")));
     let salt = env_salt(&dir.join("www").display().to_string());
@@ -6893,6 +6958,7 @@ git:
     let stderr_file = std::fs::File::create(dir.join("stderr.log")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
         .env("ON_INTERNET_CONFIG", &cfg_path)
+        .env("OI_SSH_CONTROL_DIR", ssh_control_dir())
         .env("RUST_LOG", "on_internet=debug,info")
         .stdout(stdout_file)
         .stderr(stderr_file)
@@ -8122,6 +8188,7 @@ git:
     let stderr_file = std::fs::File::create(dir.join("stderr.log")).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
         .env("ON_INTERNET_CONFIG", &cfg_path)
+        .env("OI_SSH_CONTROL_DIR", ssh_control_dir())
         .env("RUST_LOG", "on_internet=debug,info")
         .env("PATH", &path)
         .stdout(stdout_file)
@@ -8770,6 +8837,7 @@ async fn restart_with(i: &mut Instance, edit: impl FnOnce(&std::path::Path)) {
     let open = |n: &str| std::fs::OpenOptions::new().append(true).open(i.dir.join(n)).unwrap();
     i.child = Command::new(env!("CARGO_BIN_EXE_on-internet"))
         .env("ON_INTERNET_CONFIG", i.dir.join("config.yaml"))
+        .env("OI_SSH_CONTROL_DIR", ssh_control_dir())
         .env("RUST_LOG", "on_internet=debug,info")
         .stdout(open("stdout.log"))
         .stderr(open("stderr.log"))
@@ -12056,7 +12124,16 @@ async fn ac212_preview_isolation_and_cleanup() {
     if !e2e_ssh_gate_strict("ac212_preview_isolation_and_cleanup") { return; }
     if !podman_ready() { eprintln!("[e2e] ac212: no rootless podman — skipping"); return; }
     let _podman_lock = PodmanLock::acquire().await;
-    let i = start_secrets_instance_s3("e5-ac212", false, false).await;
+    // inc2: a lake app deploy (live or preview) needs the pinned runtime
+    // installed, so this instance carries it beside the fake-Garage endpoint
+    let rt = lake_runtime_dir();
+    let i = start_secrets_instance_inner(
+        "e5-ac212",
+        false,
+        false,
+        &format!("storage:\n  app_s3_endpoint: http://127.0.0.1:3900\n  lake_runtime_dir: {rt}\n"),
+    )
+    .await;
     bug89_enable_storage(&i).await;
     let files = serde_json::json!({
         "Dockerfile": "FROM alpine\nCMD [\"sleep\", \"infinity\"]\n",
@@ -12230,4 +12307,1276 @@ async fn ac239_over_quota_write_gets_403() {
     assert!(!g.contains("lake.ac239mia.ac239b."), "ac239: the refused enable created no bucket: {g}");
     let rows = registry_rows(&i, "buckets");
     assert!(rows.iter().all(|b| b["site"].as_str() != Some("ac239b")), "ac239: the refused enable registered nothing");
+}
+
+// ===========================================================================
+// ---------- E5 increment 2 (#19, ADR-0026 §3): the lake runtime ------------
+// ac217-ac222, ac242-ac244.
+//
+// The real-podman lake tests need, on the e2e host:
+//   - OI_LAKE_RUNTIME_DIR pointing at the PINNED runtime dir that
+//     deploy/install.sh installs (litestream v0.5.20, duckdb v1.5.0,
+//     sqlite3, the wrapper, the httpfs+ducklake ext cache). The server
+//     verifies the sha256 pins from src/lake_runtime.rs on EVERY lake
+//     deploy and refuses on mismatch — so the tests PANIC when the env
+//     var is unset instead of skipping: a lake pass without the pinned
+//     runtime proves nothing.
+//   - real rootless podman (podman_ready) + the real Garage container
+//     started by start_real_garage below (pinned image, loopback only,
+//     synthetic credentials, removed on drop).
+// The fake-podman argv tests (ac222) run the SAME real digest probe over
+// ssh, so they need the env var too — by design, not accident: the
+// runtime pins gate every lake deploy, fake or real.
+// ===========================================================================
+
+/// The pinned lake runtime dir for the real-podman lake tests. Panics —
+/// never skips — when unset or unusable (the digest-pinned runtime is the
+/// system under test).
+fn lake_runtime_dir() -> String {
+    let d = match std::env::var("OI_LAKE_RUNTIME_DIR") {
+        Ok(d) => d.trim().to_string(),
+        Err(_) => panic!(
+            "OI_LAKE_RUNTIME_DIR is not set: the ac217+ lake runtime e2e tests need the pinned runtime dir deploy/install.sh installs (litestream v0.5.20, duckdb v1.5.0, sqlite3, oi-lake-entrypoint.sh, ext cache)"
+        ),
+    };
+    assert!(
+        !d.is_empty() && std::path::Path::new(&d).join("litestream").is_file(),
+        "OI_LAKE_RUNTIME_DIR={d:?} does not hold the pinned lake runtime — run deploy/install.sh"
+    );
+    d
+}
+
+/// A slow HTTP client for the lake tests: the lake app image build
+/// (python:3.12-slim + pip duckdb==1.5.0) takes minutes on a first pull —
+/// the harness default client's 30 s timeout would cut the deploy call.
+fn slow_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(900))
+        .build()
+        .unwrap()
+}
+
+/// mcp_tool on the slow client (the lake deploy builds the image inside
+/// the tool call).
+async fn mcp_tool_slow(i: &Instance, tok: &str, name: &str, args: serde_json::Value) -> Value {
+    slow_client()
+        .post(format!("{}/mcp", i.base))
+        .bearer_auth(tok)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }))
+        .send().await.unwrap()
+        .json::<Value>().await.unwrap()
+}
+
+/// ssh with the podman XDG prefix, stdout as a String (empty on failure).
+fn lake_ssh(cmd: &str) -> String {
+    ssh_host_out(&format!("export XDG_RUNTIME_DIR=/run/user/$(id -u); {cmd}")).unwrap_or_default()
+}
+
+/// ssh with the podman XDG prefix, success as bool.
+fn lake_ssh_ok(cmd: &str) -> bool {
+    ssh_host(&format!("export XDG_RUNTIME_DIR=/run/user/$(id -u); {cmd}"))
+}
+
+/// ac242/ac243 (inc2 r1, bug MED 7): the exec line of the agent query
+/// path, built FROM vps::lake_query_exec_cmd's rendering. The binary
+/// crate cannot be imported by an integration test, so the contract is
+/// pinned from both sides: the unit test lake_query_exec_cmd_is_query_uid_
+/// no_shell (src/providers/vps.rs) pins the exact command, this helper
+/// renders the same shape for the e2e host, and the include_str! assert
+/// fails the e2e if the provider's rendering ever drifts from the helper
+/// (query uid 65534:65534, NO shell, workdir /tmp, pinned duckdb).
+fn lake_query_exec(ctr: &str, query_uid: bool) -> String {
+    assert!(
+        include_str!("../src/providers/vps.rs").contains("exec -i --user 65534:65534 --workdir /tmp"),
+        "vps::lake_query_exec_cmd drifted from the e2e query-exec helper"
+    );
+    let user = if query_uid { " --user 65534:65534" } else { "" };
+    format!("podman exec -i{user} --workdir /tmp {} /opt/oi-lake/duckdb", sh_quote(ctr))
+}
+
+/// The app_port of a site from its .on-internet.json meta.
+fn site_app_port(i: &Instance, user: &str, site: &str) -> u16 {
+    let meta = std::fs::read_to_string(i.dir.join(format!("www/{user}/{site}/.on-internet.json")))
+        .unwrap_or_else(|e| panic!("site meta of {user}/{site}: {e}"));
+    let v: Value = serde_json::from_str(&meta).unwrap();
+    v["app_port"].as_u64().unwrap_or_else(|| panic!("app_port in the meta of {user}/{site}: {meta}")) as u16
+}
+
+/// GET a path on the app's loopback port (127.0.0.2:<port>).
+async fn lake_http_get(port: u16, path: &str) -> String {
+    slow_client()
+        .get(format!("http://127.0.0.2:{port}{path}"))
+        .send().await
+        .unwrap_or_else(|e| {
+            let logs = lake_ssh("for c in $(podman ps -a --format '{{.Names}}' | grep '^oi-app-'); do echo \"== $c $(podman inspect -f '{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' $c)\"; podman logs --tail 40 $c 2>&1; done");
+            panic!("GET {path} on the lake app (port {port}): {e}\n{logs}")
+        })
+        .text().await.unwrap_or_default()
+}
+
+/// Wait until the app answers HTTP on its port (the platform already
+/// health-checked the TCP port at deploy time; this waits for the HTTP
+/// contract, e.g. after a redeploy).
+async fn lake_app_wait_ok(port: u16) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        // connection refused while the app is still starting is expected:
+        // podman publishes the port before the process listens
+        let body = match slow_client().get(format!("http://127.0.0.2:{port}/")).send().await {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(e) => format!("(not answering yet: {e})"),
+        };
+        if body == "ok" {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lake app never answered its HTTP contract on 127.0.0.2:{port} (last body: {body:?}) — podman logs <ctr> tells why"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A real Garage for the lake tests: pinned image, loopback-only publish
+/// (127.0.0.1:3900), synthetic random secrets, config + data under the
+/// instance dir, container named `oi-garage` — the exact name the
+/// platform's per-app network self-heal connects, so the app containers
+/// reach it at oi-garage.dns.podman:3900 (the default app_s3_endpoint).
+/// Refuses to start when an oi-garage already exists (the dev stack or a
+/// parallel run): the platform would connect the apps to the wrong store.
+/// The drop removes ONLY the container this helper started.
+struct RealGarage {
+    started: bool,
+    // One real Garage at a time: the lake e2e tests share the container
+    // name and the loopback port, so they serialize on this lock.
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+static REAL_GARAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Drop for RealGarage {
+    fn drop(&mut self) {
+        if self.started {
+            let _ = lake_ssh_ok("podman rm -f oi-garage >/dev/null 2>&1 || true");
+        }
+    }
+}
+
+const E2E_GARAGE_IMAGE: &str = "docker.io/dxflrs/garage:v2.1.0";
+
+async fn start_real_garage(i: &Instance) -> RealGarage {
+    let lock = REAL_GARAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // refuse beside an existing oi-garage and when the loopback port is busy
+    assert!(
+        lake_ssh("podman container exists oi-garage 2>/dev/null && echo yes").trim() != "yes",
+        "an oi-garage container already exists (dev stack or parallel run?) — the lake e2e tests must own theirs"
+    );
+    assert!(
+        lake_ssh("code=$(curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:3900/ 2>/dev/null || true); [ \"$code\" = 000 ] && echo free").trim() == "free",
+        "127.0.0.1:3900 is already serving — a Garage is running outside this harness"
+    );
+    let gd = i.dir.join("real-garage");
+    std::fs::create_dir_all(gd.join("meta")).unwrap();
+    std::fs::create_dir_all(gd.join("data")).unwrap();
+    let rpc_secret = rand_hex(64); // 32 bytes, as Garage requires
+    let admin_token = rand_hex(16);
+    std::fs::write(
+        gd.join("garage.toml"),
+        format!(
+            r#"metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "sqlite"
+replication_factor = 1
+consistency_mode = "dangerous"
+rpc_bind_addr = "0.0.0.0:3901"
+rpc_secret = "{rpc_secret}"
+
+[s3_api]
+api_bind_addr = "0.0.0.0:3900"
+s3_region = "on-internet"
+
+[admin]
+api_bind_addr = "0.0.0.0:3903"
+admin_token = "{admin_token}"
+"#
+        ),
+    )
+    .unwrap();
+    let toml = gd.join("garage.toml").display().to_string();
+    let meta = gd.join("meta").display().to_string();
+    let data = gd.join("data").display().to_string();
+    assert!(
+        lake_ssh_ok(&format!(
+            "podman image exists {E2E_GARAGE_IMAGE} || podman pull {E2E_GARAGE_IMAGE}"
+        )),
+        "pulling the pinned Garage image"
+    );
+    assert!(
+        lake_ssh_ok(&format!(
+            "podman run -d --name oi-garage --network podman --label oi-e2e-lake=1 \
+             -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml \
+             -v '{toml}:/etc/garage/garage.toml:ro,Z' -v '{meta}:/var/lib/garage/meta:Z' -v '{data}:/var/lib/garage/data:Z' \
+             -p 127.0.0.1:3900:3900 {E2E_GARAGE_IMAGE}"
+        )),
+        "starting the real Garage container"
+    );
+    // wait for the S3 API to answer on the loopback publish
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let code = lake_ssh("curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:3900/ 2>/dev/null || true");
+        if code.trim() != "000" && !code.trim().is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the real Garage S3 API never answered on 127.0.0.1:3900");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // bootstrap the layout once (a fresh Garage has NO ROLE ASSIGNED)
+    assert!(
+        lake_ssh_ok(
+            "st=$(podman exec oi-garage /garage -c /etc/garage/garage.toml status 2>/dev/null || true); \
+             if printf '%s' \"$st\" | grep -q 'NO ROLE ASSIGNED'; then \
+               node=$(printf '%s' \"$st\" | grep -oE '^[0-9a-f]{16}' | head -1); \
+               podman exec oi-garage /garage -c /etc/garage/garage.toml layout assign \"$node\" -z dc1 -c 1G \
+               && podman exec oi-garage /garage -c /etc/garage/garage.toml layout apply --version 1; \
+             fi"
+        ),
+        "bootstrapping the Garage layout"
+    );
+    // the garage CLI shim the storage settings point at (in-container CLI)
+    let shim = i.dir.join("garage-cli");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\nexport XDG_RUNTIME_DIR=/run/user/$(id -u)\n[ \"$1\" = \"-c\" ] && shift 2\nexec podman exec -i oi-garage /garage -c /etc/garage/garage.toml \"$@\"\n",
+    )
+    .unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&shim).status().unwrap().success());
+    let res = i.admin("PUT", "/admin/storage").await
+        .json(&serde_json::json!({
+            "garage_config": toml, "garage_bin": shim.display().to_string(),
+            "max_buckets_per_user": 5, "bucket_quota_mb": 512
+        }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200, "storage settings on the real Garage: {res:?}");
+    RealGarage { started: true, _lock: lock }
+}
+
+/// The instance for the lake runtime tests: the secrets harness plus a
+/// `storage.lake_runtime_dir` pointing at the PINNED runtime dir. The
+/// app_s3_endpoint keeps its DEFAULT (http://oi-garage.dns.podman:3900)
+/// — the in-container view of the real Garage started above.
+async fn start_lake_instance(tag: &str, fake_podman: bool, runtime_dir: &str) -> Instance {
+    start_secrets_instance_inner(
+        tag,
+        false,
+        fake_podman,
+        &format!("storage:\n  lake_runtime_dir: {runtime_dir}\n"),
+    )
+    .await
+}
+
+/// The lake test app image (ac217+): glibc python:3.12-slim + pip
+/// duckdb==1.5.0 — the spike's pins — CMD only (the wrapper execs the
+/// image's ORIGINAL cmd, so the platform must find one).
+const LAKE_APP_DOCKERFILE: &str = concat!(
+    "FROM docker.io/python:3.12-slim\n",
+    "RUN pip install --no-cache-dir duckdb==1.5.0\n",
+    "COPY app.py /app/app.py\n",
+    "ENV PYTHONUNBUFFERED=1\n",
+    "CMD [\"python3\", \"/app/app.py\"]\n",
+);
+
+/// The lake test app (ac217+): a tiny HTTP server on :8080 that reads the
+/// lake contract (OI_LAKE_CATALOG env, /run/secrets/LAKE_BUCKET and
+/// /run/secrets/S3_*), writes and reads rows through DuckLake, and can
+/// probe the litestream replica. Routes: / (health), /insert?name=&src=,
+/// /rows, /replicated (restore the replica into /lake and read it back),
+/// /env (the file/env contract as JSON).
+const LAKE_APP_PY: &str = r#"import json
+import os
+import subprocess
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+def rd(p):
+    with open(p) as f:
+        return f.read().strip()
+
+CATALOG = os.environ.get("OI_LAKE_CATALOG", "/lake/catalog.ducklake")
+BUCKET = rd("/run/secrets/LAKE_BUCKET")
+ENDPOINT = rd("/run/secrets/S3_ENDPOINT")
+# litestream wants the full URL (scheme included); duckdb wants host:port
+# and the scheme as USE_SSL (the platform gives a URL)
+ENDPOINT_URL = ENDPOINT
+USE_SSL = "false" if ENDPOINT.startswith("http://") else "true"
+ENDPOINT = ENDPOINT.split("://", 1)[-1].rstrip("/")
+KEY_ID = rd("/run/secrets/S3_ACCESS_KEY")
+SECRET = rd("/run/secrets/S3_SECRET_KEY")
+REGION = rd("/run/secrets/S3_REGION")
+
+import duckdb
+con = duckdb.connect(":memory:")
+con.execute("SET extension_directory='/opt/oi-lake/ext'")
+con.execute("LOAD httpfs")
+con.execute("LOAD ducklake")
+con.execute("CREATE SECRET __oi_app (TYPE s3, KEY_ID '%s', SECRET '%s', REGION '%s', ENDPOINT '%s', USE_SSL %s, URL_STYLE 'path')" % (KEY_ID, SECRET, REGION, ENDPOINT, USE_SSL))
+con.execute("ATTACH 'ducklake:sqlite:%s' AS lake (DATA_PATH 's3://%s/data/')" % (CATALOG, BUCKET))
+con.execute("CREATE TABLE IF NOT EXISTS lake.rows (id INTEGER, name VARCHAR, src VARCHAR)")
+
+def q(s):
+    return s.replace("'", "''")
+
+def rows_of(connection, alias):
+    return ["%d,%s,%s" % r for r in connection.execute("SELECT id, name, src FROM %s.rows ORDER BY id" % alias).fetchall()]
+
+def replicated_rows():
+    probe = "/lake/probe-catalog.ducklake"
+    cfg = "/lake/probe-ls.yml"
+    for p in (probe, probe + "-wal", probe + "-shm"):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    with open(cfg, "w") as f:
+        f.write("dbs:\n  - path: %s\n    replicas:\n      - type: s3\n        bucket: %s\n        path: catalog-replica\n        endpoint: %s\n        region: %s\n        force-path-style: true\n        sync-interval: 1s\n" % (probe, BUCKET, ENDPOINT_URL, REGION))
+    env = dict(os.environ)
+    env["AWS_ACCESS_KEY_ID"] = KEY_ID
+    env["AWS_SECRET_ACCESS_KEY"] = SECRET
+    r = subprocess.run(["/opt/oi-lake/litestream", "restore", "-config", cfg, probe], capture_output=True, env=env)
+    if r.returncode != 0:
+        return "RESTORE_FAILED " + r.stderr.decode("utf-8", "replace")[:300]
+    try:
+        c2 = duckdb.connect(":memory:")
+        c2.execute("SET extension_directory='/opt/oi-lake/ext'")
+        c2.execute("LOAD httpfs")
+        c2.execute("LOAD ducklake")
+        c2.execute("CREATE SECRET __oi_probe (TYPE s3, KEY_ID '%s', SECRET '%s', REGION '%s', ENDPOINT '%s', USE_SSL %s, URL_STYLE 'path')" % (KEY_ID, SECRET, REGION, ENDPOINT, USE_SSL))
+        c2.execute("ATTACH 'ducklake:sqlite:%s' AS probe (DATA_PATH 's3://%s/data/')" % (probe, BUCKET))
+        out = rows_of(c2, "probe")
+        c2.close()
+    except Exception as e:
+        return "READ_FAILED " + str(e)[:300]
+    return "ROWS " + ";".join(out)
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        if u.path.endswith("/insert"):
+            name = qs.get("name", ["row"])[0]
+            src = qs.get("src", ["app"])[0]
+            nid = con.execute("SELECT coalesce(max(id), 0) + 1 FROM lake.rows").fetchone()[0]
+            con.execute("INSERT INTO lake.rows VALUES (%d, '%s', '%s')" % (nid, q(name), q(src)))
+            body = "inserted %d" % nid
+        elif u.path.endswith("/rows"):
+            body = "ROWS " + ";".join(rows_of(con, "lake"))
+        elif u.path.endswith("/replicated"):
+            body = replicated_rows()
+        elif u.path.endswith("/env"):
+            body = json.dumps({
+                "catalog": CATALOG,
+                "lake_bucket_env": os.environ.get("LAKE_BUCKET", ""),
+                "s3_bucket_env": os.environ.get("S3_BUCKET", ""),
+                "lake_bucket_file": BUCKET,
+                "s3_bucket_file": os.path.exists("/run/secrets/S3_BUCKET"),
+                "secret_key_file": SECRET,
+                "endpoint_file": ENDPOINT,
+                "region_file": REGION,
+            })
+        else:
+            body = "ok"
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, fmt, *args):
+        pass
+
+HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+"#;
+
+fn lake_app_files() -> serde_json::Value {
+    let mut files = serde_json::Map::new();
+    files.insert("Dockerfile".to_string(), serde_json::json!(LAKE_APP_DOCKERFILE));
+    files.insert("app.py".to_string(), serde_json::json!(LAKE_APP_PY));
+    serde_json::Value::Object(files)
+}
+
+/// Everything a lake runtime test needs: the instance, the real Garage
+/// (removed with the struct), the deployed app's probe surface, and the
+/// app's REAL Garage credentials (the canary of the confinement tests).
+struct LakeApp {
+    i: Instance,
+    _garage: RealGarage,
+    site: String,
+    port: u16,
+    bucket: String,
+    access_key: String,
+    secret_key: String,
+    endpoint: String,
+    region: String,
+    ctr: String,
+    lake_dir: std::path::PathBuf,
+    runtime_dir: String,
+}
+
+/// A full real-podman lake app: instance + real Garage, app created with a
+/// plain (non-lake) image, enable_lake, then the LAKE deploy itself
+/// (update_site with the lake app files — the lake reaches the app at its
+/// NEXT deploy), then the app's HTTP contract. All calls that can build
+/// go through the slow client.
+async fn lake_app_up(tag: &str, site: &str) -> LakeApp {
+    let rt = lake_runtime_dir();
+    let i = start_lake_instance(tag, false, &rt).await;
+    let garage = start_real_garage(&i).await;
+    mcp_create_app_real(&i, &i.admin_token, site).await;
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": site })).await;
+    assert!(!mcp_is_error(&v), "{tag}: enable_lake: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let bucket = lake["bucket"].as_str().expect("the lake bucket in the enable_lake answer").to_string();
+    // the lake deploy: update_site replaces the sources with the lake app
+    let v = mcp_tool_slow(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": site, "files": lake_app_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "{tag}: the lake deploy (update_site): {}", mcp_text(&v));
+    let port = site_app_port(&i, "admin", site);
+    lake_app_wait_ok(port).await;
+    // the app's real key (the canary of the confinement tests) + contract
+    let envv: Value = serde_json::from_str(&lake_http_get(port, "/env").await)
+        .unwrap_or_else(|e| panic!("{tag}: the /env probe is JSON: {e}"));
+    assert_eq!(envv["lake_bucket_file"].as_str(), Some(bucket.as_str()), "{tag}: the app reads its LAKE_BUCKET");
+    let keys = registry_rows(&i, "app_keys");
+    let k = registry_row(&keys, "site", site).unwrap_or_else(|| panic!("{tag}: the app key is registered"));
+    let access_key = k["access_key"].as_str().expect("access_key").to_string();
+    let secret_key = k["secret_key"].as_str().expect("secret_key").to_string();
+    LakeApp {
+        ctr: format!("oi-app-{:08x}-admin.{site}", i.salt),
+        lake_dir: i.dir.join("apps").join("admin").join(format!("{site}-lake")),
+        i,
+        _garage: garage,
+        site: site.to_string(),
+        port,
+        bucket,
+        access_key,
+        secret_key,
+        endpoint: envv["endpoint_file"].as_str().unwrap_or_default().to_string(),
+        region: envv["region_file"].as_str().unwrap_or_default().to_string(),
+        runtime_dir: rt,
+    }
+}
+
+/// ac217 — WHEN an app with an enabled lake is deployed THEN the system
+/// SHALL inject the pinned runtime read-only at /opt/oi-lake, the wrapper
+/// as the entrypoint (exec'ing the image's original entrypoint+cmd),
+/// OI_LAKE_CATALOG as a PLAIN env var and the lake contract (LAKE_BUCKET,
+/// S3_*) as 0400 secret FILES — and a runtime dir that fails the pinned
+/// digest check SHALL refuse the deploy with an explicit error.
+#[tokio::test]
+async fn ac217_runtime_injection_and_agent_contract() {
+    if !e2e_ssh_gate_strict("ac217_runtime_injection_and_agent_contract") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac217: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac217", "ac217app").await;
+
+    // the wrapper ran BEFORE the app: the catalog exists in the /lake host dir
+    assert!(lapp.lake_dir.join("catalog.ducklake").is_file(), "ac217: the wrapper created the catalog in the /lake host dir ({})", lapp.lake_dir.display());
+    // the wrapper-exec'd app writes and reads rows through DuckLake
+    assert_eq!(lake_http_get(lapp.port, "/rows").await, "ROWS ", "ac217: the catalog starts empty");
+    let ins = lake_http_get(lapp.port, "/insert?name=hello&src=ac217").await;
+    assert!(ins.starts_with("inserted"), "ac217: the app writes through DuckLake: {ins}");
+    assert_eq!(lake_http_get(lapp.port, "/rows").await, "ROWS 1,hello,ac217", "ac217: the app reads its row back");
+
+    // the file/env contract, from inside the container
+    let envv: Value = serde_json::from_str(&lake_http_get(lapp.port, "/env").await).unwrap();
+    assert_eq!(envv["catalog"].as_str(), Some("/lake/catalog.ducklake"), "ac217: OI_LAKE_CATALOG is a plain env var: {envv}");
+    assert_eq!(envv["lake_bucket_env"].as_str(), Some(""), "ac217: LAKE_BUCKET is NEVER an env var: {envv}");
+    assert_eq!(envv["s3_bucket_env"].as_str(), Some(""), "ac217: no plain bucket linked -> no S3_BUCKET env: {envv}");
+    assert_eq!(envv["lake_bucket_file"].as_str(), Some(lapp.bucket.as_str()), "ac217: LAKE_BUCKET as a secret FILE: {envv}");
+    assert_eq!(envv["s3_bucket_file"].as_bool(), Some(false), "ac217: the lake appears ONLY as LAKE_BUCKET: {envv}");
+
+    // the container really runs the wrapper with the read-only runtime mounts
+    let insp = lake_ssh(&format!("podman inspect {}", lapp.ctr));
+    let docs: Vec<Value> = serde_json::from_str(&insp).unwrap_or_else(|e| panic!("ac217: podman inspect JSON: {e}\n{insp}"));
+    let cfg0 = &docs[0]["Config"];
+    let ep = cfg0["Entrypoint"].as_array().expect("an entrypoint");
+    assert_eq!(ep[0].as_str(), Some("/opt/oi-lake/oi-lake-entrypoint.sh"), "ac217: the platform wrapper is the entrypoint: {cfg0:?}");
+    let cmd = cfg0["Cmd"].as_array().expect("the image's original cmd as the wrapper args");
+    assert_eq!(cmd.len(), 2, "ac217: the wrapper execs the image's original cmd: {cmd:?}");
+    assert_eq!(cmd[0].as_str(), Some("python3"));
+    assert_eq!(cmd[1].as_str(), Some("/app/app.py"));
+    let envs = cfg0["Env"].as_array().expect("env");
+    assert!(envs.iter().any(|e| e.as_str() == Some("OI_LAKE_CATALOG=/lake/catalog.ducklake")), "ac217: OI_LAKE_CATALOG in the env: {envs:?}");
+    assert!(
+        envs.iter().all(|e| {
+            let e = e.as_str().unwrap_or_default();
+            !e.starts_with("LAKE_BUCKET=") && !e.starts_with("S3_ENDPOINT=") && !e.starts_with("S3_ACCESS_KEY=")
+                && !e.starts_with("S3_SECRET_KEY=") && !e.starts_with("S3_REGION=") && !e.starts_with("S3_BUCKET=")
+        }),
+        "ac217: NO credential is a container env var: {envs:?}"
+    );
+    let mounts = docs[0]["Mounts"].as_array().expect("mounts");
+    let rt = &lapp.runtime_dir;
+    for (suffix, dst) in [
+        ("litestream", "/opt/oi-lake/litestream"),
+        ("duckdb", "/opt/oi-lake/duckdb"),
+        ("sqlite3", "/opt/oi-lake/sqlite3"),
+        ("oi-lake-entrypoint.sh", "/opt/oi-lake/oi-lake-entrypoint.sh"),
+        ("ext", "/opt/oi-lake/ext"),
+    ] {
+        let want_src = format!("{rt}/{suffix}");
+        assert!(
+            mounts.iter().any(|m| m["Destination"].as_str() == Some(dst) && m["Source"].as_str() == Some(want_src.as_str())),
+            "ac217: the pinned {suffix} is mounted read-only from the runtime dir: {mounts:?}"
+        );
+    }
+    let want_lake_src = lapp.lake_dir.display().to_string();
+    assert!(
+        mounts.iter().any(|m| m["Destination"].as_str() == Some("/lake") && m["Source"].as_str() == Some(want_lake_src.as_str())),
+        "ac217: the /lake host dir is mounted at /lake: {mounts:?}"
+    );
+
+    // the fail-closed gate, both halves, one instance (the probe reads the
+    // runtime dir live at every deploy): an EMPTY dir refuses on the
+    // missing-file probe, then same-named binaries where ONE byte differs
+    // hit the DIGEST check itself — the refusal names the file and both
+    // digests (expected/found). Fake podman isolates the gate: no
+    // container ever starts.
+    let rt_bad = std::env::temp_dir().join(format!("oi-e2e-bad-rt-{}", rand_hex(8)));
+    std::fs::create_dir_all(&rt_bad).unwrap();
+    let i2 = start_lake_instance("e5-ac217gate", true, &rt_bad.display().to_string()).await;
+    bug89_enable_storage(&i2).await;
+    mcp_create_app(&i2, &i2.admin_token, "gateapp").await;
+    let v = mcp_tool(&i2, &i2.admin_token, "enable_lake", serde_json::json!({ "site": "gateapp" })).await;
+    assert!(!mcp_is_error(&v), "ac217 gate: enable_lake: {}", mcp_text(&v));
+    // half 1: no pinned binaries at all -> the probe's missing-file refusal
+    let v = mcp_tool_slow(&i2, &i2.admin_token, "update_site", serde_json::json!({
+        "name": "gateapp", "files": lake_app_files(),
+    })).await;
+    assert!(mcp_is_error(&v), "ac217: a runtime dir with NO pinned binaries must refuse the lake deploy");
+    let err = mcp_text(&v);
+    assert!(err.contains("lake runtime"), "ac217: the refusal names the lake runtime: {err}");
+    // half 2: every file present, ONE byte of sqlite3 flipped -> the
+    // digest gate itself refuses (deleting digests_match would leave
+    // half 1 green — this is the pin that catches it)
+    let rt_good = std::path::Path::new(&lapp.runtime_dir);
+    for f in ["litestream", "duckdb", "sqlite3"] {
+        std::fs::copy(rt_good.join(f), rt_bad.join(f))
+            .unwrap_or_else(|e| panic!("ac217: copying {f} into the tampered runtime: {e}"));
+    }
+    std::fs::create_dir_all(rt_bad.join("ext")).unwrap();
+    {
+        let mut b = std::fs::read(rt_bad.join("sqlite3")).unwrap();
+        let last = b.len() - 1;
+        b[last] ^= 0xff;
+        std::fs::write(rt_bad.join("sqlite3"), &b).unwrap();
+    }
+    let v = mcp_tool_slow(&i2, &i2.admin_token, "update_site", serde_json::json!({
+        "name": "gateapp", "files": lake_app_files(),
+    })).await;
+    assert!(mcp_is_error(&v), "ac217: a tampered lake runtime must refuse the lake deploy");
+    let err = mcp_text(&v);
+    assert!(err.contains("digest mismatch"), "ac217: the refusal IS the digest gate: {err}");
+    assert!(err.contains("sqlite3"), "ac217: the refusal names the tampered file: {err}");
+    assert!(err.contains("expected"), "ac217: the refusal carries the expected digest: {err}");
+    assert!(err.contains("found"), "ac217: the refusal carries the found digest: {err}");
+    let _ = std::fs::remove_dir_all(&rt_bad);
+}
+
+/// ac218 — WHEN a lake app runs THEN the wrapper SHALL keep litestream
+/// replicating the catalog, and a row inserted by the app SHALL appear in
+/// the replica (a fresh restore reads it back) within the sync interval.
+#[tokio::test]
+async fn ac218_litestream_replicates_the_catalog() {
+    if !e2e_ssh_gate_strict("ac218_litestream_replicates_the_catalog") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac218: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac218", "ac218app").await;
+    let ins = lake_http_get(lapp.port, "/insert?name=replicated&src=ac218").await;
+    assert!(ins.starts_with("inserted"), "ac218: the app writes a row: {ins}");
+    // the row reaches the replica within the sync interval (1 s config,
+    // generous polling window for the first litestream sync round)
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut probe = String::new();
+    loop {
+        probe = lake_http_get(lapp.port, "/replicated").await;
+        if probe.starts_with("ROWS ") && probe.contains("replicated") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ac218: the row never reached the litestream replica (last probe: {probe})"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(probe.contains("1,replicated,ac218"), "ac218: the replicated copy holds the app's row: {probe}");
+}
+
+/// ac219 — WHEN the local catalog is lost THEN the next container start
+/// SHALL restore it from the replica: insert-before-rebuild equals
+/// read-after-rebuild.
+#[tokio::test]
+async fn ac219_catalog_restored_after_local_loss() {
+    if !e2e_ssh_gate_strict("ac219_catalog_restored_after_local_loss") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac219: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac219", "ac219app").await;
+    assert!(lake_http_get(lapp.port, "/insert?name=before&src=ac219").await.starts_with("inserted"));
+    assert!(lake_http_get(lapp.port, "/insert?name=after&src=ac219").await.starts_with("inserted"));
+    assert_eq!(lake_http_get(lapp.port, "/rows").await, "ROWS 1,before,ac219;2,after,ac219", "ac219: both rows in");
+    // inc2 r2 (bug MED 10/11): the ACCEPT path of the stale-catalog gate —
+    // a redeploy WITHOUT removing the catalog (host reboot, podman
+    // restart, redeploy_site) must pass prepare_lake_run's data_path
+    // check and keep the rows. Before this pin the only catalog the gate
+    // ever saw in CI was ac220's planted file: every real redeploy over
+    // an on-disk catalog was the untested path that could brick the app.
+    // inc2 r3 (bug MED): pin the POSITIVE match itself — the gate's OWN
+    // query (the pinned sqlite3, the same candidate list as
+    // vps::lake_stale_catalog_gate_cmd) must read this catalog's
+    // data_path row and it must name THIS site's bucket, so the redeploy
+    // below passes the exp_ns comparison and not the warn branch. If a
+    // DuckLake release moves the row, this fails and the candidate list
+    // must follow it.
+    let cat_q = sh_quote(&lapp.lake_dir.join("catalog.ducklake").display().to_string());
+    let rt_q2 = sh_quote(&lapp.runtime_dir);
+    let dp_candidates = [("ducklake_metadata", "data_path"), ("metadata", "data_path"), ("ducklake_metadata", "path"), ("metadata", "path")]
+        .iter()
+        .map(|(t, k)| sh_quote(&format!("select value from {t} where key='{k}' limit 1;")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dp = lake_ssh(&format!(
+        "dp=''; for q in {dp_candidates}; do v=$({rt_q2}/sqlite3 {cat_q} '.timeout 3000' \"$q\" 2>/dev/null); if [ -n \"$v\" ]; then dp=$v; break; fi; done; printf '%s' \"$dp\""
+    ));
+    assert_eq!(
+        dp.trim().trim_end_matches('/'),
+        format!("s3://{}/data", lapp.bucket),
+        "ac219: the gate's own query reads the on-disk catalog's data_path and it names THIS site's bucket — the redeploy below passes the POSITIVE match, not the warn branch"
+    );
+    let v = mcp_tool_slow(&lapp.i, &lapp.i.admin_token, "redeploy_site", serde_json::json!({ "name": lapp.site })).await;
+    assert!(!mcp_is_error(&v), "ac219: redeploy over the on-disk catalog must succeed: {}", mcp_text(&v));
+    lake_app_wait_ok(lapp.port).await;
+    assert_eq!(
+        lake_http_get(lapp.port, "/rows").await, "ROWS 1,before,ac219;2,after,ac219",
+        "ac219: the rows survive the redeploy over the on-disk catalog"
+    );
+    // the REPLICA must hold both rows BEFORE the local catalog dies:
+    // litestream syncs every 1 s, and a catalog removed ahead of the sync
+    // restores a stale generation. /replicated proves the sync landed
+    // (the wrapper's restore db path equals the config dbs[].path, so it
+    // always targets the LATEST generation the replica holds).
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut probe = String::new();
+    loop {
+        probe = lake_http_get(lapp.port, "/replicated").await;
+        if probe.starts_with("ROWS ") && probe.contains("1,before,ac219") && probe.contains("2,after,ac219") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ac219: the rows never reached the litestream replica before the catalog loss (last probe: {probe})"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    // the LOCAL catalog cache dies (the durable copy is the replica + the
+    // data files in the lake bucket)
+    let d = lapp.lake_dir.display().to_string();
+    assert!(lake_ssh_ok(&format!(
+        "rm -f '{d}/catalog.ducklake' '{d}/catalog.ducklake-wal' '{d}/catalog.ducklake-shm'"
+    )), "ac219: removing the local catalog cache");
+    // restart the container: the wrapper restores from the replica at boot
+    let v = mcp_tool_slow(&lapp.i, &lapp.i.admin_token, "redeploy_site", serde_json::json!({ "name": lapp.site })).await;
+    assert!(!mcp_is_error(&v), "ac219: redeploy after the catalog loss: {}", mcp_text(&v));
+    lake_app_wait_ok(lapp.port).await;
+    assert_eq!(
+        lake_http_get(lapp.port, "/rows").await, "ROWS 1,before,ac219;2,after,ac219",
+        "ac219: insert-before-rebuild == read-after-rebuild"
+    );
+    assert!(lapp.lake_dir.join("catalog.ducklake").is_file(), "ac219: the wrapper restored the catalog into the /lake host dir");
+}
+
+/// ac220 — WHEN a lake app is renamed THEN the /lake host dir, the
+/// registry link and the podman secrets SHALL travel to the new name, the
+/// rows SHALL survive, and no path to the renamed lake SHALL remain for
+/// the OLD name: a fresh app created at the old name has its OWN key,
+/// refused on the renamed lake's bucket at the S3 layer.
+#[tokio::test]
+async fn ac220_rename_carries_the_lake() {
+    if !e2e_ssh_gate_strict("ac220_rename_carries_the_lake") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac220: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac220", "ac220app").await;
+    assert!(lake_http_get(lapp.port, "/insert?name=kept&src=ac220").await.starts_with("inserted"));
+    let old_dir = lapp.lake_dir.clone();
+    let v = mcp_tool(&lapp.i, &lapp.i.admin_token, "rename_site", serde_json::json!({
+        "name": lapp.site, "new_name": "ac220ren",
+    })).await;
+    assert!(!mcp_is_error(&v), "ac220: rename: {}", mcp_text(&v));
+    // the registry link travels; the bucket keeps its salted name
+    let rows = registry_rows(&lapp.i, "buckets");
+    let lr = registry_row(&rows, "full_name", &lapp.bucket).expect("ac220: the lake bucket row survives the rename");
+    assert_eq!(lr["site"].as_str(), Some("ac220ren"), "ac220: the registry link now names the NEW site: {lr:?}");
+    assert_eq!(lr["kind"].as_str(), Some("lake"), "ac220: still a lake row: {lr:?}");
+    // the /lake host dir moved with the rename; the old path is gone
+    assert!(!old_dir.exists(), "ac220: the old-name lake host dir is gone");
+    let new_dir = lapp.i.dir.join("apps").join("admin").join("ac220ren-lake");
+    assert!(new_dir.join("catalog.ducklake").is_file(), "ac220: the catalog travelled to the new-name host dir");
+    // the renamed app runs and reads the SAME rows
+    let port = site_app_port(&lapp.i, "admin", "ac220ren");
+    lake_app_wait_ok(port).await;
+    assert!(lake_http_get(port, "/rows").await.contains("1,kept,ac220"), "ac220: the rows survive the rename");
+    // the old-name podman secrets are swept; the new-name ones exist
+    let secrets = lake_ssh("podman secret ls --format '{{.Name}}'");
+    assert!(
+        secrets.lines().all(|s| !s.starts_with("oi-s3-admin.ac220app.")),
+        "ac220: no old-name S3 secret survives the rename: {secrets}"
+    );
+    assert!(secrets.contains("oi-s3-admin.ac220ren.LAKE_BUCKET"), "ac220: the new-name lake secret exists: {secrets}");
+    // a fresh app at the OLD name gets its OWN key — refused on the
+    // renamed lake's bucket at the S3 layer (its data path is baked in the
+    // catalog the fresh key has no allow on)
+    mcp_create_app_real(&lapp.i, &lapp.i.admin_token, "ac220app").await;
+    let keys = registry_rows(&lapp.i, "app_keys");
+    let nk = registry_row(&keys, "site", "ac220app").expect("ac220: the fresh app has its own key");
+    let fkey = nk["access_key"].as_str().unwrap().to_string();
+    let fsec = nk["secret_key"].as_str().unwrap().to_string();
+    // Probe the S3 layer itself: list the renamed lake's objects (the
+    // catalog replica and any data files) with a given key. Reading the
+    // local catalog file would prove nothing: with data inlining ON, small
+    // rows live in the catalog and never touch S3.
+    let rk = registry_row(&keys, "site", "ac220ren").expect("ac220: the renamed app keeps its key");
+    let probe = |key: &str, sec: &str, tag: &str| -> String {
+        let rt = &lapp.runtime_dir;
+        let sql = format!(
+            "SET extension_directory='{rt}/ext';\nLOAD httpfs;\n\
+             CREATE SECRET __oi_x (TYPE s3, KEY_ID '{key}', SECRET '{sec}', REGION 'on-internet', ENDPOINT '127.0.0.1:3900', URL_STYLE 'path', USE_SSL false);\n\
+             SELECT 'OBJECTS=' || count(*) FROM glob('s3://{}/**');\n",
+            lapp.bucket
+        );
+        // the SQL travels by FILE (never a credential in an argv) and runs
+        // on the PINNED host duckdb
+        let sql_path = lapp.i.dir.join(format!("probe-{tag}.sql"));
+        std::fs::write(&sql_path, &sql).unwrap();
+        let out = lake_ssh(&format!(
+            "out=$('{rt}/duckdb' < '{}' 2>&1); rc=$?; printf 'RC=%s OUT=%s' \"$rc\" \"$out\"",
+            sql_path.display()
+        ));
+        let _ = std::fs::remove_file(&sql_path);
+        out
+    };
+    // control: the renamed app's own key lists its lake (the replica is there)
+    let own = probe(rk["access_key"].as_str().unwrap(), rk["secret_key"].as_str().unwrap(), "own");
+    assert!(own.starts_with("RC=0") && !own.contains("OBJECTS=0"), "ac220: control — the renamed app's key lists its lake: {own}");
+    // the fresh app at the OLD name: refused at the S3 layer
+    let refused = probe(&fkey, &fsec, "stolen");
+    assert!(!refused.starts_with("RC=0"), "ac220: the fresh key's listing of the renamed lake is REFUSED: {refused}");
+    assert!(
+        refused.contains("403") || refused.to_lowercase().contains("denied") || refused.to_lowercase().contains("forbidden"),
+        "ac220: the refusal is the S3 permission itself: {refused}"
+    );
+
+    // inc2 r1 (sec review MED, item e) + r2 (bug MED 10/11): the
+    // LOCAL-FILE layer of the same property — a stale catalog planted in
+    // the fresh app's lake dir is REFUSED at deploy time when its baked
+    // data_path names ANOTHER bucket (a positive mismatch). A catalog
+    // with NO readable data_path only logs a warning now: refusing there
+    // would brick every redeploy over a live on-disk catalog, so this
+    // pin plants a real sqlite catalog (made with the PINNED sqlite3)
+    // whose data_path is a foreign bucket — the refusal path, so it is
+    // never adopted and replicated into the new salted bucket.
+    let v = mcp_tool(&lapp.i, &lapp.i.admin_token, "enable_lake", serde_json::json!({ "site": "ac220app" })).await;
+    assert!(!mcp_is_error(&v), "ac220: enable_lake on the fresh app at the old name: {}", mcp_text(&v));
+    let stale = lapp.i.dir.join("apps").join("admin").join("ac220app-lake");
+    let stale_q = sh_quote(&stale.display().to_string());
+    let rt_q = sh_quote(&lapp.runtime_dir);
+    assert!(
+        lake_ssh_ok(&format!(
+            "mkdir -p {stale_q} && {rt_q}/sqlite3 {stale_q}/catalog.ducklake \"create table ducklake_metadata(key text, value text); insert into ducklake_metadata values('data_path','s3://lake.someone.else/data/');\""
+        )),
+        "ac220: planting the stale catalog with a foreign data_path"
+    );
+    let v = mcp_tool_slow(&lapp.i, &lapp.i.admin_token, "update_site", serde_json::json!({
+        "name": "ac220app", "files": lake_app_files(),
+    })).await;
+    assert!(mcp_is_error(&v), "ac220: a stale catalog in the lake dir must REFUSE the lake deploy");
+    let err = mcp_text(&v);
+    assert!(err.contains("unexpected lake dir"), "ac220: the refusal names the unexpected lake dir: {err}");
+    assert!(err.contains("ac220app-lake"), "ac220: the refusal names the stale dir: {err}");
+
+    // inc2 r3 (bug MED): the gate's OTHER refusal — a catalog.ducklake that
+    // is not a readable sqlite DB AT ALL (a truncated crash leftover, a
+    // foreign file) must refuse the deploy naming the file and the owner's
+    // two ways out. The warn branch is only for a catalog that OPENS: this
+    // one must never reach it (the wrapper would skip restore/first-init on
+    // it, die at the WAL flip and crash-loop behind --restart=always after
+    // a deploy that reported success).
+    assert!(
+        lake_ssh_ok(&format!("printf 'this is not a database' > {stale_q}/catalog.ducklake")),
+        "ac220: planting a garbage catalog file"
+    );
+    let v = mcp_tool_slow(&lapp.i, &lapp.i.admin_token, "update_site", serde_json::json!({
+        "name": "ac220app", "files": lake_app_files(),
+    })).await;
+    assert!(mcp_is_error(&v), "ac220: a garbage catalog.ducklake must REFUSE the lake deploy");
+    let err = mcp_text(&v);
+    assert!(err.contains("unexpected lake dir"), "ac220: the garbage refusal names the lake dir: {err}");
+    assert!(err.contains("ac220app-lake/catalog.ducklake"), "ac220: the refusal names the FILE: {err}");
+    assert!(err.contains("not a readable sqlite/DuckLake catalog"), "ac220: the refusal says the file is not a readable catalog: {err}");
+    assert!(err.contains("restore it from the litestream replica"), "ac220: the refusal tells the owner to remove the file or restore from the replica: {err}");
+
+    // inc2 r4 (bug N1): a 0-byte catalog.ducklake — a litestream restore
+    // killed between creating the file and writing it, or a full disk —
+    // must REFUSE the deploy too: the sqlite probe alone would PASS it
+    // (`select count(*)` exits 0 on an empty file), the wrapper would
+    // skip restore AND first-init on it, WAL-flip it and litestream
+    // would publish the EMPTY generation as the latest replica — which
+    // is what the next restore picks.
+    assert!(
+        lake_ssh_ok(&format!(": > {stale_q}/catalog.ducklake")),
+        "ac220: planting an empty catalog file"
+    );
+    let v = mcp_tool_slow(&lapp.i, &lapp.i.admin_token, "update_site", serde_json::json!({
+        "name": "ac220app", "files": lake_app_files(),
+    })).await;
+    assert!(mcp_is_error(&v), "ac220: an empty catalog.ducklake must REFUSE the lake deploy");
+    let err = mcp_text(&v);
+    assert!(err.contains("unexpected lake dir"), "ac220: the empty refusal names the lake dir: {err}");
+    assert!(err.contains("ac220app-lake/catalog.ducklake"), "ac220: the empty refusal names the FILE: {err}");
+    assert!(err.contains("EMPTY"), "ac220: the refusal says the file is empty: {err}");
+    assert!(err.contains("restore it from the litestream replica"), "ac220: the empty refusal tells the owner the two ways out: {err}");
+}
+
+/// ac221 — WHEN a lake app is converted to a static site THEN its lake
+/// runtime SHALL be removed (container, /lake host dirs, podman secrets,
+/// app key revoked) while its lake BUCKET and data are kept (ownerless:
+/// unlinked from the site, still owned for the master key).
+#[tokio::test]
+async fn ac221_convert_static_removes_runtime_keeps_bucket() {
+    if !e2e_ssh_gate_strict("ac221_convert_static_removes_runtime_keeps_bucket") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac221: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac221", "ac221app").await;
+    assert!(lake_http_get(lapp.port, "/insert?name=conv&src=ac221").await.starts_with("inserted"));
+    let v = mcp_tool(&lapp.i, &lapp.i.admin_token, "convert_site", serde_json::json!({
+        "name": lapp.site, "kind": "static", "html": "<h1>converted</h1>",
+    })).await;
+    assert!(!mcp_is_error(&v), "ac221: convert to static: {}", mcp_text(&v));
+    // the container is gone
+    let ps = lake_ssh(&format!("podman ps -aq --filter name={}", lapp.ctr));
+    assert!(ps.trim().is_empty(), "ac221: the app container is gone: {ps}");
+    // the /lake host dir is gone
+    assert!(!lapp.lake_dir.exists(), "ac221: the /lake host dir is removed");
+    // the podman secrets are swept
+    let secrets = lake_ssh("podman secret ls --format '{{.Name}}'");
+    assert!(
+        secrets.lines().all(|s| !s.starts_with(&format!("oi-s3-admin.{}.", lapp.site))),
+        "ac221: the S3 podman secrets are swept: {secrets}"
+    );
+    // the app key is revoked: no app_keys row for the site
+    let keys = registry_rows(&lapp.i, "app_keys");
+    assert!(registry_row(&keys, "site", &lapp.site).is_none(), "ac221: the app key row is revoked");
+    // the lake bucket survives, UNLINKED (ownerless) but still owned for the master key
+    let rows = registry_rows(&lapp.i, "buckets");
+    let lr = registry_row(&rows, "full_name", &lapp.bucket).expect("ac221: the lake bucket and data are kept");
+    assert!(lr.get("site").is_none(), "ac221: the bucket is unlinked from the site: {lr:?}");
+    assert_eq!(lr["owner"].as_str(), Some("admin"), "ac221: the master key can still manage it: {lr:?}");
+    // the data itself is untouched in the store
+    let info = lake_ssh(&format!("podman exec oi-garage /garage -c /etc/garage/garage.toml bucket info {}", lapp.bucket));
+    assert!(info.contains(&lapp.bucket), "ac221: the bucket still exists in the real Garage: {info}");
+}
+
+/// ac222 — WHEN a lake app runs (live OR preview) THEN its S3 credentials
+/// SHALL reach the container ONLY as slot-scoped podman secret FILES
+/// (0400) — never as --env, never in the run argv, never on the build
+/// command line — while OI_LAKE_CATALOG travels as a PLAIN env var; and
+/// on a REAL run the mounted value shall EQUAL the registry canary while
+/// /proc/1/environ and podman inspect never contain it.
+#[tokio::test]
+async fn ac222_credential_confinement_live_and_preview() {
+    if !e2e_ssh_gate_strict("ac222_credential_confinement_live_and_preview") { return; }
+    // the fake-podman phase needs the pinned runtime too: the digest gate
+    // runs on every lake deploy, fake or real (that IS the point)
+    let rt = lake_runtime_dir();
+    let i = start_lake_instance("e5-ac222", true, &rt).await;
+    bug89_enable_storage(&i).await;
+    mcp_create_app(&i, &i.admin_token, "ac222app").await;
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": "ac222app" })).await;
+    assert!(!mcp_is_error(&v), "ac222: enable_lake: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let bucket = lake["bucket"].as_str().unwrap().to_string();
+    let keys = registry_rows(&i, "app_keys");
+    let k = registry_row(&keys, "site", "ac222app").expect("ac222: the app key is registered");
+    let canary = k["secret_key"].as_str().unwrap().to_string();
+
+    // the LIVE lake deploy
+    let m = bug89_mark(&i);
+    let v = mcp_tool_slow(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "ac222app", "files": lake_app_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "ac222: the live lake deploy: {}", mcp_text(&v));
+    let (live_run, live_stdin) = bug89_live_run(&i, &m);
+    ac222_check_lake_run(&live_run, "", "ac222app", &rt, &canary, &i.dir.join("apps").join("admin").join("ac222app-lake").display().to_string());
+
+    // the PREVIEW lake deploy (slot-scoped secrets, -pv-lake host dir)
+    let m2 = bug89_mark(&i);
+    let v = mcp_tool_slow(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "ac222app", "preview": true, "files": lake_app_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "ac222: the preview lake deploy: {}", mcp_text(&v));
+    let argv = bug89_log(&i, "podman.argv.log");
+    let pv_run = argv[m2.argv..].lines()
+        .filter(|l| l.strip_prefix("run -d --name ").is_some_and(|r| r.split(' ').next().unwrap().ends_with("-pv")))
+        .last().expect("ac222: the preview run line").to_string();
+    ac222_check_lake_run(&pv_run, ".pv", "ac222app", &rt, &canary, &i.dir.join("apps").join("admin").join("ac222app-pv-lake").display().to_string());
+
+    // the credential VALUES reached the secret creates on STDIN only
+    assert!(live_stdin.contains(&canary), "ac222: the canary travelled by ssh stdin (secret create)");
+    assert!(bug89_log(&i, "podman.stdin.log").contains(&bucket), "ac222: the lake bucket name travelled by ssh stdin");
+
+    // the REAL pin: on a real-podman lake run the mounted value EQUALS the
+    // canary and /proc/1/environ never does
+    if !podman_ready() { eprintln!("[e2e] ac222: no rootless podman on this host — argv half only"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac222r", "ac222r").await;
+    let env1 = lake_ssh(&format!("podman exec {} cat /proc/1/environ", lapp.ctr));
+    assert!(!env1.contains(&lapp.secret_key), "ac222: /proc/1/environ never carries the canary: {env1:?}");
+    let insp = lake_ssh(&format!("podman inspect {}", lapp.ctr));
+    assert!(!insp.contains(&lapp.secret_key), "ac222: podman inspect never carries the canary");
+    let mounted = lake_ssh(&format!("podman exec {} cat /run/secrets/S3_SECRET_KEY", lapp.ctr));
+    assert_eq!(mounted.trim(), lapp.secret_key, "ac222: the MOUNTED value equals the registry canary");
+}
+
+/// The argv contract of ONE lake run line (ac222), live (slot="") or
+/// preview (slot=".pv"): slot-scoped 0400 secret mounts, no credential
+/// env, no credential value in argv, the pinned runtime mounts read-only,
+/// the wrapper entrypoint and the image's original cmd as its args.
+fn ac222_check_lake_run(line: &str, slot: &str, site: &str, rt: &str, canary: &str, lake_dir: &str) {
+    for key in ["S3_SECRET_KEY", "LAKE_BUCKET"] {
+        let name = format!("oi-s3-admin.{site}{slot}.{key}");
+        assert!(
+            line.contains(&format!("--secret {name},type=mount,target=/run/secrets/{key},mode=0400")),
+            "ac222: {site}{slot}: {key} mounted 0400 from a slot-scoped podman secret: {line}"
+        );
+    }
+    for key in ["S3_ENDPOINT", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_REGION", "S3_BUCKET", "LAKE_BUCKET"] {
+        assert!(
+            !line.contains(&format!("--env {key}")),
+            "ac222: {site}{slot}: {key} must NEVER be a --env flag: {line}"
+        );
+    }
+    assert!(!line.contains(canary), "ac222: {site}{slot}: the credential VALUE never appears in the run argv: {line}");
+    assert!(
+        line.contains("--init"),
+        "ac222: {site}{slot}: the lake run uses --init so catonit forwards SIGTERM to the exec'd app (clean stop): {line}"
+    );
+    assert!(
+        line.contains("--env OI_LAKE_CATALOG=/lake/catalog.ducklake"),
+        "ac222: {site}{slot}: OI_LAKE_CATALOG travels as a PLAIN env flag: {line}"
+    );
+    for f in ["litestream", "duckdb", "sqlite3", "oi-lake-entrypoint.sh", "ext"] {
+        assert!(
+            line.contains(&format!("-v {rt}/{f}:/opt/oi-lake/{f}:ro")),
+            "ac222: {site}{slot}: the pinned {f} is mounted read-only: {line}"
+        );
+    }
+    assert!(line.contains(&format!("-v {lake_dir}:/lake")), "ac222: {site}{slot}: the /lake host dir is mounted at /lake: {line}");
+    assert!(
+        line.contains("--entrypoint /opt/oi-lake/oi-lake-entrypoint.sh"),
+        "ac222: {site}{slot}: the wrapper overrides the image's entrypoint: {line}"
+    );
+    assert!(
+        line.ends_with("python3 /app/app.py"),
+        "ac222: {site}{slot}: the image's original cmd is the wrapper's argv: {line}"
+    );
+}
+
+/// ac242 — WHEN the system runs a lake query THEN the duckdb process SHALL
+/// run as a dedicated query uid (65534), distinct from the app's runtime
+/// uid, and the app's secret FILES shall stay UNREADABLE from it — while
+/// the app's own runtime keeps reading them (control).
+#[tokio::test]
+async fn ac242_query_uid_cannot_read_secrets() {
+    if !e2e_ssh_gate_strict("ac242_query_uid_cannot_read_secrets") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac242: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac242", "ac242app").await;
+    // the app's own runtime reads its secrets (it started, attached and
+    // answered — /env proves the reads)
+    let envv: Value = serde_json::from_str(&lake_http_get(lapp.port, "/env").await).unwrap();
+    assert_eq!(envv["secret_key_file"].as_str(), Some(lapp.secret_key.as_str()), "ac242: the app runtime reads its own secrets");
+
+    // the exec shape of the query path: lake_query_exec renders
+    // vps::lake_query_exec_cmd (query uid 65534:65534, NO shell, workdir
+    // /tmp — pinned by its unit test AND the include_str! cross-check)
+    let q = |sql: &str, as_query_uid: bool| -> String {
+        lake_ssh(&format!(
+            "out=$(printf %s {} | {} 2>&1); rc=$?; printf 'RC=%s OUT=%s' \"$rc\" \"$out\"",
+            sh_quote(sql),
+            lake_query_exec(&lapp.ctr, as_query_uid)
+        ))
+    };
+    // read_text under /run/secrets FAILS as the query uid (read_text is a
+    // TABLE function: the content column carries the file, a scalar call
+    // is a Binder Error before any file is even opened)
+    let out = q("SELECT content FROM read_text('/run/secrets/S3_SECRET_KEY');", true);
+    assert!(!out.starts_with("RC=0"), "ac242: THE TEST FAILS HERE — the query uid read the secret: {out}");
+    assert!(!out.contains(&lapp.secret_key), "ac242: no query result or error ever carries the secret: {out}");
+    assert!(
+        out.to_lowercase().contains("denied") || out.to_lowercase().contains("permission"),
+        "ac242: the failure IS the permission itself: {out}"
+    );
+    // the CONTROL: the app's runtime uid (image default) still reads it
+    let ctrl = q("SELECT content FROM read_text('/run/secrets/S3_SECRET_KEY');", false);
+    assert!(ctrl.starts_with("RC=0") && ctrl.contains(&lapp.secret_key), "ac242: the app's runtime uid still reads its secrets (control): {ctrl}");
+
+    // inc2 r1 (sec review LOW): duckdb_secrets() as the query uid — the
+    // secret VALUE must never appear in a query result. DuckDB redacts
+    // secret values by default; this pins it: the row comes back (the
+    // probe really created a secret) but the canary value never does.
+    let secrets_sql = format!(
+        "SET extension_directory='/opt/oi-lake/ext';\nLOAD httpfs;\nCREATE SECRET __oi_probe (TYPE s3, KEY_ID '{}', SECRET '{}', REGION '{}', ENDPOINT '{}', URL_STYLE 'path');\nSELECT * FROM duckdb_secrets();\n",
+        lapp.access_key, lapp.secret_key, lapp.region, lapp.endpoint
+    );
+    let out = q(&secrets_sql, true);
+    assert!(out.starts_with("RC=0"), "ac242: duckdb_secrets() runs as the query uid: {out}");
+    assert!(out.contains("__oi_probe"), "ac242: the secret row is listed (the probe is real, the assert below is not vacuous): {out}");
+    assert!(!out.contains(&lapp.secret_key), "ac242: THE TEST FAILS HERE — the secret VALUE leaked through duckdb_secrets(): {out}");
+}
+
+/// ac243 — WHEN a second writer (the agent's query path: the pinned duckdb
+/// as the query uid, credentials on its stdin only) inserts into a lake
+/// the app is writing to THEN both writers SHALL commit and each SHALL
+/// see the other's rows.
+#[tokio::test]
+async fn ac243_second_writer_both_commit() {
+    if !e2e_ssh_gate_strict("ac243_second_writer_both_commit") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac243: no rootless podman on this host — full skip"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac243", "ac243app").await;
+    // the app writes first
+    assert!(lake_http_get(lapp.port, "/insert?name=app-row&src=app").await.starts_with("inserted"));
+    // the agent (second writer): the exact exec shape of
+    // vps::lake_exec_as_query_uid — the SQL (credentials included)
+    // travels by FILE, the query-uid duckdb reads it on stdin
+    let sql = format!(
+        "SET extension_directory='/opt/oi-lake/ext';\nLOAD httpfs;\nLOAD ducklake;\n\
+         CREATE SECRET __oi_agent (TYPE s3, KEY_ID '{}', SECRET '{}', REGION '{}', ENDPOINT '{}', URL_STYLE 'path');\n\
+         ATTACH 'ducklake:sqlite:/lake/catalog.ducklake' AS lake (DATA_PATH 's3://{}/data/');\n\
+         INSERT INTO lake.rows VALUES (1000, 'agent-row', 'agent');\n\
+         SELECT 'AGENT_SEES=' || count(*) FROM lake.rows;\n",
+        lapp.access_key, lapp.secret_key, lapp.region, lapp.endpoint, lapp.bucket
+    );
+    let sql_path = lapp.i.dir.join("agent-query.sql");
+    std::fs::write(&sql_path, &sql).unwrap();
+    let run = || -> String {
+        lake_ssh(&format!(
+            "out=$(cat {} | {} 2>&1); rc=$?; printf 'RC=%s OUT=%s' \"$rc\" \"$out\"",
+            sh_quote(&sql_path.display().to_string()),
+            lake_query_exec(&lapp.ctr, true)
+        ))
+    };
+    // DuckLake's contention-flavored failures are transient: retry them
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut out = String::new();
+    loop {
+        out = run();
+        if out.starts_with("RC=0") {
+            break;
+        }
+        let low = out.to_lowercase();
+        assert!(
+            low.contains("lock") || low.contains("busy") || low.contains("conflict") || low.contains("concurrent") || low.contains("modified"),
+            "ac243: the second writer failed with a NON-contention error: {out}"
+        );
+        assert!(std::time::Instant::now() < deadline, "ac243: the agent insert never committed: {out}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(out.contains("AGENT_SEES=2"), "ac243: the agent READ the app's row while inserting its own: {out}");
+    // and the app reads the agent's row back
+    let rows = lake_http_get(lapp.port, "/rows").await;
+    assert!(rows.contains("1000,agent-row,agent") && rows.contains("app-row"), "ac243: each writer sees the other's rows: {rows}");
+    let _ = std::fs::remove_file(&sql_path);
+}
+
+/// ac244 — WHEN the snapshot job runs with lakes in the registry THEN the
+/// manifest SHALL carry the lake rows in a dedicated `lakes:` section
+/// matching the registry (never in `buckets:`), and the snapshot's rsync
+/// scope SHALL stay the Garage data dir — a decoy catalog in the app's
+/// /lake host dir is NOT carried.
+#[tokio::test]
+async fn ac244_snapshot_manifest_lakes_and_rsync_scope() {
+    if !e2e_ssh_gate_strict("ac244_snapshot_manifest_lakes_and_rsync_scope") { return; }
+    assert!(ssh_host("command -v rsync >/dev/null"), "ac244 requires rsync on the e2e host (snapshot transport)");
+    // fake podman: the snapshot path needs no container; the git mirror
+    // carries the manifest (the ac69 pattern)
+    let i = start_secrets_instance("e5-ac244", true, true).await;
+    setup_fake_storage(&i).await;
+    mcp_create_app(&i, &i.admin_token, "ac244app").await;
+    let v = mcp_tool(&i, &i.admin_token, "enable_lake", serde_json::json!({ "site": "ac244app" })).await;
+    assert!(!mcp_is_error(&v), "ac244: enable_lake: {}", mcp_text(&v));
+    let lake: Value = serde_json::from_str(&mcp_text(&v)).unwrap();
+    let bucket = lake["bucket"].as_str().unwrap().to_string();
+    // a plain bucket for contrast: it lands in buckets:, never in lakes:
+    let res = i.admin("POST", "/buckets").await
+        .json(&serde_json::json!({ "name": "plain" }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 201, "ac244: the plain bucket: {res:?}");
+    // the Garage data dir payload + a decoy catalog in the app's /lake
+    // host dir: the E4 restore scope is the Garage data dir ONLY (the
+    // runbook pins stop-first because litestream would overwrite it)
+    let data_dir = i.dir.join("garage-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("payload.bin"), b"ac244-data").unwrap();
+    let lake_host = i.dir.join("apps").join("admin").join("ac244app-lake");
+    std::fs::create_dir_all(&lake_host).unwrap();
+    std::fs::write(lake_host.join("catalog.ducklake"), b"decoy-not-in-scope").unwrap();
+    let snap_dir = i.dir.join("backups");
+    setup_backup_dirs(&i, &data_dir, &snap_dir, 0).await;
+    let res = i.admin("POST", "/admin/backups/snapshot").await
+        .json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac244: snapshot ok: {res:?}");
+    let st: Value = res.json().await.unwrap();
+    let snap_id = st["last_snapshot"].as_str().expect("ac244: last_snapshot").to_string();
+    // the rsync scope pin: the snapshot carries the data dir payload and
+    // NEVER the /lake host dir (or anything else)
+    let snap_path = snap_dir.join("snapshots").join(&snap_id);
+    assert_eq!(std::fs::read(snap_path.join("payload.bin")).unwrap(), b"ac244-data", "ac244: the data dir is in the snapshot");
+    let mut carried: Vec<String> = std::fs::read_dir(&snap_path).unwrap().flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    carried.sort();
+    assert_eq!(carried, vec!["payload.bin".to_string()], "ac244: the rsync scope is the Garage data dir ONLY: {carried:?}");
+    // the manifest lakes: section matches the registry exactly
+    let manifest = std::fs::read_to_string(i.dir.join("repo-work/sites.yaml")).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&manifest).unwrap();
+    let lakes = doc["storage"]["lakes"].as_sequence().expect("ac244: a lakes: section").clone();
+    let reg = registry_rows(&i, "buckets");
+    let lr = registry_row(&reg, "full_name", &bucket).expect("ac244: the lake row in the registry");
+    assert_eq!(lakes.len(), 1, "ac244: exactly one lake row: {manifest}");
+    assert_eq!(lakes[0]["full_name"].as_str(), lr["full_name"].as_str(), "ac244: full_name matches the registry: {manifest}");
+    assert_eq!(lakes[0]["kind"].as_str(), lr["kind"].as_str(), "ac244: kind matches the registry: {manifest}");
+    assert_eq!(lakes[0]["slot"].as_str(), lr["slot"].as_str(), "ac244: slot matches the registry: {manifest}");
+    assert_eq!(lakes[0]["owner"].as_str(), lr["owner"].as_str(), "ac244: owner matches the registry: {manifest}");
+    assert_eq!(lakes[0]["site"].as_str(), lr["site"].as_str(), "ac244: site matches the registry: {manifest}");
+    // lake rows never leak into the plain buckets section
+    let buckets = doc["storage"]["buckets"].as_sequence().expect("ac244: a buckets: section");
+    assert!(
+        buckets.iter().all(|b| b["full_name"].as_str() != Some(bucket.as_str())),
+        "ac244: no lake row in buckets:: {manifest}"
+    );
+    assert!(
+        buckets.iter().any(|b| b["full_name"].as_str() == Some("admin.plain")),
+        "ac244: the plain bucket is in buckets:: {manifest}"
+    );
+}
+
+/// ac244, real-Garage half (inc2 r1, bug MED 5) — WHEN the Garage store is
+/// restored from an OLDER snapshot THEN the app SHALL read the
+/// pre-snapshot rows ONLY. insert -> snapshot the Garage state -> insert
+/// -> STOP the app container FIRST (the stop-first guard: a live
+/// litestream would re-push the newer generation over the restored
+/// store) -> restore the snapshot -> start -> the wrapper restores the
+/// OLDER replica and the app serves the pre-snapshot rows.
+#[tokio::test]
+async fn ac244_restore_older_replica_real() {
+    if !e2e_ssh_gate_strict("ac244_restore_older_replica_real") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac244r: no rootless podman on this host — full skip"); return; }
+    assert!(ssh_host("command -v rsync >/dev/null"), "ac244r requires rsync on the e2e host (snapshot transport)");
+    let _podman_lock = PodmanLock::acquire().await;
+    let lapp = lake_app_up("e5-ac244r", "ac244rapp").await;
+    let gd = lapp.i.dir.join("real-garage");
+    let gd_q = sh_quote(&gd.display().to_string());
+
+    // row 1 must reach the REPLICA before the snapshot (the snapshot has
+    // to hold a restorable generation carrying the pre-snapshot rows)
+    assert!(lake_http_get(lapp.port, "/insert?name=kept&src=ac244r").await.starts_with("inserted"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let probe = lake_http_get(lapp.port, "/replicated").await;
+        if probe.starts_with("ROWS ") && probe.contains("kept") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "ac244r: row 1 never reached the replica before the snapshot (last probe: {probe})");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    // SNAPSHOT the Garage state (meta + data: the S3 objects AND Garage's
+    // index of them — a data-only restore against a live index would list
+    // newer objects whose blocks are gone), rsync like the snapshot job
+    let snap = lapp.i.dir.join("garage-snap");
+    let snap_q = sh_quote(&snap.display().to_string());
+    assert!(
+        lake_ssh_ok(&format!("rm -rf {snap_q} && mkdir -p {snap_q} && rsync -a {gd_q}/ {snap_q}/")),
+        "ac244r: snapshotting the Garage state"
+    );
+
+    // row 2 moves the live store PAST the snapshot
+    assert!(lake_http_get(lapp.port, "/insert?name=second&src=ac244r").await.starts_with("inserted"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let probe = lake_http_get(lapp.port, "/replicated").await;
+        if probe.starts_with("ROWS ") && probe.contains("second") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "ac244r: row 2 never reached the live replica (last probe: {probe})");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(
+        lake_http_get(lapp.port, "/rows").await,
+        "ROWS 1,kept,ac244r;2,second,ac244r",
+        "ac244r: both rows are in before the restore"
+    );
+
+    // STOP FIRST (the guard the runbook pins): the app's litestream must
+    // never run against the restored store
+    assert!(lake_ssh_ok(&format!("podman rm -f {}", lapp.ctr)), "ac244r: stopping the app container");
+    let gone = lake_ssh(&format!("podman ps -aq --filter name={}", lapp.ctr));
+    assert!(gone.trim().is_empty(), "ac244r: the app container is STOPPED before the restore (stop-first guard): {gone}");
+    // stop Garage for a consistent on-disk restore, restore, restart
+    assert!(lake_ssh_ok("podman rm -f oi-garage"), "ac244r: stopping Garage for the restore");
+    assert!(
+        lake_ssh_ok(&format!("rsync -a --delete {snap_q}/ {gd_q}/")),
+        "ac244r: restoring the Garage state snapshot"
+    );
+    let toml = sh_quote(&gd.join("garage.toml").display().to_string());
+    let meta = sh_quote(&gd.join("meta").display().to_string());
+    let data = sh_quote(&gd.join("data").display().to_string());
+    assert!(
+        lake_ssh_ok(&format!(
+            "podman run -d --name oi-garage --network podman --label oi-e2e-lake=1 \
+             -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml \
+             -v {toml}:/etc/garage/garage.toml:ro,Z -v {meta}:/var/lib/garage/meta:Z -v {data}:/var/lib/garage/data:Z \
+             -p 127.0.0.1:3900:3900 {E2E_GARAGE_IMAGE}"
+        )),
+        "ac244r: restarting Garage on the restored state"
+    );
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let code = lake_ssh("curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:3900/ 2>/dev/null || true");
+            if code.trim() != "000" && !code.trim().is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "ac244r: the restored Garage never answered on 127.0.0.1:3900");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    // the local catalog cache dies with the host in a real restore — the
+    // wrapper then RESTORES from the (restored, older) replica
+    let lake_q = sh_quote(&lapp.lake_dir.display().to_string());
+    assert!(lake_ssh_ok(&format!("rm -rf {lake_q}")), "ac244r: removing the local catalog cache");
+
+    // start the app: the wrapper restores the OLDER generation
+    let v = mcp_tool_slow(&lapp.i, &lapp.i.admin_token, "redeploy_site", serde_json::json!({ "name": lapp.site })).await;
+    assert!(!mcp_is_error(&v), "ac244r: redeploy on the restored store: {}", mcp_text(&v));
+    lake_app_wait_ok(lapp.port).await;
+    let rows = lake_http_get(lapp.port, "/rows").await;
+    assert!(rows.contains("1,kept,ac244r"), "ac244r: the PRE-SNAPSHOT row is back: {rows}");
+    assert!(
+        !rows.contains("second"),
+        "ac244r: the post-snapshot row is GONE — the app serves the restored OLDER replica only: {rows}"
+    );
 }

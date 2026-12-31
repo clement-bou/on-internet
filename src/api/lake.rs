@@ -421,6 +421,7 @@ mod tests {
             preview: false,
             size_bytes: None,
             channels: None,
+            lake: None,
         }
     }
 

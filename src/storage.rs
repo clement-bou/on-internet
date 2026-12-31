@@ -2045,6 +2045,15 @@ fn s3_env_pairs(
         })
     {
         env.push(("LAKE_BUCKET".into(), b.full_name.clone()));
+        // E5 increment 2 (ac217): a lake app also gets the catalog PATH as a
+        // PLAIN environment variable (never a secret — it holds no
+        // credential) plus the platform wrapper and bind-mounts at deploy
+        // time. `OI_*` pairs are materialized as `--env` by providers::vps,
+        // never as podman secrets.
+        env.push((
+            "OI_LAKE_CATALOG".into(),
+            crate::lake_runtime::LAKE_CATALOG_PATH.to_string(),
+        ));
     }
     Some(env)
 }

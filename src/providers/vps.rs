@@ -18,6 +18,26 @@ pub(crate) async fn run_ssh(env: &Environment, remote_cmd: &str, stdin: Option<&
     run_ssh_bytes(env, remote_cmd, stdin.map(str::as_bytes)).await
 }
 
+/// E5 increment 2 (#19): OPT-IN ssh connection multiplexing — when
+/// OI_SSH_CONTROL_DIR holds a 0700 dir, every ssh call reuses ONE
+/// ControlMaster connection per host instead of opening a fresh
+/// connection (a logind session) per podman command. Production never
+/// sets the var: with it unset (or empty) the ssh argv is byte-identical
+/// to today's.
+pub(crate) fn ssh_mux_args(dir: Option<&str>) -> Vec<String> {
+    let Some(dir) = dir.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Vec::new();
+    };
+    vec![
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={dir}/%C"),
+        "-o".to_string(),
+        "ControlPersist=120".to_string(),
+    ]
+}
+
 /// Byte-exact variant of `run_ssh` — E5 (#28) secret values may be non
 /// UTF-8 and travel on stdin ONLY, never in any argv (ac78).
 pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<String> {
@@ -26,6 +46,9 @@ pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Op
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new")
         .arg("-o").arg("BatchMode=yes")
         .arg("-o").arg("ConnectTimeout=10");
+    for a in ssh_mux_args(std::env::var("OI_SSH_CONTROL_DIR").ok().as_deref()) {
+        cmd.arg(a);
+    }
     if let Some(id) = &env.identity_file {
         cmd.arg("-i").arg(id);
     }
@@ -386,9 +409,13 @@ pub async fn delete_site(env: &Environment, user: &str, name: &str) -> Result<()
 
 /// BUG-101: what exists on the host for a rename, as [site directory, app
 /// directory, preview app directory] of each name, and the source's meta.
+/// The lake arrays (ac220, E5 inc2) carry the /lake host dirs [live,
+/// preview] of each name — siblings of the sources dirs.
 pub struct RenameProbe {
     from: [bool; 3],
     to: [bool; 3],
+    lake_from: [bool; 2],
+    lake_to: [bool; 2],
     index: bool,
     pub meta: VpsMeta,
 }
@@ -418,6 +445,13 @@ async fn rename_probe(env: &Environment, user: &str, from: &str, to: &str) -> Re
     for d in src.iter().chain(&rename_dirs(env, user, to)) {
         remote.push_str(&format!("if [ -e {d} ] || [ -L {d} ]; then printf 1; else printf 0; fi; "));
     }
+    // ac220 (E5 inc2): the /lake host dirs of each name, live slot then
+    // preview slot — siblings the loop above never covers.
+    let lake_root = env.apps_root.trim_end_matches('/');
+    for (name, preview) in [(from, false), (to, false), (from, true), (to, true)] {
+        let d = shq(&crate::lake_runtime::lake_host_dir(lake_root, user, name, preview));
+        remote.push_str(&format!("if [ -e {d} ] || [ -L {d} ]; then printf 1; else printf 0; fi; "));
+    }
     remote.push_str(&format!(
         "if [ -f {d}/index.html ]; then printf 1; else printf 0; fi; echo; \
          if [ -e {d}/.on-internet.json ]; then cat {d}/.on-internet.json; fi",
@@ -425,7 +459,7 @@ async fn rename_probe(env: &Environment, user: &str, from: &str, to: &str) -> Re
     ));
     let out = run_ssh(env, &remote, None).await?;
     let (flags, meta) = out.split_once('\n').unwrap_or((&out, ""));
-    if flags.len() != 7 || flags.bytes().any(|b| b != b'0' && b != b'1') {
+    if flags.len() != 11 || flags.bytes().any(|b| b != b'0' && b != b'1') {
         return Err(anyhow!("unreadable rename probe"));
     }
     let bit = |k: usize| flags.as_bytes()[k] == b'1';
@@ -436,7 +470,9 @@ async fn rename_probe(env: &Environment, user: &str, from: &str, to: &str) -> Re
     Ok(RenameProbe {
         from: [bit(0), bit(1), bit(2)],
         to: [bit(3), bit(4), bit(5)],
-        index: bit(6),
+        lake_from: [bit(6), bit(8)],
+        lake_to: [bit(7), bit(9)],
+        index: bit(10),
         meta,
     })
 }
@@ -453,6 +489,16 @@ pub async fn rename_preflight(env: &Environment, user: &str, from: &str, to: &st
     if probe.is_app() && (!probe.from[1] || probe.meta.app_port.is_none()) {
         return Err(RenameError::Other(anyhow!("app {from} has no sources or no allocated port")));
     }
+    // ac220 (E5 inc2): a lake app's /lake host dirs travel with the
+    // rename. inc2 r1 (sec review MED): the target must own NO lake dir
+    // at all — a STALE dir (left by a failed deploy of a deleted app at
+    // that name) would be adopted by the renamed app's wrapper: it skips
+    // restore/first-init on the foreign catalog and litestream pushes it
+    // into the renamed app's salted bucket. Refuse on lake_to alone,
+    // whatever lake_from holds.
+    if probe.lake_to[0] || probe.lake_to[1] {
+        return Err(RenameError::Taken);
+    }
     Ok(probe)
 }
 
@@ -463,13 +509,42 @@ const MOVE_FAILED: i32 = 42;
 /// BUG-101 step 2: move the directories, all or none. No podman here.
 pub async fn rename_move(env: &Environment, user: &str, from: &str, to: &str, probe: &RenameProbe) -> Result<(), RenameError> {
     let (src, dst) = (rename_dirs(env, user, from), rename_dirs(env, user, to));
+    // ac220 (E5 inc2): a lake app's LIVE /lake host dir is a SIBLING of
+    // the sources dirs above — it travels with the rename, under the same
+    // app root (mv, never a merge). The preflight refused a new name that
+    // already owns one; taken() re-checks.
+    // inc2 r2 (sec NEW LOW) / r3 (bug LOW): the PREVIEW lake dir does NOT
+    // travel — the rename purges the preview lake bucket (src/storage.rs)
+    // and the next update_app_preview at the new name mints a FRESH pv
+    // bucket, so a moved pv catalog (baked with the OLD pv bucket's
+    // data_path) would trip the stale-catalog gate. r3: it is NOT deleted
+    // here anymore either — sweeping it BEFORE the rename commits leaves
+    // the old name's preview container running against a deleted /lake
+    // (a MOVE_FAILED or finish_rename error abandons the rename with
+    // nothing restoring that mount). rename_container deletes it only
+    // after the rename committed, container first; rename_abandon removes
+    // the container on the failure path.
+    let lake_root = env.apps_root.trim_end_matches('/');
+    let lake_dir = |name: &str, preview: bool| shq(&crate::lake_runtime::lake_host_dir(lake_root, user, name, preview));
+    let mut lake_moves: Vec<(String, String)> = Vec::new();
+    if probe.lake_from[0] {
+        lake_moves.push((lake_dir(from, false), lake_dir(to, false)));
+    }
+    let mut taken_dst = dst.join(" ");
+    if !lake_moves.is_empty() {
+        taken_dst.push(' ');
+        taken_dst.push_str(&lake_moves.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" "));
+    }
     let mut remote = format!(
-        "taken() {{ for t in {}; do if [ -e \"$t\" ] || [ -L \"$t\" ]; then exit {MOVE_TAKEN}; fi; done; }}; taken; ",
-        dst.join(" ")
+        "taken() {{ for t in {taken_dst}; do if [ -e \"$t\" ] || [ -L \"$t\" ]; then exit {MOVE_TAKEN}; fi; done; }}; taken; "
     );
     let mut undo = String::new();
     for k in probe.moving() {
         let (f, t) = (&src[k], &dst[k]);
+        remote.push_str(&format!("mv -T {f} {t} || {{ {undo}taken; exit {MOVE_FAILED}; }}; "));
+        undo = format!("mv -T {t} {f} || exit 1; {undo}");
+    }
+    for (f, t) in &lake_moves {
         remote.push_str(&format!("mv -T {f} {t} || {{ {undo}taken; exit {MOVE_FAILED}; }}; "));
         undo = format!("mv -T {t} {f} || exit 1; {undo}");
     }
@@ -487,21 +562,57 @@ pub async fn rename_move(env: &Environment, user: &str, from: &str, to: &str, pr
             "the connection was lost during the rename and its outcome is unknown: check whether the site is now {from} or {to}"
         )));
     };
-    if probe.moving().iter().all(|&k| now.to[k] && !now.from[k]) {
+    // inc2 r1 (bug HIGH 2): the LIVE lake dir travels with the rename too —
+    // the unknown-outcome check must cover it. An ssh drop AFTER the
+    // sources moved but BEFORE the lake dir moved must never report Ok:
+    // rename_container would then build a fresh <to>-lake and the wrapper
+    // would first-init a SECOND empty catalog on the same bucket while
+    // <from>-lake keeps the real one for whoever takes the old name.
+    // inc2 r3 (bug LOW): only the LIVE dir moves here — the PREVIEW lake
+    // dir neither moves nor is swept at this step anymore (rename_container
+    // deletes it after the commit), so its existence tells the outcome
+    // nothing and it stays out of the check.
+    let live_lake_moving = probe.lake_from[0];
+    let moved_ok = |now: &RenameProbe| {
+        probe.moving().iter().all(|&k| now.to[k] && !now.from[k])
+            && (!live_lake_moving || (now.lake_to[0] && !now.lake_from[0]))
+    };
+    if moved_ok(&now) {
         return Ok(());
     }
-    let place = |k: usize| match (now.from[k], now.to[k]) {
-        (true, false) => from.to_string(),
-        (false, true) => to.to_string(),
-        (true, true) => format!("both {from} and {to}"),
+    let (from_name, to_name) = (from, to);
+    let place = |from: bool, to: bool| match (from, to) {
+        (true, false) => from_name.to_string(),
+        (false, true) => to_name.to_string(),
+        (true, true) => format!("both {from_name} and {to_name}"),
         (false, false) => "neither name".to_string(),
     };
-    let state: Vec<String> = probe
+    let mut state: Vec<String> = probe
         .moving()
         .into_iter()
-        .map(|k| format!("{}: {}", ["site", "app sources", "preview sources"][k], place(k)))
+        .map(|k| format!("{}: {}", ["site", "app sources", "preview sources"][k], place(now.from[k], now.to[k])))
         .collect();
+    if live_lake_moving {
+        state.push(format!("lake dir: {}", place(now.lake_from[0], now.lake_to[0])));
+    }
     Err(RenameError::State(format!("the rename did not complete, nothing else was changed ({})", state.join(", "))))
+}
+
+/// inc2 r4 (bug N2, pure — unit-pinned): is the OLD name's preview lake
+/// dir the very path the RENAME target just started its LIVE container
+/// against? Renaming lake app `x` to `x-pv` does: the target's live dir
+/// `<root>/<user>/x-pv-lake` is byte-equal to the old name's preview dir
+/// `<root>/<user>/x-pv-lake`, so the post-commit sweep's `rm -rf` would
+/// delete the live lake dir under the just-started container.
+pub(crate) fn rename_pv_lake_dir_is_live_target(
+    apps_root: &str,
+    user: &str,
+    from: &str,
+    to: &str,
+) -> bool {
+    let root = apps_root.trim_end_matches('/');
+    crate::lake_runtime::lake_host_dir(root, user, from, true)
+        == crate::lake_runtime::lake_host_dir(root, user, to, false)
 }
 
 /// BUG-101 step 4: replace the container of a moved app. `s3_env` holds the
@@ -513,6 +624,7 @@ pub async fn rename_container(
     to: &str,
     port: u16,
     s3_env: Option<&[(String, String)]>,
+    lake_runtime_dir: &str,
 ) -> Result<()> {
     let old_ctr = app_container_name(env, user, from);
     // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
@@ -526,19 +638,49 @@ pub async fn rename_container(
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
     // The rename targets the LIVE slot (preview names are `pv`-scoped).
-    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, to, s3_env, false).await?;
+    let s3 = materialize_s3_secrets(env, user, to, s3_env, false).await?;
     let mounts = materialize_app_secrets(env, user, to).await?;
     let mut secret_flags = secret_mount_flags(&mounts);
-    if !s3_flags.is_empty() {
+    if !s3.secret_flags.is_empty() {
         if !secret_flags.is_empty() {
             secret_flags.push(' ');
         }
-        secret_flags.push_str(&s3_flags);
+        secret_flags.push_str(&s3.secret_flags);
     }
     let mut env_flags = String::new();
-    if !mounts.is_empty() || !s3_names.is_empty() {
+    if !mounts.is_empty() || !s3.secret_names.is_empty() {
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
     }
+    if !s3.env_flags.is_empty() {
+        if !env_flags.is_empty() {
+            env_flags.push(' ');
+        }
+        env_flags.push_str(&s3.env_flags);
+    }
+    // ac220 (E5 inc2): the LIVE /lake host dir already travelled with the
+    // rename (rename_move); the PREVIEW lake dir is swept at the END of
+    // this step, after the rename committed and its container is gone
+    // (inc2 r3 — never a running container against a deleted /lake).
+    // ac220: the renamed app keeps its lake runtime (same wrapper, new dirs).
+    let lake = match s3_lake_bucket(s3_env) {
+        Some(bucket) => {
+            let pb0 = pb(env);
+            let img = run_ssh(
+                env,
+                &format!(
+                    "{PODMAN_PREFIX}img=$({pb0} inspect -f '{{{{.ImageName}}}}' {old_ctr} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {old_ctr_legacy} 2>/dev/null || echo {old_ctr}); printf '%s' \"$img\""
+                ),
+                None,
+            )
+            .await?;
+            Some(prepare_lake_run(env, user, to, false, lake_runtime_dir, img.trim(), &bucket).await?)
+        }
+        None => None,
+    };
+    let (lake_pre, lake_post) = match &lake {
+        Some(p) => (p.pre.as_str(), p.args.as_str()),
+        None => ("", ""),
+    };
     let pb = pb(env);
     let remote = format!(
         "{PODMAN_PREFIX}set -e; \
@@ -546,15 +688,59 @@ pub async fn rename_container(
          ({pb} ps --format '{{{{.Names}}}}' | grep -qx oi-garage && {pb} network connect {new_net} oi-garage) 2>/dev/null || true; \
          img=$({pb} inspect -f '{{{{.ImageName}}}}' {old_ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_ctr_legacy} 2>/dev/null || echo {old_ctr}); \
          ({pb} rm -f {old_ctr} 2>/dev/null || true); ({pb} rm -f {old_ctr_legacy} 2>/dev/null || true); \
-         {pb} run -d --name {new_ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {new_net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"; \
+         {pb} run -d --name {new_ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {new_net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"{lake_post}; \
          {pb} tag \"$img\" {new_ctr} 2>/dev/null || true; \
          ({pb} network disconnect {old_net} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net} 2>/dev/null || true); \
          ({pb} network disconnect {old_net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net_legacy} 2>/dev/null || true)"
     );
     run_ssh(env, &remote, None).await?;
-    // ac92: the S3 secrets moved to the new name — sweep the old-name ones
-    // (E5 #19, r2: the old name's PREVIEW slot secrets go with the rename).
+    // ac92: the S3 secrets moved to the new name — sweep the old-name ones.
     let _ = remove_s3_podman_secrets(env, user, from).await;
+    // inc2 r1 (bug MED 8): the old name's PREVIEW container cannot travel
+    // with the rename (its container name is baked) — remove it BEFORE
+    // sweeping the old name's pv secrets, never leave a running container
+    // against swept mounts. The moved meta's preview_port dies with the
+    // slot (a new update_app_preview allocates a fresh preview).
+    // inc2 r3 (bug LOW): the rename is COMMITTED at this point, so the old
+    // name's PREVIEW lake dir is swept here too — container first, then
+    // the dir (never a running container against a deleted /lake). The
+    // rename purged the pv lake bucket, so the next preview at the new
+    // name mints a fresh bucket and starts from an empty dir.
+    // inc2 r4 (bug N2): the dir half of the sweep is SKIPPED when the old
+    // name's preview lake dir IS the new name's LIVE lake dir (renaming
+    // `x` to `x-pv`) — prepare_lake_run created it and the just-started
+    // container mounts it; deleting it would leave podman recreating an
+    // empty mount on restart.
+    // `x` -> `x-pv`: the old name's preview container names are the NEW
+    // name's live container names (the `-pv` suffix collision); never
+    // remove the container the rename just started.
+    let live_to = app_container_name(env, user, to);
+    let pv_from = rename_pv_sweep_name(&live_to, pv_container(env, user, from));
+    let pv_from_legacy = rename_pv_sweep_name(&live_to, legacy_pv_container(env, user, from));
+    let pv_lake_from_raw = crate::lake_runtime::lake_host_dir(
+        env.apps_root.trim_end_matches('/'),
+        user,
+        from,
+        true,
+    );
+    let pv_dir_rm = if rename_pv_lake_dir_is_live_target(&env.apps_root, user, from, to) {
+        String::new()
+    } else {
+        format!("; rm -rf {} 2>/dev/null || true", shq(&pv_lake_from_raw))
+    };
+    let _ = run_ssh(
+        env,
+        &format!(
+            "{PODMAN_PREFIX}{pb} rm -f {pv_from} {pv_from_legacy} 2>/dev/null || true{pv_dir_rm}"
+        ),
+        None,
+    )
+    .await;
+    if let Ok(Some(mut m)) = site_meta(env, user, to).await {
+        if m.preview_port.take().is_some() {
+            let _ = write_meta(env, user, to, &m).await;
+        }
+    }
     let _ = remove_pv_s3_podman_secrets(env, user, from).await;
     regen_app_map(env).await
 }
@@ -566,7 +752,13 @@ pub async fn rename_abandon(env: &Environment, user: &str, from: &str, to: &str)
     let ctr = app_container_name(env, user, from);
     // SEC-99 (#99, ac200): the abandoned app may wear its legacy name.
     let ctr_legacy = legacy_app_container_name(env, user, from);
-    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true", pb = pb(env)), None).await;
+    // inc2 r3 (bug LOW): the old name's PREVIEW container dies with the
+    // abandon too (its name is baked, it cannot travel) — the pv lake dir
+    // is NOT swept here (the rename did not commit), so the container
+    // would keep running against it forever once the old name is freed.
+    let pv = pv_container(env, user, from);
+    let pv_legacy = legacy_pv_container(env, user, from);
+    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} {ctr_legacy} {pv} {pv_legacy} 2>/dev/null || true", pb = pb(env)), None).await;
     let _ = remove_s3_podman_secrets(env, user, to).await;
     // E5 (#19, r2): the abandoned new name's preview-slot secrets too.
     let _ = remove_pv_s3_podman_secrets(env, user, to).await;
@@ -659,6 +851,14 @@ const APP_LOOPBACK: &str = "127.0.0.2";
 /// Root of the app sources: <apps_root>/<user>/<page>/.
 fn app_dir(env: &Environment, user: &str, name: &str) -> String {
     format!("{}/{user}/{name}", env.apps_root.trim_end_matches('/'))
+}
+
+/// The old name's preview container to sweep after a committed rename, or
+/// nothing when it is the container the rename just started (`x` -> `x-pv`:
+/// the preview name of `x` is the live name of `x-pv`). Only the dot-join
+/// live name is started by a rename, so legacy names are always swept.
+fn rename_pv_sweep_name(live_to: &str, pv_name: String) -> String {
+    if pv_name == live_to { String::new() } else { pv_name }
 }
 
 /// Container/image name: oi-app-<salt>-<user>.<name> (DNS labels,
@@ -852,22 +1052,44 @@ pub const S3_ENV_KEYS: [&str; 6] = [
 ];
 
 /// E5-S1b (ac89/ac90): materialize the S3 env of an app as podman secrets
-/// (value on SSH stdin only, never argv) and return (created secret names,
-/// `--secret ...` mount flags). No `--env S3_*` is emitted anywhere.
-/// Fail-closed: on error the secrets created so far are removed.
+/// (value on SSH stdin only, never argv) plus the `--secret ...` mount
+/// flags. No `--env S3_*` is emitted anywhere. Fail-closed: on error the
+/// secrets created so far are removed.
 /// E5 (#19, r2 reviews finding 2): `preview` selects the SLOT-SCOPED
 /// secret names — the preview container's credential files are never the
 /// live container's objects.
+/// E5 increment 2 (ac217): pairs whose key starts with `OI_` are NOT
+/// credentials — they are plain platform environment (e.g.
+/// OI_LAKE_CATALOG, the catalog path). They are returned as `--env`
+/// flags instead of podman secrets, so a path can never become a secret
+/// object and no secret can hide in the OI_ namespace.
+pub struct MaterializedS3 {
+    /// Podman secret names created for this run (fail-closed sweep list).
+    pub secret_names: Vec<String>,
+    /// `--secret ...,type=mount,...` flags.
+    pub secret_flags: String,
+    /// `--env OI_K=V` flags (plain, non-secret pairs only).
+    pub env_flags: String,
+}
+
 pub async fn materialize_s3_secrets(
     env: &Environment,
     user: &str,
     site: &str,
     s3_env: Option<&[(String, String)]>,
     preview: bool,
-) -> Result<(Vec<String>, String)> {
+) -> Result<MaterializedS3> {
     let mut created: Vec<String> = Vec::new();
     let mut flags = String::new();
+    let mut env_flags = String::new();
     for (k, v) in s3_env.unwrap_or(&[]) {
+        if k.starts_with("OI_") {
+            if !env_flags.is_empty() {
+                env_flags.push(' ');
+            }
+            env_flags.push_str(&format!("--env {}={}", shq(k), shq(v)));
+            continue;
+        }
         let name = if preview {
             pv_s3_secret_name(user, site, k)
         } else {
@@ -889,7 +1111,11 @@ pub async fn materialize_s3_secrets(
             shq(k)
         ));
     }
-    Ok((created, flags))
+    Ok(MaterializedS3 {
+        secret_names: created,
+        secret_flags: flags,
+        env_flags,
+    })
 }
 
 /// E5-S1b (ac92): remove every `oi-s3-*` podman secret of a site (app
@@ -953,6 +1179,10 @@ pub async fn sweep_legacy_s3_podman_secrets(env: &Environment, user: &str, site:
 /// rebuild) with the current grants materialized as podman secrets.
 /// `preview` selects the -pv slot. On failure the podman secrets created
 /// for this run are removed: the app stays DOWN, never on the old value.
+/// E5 increment 2 (ac217): when the s3 env carries LAKE_BUCKET, the pinned
+/// lake runtime is verified, the /lake host dir prepared and the wrapper
+/// injected as the entrypoint (the image's original entrypoint+cmd read
+/// from the existing image and passed as its args).
 pub async fn rerun_app_container(
     env: &Environment,
     user: &str,
@@ -960,6 +1190,7 @@ pub async fn rerun_app_container(
     port: u16,
     s3_env: Option<&[(String, String)]>,
     preview: bool,
+    lake_runtime_dir: &str,
 ) -> Result<()> {
     check_ns(user, name)?;
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
@@ -973,28 +1204,66 @@ pub async fn rerun_app_container(
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
     // E5 (#19, r2): the names are SLOT-SCOPED for the preview container.
-    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env, preview).await?;
+    let s3 = materialize_s3_secrets(env, user, name, s3_env, preview).await?;
     let mut secret_flags = secret_mount_flags(&mounts);
-    if !s3_flags.is_empty() {
+    if !s3.secret_flags.is_empty() {
         if !secret_flags.is_empty() {
             secret_flags.push(' ');
         }
-        secret_flags.push_str(&s3_flags);
+        secret_flags.push_str(&s3.secret_flags);
     }
     let mut env_flags = String::new();
-    if !mounts.is_empty() || !s3_names.is_empty() {
+    if !mounts.is_empty() || !s3.secret_names.is_empty() {
         // non-secret pointer (the *_FILE convention covers most frameworks)
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
     }
+    if !s3.env_flags.is_empty() {
+        if !env_flags.is_empty() {
+            env_flags.push(' ');
+        }
+        env_flags.push_str(&s3.env_flags);
+    }
+    // ac217: the lake branch — verify the pinned runtime, prepare the
+    // /lake dir and read the image's original entrypoint (best effort on
+    // the legacy twin: the fresh name wins, like the img= fallback below).
+    let lake = match s3_lake_bucket(s3_env) {
+        Some(bucket) => {
+            let pb0 = pb(env);
+            let img = run_ssh(
+                env,
+                &format!(
+                    "{PODMAN_PREFIX}img=$({pb0} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}); printf '%s' \"$img\""
+                ),
+                None,
+            )
+            .await?;
+            // inc2 r1 (bug HIGH 3): a refused lake runtime (missing/tampered
+            // pins, ac217) must not leave THIS run's podman secrets on the
+            // host with their key grants live — sweep like the neighbour
+            // failure paths below.
+            Some(match prepare_lake_run(env, user, name, preview, lake_runtime_dir, img.trim(), &bucket).await {
+                Ok(p) => p,
+                Err(e) => {
+                    sweep_run_secrets(env, &mounts, &s3).await;
+                    return Err(e);
+                }
+            })
+        }
+        None => None,
+    };
+    let (lake_pre, lake_post) = match &lake {
+        Some(p) => (p.pre.as_str(), p.args.as_str()),
+        None => ("", ""),
+    };
     let pb = pb(env);
     let remote = format!(
-        "{PODMAN_PREFIX}img=$({pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}); ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"; ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
+        "{PODMAN_PREFIX}img=$({pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}); ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"{lake_post}; ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
     );
     if let Err(e) = run_ssh(env, &remote, None).await {
         for m in &mounts {
             let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
         }
-        for sn in &s3_names {
+        for sn in &s3.secret_names {
             let _ = remove_podman_secret(env, sn).await;
         }
         return Err(e);
@@ -1003,6 +1272,19 @@ pub async fn rerun_app_container(
     // not linger on the host (the new-name ones are live: keep them).
     let _ = sweep_legacy_s3_podman_secrets(env, user, name).await;
     Ok(())
+}
+
+/// E5 increment 2: the fail-closed sweep shared by build_run_app and the
+/// lake build path — the podman secrets created for THIS run (app grants
+/// + S3 credentials) are removed so the app never keeps a stale value
+/// while it is DOWN (T8/ac81, ac92).
+async fn sweep_run_secrets(env: &Environment, mounts: &[SecretMount], s3: &MaterializedS3) {
+    for m in mounts {
+        let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
+    }
+    for sn in &s3.secret_names {
+        let _ = remove_podman_secret(env, sn).await;
+    }
 }
 
 /// Free localhost port for a new app: max(app_port)+1 (the platform is
@@ -1170,6 +1452,11 @@ pub(crate) fn untrusted_build_tail(raw: &str) -> String {
 /// F1 audit 2026-10-30: no direct exposure AND no inter-app reachability
 /// via pasta's map-host-loopback, which only maps
 /// 127.0.0.1).
+/// E5 increment 2 (ac217): with LAKE_BUCKET in the s3 env, the build runs
+/// first, then the pinned lake runtime is verified, the /lake host dir
+/// prepared and the wrapper injected as the entrypoint; the image's
+/// original entrypoint+cmd are passed as its args. Without a lake the
+/// single original build+run command is unchanged.
 async fn build_run_app(
     env: &Environment,
     user: &str,
@@ -1177,6 +1464,7 @@ async fn build_run_app(
     port: u16,
     s3_env: Option<&[(String, String)]>,
     preview: bool,
+    lake_runtime_dir: &str,
 ) -> Result<()> {
     let d = shq(&if preview { pv_app_dir(env, user, name) } else { app_dir(env, user, name) });
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
@@ -1190,22 +1478,28 @@ async fn build_run_app(
     // inspect and /proc/*/environ). Each S3_* value becomes a podman
     // secret created from SSH stdin and mounted ro at /run/secrets/S3_*.
     // E5 (#19, r2): the names are SLOT-SCOPED for the preview container.
-    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env, preview).await?;
+    let s3 = materialize_s3_secrets(env, user, name, s3_env, preview).await?;
     // E5 (#28, ac78/ac79): materialize the app's granted secrets as podman
     // secrets BEFORE the run — the value travels on SSH stdin only, never
     // in any argv, and `podman build` never receives a secret.
     let mounts = materialize_app_secrets(env, user, name).await?;
     let mut secret_flags = secret_mount_flags(&mounts);
-    if !s3_flags.is_empty() {
+    if !s3.secret_flags.is_empty() {
         if !secret_flags.is_empty() {
             secret_flags.push(' ');
         }
-        secret_flags.push_str(&s3_flags);
+        secret_flags.push_str(&s3.secret_flags);
     }
     let mut env_flags = String::new();
-    if !mounts.is_empty() || !s3_names.is_empty() {
+    if !mounts.is_empty() || !s3.secret_names.is_empty() {
         // non-secret pointer env (the *_FILE convention covers most frameworks)
         env_flags.push_str("--env OI_SECRETS_DIR=/run/secrets");
+    }
+    if !s3.env_flags.is_empty() {
+        if !env_flags.is_empty() {
+            env_flags.push(' ');
+        }
+        env_flags.push_str(&s3.env_flags);
     }
     // F1+F2 (audit 2026-10-30): per-app internal network. Created if absent;
     // the oi-garage storage container is connected to it if it is running
@@ -1223,19 +1517,46 @@ async fn build_run_app(
                    podman network connect \"$n\" oi-garage 2>/dev/null || true; done) 2>/dev/null; true )"
     );
     let pb = pb(env);
-    let remote = format!(
-        "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && ({pb} rm -f {ctr_legacy} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f && ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true) && ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
-    );
+    // ac217: the lake branch builds FIRST (the wrapper's args — the image's
+    // original entrypoint+cmd — only exist once the image is built), then
+    // prepares the lake plan; the run command below drops the build part.
+    let lake = match s3_lake_bucket(s3_env) {
+        Some(bucket) => {
+            if let Err(e) = run_ssh(env, &format!("{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} ."), None).await {
+                sweep_run_secrets(env, &mounts, &s3).await;
+                return Err(e);
+            }
+            // inc2 r1 (bug HIGH 3): a refused lake runtime must sweep THIS
+            // run's podman secrets before returning — same fail-closed
+            // contract as the build failure above and the run failure
+            // below (never a stale grant value on a DOWN app, T8).
+            Some(match prepare_lake_run(env, user, name, preview, lake_runtime_dir, &ctr, &bucket).await {
+                Ok(p) => p,
+                Err(e) => {
+                    sweep_run_secrets(env, &mounts, &s3).await;
+                    return Err(e);
+                }
+            })
+        }
+        None => None,
+    };
+    let (lake_pre, lake_post) = match &lake {
+        Some(p) => (p.pre.as_str(), p.args.as_str()),
+        None => ("", ""),
+    };
+    let remote = if lake.is_some() {
+        format!(
+            "{PODMAN_PREFIX}{ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && ({pb} rm -f {ctr_legacy} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr}{lake_post} && {pb} image prune -f && ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true) && ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
+        )
+    } else {
+        format!(
+            "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && ({pb} rm -f {ctr_legacy} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f && ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true) && ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
+        )
+    };
     if let Err(e) = run_ssh(env, &remote, None).await {
         // E5: fail-closed — the podman secrets created for this run are
         // removed, the app must never keep a stale grant value (T8/ac81).
-        for m in &mounts {
-            let _ = remove_podman_secret(env, &podman_secret_name(&m.grant_id)).await;
-        }
-        // E5-S1b (#83): same fail-closed sweep for the S3 secrets.
-        for sn in &s3_names {
-            let _ = remove_podman_secret(env, sn).await;
-        }
+        sweep_run_secrets(env, &mounts, &s3).await;
         return Err(e);
     }
     // SEC-99 (ac200): sweep the replaced legacy app's S3 secret files (the
@@ -1291,6 +1612,7 @@ pub async fn create_app(
     owner: Option<&str>,
     public: bool,
     s3_env: Option<&[(String, String)]>,
+    lake_runtime_dir: &str,
     expose_mcp: Option<bool>,
     expose_api: Option<bool>,
 ) -> Result<u16> {
@@ -1298,8 +1620,17 @@ pub async fn create_app(
     // A page name is unique in the namespace, WHATEVER the kind.
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
+    // inc2 r1 (sec review MED): the name-exists probe covers the LAKE host
+    // dirs too — a leftover <name>-lake (e.g. a deploy whose run succeeded
+    // but a later step failed, killing the container but not the dir) holds
+    // a catalog a new app at this name must never adopt: the wrapper would
+    // skip restore/first-init on it and litestream would replicate the OLD
+    // catalog into the NEW salted bucket.
+    let lake_root = env.apps_root.trim_end_matches('/');
+    let ld = shq(&crate::lake_runtime::lake_host_dir(lake_root, user, name, false));
+    let pvd = shq(&crate::lake_runtime::lake_host_dir(lake_root, user, name, true));
     let exists = format!(
-        "if [ -e {d}/index.html ] || grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null || [ -d {ad} ]; then echo yes; fi"
+        "if [ -e {d}/index.html ] || grep -q '\"kind\":\"app\"' {d}/.on-internet.json 2>/dev/null || [ -d {ad} ] || [ -d {ld} ] || [ -d {pvd} ]; then echo yes; fi"
     );
     if run_ssh(env, &exists, None).await?.trim() == "yes" {
         return Err(anyhow!("a site with this name already exists"));
@@ -1328,13 +1659,17 @@ pub async fn create_app(
     let _ = &s3_env; // see build_run_app below
     // Full rollback if the build/run fails: NEVER a half-created site
     // (metadata without a container, or a broken container).
-    if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
+    if let Err(e) = build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await {
         let cleanup = format!(
-            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad}",
+            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad} {ld} {pvd}",
             ctr = app_container_name(env, user, name),
             net = app_network_name(user, name),
             d = shq(&site_dir(env, user, name)),
-            ad = shq(&app_dir(env, user, name))
+            ad = shq(&app_dir(env, user, name)),
+            // inc2 r1 (sec review MED): the rollback removes the lake host
+            // dirs too — the name must come back FREE of any catalog.
+            ld = shq(&crate::lake_runtime::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, false)),
+            pvd = shq(&crate::lake_runtime::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, true))
         );
         let _ = run_ssh(env, &cleanup, None).await;
         // The SSH stderr contains the full podman build log: only the TAIL is
@@ -1383,6 +1718,7 @@ pub async fn update_app_preview(
     name: &str,
     files: &std::collections::BTreeMap<String, String>,
     s3_env: Option<&[(String, String)]>,
+    lake_runtime_dir: &str,
 ) -> Result<u16> {
     check_ns(user, name)?;
     let mut meta = site_meta(env, user, name)
@@ -1411,7 +1747,7 @@ pub async fn update_app_preview(
         );
         run_ssh(env, &remote, Some(content.as_str())).await?;
     }
-    if let Err(e) = build_run_app(env, user, name, port, s3_env, true).await {
+    if let Err(e) = build_run_app(env, user, name, port, s3_env, true, lake_runtime_dir).await {
         let ctr = pv_container(env, user, name);
         let cleanup = format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {pd}");
         let _ = run_ssh(env, &cleanup, None).await;
@@ -1427,7 +1763,7 @@ pub async fn update_app_preview(
 
 /// PUBLISH: the preview slot's content becomes live (live container rebuilt
 /// from the preview sources), then the slot is emptied.
-pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: Option<&[(String, String)]>) -> Result<()> {
+pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: Option<&[(String, String)]>, lake_runtime_dir: &str) -> Result<()> {
     check_ns(user, name)?;
     let meta = site_meta(env, user, name)
         .await?
@@ -1452,7 +1788,7 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: 
     }
     let port = meta.app_port.ok_or_else(|| anyhow!("app meta without port"))?;
     write_app_files(env, user, name, &files).await?;
-    build_run_app(env, user, name, port, s3_env, false).await?;
+    build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await?;
     // Empty the preview slot.
     discard_preview(env, user, name).await?;
     Ok(())
@@ -1469,6 +1805,11 @@ pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Resul
     // go with the slot — never the live ones. Covers discard AND publish
     // (publish empties the slot through here).
     let _ = remove_pv_s3_podman_secrets(env, user, name).await;
+    // E5 increment 2 (ac220/ac221): the preview slot's /lake host dir goes
+    // with the slot too (publish keeps the LIVE one: it was rebuilt).
+    // Best effort by design (slot cleanup, like the secret sweeps above) —
+    // a failure surfaces on the next discard.
+    let _ = remove_lake_host_dirs(env, user, name, true).await;
     run_ssh(
         env,
         &format!("{PODMAN_PREFIX}(podman rm -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {pd}"),
@@ -1493,6 +1834,7 @@ pub async fn convert_static_to_app(
     name: &str,
     files: &std::collections::BTreeMap<String, String>,
     s3_env: Option<&[(String, String)]>,
+    lake_runtime_dir: &str,
     expose_mcp: Option<bool>,
     expose_api: Option<bool>,
 ) -> Result<()> {
@@ -1520,7 +1862,7 @@ pub async fn convert_static_to_app(
     meta.expose_api = expose_api;
     write_meta(env, user, name, &meta).await?;
     write_app_files(env, user, name, files).await?;
-    if let Err(e) = build_run_app(env, user, name, port, s3_env, false).await {
+    if let Err(e) = build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await {
         // Rollback: back to the identical static site.
         let cleanup = format!(
             "{PODMAN_PREFIX}(podman rm -f {ctr} {} 2>/dev/null || true); rm -rf {ad}",
@@ -1565,6 +1907,21 @@ pub async fn convert_app_to_static(
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
         return Err(anyhow!("this site is already static"));
     }
+    // inc2 r1 (bug MED 8): the PREVIEW container dies with the conversion
+    // — remove it BEFORE the pv secrets and lake dirs are swept (never a
+    // running container against swept mounts), and drop preview_port from
+    // the meta so the nginx map stops serving a dead port (a new preview
+    // allocates a fresh slot).
+    let pv_ctr = pv_container(env, user, name);
+    let pv_ctr_legacy = legacy_pv_container(env, user, name);
+    run_ssh(
+        env,
+        &format!("{PODMAN_PREFIX}({pb} rm -f {pv_ctr} {pv_ctr_legacy} 2>/dev/null || true)", pb = pb(env)),
+        None,
+    )
+    .await?;
+    meta.preview_port = None;
+    let _ = write_meta(env, user, name, &meta).await;
     // E5 (ac82): app -> static conversion removes all its grants and their
     // podman secrets (the secrets survive in the vault; store update by the
     // caller in deploy.rs).
@@ -1574,6 +1931,11 @@ pub async fn convert_app_to_static(
     // E5 (#19, r2): the preview slot's secrets go with the conversion —
     // a static site has no container to mount them.
     let _ = remove_pv_s3_podman_secrets(env, user, name).await;
+    // E5 increment 2 (ac221): a static site has no lake runtime either —
+    // the /lake host dirs (live AND preview) go with the container; the
+    // data itself stays in the lake bucket (the durable copy). Propagated
+    // (sec r1): a half-converted site must never keep a lake dir behind.
+    remove_lake_host_dirs(env, user, name, false).await?;
     let pb = pb(env);
     run_ssh(
         env,
@@ -1598,6 +1960,7 @@ pub async fn update_app(
     name: &str,
     files: &std::collections::BTreeMap<String, String>,
     s3_env: Option<&[(String, String)]>,
+    lake_runtime_dir: &str,
     expose_mcp: Option<bool>,
     expose_api: Option<bool>,
 ) -> Result<()> {
@@ -1614,7 +1977,7 @@ pub async fn update_app(
     let ad = shq(&app_dir(env, user, name));
     run_ssh(env, &format!("rm -rf {ad}"), None).await?;
     write_app_files(env, user, name, files).await?;
-    build_run_app(env, user, name, port, s3_env, false).await?;
+    build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await?;
     Ok(())
 }
 
@@ -1628,6 +1991,7 @@ pub async fn redeploy_app(
     user: &str,
     name: &str,
     s3_env: Option<&[(String, String)]>,
+    lake_runtime_dir: &str,
 ) -> Result<()> {
     check_ns(user, name)?;
     let meta = site_meta(env, user, name)
@@ -1651,7 +2015,7 @@ pub async fn redeploy_app(
     .map_err(|_| {
         anyhow!("sources missing on the host: resend the project folder (files) via update_site, or recreate the site")
     })?;
-    build_run_app(env, user, name, port, s3_env, false).await
+    build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await
 }
 
 /// Deletes an app: container, image, sources, webroot metadata, nginx map.
@@ -1666,6 +2030,25 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
     let d = shq(&site_dir(env, user, name));
     let ad = shq(&app_dir(env, user, name));
     let pb = pb(env);
+    // inc2 r1 (bug MED 8): the PREVIEW container goes BEFORE its lake dir
+    // and secrets — never a running container against a deleted bind
+    // mount. The site's meta dies with the site (rm -rf below), so there
+    // is no preview_port to clear here.
+    run_ssh(
+        env,
+        &format!(
+            "{PODMAN_PREFIX}({pb} rm -f {pv} {pv_leg} 2>/dev/null || true)",
+            pv = pv_container(env, user, name),
+            pv_leg = legacy_pv_container(env, user, name)
+        ),
+        None,
+    )
+    .await?;
+    // E5 increment 2 (ac221): the /lake host dirs go with the app — the
+    // durable copy is the lake bucket (replica + data files). Propagated
+    // (sec r1): a failed removal fails the delete — a leftover catalog
+    // must never be adoptable by a new app at the same name.
+    remove_lake_host_dirs(env, user, name, false).await?;
     // E5 (ac82): the app's podman secrets are removed with it (the secrets
     // themselves survive in the vault — only the grants are dropped, the
     // store update is done by the caller in deploy.rs).
@@ -1789,9 +2172,411 @@ pub async fn rename_namespace(env: &Environment, old: &str, new: &str) -> Result
     Ok(())
 }
 
+// ---------- E5 increment 2 (#19, ac217-ac222): the lake runtime ----------
+
+/// The lake half of a `podman run` command, prepared on the host BEFORE
+/// the container starts (ac217): the read-only mounts of the pinned
+/// runtime, the wrapper entrypoint (before the image name) and the
+/// image's ORIGINAL entrypoint+cmd as the wrapper's arguments (after
+/// the image name).
+pub(crate) struct LakeRunPlan {
+    /// Flags placed before the image name (`-v ... --entrypoint ...`).
+    /// Empty when the app has no lake.
+    pub pre: String,
+    /// The wrapper's arguments (leading space included when non-empty).
+    pub args: String,
+}
+
+/// The lake gate (ac217): a `podman run` is a LAKE run iff the s3 env
+/// carries a non-empty LAKE_BUCKET (the value is the lake bucket, from
+/// inc1's enable_lake). Apps without it are unchanged.
+pub(crate) fn s3_lake_bucket(s3_env: Option<&[(String, String)]>) -> Option<String> {
+    s3_env
+        .and_then(|pairs| pairs.iter().find(|(k, _)| k == "LAKE_BUCKET"))
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+}
+
+/// The candidate statements the stale-catalog gate reads the catalog's
+/// baked DuckLake DATA_PATH from, in precedence order (inc2 r3, bug MED):
+/// DuckLake's key-value metadata table under both of its historical names
+/// (`ducklake_metadata`, older releases `metadata`) and both of the key
+/// spellings its releases have used for the data path (`data_path`, older
+/// `path`). The first candidate that returns a row decides; a catalog that
+/// answers none of them only warns (r2: a live on-disk catalog must never
+/// brick a redeploy).
+pub(crate) const LAKE_DP_CANDIDATES: [&str; 4] = [
+    "select value from ducklake_metadata where key='data_path' limit 1;",
+    "select value from metadata where key='data_path' limit 1;",
+    "select value from ducklake_metadata where key='path' limit 1;",
+    "select value from metadata where key='path' limit 1;",
+];
+
+/// The stale-catalog gate of prepare_lake_run's step 3 (sec r1, inc2
+/// r2/r3/r4) as a PURE renderer, so the decision logic is unit-pinned
+/// without an ssh host. For a lake dir that already holds a
+/// `catalog.ducklake`:
+///   - an EMPTY (0-byte) file refuses (r4, bug MED: `select count(*)`
+///     exits 0 on it, the wrapper would skip restore AND first-init on
+///     it, WAL-flip it and let litestream publish the EMPTY generation
+///     as the latest replica — a restore killed mid-write or a full
+///     disk leaves 0 bytes; a live catalog is never empty);
+///   - a file whose probe STDERR says it is not a database, is malformed
+///     or is encrypted refuses (r3, exit 5), naming the file and the
+///     owner's two ways out — the wrapper would skip restore/first-init
+///     on it and crash-loop behind --restart=always after a deploy that
+///     reported success. Any OTHER probe error (a transient "database
+///     is locked"/"busy" — old container live, checkpoint — or anything
+///     unforeseen) only WARNS and proceeds (r4: the gate must never
+///     brick a redeploy over a live catalog);
+///   - a data_path row that names ANOTHER bucket refuses (r1/r2,
+///     positive mismatch — a stale dir must never be adopted and
+///     replicated into the new site's salted bucket);
+///   - a readable catalog with NO data_path row only warns (r2: another
+///     ducklake version's schema must never brick a live catalog).
+/// The readability probe (`select count(*) from sqlite_master`) runs on
+/// the SAME pinned sqlite3 and the SAME open the wrapper's WAL flip uses,
+/// so a live catalog (old container still running, WAL sidecars) always
+/// passes it.
+pub(crate) fn lake_stale_catalog_gate_cmd(host_dir: &str, lake_runtime_dir: &str, bucket: &str) -> String {
+    let cat_raw = format!("{host_dir}/catalog.ducklake");
+    let cat = shq(&cat_raw);
+    let rt_q = shq(lake_runtime_dir);
+    // `.timeout 3000` because the OLD container may still be live against
+    // this catalog when a redeploy prepares its dir (a dot command, not a
+    // PRAGMA — the pragma's own result would pollute the captured output).
+    let to = shq(".timeout 3000");
+    let probe = shq("select count(*) from sqlite_master;");
+    let candidates = LAKE_DP_CANDIDATES
+        .iter()
+        .map(|q| shq(q))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "if [ -f {cat} ]; then \
+           if [ ! -s {cat} ]; then \
+             echo \"unexpected lake dir {host_dir}: {cat_raw} exists but is EMPTY (0 bytes - a litestream restore killed mid-write, never a live catalog) - remove the file or restore it from the litestream replica, then redeploy\" >&2; exit 5; \
+           fi; \
+           err=$({rt_q}/sqlite3 {cat} {to} {probe} 2>&1 >/dev/null); rc=$?; \
+           if [ \"$rc\" != 0 ] || [ -n \"$err\" ]; then \
+             if printf '%s' \"$err\" | grep -qi -e 'not a database' -e malformed -e 'file is encrypted'; then \
+               echo \"unexpected lake dir {host_dir}: {cat_raw} exists but is not a readable sqlite/DuckLake catalog ($err) - a fresh lake must start from an empty dir; remove the file or restore it from the litestream replica, then redeploy\" >&2; exit 5; \
+             else \
+               echo \"warning: lake dir {host_dir}: cannot read the catalog yet (${{err:-sqlite3 exit $rc}}) - proceeding (only a catalog that is not a database, is malformed or is encrypted refuses)\" >&2; \
+             fi; \
+           fi; \
+           dp=''; for q in {candidates}; do v=$({rt_q}/sqlite3 {cat} {to} \"$q\" 2>/dev/null); if [ -n \"$v\" ]; then dp=$v; break; fi; done; \
+           if [ -n \"$dp\" ]; then \
+             dps=$dp; while [ \"${{dps%/}}\" != \"$dps\" ]; do dps=${{dps%/}}; done; \
+             if [ \"$dps\" != {exp_ns} ]; then \
+               echo \"unexpected lake dir {host_dir}: a catalog is already there but not this site's lake (data_path: $dp, expected s3://{bucket}/data/) - a fresh lake must start from an empty dir; remove the stale dir\" >&2; exit 5; \
+             fi; \
+           else \
+             echo \"warning: lake dir {host_dir}: the catalog holds no readable data_path - proceeding (only a data_path naming another bucket refuses)\" >&2; \
+           fi; \
+         fi",
+        exp_ns = shq(&format!("s3://{bucket}/data")),
+    )
+}
+
+/// ac217 (ADR-0026 §3): prepare the lake half of an app run. Caller gates
+/// on `s3_lake_bucket`; `bucket` is that lake bucket (the registry's
+/// identity of this site's lake — it decides whether a pre-existing lake
+/// dir is expected, sec r1). Steps, all before any container starts:
+///   1. verify the pinned runtime digests (refuse the deploy on any
+///      mismatch or absence — a tampered runtime must never become an
+///      app's entrypoint, T10);
+///   2. rewrite the platform wrapper (best effort — install.sh writes the
+///      same text; refuse only if the file is absent afterwards);
+///   3. create the per-app/slot /lake host dir, group-shared with the
+///      query uid (ADR-0026 §5: 2770 + default group ACL so the WAL
+///      sidecars stay group-writable whatever the app's umask), REFUSING
+///      a pre-existing catalog that does not belong to this site's lake
+///      (sec r1: a stale dir must never be adopted);
+///   4. read the image's ORIGINAL entrypoint+cmd — the wrapper `exec`s
+///      them, so a lake deploy never changes what the app runs — and
+///      refuse a non-root image (bug MED 4).
+pub(crate) async fn prepare_lake_run(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    preview: bool,
+    lake_runtime_dir: &str,
+    image: &str,
+    bucket: &str,
+) -> Result<LakeRunPlan> {
+    use crate::lake_runtime as lr;
+    // 1. the pinned runtime must be present AND match the pinned digests.
+    let probe = run_ssh(env, &lr::runtime_probe_cmd(lake_runtime_dir), None)
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "lake runtime at {lake_runtime_dir} unusable ({e}) — a lake deploy is refused until deploy/install.sh installs the pinned litestream/duckdb/sqlite3 and the ext cache"
+            )
+        })?;
+    let digests = lr::parse_digests(&probe).ok_or_else(|| {
+        anyhow!("lake runtime at {lake_runtime_dir}: unreadable digest probe output: {probe:?}")
+    })?;
+    lr::digests_match(
+        &digests,
+        lake_runtime_dir,
+        lr::LITESTREAM_SHA256,
+        lr::DUCKDB_SHA256,
+        lr::SQLITE3_SHA256,
+    )?;
+    // 2. best-effort wrapper rewrite (keeps the deployed wrapper in sync
+    //    with the server); the deploy is refused only if NO wrapper exists.
+    let wrapper_host = format!("{lake_runtime_dir}/oi-lake-entrypoint.sh");
+    run_ssh(
+        env,
+        &format!(
+            "(cat > {rt}/.oi-lake-entrypoint.tmp && chmod 0755 {rt}/.oi-lake-entrypoint.tmp && mv -f {rt}/.oi-lake-entrypoint.tmp {wp}) 2>/dev/null || true; test -f {wp} || {{ echo 'no lake wrapper' >&2; exit 4; }}",
+            rt = shq(lake_runtime_dir),
+            wp = shq(&wrapper_host)
+        ),
+        Some(lr::LAKE_WRAPPER),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "the lake wrapper {wrapper_host} is missing and the best-effort rewrite failed — reinstall the lake runtime (deploy/install.sh)"
+        )
+    })?;
+    // 3. the /lake host dir: writable by the app (uid 0 in the container)
+    //    and the query uid (group 65534), closed to everyone else.
+    //    sec r1 (e): a pre-existing catalog in the dir must be THIS site's
+    //    lake — the registry's expectation is the lake bucket of the s3
+    //    env, and a catalog the wrapper restores/redeploys bakes exactly
+    //    s3://<bucket>/data/ as its DuckLake DATA_PATH. Anything else is a
+    //    STALE dir a fresh lake must never adopt: the wrapper would skip
+    //    restore/first-init on the foreign catalog and litestream would
+    //    replicate it into the new site's salted bucket.
+    //    inc2 r2 (bug MED 10/11): the gate must never BRICK a redeploy
+    //    over a live on-disk catalog — the comparison is
+    //    trailing-slash-insensitive, and a catalog that OPENS but yields
+    //    NO data_path row (another ducklake version's schema) only LOGS a
+    //    warning: refusing there would take the live catalog away from
+    //    every host reboot / podman restart / redeploy_site. The deploy
+    //    is refused only on a POSITIVE mismatch — a data_path that names
+    //    another bucket.
+    //    inc2 r3 (bug MED): "no data_path" must not swallow the case r1
+    //    closed either — a file that is NOT a readable sqlite DB at all
+    //    (truncated mid-write, a foreign file, a restored backup) is
+    //    REFUSED (exit 5): the wrapper would skip restore/first-init on
+    //    it, die at the WAL flip and crash-loop behind --restart=always
+    //    after a deploy that reported success. The readability probe runs
+    //    on the SAME pinned sqlite3 the wrapper WAL-flips with, so a live
+    //    catalog always passes it. Rendered by lake_stale_catalog_gate_cmd
+    //    (pure, unit-pinned).
+    let host_dir = lr::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, preview);
+    let hd = shq(&host_dir);
+    run_ssh(
+        env,
+        &format!(
+            "{}; {PODMAN_PREFIX}mkdir -p {hd} && podman unshare chown 0:65534 {hd} && chmod 2770 {hd} && (setfacl -d -m g::rwX,o::0 {hd} 2>/dev/null || true)",
+            lake_stale_catalog_gate_cmd(&host_dir, lake_runtime_dir, bucket)
+        ),
+        None,
+    )
+    .await
+    .map_err(|e| anyhow!("cannot prepare the lake dir {host_dir}: {e}"))?;
+    // 4. the image's original entrypoint+cmd become the wrapper's args.
+    let pb = pb(env);
+    let fmt_line = run_ssh(
+        env,
+        &format!(
+            "{PODMAN_PREFIX}{pb} image inspect -f {f} {img}",
+            f = shq(lr::IMAGE_ENTRYPOINT_FMT),
+            img = shq(image)
+        ),
+        None,
+    )
+    .await
+    .map_err(|e| anyhow!("cannot read the image's original entrypoint ({image}): {e}"))?;
+    let (entrypoint, cmd, image_user) = lr::parse_image_entrypoint(&fmt_line)?;
+    // inc2 r1 (bug MED 4): root-in-container is the supported case for now
+    // — /lake is prepared 0:65534 2770 and the 0400 secret mounts belong to
+    // uid 0, so a non-root image would crash-loop after a deploy that
+    // reported success. Refuse with the contract error; never chown to
+    // arbitrary uids (the agent contract says: no USER directive).
+    if !lr::image_user_is_root(&image_user) {
+        return Err(anyhow!(
+            "the image {image} runs as user \"{image_user}\" — a lake app must run as ROOT inside its container (/lake and the 0400 secret files are owned by uid 0): remove the USER directive or set USER root, then redeploy"
+        ));
+    }
+    let args = lr::wrapper_run_args(&entrypoint, &cmd);
+    let pre = format!(
+        "{} --entrypoint {wp}",
+        lr::lake_mount_flags(lake_runtime_dir, &host_dir),
+        wp = shq(&format!("{}/oi-lake-entrypoint.sh", lr::LAKE_BIN_DIR))
+    );
+    Ok(LakeRunPlan {
+        pre,
+        args: if args.is_empty() { String::new() } else { format!(" {args}") },
+    })
+}
+
+/// duckdb's S3 secret wants the endpoint as `host:port` and the scheme as
+/// a separate USE_SSL flag; the platform stores it as a URL
+/// (`http://oi-garage.dns.podman:3900`). A bare `host:port` means https.
+fn s3_endpoint_host(endpoint: &str) -> (&str, bool) {
+    let e = endpoint.trim().trim_end_matches('/');
+    if let Some(h) = e.strip_prefix("http://") {
+        (h, false)
+    } else if let Some(h) = e.strip_prefix("https://") {
+        (h, true)
+    } else {
+        (e, true)
+    }
+}
+
+/// ac242: the duckdb query path as the QUERY UID — `podman exec` with NO
+/// shell (the pinned duckdb runs directly), cwd /tmp, the container's
+/// own read-only runtime mounts. Secrets mounted 0400 for the app's
+/// runtime uid stay UNREADABLE from here (they belong to uid 0 inside
+/// the container).
+pub fn lake_query_exec_cmd(env: &Environment, ctr: &str) -> String {
+    format!(
+        "{PODMAN_PREFIX}{pb} exec -i --user 65534:65534 --workdir /tmp {ctr} /opt/oi-lake/duckdb",
+        pb = pb(env)
+    )
+}
+
+/// DuckLake's own concurrency-flavored failures (spike wording): the
+/// second-writer path (ac243) retries these; everything else is a real
+/// error and surfaces immediately.
+const LAKE_CONTENTION_WORDS: [&str; 5] = ["lock", "busy", "conflict", "concurrent", "modified"];
+
+/// Quote an SQL string literal (a credential may hold a quote).
+fn sql_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn s3_env_get(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+}
+
+/// ac242/ac243: run SQL against the app's lake catalog as the QUERY UID,
+/// inside the app's container, with the S3 credentials reaching the
+/// duckdb process ONLY through its stdin script — never argv, never the
+/// environment, never a file the SQL could read back. Contention-flavored
+/// failures are retried; a still-busy catalog surfaces as a transient
+/// error the caller may retry.
+pub async fn lake_exec_as_query_uid(
+    env: &Environment,
+    user: &str,
+    name: &str,
+    preview: bool,
+    sql: &str,
+    s3_env: &[(String, String)],
+) -> Result<String> {
+    use crate::lake_runtime as lr;
+    let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
+    let bucket = s3_env_get(s3_env, "LAKE_BUCKET")
+        .ok_or_else(|| anyhow!("no LAKE_BUCKET in the s3 env of {user}/{name} — enable_lake first"))?;
+    let key_id = s3_env_get(s3_env, "S3_ACCESS_KEY").ok_or_else(|| anyhow!("no S3_ACCESS_KEY in the s3 env of {user}/{name}"))?;
+    let secret = s3_env_get(s3_env, "S3_SECRET_KEY").ok_or_else(|| anyhow!("no S3_SECRET_KEY in the s3 env of {user}/{name}"))?;
+    let endpoint = s3_env_get(s3_env, "S3_ENDPOINT").ok_or_else(|| anyhow!("no S3_ENDPOINT in the s3 env of {user}/{name}"))?;
+    let region = s3_env_get(s3_env, "S3_REGION").unwrap_or_else(|| "garage".to_string());
+    // The attach pins DuckLake's busy_timeout to 5 s (ADR-0026 §3/§7) — the
+    // window the app's writer may hold the sqlite catalog before the query
+    // path surfaces a contention-flavored error.
+    let script = format!(
+        "SET extension_directory={};\nLOAD httpfs;\nLOAD ducklake;\nCREATE SECRET __oi_lake (TYPE s3, KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}, USE_SSL {}, URL_STYLE 'path');\nATTACH {} AS lake (DATA_PATH {}, busy_timeout 5000);\n{}\n",
+        sql_lit(&format!("{}/ext", lr::LAKE_BIN_DIR)),
+        sql_lit(&key_id),
+        sql_lit(&secret),
+        sql_lit(&region),
+        sql_lit(s3_endpoint_host(&endpoint).0),
+        s3_endpoint_host(&endpoint).1,
+        sql_lit(&format!("ducklake:sqlite:{}", lr::LAKE_CATALOG_PATH)),
+        sql_lit(&format!("s3://{bucket}/data/")),
+        sql.trim()
+    );
+    let cmd = lake_query_exec_cmd(env, &ctr);
+    // ADR-0026 §3: retry ONCE on a contention-flavored failure (the busy
+    // timeout already absorbed the short holds); a second busy catalog is
+    // a transient error the caller may retry.
+    let mut last: Option<String> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        match run_ssh(env, &cmd, Some(&script)).await {
+            Ok(out) => return Ok(out),
+            Err(e) => {
+                let msg = e.to_string().to_lowercase();
+                if LAKE_CONTENTION_WORDS.iter().any(|w| msg.contains(w)) {
+                    last = Some(e.to_string());
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(anyhow!(
+        "transient busy on the lake catalog of {user}/{name} (retry later): {}",
+        last.unwrap_or_default()
+    ))
+}
+
+/// ac220/ac221: remove the app's /lake host dirs (live AND preview) —
+/// a rename carries them, a conversion to static or a delete drops them.
+/// Idempotent, but NOT best effort anymore (sec r1): a failure fails the
+/// delete/convert — swallowing it would leave a catalog a new app at the
+/// same name could adopt.
+async fn remove_lake_host_dirs(env: &Environment, user: &str, name: &str, preview_only: bool) -> Result<()> {
+    let dirs = if preview_only {
+        vec![crate::lake_runtime::lake_host_dir(
+            env.apps_root.trim_end_matches('/'),
+            user,
+            name,
+            true,
+        )]
+    } else {
+        vec![
+            crate::lake_runtime::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, false),
+            crate::lake_runtime::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, true),
+        ]
+    };
+    let list = dirs.iter().map(|d| shq(d)).collect::<Vec<_>>().join(" ");
+    run_ssh(env, &format!("rm -rf {list}"), None)
+        .await
+        .map_err(|e| anyhow!("removing the lake host dirs of {user}/{name} ({list}): {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E5 increment 2 (#19): the ssh multiplexing options are OPT-IN —
+    /// without OI_SSH_CONTROL_DIR the argv carries NO extra option
+    /// (production behavior, byte-identical to before).
+    #[test]
+    fn ssh_mux_args_only_when_the_control_dir_is_set() {
+        assert!(ssh_mux_args(None).is_empty(), "unset: no extra option");
+        assert!(ssh_mux_args(Some("")).is_empty(), "empty: no extra option");
+        assert!(ssh_mux_args(Some("   ")).is_empty(), "blank: no extra option");
+        assert_eq!(
+            ssh_mux_args(Some("/tmp/oi-e2e-ssh-1234")),
+            vec![
+                "-o".to_string(),
+                "ControlMaster=auto".to_string(),
+                "-o".to_string(),
+                "ControlPath=/tmp/oi-e2e-ssh-1234/%C".to_string(),
+                "-o".to_string(),
+                "ControlPersist=120".to_string(),
+            ]
+        );
+        // a blank-padded dir is trimmed into the ControlPath
+        assert!(ssh_mux_args(Some(" /tmp/x "))
+            .contains(&"ControlPath=/tmp/x/%C".to_string()));
+    }
 
     #[test]
     fn shq_single_quotes_safely() {
@@ -1811,6 +2596,193 @@ mod tests {
             assert!(out.status.success());
             assert_eq!(String::from_utf8_lossy(&out.stdout), input, "shell round-trip for {input:?}");
         }
+    }
+
+    /// inc2 r1 (bug MED 7): the query path's exec command, pinned exactly —
+    /// the dedicated query uid 65534:65534, NO shell (the pinned duckdb
+    /// runs directly), workdir /tmp, the container's own read-only runtime
+    /// mounts. The ac242/ac243 e2e build their exec from this rendering.
+    #[test]
+    fn lake_query_exec_cmd_is_query_uid_no_shell() {
+        let e: Environment = serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-q\n",
+        )
+        .unwrap();
+        let ctr = app_container_name(&e, "mia", "todo");
+        let cmd = lake_query_exec_cmd(&e, &ctr);
+        assert_eq!(
+            cmd,
+            format!("export XDG_RUNTIME_DIR=/run/user/$(id -u); 'podman' exec -i --user 65534:65534 --workdir /tmp {ctr} /opt/oi-lake/duckdb"),
+            "the rendered command is the pinned contract"
+        );
+        assert!(cmd.contains("--user 65534:65534"), "the dedicated query uid: {cmd}");
+        assert!(!cmd.contains("sh -c") && !cmd.contains("bash"), "NO shell wraps the duckdb: {cmd}");
+        assert!(cmd.contains("--workdir /tmp"), "cwd outside /lake: {cmd}");
+        assert!(cmd.ends_with("/opt/oi-lake/duckdb"), "the pinned duckdb runs directly: {cmd}");
+        // a configured podman_bin is honoured, quoted for the remote shell
+        let e2: Environment = serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-q\npodman_bin: /x/fake-podman\n",
+        )
+        .unwrap();
+        let cmd2 = lake_query_exec_cmd(&e2, &ctr);
+        assert!(
+            cmd2.contains("'/x/fake-podman' exec -i --user 65534:65534 --workdir /tmp"),
+            "the configured podman binary is honoured, quoted: {cmd2}"
+        );
+    }
+
+    /// inc2 r3/r4: the stale-catalog gate's decision logic, pinned on
+    /// the rendered script — an EMPTY file refuses (r4) before the
+    /// probe; the readability probe runs BEFORE any data_path query and
+    /// refuses (exit 5) only when its STDERR says the file is not a
+    /// database / is malformed / is encrypted (r4 — a transient locked/
+    /// busy or any other error only warns and proceeds), naming the file
+    /// and the owner's two ways out; a readable catalog with no data_path
+    /// row only warns; the positive match is trailing-slash-insensitive;
+    /// and the numeric-inequality shell test never appears.
+    #[test]
+    fn lake_stale_catalog_gate_probes_readability_then_refuses_or_warns() {
+        let cmd = lake_stale_catalog_gate_cmd("/srv/apps/mia/todo-lake", "/opt/oi/lake-rt", "lake.mia.todo.a1b2c3");
+        // the readability probe comes first, on the pinned sqlite3, reading
+        // sqlite_master — the SAME sqlite3 and open the wrapper's WAL flip
+        // uses, so a live catalog always passes it
+        let cat = cmd.find("'/srv/apps/mia/todo-lake/catalog.ducklake'").expect("the catalog path, quoted");
+        let probe = cmd.find("select count(*) from sqlite_master").expect("the sqlite_master probe");
+        assert!(cat < probe, "the probe names the catalog: {cmd}");
+        assert!(cmd.contains("'/opt/oi/lake-rt'/sqlite3"), "the pinned sqlite3: {cmd}");
+        // r4 (bug N1): an EMPTY (0-byte) file refuses BEFORE the probe —
+        // `select count(*)` exits 0 on an empty file, and the wrapper
+        // would skip restore AND first-init on it, WAL-flip it and let
+        // litestream publish the EMPTY generation as the latest replica
+        let empty = cmd.find("exists but is EMPTY").expect("the empty-file refusal");
+        assert!(
+            cmd[..empty].contains("[ ! -s '/srv/apps/mia/todo-lake/catalog.ducklake' ]"),
+            "the empty-file check names the catalog, before the refusal: {cmd}"
+        );
+        assert!(empty < probe, "the empty-file refusal precedes the probe: {cmd}");
+        assert!(
+            cmd[empty..probe].contains("exit 5"),
+            "the empty-file refusal exits 5 before the probe: {cmd}"
+        );
+        assert!(
+            cmd[empty..probe].contains("remove the file or restore it from the litestream replica, then redeploy"),
+            "the empty-file refusal tells the owner the two ways out: {cmd}"
+        );
+        // r4 (bug N3): the probe's STDERR is captured (stdout discarded) and
+        // the refusal is gated on it naming not-a-database / malformed /
+        // encrypted — a transient "database is locked"/"busy" (old
+        // container live, checkpoint, the 3 s timeout) or any OTHER error
+        // only WARNS and proceeds, never bricks a redeploy (r2's property)
+        assert!(
+            cmd.contains("err=$('/opt/oi/lake-rt'/sqlite3 '/srv/apps/mia/todo-lake/catalog.ducklake' '.timeout 3000' 'select count(*) from sqlite_master;' 2>&1 >/dev/null)"),
+            "the probe's stderr is captured, stdout discarded: {cmd}"
+        );
+        assert!(
+            cmd.contains("rc=$?; if [ \"$rc\" != 0 ] || [ -n \"$err\" ]"),
+            "every probe error (non-zero exit OR stderr) enters the match/warn block: {cmd}"
+        );
+        assert!(
+            cmd.contains("${err:-sqlite3 exit $rc}"),
+            "an error with EMPTY stderr is reported in the warning too: {cmd}"
+        );
+        let gate = cmd.find("grep -qi -e 'not a database' -e malformed -e 'file is encrypted'").expect("the stderr match gate");
+        assert!(gate > probe, "the refusal is gated on the probe's captured stderr: {cmd}");
+        // r3: an UNREADABLE file refuses (exit 5), naming the file and both
+        // ways out, BEFORE any data_path candidate runs
+        let refuse = cmd.find("exists but is not a readable sqlite/DuckLake catalog").expect("the r3 refusal");
+        assert!(gate < refuse, "the refusal fires only when the stderr matches: {cmd}");
+        assert!(
+            cmd[..refuse].contains("unexpected lake dir /srv/apps/mia/todo-lake: /srv/apps/mia/todo-lake/catalog.ducklake"),
+            "the refusal names the dir and the file: {cmd}"
+        );
+        assert!(
+            cmd[refuse..].find("where key='\\''data_path'\\''").unwrap() > cmd[refuse..].find("exit 5").expect("the refusal exits 5"),
+            "the unreadable-file refusal (exit 5) precedes every data_path candidate: {cmd}"
+        );
+        assert!(
+            cmd.contains("remove the file or restore it from the litestream replica, then redeploy"),
+            "the refusal tells the owner the two ways out: {cmd}"
+        );
+        // every (table, key) candidate, in precedence order — a DuckLake
+        // release that moves the row is still READ instead of falling to
+        // the warn branch
+        let c1 = cmd.find("from ducklake_metadata where key='\\''data_path'\\''").expect("c1");
+        let c2 = cmd.find("from metadata where key='\\''data_path'\\''").expect("c2");
+        let c3 = cmd.find("from ducklake_metadata where key='\\''path'\\''").expect("c3");
+        let c4 = cmd.find("from metadata where key='\\''path'\\''").expect("c4");
+        assert!(
+            probe < c1 && c1 < c2 && c2 < c3 && c3 < c4,
+            "the probe first, then the candidates in precedence order: {cmd}"
+        );
+        // the candidate loop keeps asking after a query that merely
+        // returns NO row (never `||`, which stops at the first empty but
+        // valid answer and would fall to the warn branch)
+        assert!(cmd.contains("for q in "), "the candidate loop: {cmd}");
+        assert!(cmd.contains("if [ -n \"$v\" ]; then dp=$v; break; fi; done"), "the first candidate that answers wins: {cmd}");
+        // r2 survives r3: a readable catalog with no data_path only warns
+        let warn = cmd
+            .find("warning: lake dir /srv/apps/mia/todo-lake: the catalog holds no readable data_path - proceeding")
+            .expect("the warn branch");
+        assert!(c4 < warn, "the warn branch is the fallthrough after every candidate: {cmd}");
+        // r4 (bug N3): any OTHER probe error (locked, busy, unforeseen) has
+        // its OWN warn branch inside the probe block — before the
+        // data_path candidates, never exit 5
+        let transient = cmd
+            .find("warning: lake dir /srv/apps/mia/todo-lake: cannot read the catalog yet")
+            .expect("the transient-error warn branch");
+        assert!(
+            refuse < transient && transient < c1,
+            "the transient warn sits between the refusal and the candidates: {cmd}"
+        );
+        assert!(
+            cmd[transient..].contains("- proceeding"),
+            "a locked/busy catalog proceeds: {cmd}"
+        );
+        // the positive match: trailing-slash-insensitive comparison against
+        // this site's bucket, `!=` only, never the numeric-inequality test
+        assert!(
+            cmd.contains("!= 's3://lake.mia.todo.a1b2c3/data'"),
+            "the trailing-slash-insensitive positive match: {cmd}"
+        );
+        assert!(!cmd.contains(concat!("-n", "e ")), "never the numeric-inequality shell test: {cmd}");
+        // a host dir or runtime dir with shell metacharacters stays ONE
+        // quoted word everywhere (shq over the full paths)
+        let q = lake_stale_catalog_gate_cmd("/dir'y", "/rt x", "b");
+        assert!(q.contains("'/dir'\\''y/catalog.ducklake'"), "an embedded quote survives shq: {q}");
+        assert!(q.contains("'/rt x'/sqlite3"), "a spaced runtime dir survives shq: {q}");
+    }
+
+    /// inc2 r4 (bug N2): the rename's post-commit sweep of the OLD name's
+    /// preview lake dir is SKIPPED when that path IS the new name's LIVE
+    /// lake dir (renaming `x` to `x-pv`) — the just-started container
+    /// mounts it; any other rename keeps the sweep.
+    #[test]
+    fn rename_pv_lake_dir_is_live_target_only_on_the_pv_shaped_rename() {
+        // a normal rename: the old preview dir is a different path — swept
+        assert!(!rename_pv_lake_dir_is_live_target("/srv/apps/", "mia", "todo", "renamed"));
+        assert!(!rename_pv_lake_dir_is_live_target("/srv/apps", "mia", "todo", "renamed"));
+        // renaming `x` to `x-pv`: byte-equal paths — the sweep must skip
+        assert!(rename_pv_lake_dir_is_live_target("/srv/apps/", "mia", "x", "x-pv"));
+        assert!(rename_pv_lake_dir_is_live_target("/srv/apps", "mia", "x", "x-pv"));
+        // the reverse rename is NOT conflated: `x-pv`-pv-lake != x-lake
+        assert!(!rename_pv_lake_dir_is_live_target("/srv/apps", "mia", "x-pv", "x"));
+        // the from side's LIVE dir and the to side's PREVIEW dir are
+        // different paths too — never conflated
+        assert!(!rename_pv_lake_dir_is_live_target("/srv/apps", "mia", "x", "x"));
+    }
+
+    #[test]
+    fn rename_pv_sweep_never_removes_the_new_live_container() {
+        assert_eq!(rename_pv_sweep_name("oi.u.x-pv", "oi.u.x-pv".into()), "");
+        assert_eq!(rename_pv_sweep_name("oi.u.y", "oi.u.x-pv".into()), "oi.u.x-pv");
+        assert_eq!(rename_pv_sweep_name("oi.u.x-pv", "oi-app-s-u-x-pv".into()), "oi-app-s-u-x-pv");
+    }
+
+    #[test]
+    fn s3_endpoint_host_splits_the_scheme() {
+        assert_eq!(s3_endpoint_host("http://oi-garage.dns.podman:3900"), ("oi-garage.dns.podman:3900", false));
+        assert_eq!(s3_endpoint_host("https://s3.example:443/"), ("s3.example:443", true));
+        assert_eq!(s3_endpoint_host("127.0.0.1:3900"), ("127.0.0.1:3900", true));
     }
 
     #[test]

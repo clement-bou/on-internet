@@ -356,6 +356,15 @@ pub struct StorageConfig {
     /// S3 keys per app (F3, ADR-0015): bucket scoping per site.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_keys: Vec<AppS3KeyEntry>,
+    /// E5 (#19, ADR-0026 §3, ac217): host dir holding the pinned lake
+    /// runtime — `litestream`, `duckdb`, `sqlite3` (digest-pinned by the
+    /// server before every lake deploy), the platform wrapper
+    /// `oi-lake-entrypoint.sh` and the `ext/` extension cache
+    /// (zero-egress app containers cannot INSTALL duckdb extensions).
+    /// Populated by deploy/install.sh; absence or digest mismatch refuses
+    /// the deploy of a lake app.
+    #[serde(default = "default_lake_runtime_dir")]
+    pub lake_runtime_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,6 +398,11 @@ pub struct AppS3KeyEntry {
 
 fn default_app_s3_endpoint() -> String {
     "http://oi-garage.dns.podman:3900".to_string()
+}
+
+/// Default host dir of the pinned lake runtime (ac217).
+fn default_lake_runtime_dir() -> String {
+    "/opt/on-internet/lake-runtime".to_string()
 }
 
 /// E5 (#19, ADR-0026 §2): the registry class of a bucket. Identity is the
