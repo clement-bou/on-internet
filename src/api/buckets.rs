@@ -8,7 +8,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::authx::Identity;
-use crate::store::{AppState, BucketEntry};
+use crate::store::{AppState, BucketEntry, BucketKind};
 
 #[derive(Deserialize)]
 pub struct CreateBucketRequest {
@@ -165,9 +165,17 @@ pub(crate) async fn delete_bucket(
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     // Admin: the name can be another user's full <owner>-<name>.
+    // E5 (#19, r1 review finding 3): lakes are a separate registry class
+    // — the plain-delete lookup resolves PLAIN rows only, so a lake whose
+    // site name matches a plain bucket can never shadow it.
     let (owner, short) = if identity.is_admin() {
         let cfg = state.cfg.read().expect("lock config").clone();
-        match cfg.storage.buckets.iter().find(|b| b.name == name || b.full_name == name) {
+        match cfg
+            .storage
+            .buckets
+            .iter()
+            .find(|b| b.kind == BucketKind::Plain && (b.name == name || b.full_name == name))
+        {
             Some(e) => (e.owner.clone(), e.name.clone()),
             None => return Err((StatusCode::NOT_FOUND, "bucket not found".into())),
         }

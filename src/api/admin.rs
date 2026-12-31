@@ -494,6 +494,24 @@ pub(crate) async fn update_profile(
     Path(name): Path<String>,
     Json(req): Json<ProfileRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // r3 (bug review MED, ac240): the usage snapshot is read BEFORE the
+    // write lock — the re-clamp plan never cuts below current usage.
+    let usage = crate::storage::lake_usage_snapshot(&state).await;
+    let (answer, plans) = update_profile_locked(&state, name, req, &usage)?;
+    crate::storage::apply_lake_quotas(&state, &plans).await;
+    Ok(answer)
+}
+
+/// The locked part of `update_profile`: no `.await` while the std write
+/// guard lives (an async handler holding it would not be `Send`). Returns
+/// the answer and the Garage re-clamp plan (ac240) to apply after.
+#[allow(clippy::type_complexity)]
+fn update_profile_locked(
+    state: &AppState,
+    name: String,
+    req: ProfileRequest,
+    usage: &std::collections::BTreeMap<String, u64>,
+) -> Result<(Json<serde_json::Value>, Vec<(String, u64)>), (StatusCode, String)> {
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
     // disk persist — closes the read-clone/persist lost-update window.
     let mut cfg = state.cfg.write().expect("lock config");
@@ -522,6 +540,7 @@ pub(crate) async fn update_profile(
     if let Some(m) = req.max_secrets {
         p.max_secrets = Some(m);
     }
+    let new_storage_mb = p.storage_mb;
     if let Err(e) = crate::store::persist_or_revert(&state, &mut cfg, |c| {
         if let Some(p) = c.auth.profiles.iter_mut().find(|p| p.name == name) {
             p.max_sites_static = old.0;
@@ -533,8 +552,29 @@ pub(crate) async fn update_profile(
         drop(cfg);
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
     }
+    // ac240 (r2 reviews): a storage_mb change re-clamps every lake of the
+    // profile's users — the registry caps update under the SAME write lock
+    // (persist-or-revert), the Garage set-quotas run after the guard is
+    // dropped (no await under a std lock). r3 (bug review HIGH): the users
+    // are selected by their EFFECTIVE profile (profile_for_user's
+    // resolution — a `profile: null` user on the default profile is
+    // re-clamped too, exactly the case ac240 exists for). The caps never
+    // cut below current usage (the snapshot read before the lock).
+    let mut plans: Vec<(String, u64)> = Vec::new();
+    if new_storage_mb != old.2 {
+        let users: Vec<String> = cfg
+            .auth
+            .users
+            .iter()
+            .filter(|u| cfg.auth.user_effective_profile_is(u, name.as_str()))
+            .map(|u| u.name.clone())
+            .collect();
+        for user in &users {
+            plans.extend(crate::storage::reclamp_lakes_under_lock(&state, &mut cfg, user, usage));
+        }
+    }
     drop(cfg);
-    Ok(Json(serde_json::json!({ "updated": name })))
+    Ok((Json(serde_json::json!({ "updated": name })), plans))
 }
 
 pub(crate) async fn delete_profile(
@@ -737,6 +777,20 @@ pub(crate) async fn set_user_profile(
     Path(name): Path<String>,
     Json(req): Json<SetProfileRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // r3 (bug review MED, ac240): usage snapshot BEFORE the write lock.
+    let usage = crate::storage::lake_usage_snapshot(&state).await;
+    let reclamp = set_user_profile_locked(&state, name, req, &usage)?;
+    crate::storage::apply_lake_quotas(&state, &reclamp).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The locked part of `set_user_profile` (see `update_profile_locked`).
+fn set_user_profile_locked(
+    state: &AppState,
+    name: String,
+    req: SetProfileRequest,
+    usage: &std::collections::BTreeMap<String, u64>,
+) -> Result<Vec<(String, u64)>, (StatusCode, String)> {
     // PR #69 review fix (R1): hold the WRITE lock across the mutation and the
     // disk persist — closes the read-clone/persist lost-update window.
     let mut cfg = state.cfg.write().expect("lock config");
@@ -762,8 +816,13 @@ pub(crate) async fn set_user_profile(
         drop(cfg);
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
     }
+    // ac240 (r2 reviews): the user's new box re-clamps their lakes —
+    // registry caps under the SAME write lock (persist-or-revert), the
+    // Garage set-quotas run after the guard is dropped. r3: the caps never
+    // cut below current usage (the snapshot read before the lock).
+    let reclamp = crate::storage::reclamp_lakes_under_lock(&state, &mut cfg, name.as_str(), usage);
     drop(cfg);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(reclamp)
 }
 
 // ---------- E3-S5 (#68): storage & limits settings (admin Settings page) ----------

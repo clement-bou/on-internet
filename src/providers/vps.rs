@@ -525,7 +525,8 @@ pub async fn rename_container(
     let new_net = app_network_name(user, to);
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
-    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, to, s3_env).await?;
+    // The rename targets the LIVE slot (preview names are `pv`-scoped).
+    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, to, s3_env, false).await?;
     let mounts = materialize_app_secrets(env, user, to).await?;
     let mut secret_flags = secret_mount_flags(&mounts);
     if !s3_flags.is_empty() {
@@ -551,8 +552,10 @@ pub async fn rename_container(
          ({pb} network disconnect {old_net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net_legacy} 2>/dev/null || true)"
     );
     run_ssh(env, &remote, None).await?;
-    // ac92: the S3 secrets moved to the new name — sweep the old-name ones.
+    // ac92: the S3 secrets moved to the new name — sweep the old-name ones
+    // (E5 #19, r2: the old name's PREVIEW slot secrets go with the rename).
     let _ = remove_s3_podman_secrets(env, user, from).await;
+    let _ = remove_pv_s3_podman_secrets(env, user, from).await;
     regen_app_map(env).await
 }
 
@@ -565,6 +568,8 @@ pub async fn rename_abandon(env: &Environment, user: &str, from: &str, to: &str)
     let ctr_legacy = legacy_app_container_name(env, user, from);
     let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true", pb = pb(env)), None).await;
     let _ = remove_s3_podman_secrets(env, user, to).await;
+    // E5 (#19, r2): the abandoned new name's preview-slot secrets too.
+    let _ = remove_pv_s3_podman_secrets(env, user, to).await;
     let _ = remove_app_podman_secrets(env, user, to).await;
     let _ = regen_app_map(env).await;
 }
@@ -820,30 +825,54 @@ pub fn legacy_s3_secret_name(user: &str, site: &str, key: &str) -> String {
     format!("oi-s3-{user}-{site}-{key}")
 }
 
+/// E5 (#19, r2 reviews finding 2): the PREVIEW slot's S3 podman secrets
+/// wear their OWN slot-scoped names — `oi-s3-<user>.<site>.pv.<KEY>` —
+/// never the live object: a preview deploy cannot overwrite the live
+/// container's credential files (nor vice versa), and the fail-closed
+/// cleanup of a failed preview build cannot remove the live app's
+/// secrets. `pv` is a dot-free token like user/site (validate_name'd), so
+/// the `.` join stays unambiguous — and no live or legacy name can ever
+/// collide with it.
+pub fn pv_s3_secret_name(user: &str, site: &str, key: &str) -> String {
+    format!("oi-s3-{user}.{site}.pv.{key}")
+}
+
 /// E5-S1b (ac92): the fixed list of S3_* variable names an app can receive
 /// — the sweep list for lifecycle cleanup (delete / convert / rename-away).
-pub const S3_ENV_KEYS: [&str; 5] = [
+/// r2 sec review finding 7: LAKE_BUCKET joined the list — its value is a
+/// bucket name, not a credential, but a stale mount must not survive the
+/// lifecycle sweeps either.
+pub const S3_ENV_KEYS: [&str; 6] = [
     "S3_ENDPOINT",
     "S3_ACCESS_KEY",
     "S3_SECRET_KEY",
     "S3_REGION",
     "S3_BUCKET",
+    "LAKE_BUCKET",
 ];
 
 /// E5-S1b (ac89/ac90): materialize the S3 env of an app as podman secrets
 /// (value on SSH stdin only, never argv) and return (created secret names,
 /// `--secret ...` mount flags). No `--env S3_*` is emitted anywhere.
 /// Fail-closed: on error the secrets created so far are removed.
+/// E5 (#19, r2 reviews finding 2): `preview` selects the SLOT-SCOPED
+/// secret names — the preview container's credential files are never the
+/// live container's objects.
 pub async fn materialize_s3_secrets(
     env: &Environment,
     user: &str,
     site: &str,
     s3_env: Option<&[(String, String)]>,
+    preview: bool,
 ) -> Result<(Vec<String>, String)> {
     let mut created: Vec<String> = Vec::new();
     let mut flags = String::new();
     for (k, v) in s3_env.unwrap_or(&[]) {
-        let name = s3_secret_name(user, site, k);
+        let name = if preview {
+            pv_s3_secret_name(user, site, k)
+        } else {
+            s3_secret_name(user, site, k)
+        };
         if let Err(e) = create_podman_secret(env, &name, v.as_bytes()).await {
             for sn in &created {
                 let _ = remove_podman_secret(env, sn).await;
@@ -876,15 +905,48 @@ pub async fn remove_s3_podman_secrets(env: &Environment, user: &str, site: &str)
     Ok(())
 }
 
+/// r3 (ac108 regression): sweep a list of podman secret names in ONE ssh
+/// round-trip — the per-name loop paid a full ssh connection per secret
+/// (six per sweep, on the publish path). The podman invocation stays
+/// per-name on the remote loop, so the fake podman's per-name `secret rm`
+/// handling and the argv log are unchanged.
+async fn remove_podman_secrets_batch(env: &Environment, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let pb = pb(env);
+    let list = names.iter().map(|n| shq(n)).collect::<Vec<_>>().join(" ");
+    run_ssh(
+        env,
+        &format!("{PODMAN_PREFIX}for s in {list}; do {pb} secret rm \"$s\" >/dev/null 2>&1 || true; done"),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+/// E5 (#19, r2 reviews finding 2): sweep the PREVIEW slot's S3 podman
+/// secrets — discard, publish and the rename-away of a preview that ever
+/// deployed. Never touches the live names: the live container keeps its
+/// credential files.
+pub async fn remove_pv_s3_podman_secrets(env: &Environment, user: &str, site: &str) -> Result<()> {
+    let names: Vec<String> = S3_ENV_KEYS
+        .iter()
+        .map(|k| pv_s3_secret_name(user, site, k))
+        .collect();
+    remove_podman_secrets_batch(env, &names).await
+}
+
 /// SEC-99 (#99, ac200): sweep ONLY the legacy S3 secret names of a site —
 /// used right after a rebuild/re-run replaced the container: the new-name
 /// secrets are LIVE (bind-mounted into the running container) and must
 /// stay, the legacy ones of the pre-SEC-99 app are dead weight on the host.
 pub async fn sweep_legacy_s3_podman_secrets(env: &Environment, user: &str, site: &str) -> Result<()> {
-    for k in S3_ENV_KEYS {
-        remove_podman_secret(env, &legacy_s3_secret_name(user, site, k)).await?;
-    }
-    Ok(())
+    let names: Vec<String> = S3_ENV_KEYS
+        .iter()
+        .map(|k| legacy_s3_secret_name(user, site, k))
+        .collect();
+    remove_podman_secrets_batch(env, &names).await
 }
 
 /// E5 (ac81/ac82): re-run the app container from its EXISTING image (no
@@ -910,7 +972,8 @@ pub async fn rerun_app_container(
     let mounts = materialize_app_secrets(env, user, name).await?;
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
-    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env).await?;
+    // E5 (#19, r2): the names are SLOT-SCOPED for the preview container.
+    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env, preview).await?;
     let mut secret_flags = secret_mount_flags(&mounts);
     if !s3_flags.is_empty() {
         if !secret_flags.is_empty() {
@@ -1126,7 +1189,8 @@ async fn build_run_app(
     // injected as `--env` (they leaked through ssh/podman argv, podman
     // inspect and /proc/*/environ). Each S3_* value becomes a podman
     // secret created from SSH stdin and mounted ro at /run/secrets/S3_*.
-    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env).await?;
+    // E5 (#19, r2): the names are SLOT-SCOPED for the preview container.
+    let (s3_names, s3_flags) = materialize_s3_secrets(env, user, name, s3_env, preview).await?;
     // E5 (#28, ac78/ac79): materialize the app's granted secrets as podman
     // secrets BEFORE the run — the value travels on SSH stdin only, never
     // in any argv, and `podman build` never receives a secret.
@@ -1401,6 +1465,10 @@ pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Resul
     // SEC-99 (#99, ac200): a pre-SEC-99 preview wears its legacy name.
     let ctr_legacy = legacy_pv_container(env, user, name);
     let pd = shq(&pv_app_dir(env, user, name));
+    // E5 (#19, r2 reviews finding 2): the preview slot's S3 podman secrets
+    // go with the slot — never the live ones. Covers discard AND publish
+    // (publish empties the slot through here).
+    let _ = remove_pv_s3_podman_secrets(env, user, name).await;
     run_ssh(
         env,
         &format!("{PODMAN_PREFIX}(podman rm -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {pd}"),
@@ -1503,6 +1571,9 @@ pub async fn convert_app_to_static(
     let _ = remove_app_podman_secrets(env, user, name).await;
     // E5-S1b (ac92): the S3 podman secrets go with the container too.
     let _ = remove_s3_podman_secrets(env, user, name).await;
+    // E5 (#19, r2): the preview slot's secrets go with the conversion —
+    // a static site has no container to mount them.
+    let _ = remove_pv_s3_podman_secrets(env, user, name).await;
     let pb = pb(env);
     run_ssh(
         env,
@@ -1606,6 +1677,9 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
             .collect();
         // E5-S1b (ac92): the app's S3 podman secrets are removed with it too.
         names.extend(S3_ENV_KEYS.iter().map(|k| s3_secret_name(user, name, k)));
+        // E5 (#19, r2 reviews finding 2): the PREVIEW slot's secrets go with
+        // the site — a deleted site never leaves `oi-s3-*.pv.*` behind.
+        names.extend(S3_ENV_KEYS.iter().map(|k| pv_s3_secret_name(user, name, k)));
         // SEC-99 (ac200): the legacy S3 secret names go with the app too.
         names.extend(S3_ENV_KEYS.iter().map(|k| legacy_s3_secret_name(user, name, k)));
         if names.is_empty() {
@@ -1765,6 +1839,30 @@ mod sec99_tests {
             "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-sec99\n",
         )
         .unwrap()
+    }
+
+    /// E5 (#19, r2 reviews finding 2): the PREVIEW slot's S3 podman secret
+    /// names are slot-scoped — a preview deploy can never overwrite the
+    /// live container's credential files, and a failed preview build can
+    /// never remove them. Every sweep key exists in three distinct names.
+    #[test]
+    fn pv_s3_secret_names_are_slot_scoped_and_distinct() {
+        for k in S3_ENV_KEYS {
+            let live = s3_secret_name("mia", "todo", k);
+            let pv = pv_s3_secret_name("mia", "todo", k);
+            let legacy = legacy_s3_secret_name("mia", "todo", k);
+            assert_ne!(pv, live, "the preview name must differ from the live one");
+            assert_ne!(pv, legacy);
+            assert_ne!(live, legacy);
+            assert_eq!(pv, format!("oi-s3-mia.todo.pv.{k}"));
+        }
+        // SEC-99 `.` join: distinct across accounts on the preview slot too.
+        assert_ne!(
+            pv_s3_secret_name("mia", "blog-x", "S3_SECRET_KEY"),
+            pv_s3_secret_name("mia-blog", "x", "S3_SECRET_KEY")
+        );
+        // r2 sec review finding 7: the lake name joined the sweep list.
+        assert!(S3_ENV_KEYS.contains(&"LAKE_BUCKET"));
     }
 
     /// SEC-99 (#99, ac199): the `.` join makes app resource names

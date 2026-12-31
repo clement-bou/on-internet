@@ -6,6 +6,22 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — per-app DuckLake storage, increment 1 (E5, #19)
+- An app can opt in to its own lake bucket (`enable_lake` on MCP,
+  `POST /sites/{name}/lake` on REST): one bucket per app, owned by the app
+  key, with a quota taken from the user's storage box (default half of what
+  remains, floor 8 MiB, `quota_mb` override). The app gets `LAKE_BUCKET` and
+  its S3 credentials as podman secrets; no DuckLake runtime yet (increment 2).
+- Isolation: a sibling app key or another user's key is refused on the lake;
+  previews get their own lake and key (`lakepv.*`), never the live one, and
+  the preview key also reaches the app's plain buckets.
+- Lifecycle: app delete unlinks the lake and revokes the app key (data kept,
+  master-key manageable); convert keeps plain buckets linked; rename carries
+  live buckets and drops the old preview lake; shrinking a profile re-clamps
+  lake quotas, never below current usage.
+- Cross-user lake probes answer 404 and are audited (`lake_access_denied`).
+  e2e ac210-ac215, ac239.
+
 ### Changed — panel, home and vault share the landing look (PUB-6)
 - The panel, the user home, the secrets vault and the forced password
   change now use the landing page style, kept sober: Inter text, Michroma

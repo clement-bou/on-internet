@@ -248,6 +248,18 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "enable_lake",
+            "description": "Enables the per-app DuckLake database (E5, ADR-0026): a salted lake bucket in the app's own storage, bounded by the caller's storage box. Idempotent — a site that already has a lake returns the existing one with created=false. The answer is METADATA ONLY (bucket, quota_bytes, state), never a credential. quota_mb: explicit allocation in MB (default: half the remaining box, floor 8 MiB). The lake reaches the app as LAKE_BUCKET at its NEXT deploy — redeploy the app after enabling.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site": { "type": "string", "description": "Name of the caller's kind=app site" },
+                    "quota_mb": { "type": "integer", "description": "Explicit allocation in MB (optional; default: half the remaining storage box, floor 8)" }
+                },
+                "required": ["site"]
+            }
+        },
+        {
             "name": "rename_site",
             "description": "Renames a site — the new name becomes the new URL. Without environment, targets the environment where the site lives.",
             "inputSchema": {
@@ -733,7 +745,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             // check (no useless SSH call) and route BOTH refusals through
             // `outcome` (no early return) so the post-dispatch audit block
             // emits site_create_denied with source=mcp.
-            if let Err(e) = crate::domain::validate_name(&name) {
+            // r3 (bug review LOW, ac210): `lake: true` is not a deploy
+            // flag — refused EXPLICITLY, never silently ignored.
+            if args.get("lake").and_then(|v| v.as_bool()) == Some(true) {
+                Err("lake: true is not a create_site argument — create the app first, then call enable_lake".to_string())
+            } else if let Err(e) = crate::domain::validate_name(&name) {
                 Err(e.to_string())
             } else if let Err(e) = crate::access::check_quota(&cfg, identity, kind).await {
                 Err(e.to_string())
@@ -827,6 +843,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 Ok(st) => {
                     if environment.map_or(false, |e| e != st.environment) {
                         Err(format!("invalid environment: the site lives on {}", st.environment))
+                    } else if args.get("lake").and_then(|v| v.as_bool()) == Some(true) {
+                        // r3 (bug review LOW, ac210): `lake: true` is not
+                        // a deploy flag — refused EXPLICITLY, never
+                        // silently ignored.
+                        Err("lake: true is not an update_site argument — enable the lake on the existing app with enable_lake".to_string())
                     } else {
                         let partial = args.get("partial").and_then(|v| v.as_bool()).unwrap_or(false);
                         // Proactive: folder replaced without explicit flags ->
@@ -863,12 +884,23 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         // PR #73 round-1 MED-1: mint only when the update
                         // carries project files or the key already exists.
                         let key_pre = cfg.storage.app_keys.iter().any(|k| k.owner == identity.name && k.site == name);
+                        // E5 (#19, ac212): a PREVIEW deploy of a lake app
+                        // prepares the PREVIEW lake (lakepv bucket + oi-pv
+                        // key, never the live key) — the same branch as the
+                        // REST handler (api::sites::update_site). Without it
+                        // a preview over MCP mounted the LIVE key and the
+                        // preview lake was never created.
+                        let is_preview = args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false);
                         let s3_env = if files.is_some() || key_pre {
-                            crate::storage::app_s3_env(state, &identity.name, &name).await
+                            if is_preview {
+                                crate::storage::preview_app_s3_env(state, &identity.name, &name).await
+                            } else {
+                                crate::storage::app_s3_env(state, &identity.name, &name).await
+                            }
                         } else {
                             None
                         };
-                        let upd_res = crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, args.get("preview").and_then(|v| v.as_bool()).unwrap_or(false), files.as_ref(), partial, icon, s3_env.as_deref())
+                        let upd_res = crate::deploy::update_site(&cfg, Some(&st.environment), &identity.name, &name, html, mcp_flag, api_flag, is_preview, files.as_ref(), partial, icon, s3_env.as_deref())
                             .await;
                         match upd_res {
                             Ok(()) => {
@@ -1010,6 +1042,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                             crate::git::schedule_sync(&task_state);
                             if kind2 == crate::domain::KIND_STATIC {
                                 let _ = crate::storage::delete_app_key(&task_state, &owner, &site).await;
+                                // ac215 (sec review 4): conversion unlinks
+                                // the site's lake buckets and deletes its
+                                // lake keys too — same sweep as the REST
+                                // convert path. r3 (bug review MED): PLAIN
+                                // buckets keep their link on convert.
+                                let _ = crate::storage::delete_site_lake(&task_state, &owner, &site, false).await;
                             }
                             Ok::<_, anyhow::Error>(info)
                         })
@@ -1078,6 +1116,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
             // PR #69 round-2 fix (R1/N1): the mutation + persist run under
             // the WRITE lock; a failed disk write reverts the live change.
+            // ac240: plans for the Garage re-apply, collected under the lock.
+            // r3 (bug review MED): the usage snapshot is read BEFORE the
+            // lock — the re-clamp never cuts below current usage.
+            let usage = crate::storage::lake_usage_snapshot(state).await;
+            let mut plans: Vec<(String, u64)> = Vec::new();
             {
                 let mut cfg = state.cfg.write().expect("lock config");
                 let Some(p) = cfg.auth.profiles.iter_mut().find(|p| p.name == name) else {
@@ -1088,6 +1131,7 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 if let Some(v) = args.get("max_apps").and_then(|v| v.as_u64()) { p.max_apps = Some(v as usize); }
                 if let Some(v) = args.get("storage_mb").and_then(|v| v.as_u64()) { p.storage_mb = Some(v); }
                 if let Some(v) = args.get("max_secrets").and_then(|v| v.as_u64()) { p.max_secrets = Some(v as usize); }
+                let new_storage_mb = p.storage_mb;
                 if let Err(e) = crate::store::persist_or_revert(state, &mut cfg, |c| {
                     if let Some(p) = c.auth.profiles.iter_mut().find(|p| p.name == name) {
                         p.max_sites_static = old.0;
@@ -1096,7 +1140,28 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         p.max_secrets = old.3;
                     }
                 }) { return tool_error(e); }
+                // ac240 (r2 reviews): a storage_mb change re-clamps every
+                // lake of the profile's users — the registry caps update
+                // under the SAME write lock, the Garage set-quotas run
+                // after the guard is dropped (no await under a std lock).
+                // r3 (bug review HIGH): the users are selected by their
+                // EFFECTIVE profile (profile_for_user's resolution — a
+                // `profile: null` user on the default profile is
+                // re-clamped too). The caps never cut below current usage.
+                if new_storage_mb != old.2 {
+                    let users: Vec<String> = cfg
+                        .auth
+                        .users
+                        .iter()
+                        .filter(|u| cfg.auth.user_effective_profile_is(u, name.as_str()))
+                        .map(|u| u.name.clone())
+                        .collect();
+                    for user in &users {
+                        plans.extend(crate::storage::reclamp_lakes_under_lock(state, &mut cfg, user, &usage));
+                    }
+                }
             }
+            crate::storage::apply_lake_quotas(state, &plans).await;
             Ok(serde_json::json!({ "updated": name }))
         }
         "delete_profile" => {
@@ -1141,6 +1206,11 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             }
             // PR #69 round-2 fix (R1/N1): the mutation + persist run under
             // the WRITE lock; a failed disk write reverts the live change.
+            // ac240: the re-clamp plan, collected under the lock.
+            // r3 (bug review MED): the usage snapshot is read BEFORE the
+            // lock — the re-clamp never cuts below current usage.
+            let usage = crate::storage::lake_usage_snapshot(state).await;
+            let mut reclamp: Vec<(String, u64)> = Vec::new();
             {
                 let mut cfg = state.cfg.write().expect("lock config");
                 let Some(u) = cfg.auth.users.iter_mut().find(|u| u.name == user) else {
@@ -1153,7 +1223,12 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                         u.profile = old;
                     }
                 }) { return tool_error(e); }
+                // ac240 (r2 reviews): the user's new box re-clamps their
+                // lakes — registry caps under the SAME write lock, Garage
+                // set-quotas after the guard is dropped.
+                reclamp = crate::storage::reclamp_lakes_under_lock(state, &mut cfg, &user, &usage);
             }
+            crate::storage::apply_lake_quotas(state, &reclamp).await;
             Ok(serde_json::json!({ "user": user, "profile": profile }))
         }
         "publish_preview" => {
@@ -1161,10 +1236,18 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
                 // BUG-89 (#89): resolved before anything is touched.
                 Ok(st) => match crate::storage::existing_app_s3_env(&cfg, &identity.name, &name) {
-                    Ok(s3_env) => crate::deploy::publish_preview(&cfg, Some(&st.environment), &identity.name, &name, s3_env.as_deref())
-                        .await
-                        .map(|_| { crate::git::schedule_sync(state); serde_json::json!({ "published": name }) })
-                        .map_err(|e| e.to_string()),
+                    Ok(s3_env) => match crate::deploy::publish_preview(&cfg, Some(&st.environment), &identity.name, &name, s3_env.as_deref()).await {
+                        Ok(()) => {
+                            crate::git::schedule_sync(state);
+                            // ac248 (r2 bug review): publish releases the
+                            // preview lake — bucket, key and allocation —
+                            // exactly like the REST route
+                            // (api::sites::publish_preview_site).
+                            let _ = crate::storage::discard_preview_lake(state, &identity.name, &name).await;
+                            Ok(serde_json::json!({ "published": name }))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
                     Err(e) => Err(e.to_string()),
                 },
                 Err(e) => Err(e.to_string()),
@@ -1173,10 +1256,17 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
         "discard_preview" => {
             let Ok(name) = arg_str("name") else { return tool_error("missing argument: name".to_string()); };
             match crate::access::require_site_access(&cfg, identity, &identity.name, &name).await {
-                Ok(st) => crate::deploy::discard_preview(&cfg, Some(&st.environment), &identity.name, &name)
-                    .await
-                    .map(|_| serde_json::json!({ "discarded": name }))
-                    .map_err(|e| e.to_string()),
+                Ok(st) => match crate::deploy::discard_preview(&cfg, Some(&st.environment), &identity.name, &name).await {
+                    Ok(()) => {
+                        // E5 (#19, ac212): discard releases the preview lake
+                        // bucket, key and allocation without touching the
+                        // live lake — the same sweep as the REST route
+                        // (api::sites::discard_preview_site).
+                        let _ = crate::storage::discard_preview_lake(state, &identity.name, &name).await;
+                        Ok(serde_json::json!({ "discarded": name }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
                 Err(e) => Err(e.to_string()),
             }
         }
@@ -1244,7 +1334,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             };
             let (owner, short) = if identity.is_admin() {
                 let cfg = state.cfg.read().expect("lock config").clone();
-                match cfg.storage.buckets.iter().find(|b| b.name == name || b.full_name == name) {
+                // E5 (#19, r1 review finding 3): the plain-delete lookup
+                // resolves PLAIN rows only — a lake can never shadow a
+                // plain bucket of the same name.
+                match cfg
+                    .storage
+                    .buckets
+                    .iter()
+                    .find(|b| b.kind == crate::store::BucketKind::Plain && (b.name == name || b.full_name == name))
+                {
                     Some(e) => (e.owner.clone(), e.name.clone()),
                     None => return tool_error("bucket not found".to_string()),
                 }
@@ -1255,6 +1353,35 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                 .await
                 .map(|_| serde_json::json!({ "deleted": short }))
                 .map_err(|e| e.to_string())
+        }
+        "enable_lake" => {
+            let Ok(site) = arg_str("site") else {
+                return tool_error("missing argument: site".to_string());
+            };
+            let quota_mb = match args.get("quota_mb") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n),
+                    None => return tool_error("invalid argument: quota_mb must be an integer (MB)".to_string()),
+                },
+            };
+            // E5 (#19, ac210): MCP = REST parity — the same core resolves
+            // the site in the CALLER's namespace, refuses another user's
+            // site exactly like a missing one (ac214, admin included) and
+            // audits; only the source differs.
+            match crate::api::lake::enable_lake_core(state, identity, &site, quota_mb, "mcp").await {
+                Ok((lake, created)) => match serde_json::to_value(&lake) {
+                    Ok(mut v) => {
+                        v["created"] = serde_json::json!(created);
+                        Ok(v)
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+                // The core's text IS the answer on both channels (a 404
+                // mapping is meaningless over JSON-RPC — the text carries
+                // the not-found shape, ac214).
+                Err((_status, msg)) => Err(msg),
+            }
         }
         "rename_site" => match (arg_str("name"), arg_str("new_name")) {
             (Ok(name), Ok(new_name)) => {
@@ -1297,6 +1424,15 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                                 crate::deploy::delete_site(&cfg2, Some(&env), &owner, &site).await?;
                                 crate::git::schedule_sync(&state);
                                 let _ = crate::storage::delete_app_key(&state, &owner, &site).await;
+                                // ac215 (sec review 4): the lake sweep runs
+                                // on EVERY delete path — MCP too, not only
+                                // REST: delete the site's lake keys (live
+                                // and preview) and UNLINK its buckets so
+                                // a re-created app's fresh key is never
+                                // granted on the old lake bucket. Delete
+                                // unlinks PLAIN buckets too (r3: only the
+                                // convert path keeps them linked).
+                                let _ = crate::storage::delete_site_lake(&state, &owner, &site, true).await;
                                 Ok::<_, anyhow::Error>(())
                             })
                             .await

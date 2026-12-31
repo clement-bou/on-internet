@@ -40,6 +40,12 @@ pub struct CreateSiteRequest {
     /// kind=app: declare an API served under the site prefix (ADR-0013).
     #[serde(default)]
     pub expose_api: Option<bool>,
+    /// r3 (bug review LOW, ac210): `lake: true` is NOT a deploy flag —
+    /// accepted only to reject it EXPLICITLY (never a silent no-lake
+    /// deploy). The lake is enabled on the existing app:
+    /// POST /sites/{name}/lake.
+    #[serde(default)]
+    pub lake: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +72,12 @@ pub struct UpdateSiteRequest {
     /// update: only the provided files are replaced).
     #[serde(default)]
     pub partial: Option<bool>,
+    /// r3 (bug review LOW, ac210): `lake: true` is NOT a deploy flag —
+    /// accepted only to reject it EXPLICITLY (never a silent no-lake
+    /// deploy). The lake is enabled on the existing app:
+    /// POST /sites/{name}/lake.
+    #[serde(default)]
+    pub lake: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -215,6 +227,15 @@ pub(crate) async fn create_site(
     if let Err(e) = crate::domain::validate_name(&req.name) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
+    // r3 (bug review LOW, ac210): `lake: true` is not a deploy flag —
+    // refused EXPLICITLY, never silently ignored. The lake is enabled on
+    // the existing app: POST /sites/{name}/lake (enable_lake over MCP).
+    if req.lake == Some(true) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "lake: true is not a create_site field — create the app first, then POST /sites/{name}/lake (or the enable_lake tool)".to_string(),
+        ));
+    }
     let kind = req.kind.as_deref().unwrap_or("static");
     if let Err(e) = access::check_quota(&cfg, &identity, kind).await {
         // PR #73 round-1 LOW-1/MED-1: the refusal is AUDITED and the 403 never
@@ -343,17 +364,38 @@ pub(crate) async fn update_site(
             format!("invalid environment: the site lives on {}", st.environment),
         ));
     }
+    // r3 (bug review LOW, ac210): `lake: true` is not a deploy flag —
+    // refused EXPLICITLY, never silently ignored. The lake is enabled on
+    // the existing app: POST /sites/{name}/lake (enable_lake over MCP).
+    if req.lake == Some(true) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "lake: true is not an update_site field — enable the lake on the existing app with POST /sites/{name}/lake (or the enable_lake tool)".to_string(),
+        ));
+    }
     // PR #73 round-1 MED-1: mint the app key only when the update carries
     // project files (app) or the key already exists — never for a static
     // HTML-only update.
     let key_pre = app_key_preexists(&cfg, &user, &name);
+    let is_preview = req.preview.unwrap_or(false);
+    // ac212: for preview of lake-enabled apps, prepare preview lake env
     let s3_env = if s3_env_needed(false, req.files.is_some(), key_pre) {
-        crate::storage::app_s3_env(&state, &user, &name).await
+        if is_preview {
+            // ac212: for preview of lake-enabled apps, prepare the PREVIEW
+            // lake env — it re-reads the config itself (the lakepv row it
+            // registers must be visible to the FIRST preview deploy) and a
+            // LAKE app's preview never mounts the live env (r2 reviews).
+            // A non-lake app keeps the plain contract there (r3 bug
+            // review: live key + S3_BUCKET in the preview too).
+            crate::storage::preview_app_s3_env(&state, &user, &name).await
+        } else {
+            crate::storage::app_s3_env(&state, &user, &name).await
+        }
     } else {
         None
     };
     let files = req.files.clone();
-    let res = deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, req.preview.unwrap_or(false), files.as_ref(), req.partial.unwrap_or(false), req.icon.as_deref(), s3_env.as_deref()).await;
+    let res = deploy::update_site(&cfg, Some(&st.environment), &user, &name, req.html.as_deref().unwrap_or(""), req.expose_mcp, req.expose_api, is_preview, files.as_ref(), req.partial.unwrap_or(false), req.icon.as_deref(), s3_env.as_deref()).await;
     match res {
         Ok(()) => {
             crate::git::schedule_sync(&state);
@@ -510,7 +552,11 @@ pub(crate) async fn convert_site(
         if kind == crate::domain::KIND_STATIC {
             // F3: downgrade app -> static — the per-app key has no container
             // left to serve: revoked (best effort, no-op otherwise).
+            // ac215: also delete lake keys and UNLINK lake buckets.
+            // r3 (bug review MED): PLAIN buckets keep their link on
+            // convert — the app's data bucket survives the round trip.
             let _ = crate::storage::delete_app_key(&state2, &owner, &site).await;
+            let _ = crate::storage::delete_site_lake(&state2, &owner, &site, false).await;
         }
         audit_site(&state2, "site_update", &actor, &format!("{}/{}", owner, site), None, None);
         Ok::<_, anyhow::Error>(info)
@@ -561,8 +607,12 @@ pub(crate) async fn publish_preview_site(
         st.environment
     })), &user, &name, s3_env.as_deref())
         .await
-        .map(|_| { crate::git::schedule_sync(&state); StatusCode::NO_CONTENT })
-        .map_err(|e| super::internal_err("publish_preview", e))
+        .map_err(|e| super::internal_err("publish_preview", e))?;
+    crate::git::schedule_sync(&state);
+    // ac248: publish keeps the live lake (do not copy preview data)
+    // The preview lake should be cleaned up (discard releases preview bucket, key and allocation)
+    let _ = crate::storage::discard_preview_lake(&state, &user, &name).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn discard_preview_site(
@@ -576,8 +626,10 @@ pub(crate) async fn discard_preview_site(
     let st = access::require_site_access(&cfg, &identity, &user, &name).await.map_err(access_err)?;
     deploy::discard_preview(&cfg, Some(&st.environment), &user, &name)
         .await
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| super::internal_err("discard_preview", e))
+        .map_err(|e| super::internal_err("discard_preview", e))?;
+    // ac212: discard releases the preview lake bucket, key and allocation WITHOUT touching the live lake
+    let _ = crate::storage::discard_preview_lake(&state, &user, &name).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn delete_site(
@@ -613,7 +665,9 @@ pub(crate) async fn delete_site(
         crate::git::schedule_sync(&state2);
         // F3 (ADR-0015): the per-app S3 key dies with the site
         // (no-op for a static site — no key). Best effort.
-        let _ = crate::storage::delete_app_key(&state2, &owner, &site).await;
+        // ac215: delete lake keys (live and preview), UNLINK buckets
+        // (plain included — the site is gone), keep data ownerless
+        let _ = crate::storage::delete_site_lake(&state2, &owner, &site, true).await;
         audit_site(&state2, "site_delete", &actor, &format!("{}/{}", owner, site), None, None);
         Ok::<_, anyhow::Error>(())
     })
