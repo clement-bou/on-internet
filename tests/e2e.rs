@@ -12352,7 +12352,7 @@ async fn ac239_over_quota_write_gets_403() {
 //
 // The real-podman lake tests need, on the e2e host:
 //   - OI_LAKE_RUNTIME_DIR pointing at the PINNED runtime dir that
-//     deploy/install.sh installs (litestream v0.5.20, duckdb v1.5.0,
+//     deploy/install.sh installs (litestream v0.5.21, duckdb v1.5.0,
 //     sqlite3, the wrapper, the httpfs+ducklake ext cache). The server
 //     verifies the sha256 pins from src/lake_runtime.rs on EVERY lake
 //     deploy and refuses on mismatch — so the tests PANIC when the env
@@ -12373,7 +12373,7 @@ fn lake_runtime_dir() -> String {
     let d = match std::env::var("OI_LAKE_RUNTIME_DIR") {
         Ok(d) => d.trim().to_string(),
         Err(_) => panic!(
-            "OI_LAKE_RUNTIME_DIR is not set: the ac217+ lake runtime e2e tests need the pinned runtime dir deploy/install.sh installs (litestream v0.5.20, duckdb v1.5.0, sqlite3, oi-lake-entrypoint.sh, ext cache)"
+            "OI_LAKE_RUNTIME_DIR is not set: the ac217+ lake runtime e2e tests need the pinned runtime dir deploy/install.sh installs (litestream v0.5.21, duckdb v1.5.0, sqlite3, oi-lake-entrypoint.sh, ext cache)"
         ),
     };
     assert!(

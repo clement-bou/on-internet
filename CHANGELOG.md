@@ -6,6 +6,27 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Security — dependency bump from the 2026-12-31 audit
+- litestream 0.5.20 to 0.5.21 (pins in deploy/install.sh and
+  src/lake_runtime.rs): fixes CVE-2026-97044 (golang.org/x/net).
+  CVE-2026-116587 (go-jose/v4) is still present upstream; impact assessed
+  low here — litestream only ever talks to the S3 endpoint (Garage), it
+  has no JOSE/JWT surface.
+- duckdb stays on 1.5.0 (no known CVE). The 1.5.6 patch line ships a
+  DuckLake extension that requires catalog format 1.0 and refuses a 0.4
+  catalog without AUTOMATIC_MIGRATION; after migration an app still on
+  duckdb 1.5.0 can no longer read its catalog — the bump needs its own
+  story (migration + app images in lockstep). GHSA-vmp8-hg63-v2hp concerns
+  DuckDB's built-in encryption, which on-internet does not use: do not rely
+  on it for #135.
+- Yanked crates refreshed in Cargo.lock: serde, serde_core, serde_derive
+  (1.0.230) and pin-project-lite (0.2.19).
+- HSTS on the apex vhost: deploy/nginx/on-internet-apex.conf now sends
+  add_header Strict-Transport-Security "max-age=31536000" always on the
+  443 server — the exact value the api vhost already uses; no
+  includeSubDomains, no preload. No location of that server declares its
+  own add_header, so the server-level line covers every location.
+
 ### Added — per-app DuckLake agent surface, increment 3 (E5, #19)
 - Two new platform-MCP tools, `lake_query {site, sql}` and
   `lake_execute {site, sql, proof?}`, run ONE classified SQL statement
