@@ -10,6 +10,7 @@ mod feedback;
 mod domain;
 mod git;
 mod lake;
+mod lake_runtime;
 mod mail;
 mod manifest;
 mod nsorigin;

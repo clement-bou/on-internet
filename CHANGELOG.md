@@ -6,6 +6,28 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — per-app DuckLake runtime, increment 2 (E5, #19)
+- A lake app now runs a real DuckLake: pinned `duckdb` 1.5.0, `litestream`
+  0.5.20 and `sqlite3` 3.55.0 (sha256-checked by `deploy/install.sh`, with a
+  local extension cache for httpfs/ducklake/sqlite) are mounted read-only
+  under `/opt/oi-lake/`, and a wrapper entrypoint restores the catalog from
+  its replica (never first-inits on a failed restore), first-inits a fresh
+  catalog with `DATA_PATH s3://<bucket>/data/`, switches it to WAL, starts
+  `litestream replicate` with credentials on its own process only, then
+  execs the app's own entrypoint (`--init`, catatonit).
+- The catalog lives in `/lake/catalog.ducklake` (host dir, group-shared
+  2770) and survives a container rebuild or a lost host dir (restore from the
+  replica). Agents get the lake contract in the deploy response and the MCP
+  tool description.
+- A stale or foreign catalog is refused at deploy: a catalog naming another
+  bucket, an empty file or a file that is not a sqlite database stops the
+  deploy with a clear message; a locked catalog only warns.
+- Rename carries the lake dir, convert-to-static removes the runtime and
+  keeps the bucket; nightly snapshots list lakes in the manifest.
+- Lake images must run as root (uid 0, any gid); queries run as the
+  unprivileged uid 65534, which cannot read the S3 secrets.
+- Tests: e2e ac217-ac222 and ac242-ac244 against a real Garage.
+
 ### Added — per-app DuckLake storage, increment 1 (E5, #19)
 - An app can opt in to its own lake bucket (`enable_lake` on MCP,
   `POST /sites/{name}/lake` on REST): one bucket per app, owned by the app

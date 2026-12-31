@@ -102,6 +102,34 @@ $ scripts/dev-app.sh promote todo-app                   # prints the manual prod
 - Warm redeploys are seconds to tens of seconds; the first deploy of a
   project pulls its base image (a one-off cost).
 
+## Restore an E4 snapshot with a lake app running (ac244)
+
+The E4 snapshot copies the Garage data dir — lake buckets included — but a
+LIVE lake app must never be running while its snapshot is restored. The app
+container's Litestream process keeps replicating the catalog to
+`s3://<lake-bucket>/catalog-replica` every sync interval; restored-old,
+replicated-new means the replica silently overwrites the restore within
+seconds. The stop-first order is the guard:
+
+```console
+$ podman stop oi-app-<salt>-<user>.<app>     # 1. STOP the app container first
+$ <E4 restore per the backup runbook>       # 2. restore the Garage data dir
+$ podman start oi-app-<salt>-<user>.<app>   # 3. start: the wrapper restores
+                                             #    the OLD replica at boot
+```
+
+On start the lake wrapper (`oi-lake-entrypoint.sh`) restores the catalog
+from the replica it just found in the restored data dir, so the app reads
+the pre-snapshot rows back — that is the restore working, not a bug.
+
+Before the restore, check the snapshot manifest against the bucket
+registry: its `lakes:` section (one row per lake bucket: `full_name`,
+`owner`, `site`, `kind`, `slot`, `size_bytes`) is written from the same
+registry the server holds, so any difference means the snapshot is older
+than the registry — restore the bucket names the manifest carries, then
+reconcile the registry, never the other way round. Lake rows never appear
+in the manifest's plain `buckets:` section.
+
 ## Limits
 
 - Static sites deploy to the webroot but are not served by the platform —
