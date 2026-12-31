@@ -584,7 +584,7 @@ fn default_feedback_api() -> String {
     "https://api.github.com".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthConfig {
     /// Authentication method. Only current implementation: "local"
     /// (argon2 + signed sessions + Bearer tokens, in `authx`).
@@ -598,6 +598,16 @@ pub struct AuthConfig {
     /// HMAC secret for sessions and magic links (auto-generated at boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_secret: Option<String>,
+    /// E7-S1b (ac292, #152): platform pairwise key — the HMAC key of the
+    /// per-owner pairwise ids (derived at emission time in S1c, never
+    /// stored). 32 random bytes hex, generated at boot when missing.
+    /// Stored 0600 with the config and NEVER returned by any API/MCP/UI
+    /// or log. Missing/empty -> no identity is emitted (fail closed).
+    /// Rotation is BREAKING (every pairwise id changes) and is an
+    /// explicit owner action: edit config.yaml + restart (ADR-0013
+    /// rev 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairwise_key: Option<String>,
     /// Site quota applied to every new user (default: 5).
     #[serde(default = "default_user_quota")]
     pub default_max_sites: usize,
@@ -634,6 +644,34 @@ pub struct AuthConfig {
     /// the config: registration survives restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oauth_clients: Vec<OAuthClient>,
+}
+
+/// Debug never leaks the secret fields of the auth config (session HMAC
+/// secret, E7-S1b pairwise key) — review fix: a derived Debug on this
+/// struct would print them into any {:?} formatting of the Config.
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("method", &self.method)
+            .field("users", &self.users)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "pairwise_key",
+                &self.pairwise_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("default_max_sites", &self.default_max_sites)
+            .field("max_tokens_per_user", &self.max_tokens_per_user)
+            .field("token_ttl_secs", &self.token_ttl_secs)
+            .field("session_idle_ttl_secs", &self.session_idle_ttl_secs)
+            .field("profiles", &self.profiles)
+            .field("default_profile", &self.default_profile)
+            .field("invite_requests", &self.invite_requests)
+            .field("oauth_clients", &self.oauth_clients)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Public OAuth client (MCP): identified by client_id, exact callback(s),
@@ -816,12 +854,52 @@ impl Config {
     }
 
     /// Rewrites the full config file (after adding/removing a user).
-    /// The file contains secrets: always created/written with 0600.
+    /// The file contains secrets: always written 0600, ATOMICALLY
+    /// (E7-S1b ac291): tmp file in the same dir (O_EXCL, 0600,
+    /// O_NOFOLLOW) + fsync + rename, so a crash mid-write can never
+    /// leave a truncated config behind; when the directory is not
+    /// writable or the file is a single-file bind mount, falls back to
+    /// the in-place 0600 write with one logged warning (precedent:
+    /// src/secrets.rs SecretsStore::save).
     pub fn save(&self, path: &str) -> Result<()> {
         let raw = serde_yaml::to_string(self).context("config serialization")?;
-        write_private(path, &raw).with_context(|| format!("writing config {path}"))?;
+        write_private_atomic(path, &raw).with_context(|| format!("writing config {path}"))?;
         Ok(())
     }
+}
+
+/// E7-S1b (ac291/ac292, #152): boot migration, run under the config
+/// WRITE lock BEFORE the listener binds (main.rs): every account gets
+/// a stable internal id — minted exactly once, IDEMPOTENT (an existing
+/// VALID id is kept, a missing or invalid one is minted/re-minted) —
+/// and the pairwise key is generated when missing or malformed.
+/// Returns true when the config changed; the caller then persists
+/// (atomically, Config::save) and a persist failure ABORTS the boot —
+/// the platform never serves with unpersisted ids.
+pub fn backfill_stable_ids_and_pairwise_key(cfg: &mut Config) -> bool {
+    let mut changed = false;
+    for user in &mut cfg.auth.users {
+        let needs = match &user.user_id {
+            Some(id) => !crate::userid::is_valid(id.as_str()),
+            None => true,
+        };
+        if needs {
+            user.user_id = Some(crate::userid::UserId::mint());
+            changed = true;
+        }
+    }
+    let key_ok = cfg
+        .auth
+        .pairwise_key
+        .as_deref()
+        .map(crate::authx::is_valid_pairwise_key)
+        .unwrap_or(false);
+    if !key_ok {
+        // 32 random bytes hex — the deploy/install.sh `openssl rand -hex 32` pattern.
+        cfg.auth.pairwise_key = Some(crate::authx::generate_token());
+        changed = true;
+    }
+    changed
 }
 
 /// Writes a sensitive file with 0600 (creation AND tightening if the file
@@ -842,6 +920,121 @@ pub(crate) fn write_private(path: &str, content: &str) -> Result<()> {
 
 #[cfg(not(unix))]
 pub(crate) fn write_private(path: &str, content: &str) -> Result<()> {
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+/// E7-S1b (ac291): atomic 0600 write — tmp file in the SAME directory,
+/// created with O_EXCL (`create_new`, so a stale/planted tmp is
+/// refused, not reused) at mode 0600 and with O_NOFOLLOW (a symlink
+/// planted at the tmp name is not followed), unique name so concurrent
+/// saves never interleave + fsync + rename, then tighten the target's
+/// permissions and fsync the parent directory (best effort; a
+/// relative path's empty parent maps to ".") so the rename itself is
+/// durable. This is the shared config save path (Config::save); the
+/// truncate-in-place `write_private` stays for the one-shot bootstrap
+/// side files.
+///
+/// Deploy safety (review fix): when the tmp create OR the rename fails
+/// because the DIRECTORY is not writable (PermissionDenied) or the
+/// target is a single-file bind mount (cross-device EXDEV / busy
+/// EBUSY on the rename), fall back to the previous in-place write
+/// (`write_private`, same 0600 handling as before this story) and log
+/// ONE warning per process naming the path and the reason — never the
+/// content, which is secret. Boot must not abort for that reason
+/// alone; it still aborts when the fallback write fails too.
+#[cfg(unix)]
+pub(crate) fn write_private_atomic(path: &str, content: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // A config path that is itself a symlink: write the link's target
+    // (as the previous in-place write did) instead of replacing the link.
+    let resolved = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?
+            .to_string_lossy()
+            .into_owned(),
+        _ => path.to_string(),
+    };
+    let path = resolved.as_str();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_CTR: AtomicU64 = AtomicU64::new(0);
+    // Random component: a tmp left by a crash can never collide with a
+    // later save that reuses the same pid (e.g. PID 1 in a container).
+    let tmp = format!(
+        "{path}.tmp.{}.{}.{}",
+        std::process::id(),
+        TMP_CTR.fetch_add(1, Ordering::Relaxed),
+        &crate::authx::generate_token()[..16]
+    );
+    let write = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        // O_EXCL: create_new(true) refuses an existing tmp (symlink
+        // included) instead of truncating/following it.
+        opts.write(true).create_new(true).mode(0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        if fallback_worthy(&e) {
+            warn_fallback_once(path, &e);
+            // Previous in-place write, same 0600 handling as before this
+            // story. If THIS fails too, the error propagates and the
+            // boot aborts (Config::save failure).
+            return write_private(path, content);
+        }
+        return Err(e.into());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    // Fsync the parent directory (best effort) so the rename is durable.
+    // A relative path's parent is "" — map it to ".".
+    let parent = std::path::Path::new(path).parent();
+    let dir = match parent {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// True when the atomic write failed for a deploy-layout reason we can
+/// safely fall back from: the directory not writable
+/// (PermissionDenied) or a single-file bind mount at the target
+/// (EXDEV cross-device / EBUSY busy on the rename). Raw OS codes: EXDEV
+/// = 18, EBUSY = 16 (kept independent of std's ErrorKind coverage).
+#[cfg(unix)]
+fn fallback_worthy(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // EXDEV = 18, EBUSY = 16, EROFS = 30 (read-only directory mount).
+    matches!(e.raw_os_error(), Some(18) | Some(16) | Some(30))
+}
+
+/// Log ONE warning per process per path when the atomic save falls
+/// back to the in-place write — names the path and the reason, never the
+/// (secret) content.
+#[cfg(unix)]
+fn warn_fallback_once(path: &str, e: &std::io::Error) {
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let mut set = set.lock().unwrap_or_else(|p| p.into_inner());
+    if set.insert(path.to_string()) {
+        tracing::warn!(
+            "atomic save of {path} fell back to the in-place write (reason: {e}) — the config directory is not writable or the file is a single-file bind mount; fix the deploy layout"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_private_atomic(path: &str, content: &str) -> Result<()> {
     std::fs::write(path, content)?;
     Ok(())
 }
@@ -962,6 +1155,7 @@ mod profile_tests {
     fn user(profile: Option<&str>, max_sites: Option<usize>) -> AuthUser {
         AuthUser {
             name: "u".into(),
+            user_id: Some(crate::userid::UserId::mint()),
             email: None,
             role: "user".into(),
             password_hash: None,
@@ -1034,5 +1228,162 @@ mod profile_tests {
         // quota resolution does, so the selection must too.
         let dangling = user(Some("nope"), None);
         assert!(c2.auth.user_effective_profile_is(&dangling, "basic"));
+    }
+}
+
+#[cfg(test)]
+mod s1b_tests {
+    use super::*;
+
+    fn cfg_with_users(users_yaml: &str) -> Config {
+        serde_yaml::from_str(&format!(
+            "server:\n  listen: 127.0.0.1:0\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\nauth:\n  session_secret: {}\n  users:\n{users_yaml}",
+            crate::authx::generate_token()
+        ))
+        .unwrap()
+    }
+
+    /// ac291: the boot backfill mints a valid id for every pre-existing
+    /// account exactly once — idempotent (a second run changes
+    /// nothing), a valid existing id is KEPT. (An INVALID id cannot even
+    /// be loaded: UserId's Deserialize rejects it, so the config refuses
+    /// to boot — the re-mint branch in the backfill is defensive only.)
+    #[test]
+    fn ac291_backfill_ids_idempotent() {
+        let mut cfg = cfg_with_users(
+            "    - name: old\n      role: user\n    - name: has\n      role: user\n      user_id: u_aaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        );
+        assert!(backfill_stable_ids_and_pairwise_key(&mut cfg), "first run changes");
+        let ids: Vec<Option<String>> = cfg
+            .auth
+            .users
+            .iter()
+            .map(|u| u.user_id.as_ref().map(|i| i.as_str().to_string()))
+            .collect();
+        for (u, id) in cfg.auth.users.iter().zip(&ids) {
+            let id = id.as_ref().expect("every account has an id after backfill");
+            assert!(crate::userid::is_valid(id), "{}: valid id {id}", u.name);
+        }
+        assert_eq!(ids[1].as_deref(), Some("u_aaaaaaaaaaaaaaaaaaaaaaaaaa"), "valid existing id kept");
+        // pairwise key generated
+        let key = cfg.auth.pairwise_key.clone().expect("pairwise key generated");
+        assert!(crate::authx::is_valid_pairwise_key(&key));
+        // idempotent: second run changes nothing
+        assert!(!backfill_stable_ids_and_pairwise_key(&mut cfg), "second run is a no-op");
+        let ids2: Vec<Option<String>> = cfg
+            .auth
+            .users
+            .iter()
+            .map(|u| u.user_id.as_ref().map(|i| i.as_str().to_string()))
+            .collect();
+        assert_eq!(ids, ids2, "ids stable across backfills");
+        assert_eq!(cfg.auth.pairwise_key.as_deref(), Some(key.as_str()), "key stable");
+        // an empty/invalid key is regenerated
+        cfg.auth.pairwise_key = Some(String::new());
+        assert!(backfill_stable_ids_and_pairwise_key(&mut cfg));
+        assert!(crate::authx::is_valid_pairwise_key(cfg.auth.pairwise_key.as_ref().unwrap()));
+        // all ids distinct
+        let mut uniq = std::collections::HashSet::new();
+        for id in &ids2 {
+            assert!(uniq.insert(id.clone().unwrap()));
+        }
+        // an invalid stored id refuses to PARSE (fail closed at load)
+        assert!(serde_yaml::from_str::<Config>(
+            "server:\n  listen: 127.0.0.1:0\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\nauth:\n  users:\n    - name: bad\n      role: user\n      user_id: not-an-id\n"
+        )
+        .is_err(), "an invalid user_id in config.yaml is a load error");
+    }
+
+    /// ac291: the config save is ATOMIC tmp+rename at 0600 — the content
+    /// lands whole, the mode is 0600 (tightened even when the previous
+    /// file was broader), and no tmp file is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn ac291_config_save_is_atomic_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oi-store-s1b-{}", crate::authx::generate_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let p = path.display().to_string();
+        // pre-existing broader file
+        std::fs::write(&path, "old: true\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg = cfg_with_users("    - name: a\n      role: user\n");
+        cfg.save(&p).expect("atomic save");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("old: true") == false, "old content replaced: {raw}");
+        assert!(raw.contains("name: a"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config is 0600");
+        // no tmp leftovers
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "no tmp file left: {leftovers:?}");
+        // a second save replaces atomically again
+        cfg.save(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "same content");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ac291 deploy safety (review fix): when the config's DIRECTORY is
+    /// not writable, the atomic save falls back to the previous
+    /// in-place write (same 0600 handling as before this story) instead
+    /// of failing — boot must not abort for that reason alone. Uses a
+    /// read-only temp dir containing a WRITABLE file. Skipped as root:
+    /// root bypasses the read-only directory.
+    #[cfg(unix)]
+    #[test]
+    fn ac291_atomic_save_falls_back_when_the_dir_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(uid) = std::fs::read_to_string("/proc/self/uid") {
+            if uid.trim() == "0" {
+                eprintln!("skip: running as root (uid 0), the read-only dir does not block the tmp create");
+                return;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "oi-store-s1b-fallback-{}",
+            crate::authx::generate_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        // a writable target file inside the soon-read-only directory
+        std::fs::write(&path, "old: true\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let p = path.display().to_string();
+        let res = write_private_atomic(&p, "new: true\n");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            res.is_ok(),
+            "tmp create in the read-only dir fails with PermissionDenied -> the in-place fallback must succeed: {res:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new: true\n", "fallback wrote the content");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the fallback keeps 0600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ac292 review fix: Debug of the auth config NEVER prints the
+    /// pairwise key or the session secret — a derived Debug would leak
+    /// them into any {:?} log of the config.
+    #[test]
+    fn ac292_auth_config_debug_redacts_secrets() {
+        let mut cfg = cfg_with_users("    - name: a\n      role: user\n");
+        cfg.auth.session_secret = Some("session-secret-value".to_string());
+        cfg.auth.pairwise_key = Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
+        let dbg = format!("{:?}", cfg.auth);
+        assert!(!dbg.contains("session-secret-value"), "session secret redacted: {dbg}");
+        assert!(!dbg.contains("0123456789abcdef"), "pairwise key redacted: {dbg}");
+        assert!(dbg.contains("<redacted>"), "redaction marker present: {dbg}");
+        // the whole Config's Debug goes through the redacted AuthConfig
+        let dbg_cfg = format!("{:?}", cfg);
+        assert!(!dbg_cfg.contains("0123456789abcdef"), "pairwise key redacted at the Config level too: {dbg_cfg}");
+        // and the key still round-trips through serde untouched
+        let raw = serde_yaml::to_string(&cfg).unwrap();
+        assert!(raw.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
     }
 }

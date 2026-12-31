@@ -1022,6 +1022,8 @@ pub(crate) async fn create_invite(
         }
         cfg.auth.users.push(AuthUser {
             name: name.clone(),
+            // E7-S1b (ac290): minted by the ONE constructor.
+            user_id: Some(crate::userid::UserId::mint()),
             email: Some(email.clone()),
             invited_by: Some(admin.0.name.clone()),
             role: role.clone(),
@@ -2115,6 +2117,8 @@ pub(crate) async fn share_accept(
                 }
                 wcfg.auth.users.push(AuthUser {
                     name: name.clone(),
+                    // E7-S1b (ac290): minted by the ONE constructor.
+                    user_id: Some(crate::userid::UserId::mint()),
                     email: Some(email.clone()),
                     invited_by,
                     role: ROLE_USER.to_string(),
@@ -2416,6 +2420,8 @@ pub(crate) async fn approve_invite_core(
         cfg.auth.invite_requests.remove(pos);
         cfg.auth.users.push(AuthUser {
             name: name.clone(),
+            // E7-S1b (ac290): minted by the ONE constructor.
+            user_id: Some(crate::userid::UserId::mint()),
             email: Some(email.clone()),
             // Trace: invited at the request of `request.requested_by`.
             invited_by: Some(request.requested_by.clone()),

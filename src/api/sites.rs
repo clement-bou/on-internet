@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 
-use crate::authx::{Identity, OptionalIdentity};
+use crate::authx::Identity;
 use crate::store::AppState;
 use crate::{access, deploy};
 use crate::domain::{RenameError, SiteInfo, SiteStatus};
@@ -822,7 +822,6 @@ async fn scoped_token_opens(
 
 pub(crate) async fn site_access(
     State(state): State<AppState>,
-    OptionalIdentity(identity): OptionalIdentity,
     headers: axum::http::HeaderMap,
     Query(q): Query<SiteAccessQuery>,
 ) -> StatusCode {
@@ -836,7 +835,12 @@ pub(crate) async fn site_access(
         // probe may pass (the canonical deployment always sets it).
         return StatusCode::FORBIDDEN;
     }
-    let _ = &identity;
+    // E7-S1b (ac294, #152): ONE resolution drives the access decision
+    // (and, in S1c, the emitted identity headers). No resolved identity
+    // -> the caller is anonymous for the access rules below (a scoped
+    // bearer or a must_change_password account gets NO identity here).
+    let identity = crate::authx::resolve_identity_and_context(&state, &headers)
+        .map(|r| Identity { name: r.name, role: r.role });
     let user = q.user.as_deref().unwrap_or("");
     // The /<name>-pv/ preview slot inherits the base site's visibility.
     let names = access::page_names(&q.site);
@@ -905,7 +909,18 @@ pub(crate) async fn site_access_bearer(
     if scoped_token_opens(&state, &cfg, &headers, user, &names, "mcp").await {
         return SC::OK;
     }
-    let Some(identity) = crate::authx::identity_from_bearer(&state, &headers) else {
+    // E7-S1b (ac294, #152): the same ONE resolution drives this endpoint
+    // too. The /mcp gate stays BEARER-ONLY (ac18, ADR-0013): a session
+    // cookie never opens it, so only the token/oauth vias of the
+    // resolution count here — a cookie-only request is 401 as before.
+    let identity = match crate::authx::resolve_identity_and_context(&state, &headers) {
+        Some(r) if r.via != crate::authx::IdentityVia::Session => Some(Identity {
+            name: r.name,
+            role: r.role,
+        }),
+        _ => None,
+    };
+    let Some(identity) = identity else {
         return SC::UNAUTHORIZED;
     };
     for name in names {

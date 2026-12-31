@@ -14877,3 +14877,457 @@ async fn ac248_local_file_read_fails_while_lake_read_works() {
     assert_eq!(r["rows"][0]["name"], "app-row", "ac248: the app's row comes back: {r}");
     assert_eq!(r["statement_class"], "select");
 }
+
+// ---------- E7-S1b (#152, ac290-ac299): stable account ids ----------
+
+/// ^u_[a-z2-7]{26}$ — the internal id format (ac290).
+fn valid_user_id(s: &str) -> bool {
+    let Some(body) = s.strip_prefix("u_") else { return false };
+    body.len() == 26
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+}
+
+/// auth.users[] rows of the instance's config.yaml as (name, user_id).
+fn cfg_user_ids(i: &Instance) -> Vec<(String, Option<String>)> {
+    let raw = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    let cfg: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+    cfg["auth"]["users"]
+        .as_sequence()
+        .map(|users| {
+            users
+                .iter()
+                .map(|u| {
+                    (
+                        u["name"].as_str().unwrap_or("").to_string(),
+                        u["user_id"].as_str().map(|s| s.to_string()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// auth.pairwise_key of the instance's config.yaml (ac292).
+fn cfg_pairwise_key(i: &Instance) -> Option<String> {
+    let raw = std::fs::read_to_string(i.dir.join("config.yaml")).unwrap();
+    let cfg: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+    cfg["auth"]["pairwise_key"].as_str().map(|s| s.to_string())
+}
+
+fn user_id_of(i: &Instance, name: &str) -> String {
+    cfg_user_ids(i)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("no user {name} in config.yaml"))
+        .1
+        .unwrap_or_else(|| panic!("ac290: user {name} has no user_id"))
+}
+
+async fn s1b_site_access(i: &Instance, site: &str, cookie: Option<&str>, bearer: Option<&str>) -> u16 {
+    let mut r = i
+        .req("GET", &format!("/auth/site-access?user=admin&site={site}"))
+        .await
+        .header("x-oi-internal-auth", &i.internal_secret);
+    if let Some(c) = cookie {
+        r = r.header(reqwest::header::COOKIE, c);
+    }
+    if let Some(b) = bearer {
+        r = r.header(reqwest::header::AUTHORIZATION, format!("Bearer {b}"));
+    }
+    r.send().await.unwrap().status().as_u16()
+}
+
+async fn s1b_site_access_bearer(i: &Instance, site: &str, cookie: Option<&str>, bearer: Option<&str>) -> u16 {
+    let mut r = i
+        .req("GET", &format!("/auth/site-access-bearer?user=admin&site={site}"))
+        .await
+        .header("x-oi-internal-auth", &i.internal_secret);
+    if let Some(c) = cookie {
+        r = r.header(reqwest::header::COOKIE, c);
+    }
+    if let Some(b) = bearer {
+        r = r.header(reqwest::header::AUTHORIZATION, format!("Bearer {b}"));
+    }
+    r.send().await.unwrap().status().as_u16()
+}
+
+/// ac290: every creation site (bootstrap, POST /users, invite, MCP
+/// invite_user) mints a fresh, valid, unique id — stored in config.yaml
+/// and NEVER returned by any API/MCP surface.
+#[tokio::test]
+async fn ac290_e2e_every_creation_site_mints_a_unique_valid_id() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("s1b-ac290").await;
+    // creation path: admin POST /users
+    let res = i
+        .admin("POST", "/users")
+        .await
+        .json(&serde_json::json!({ "name": "mia", "role": "user" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201, "POST /users");
+    // creation path: REST invite + accept
+    let (_, _, _) = invited_user(&i, "joe", "joe@test.local").await;
+    // creation path: MCP invite_user tool
+    let v = mcp_tool(&i, &i.admin_token, "invite_user", serde_json::json!({ "name": "zed", "email": "zed@test.local" })).await;
+    assert!(!mcp_is_error(&v), "MCP invite_user: {}", mcp_text(&v));
+
+    let ids = cfg_user_ids(&i);
+    let names: Vec<&str> = ids.iter().map(|(n, _)| n.as_str()).collect();
+    for expected in ["admin", "mia", "joe", "zed"] {
+        assert!(names.contains(&expected), "ac290: {expected} present: {names:?}");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (name, id) in &ids {
+        let id = id
+            .as_deref()
+            .unwrap_or_else(|| panic!("ac290: {name} has no user_id in config.yaml"));
+        assert!(valid_user_id(id), "ac290: {name} id format: {id}");
+        assert!(seen.insert(id.to_string()), "ac290: duplicate id {id}");
+    }
+
+    // NEVER exposed by any API/MCP surface (ac290 id, ac292 pairwise key)
+    let key = cfg_pairwise_key(&i).expect("ac292: pairwise key present at boot");
+    let whoami = i.get(&i.admin_token, "/auth/whoami").await.text().await.unwrap();
+    let list_users = i.admin("GET", "/users").await.send().await.unwrap().text().await.unwrap();
+    let mcp_users = mcp_tool(&i, &i.admin_token, "list_users", serde_json::json!({})).await.to_string();
+    for (label, body) in [("GET /auth/whoami", whoami), ("GET /users", list_users), ("MCP list_users", mcp_users)] {
+        for (_, id) in &ids {
+            assert!(!body.contains(id.as_ref().unwrap()), "ac290: internal id of {} leaked via {label}", id.as_ref().unwrap());
+        }
+        assert!(!body.contains(&key), "ac292: pairwise key leaked via {label}");
+    }
+}
+
+/// ac291: a pre-S1b config (no user_id, no pairwise_key) is backfilled at
+/// boot before listen, idempotently, with an ATOMIC 0600 persist; the ids
+/// and the key are stable across restarts.
+#[tokio::test]
+async fn ac291_e2e_boot_backfill_idempotent_atomic_persist() {
+    e2e_skip_if_no_ssh!();
+    let mut i = Instance::start("s1b-ac291").await;
+    let (_, _, _) = invited_user(&i, "joe", "joe@test.local").await;
+    // simulate a pre-S1b config: null out user_id / pairwise_key
+    restart_with(&mut i, |dir| {
+        let p = dir.join("config.yaml");
+        let mut cfg: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        if let Some(users) = cfg["auth"]["users"].as_sequence_mut() {
+            for u in users.iter_mut() {
+                u["user_id"] = serde_yaml::Value::Null;
+            }
+        }
+        cfg["auth"]["pairwise_key"] = serde_yaml::Value::Null;
+        std::fs::write(&p, serde_yaml::to_string(&cfg).unwrap()).unwrap();
+    })
+    .await;
+    // healthz answered => the boot block (backfill + persist) already ran
+    let ids = cfg_user_ids(&i);
+    assert!(ids.len() >= 2, "ac291: users present: {ids:?}");
+    let mut seen = std::collections::HashSet::new();
+    for (name, id) in &ids {
+        let id = id.as_deref().expect("ac291: backfilled at boot");
+        assert!(valid_user_id(id), "ac291: {name} backfilled id format: {id}");
+        assert!(seen.insert(id.to_string()), "ac291: unique id {id}");
+    }
+    let key = cfg_pairwise_key(&i).expect("ac292: pairwise key generated at boot");
+    assert_eq!(key.len(), 64, "ac292: 32 random bytes hex");
+    assert!(key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    // atomic persist: config.yaml stays 0600, no tmp file left behind
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(i.dir.join("config.yaml")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "ac291: config.yaml is 0600 after the atomic save");
+    let tmp_left: Vec<_> = std::fs::read_dir(&i.dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(tmp_left.is_empty(), "ac291: no tmp file left after the atomic save: {tmp_left:?}");
+    // idempotent: restart again with no edit -> ids and key unchanged
+    restart_with(&mut i, |_dir| {}).await;
+    assert_eq!(cfg_user_ids(&i), ids, "ac291: ids stable across restart (idempotent backfill)");
+    assert_eq!(cfg_pairwise_key(&i).as_deref(), Some(key.as_str()), "ac291: key stable across restart");
+}
+
+/// ac291: when the backfill persist FAILS, the boot ABORTS — the platform
+/// never serves with unpersisted ids. The read-only DIRECTORY makes the
+/// atomic tmp+rename fail (deploy-safety fallback), and the read-only
+/// config FILE makes the fallback in-place write fail too — only then does
+/// the persist as a whole fail and the boot abort. (Skipped as root: root
+/// bypasses both permission bits.)
+#[tokio::test]
+async fn ac291_e2e_boot_aborts_when_the_backfill_persist_fails() {
+    if let Ok(uid) = std::fs::read_to_string("/proc/self/uid") {
+        if uid.trim() == "0" {
+            // Root bypasses the read-only directory, so this negative
+            // cannot run here: record it in the end-of-run skip census
+            // and print a clear SKIP line instead of silently passing.
+            e2e_note_skip("ac291_e2e_boot_aborts_when_the_backfill_persist_fails");
+            eprintln!("SKIP (census-recorded): running as root (uid 0), the read-only dir does not block the save - ac291_e2e_boot_aborts_when_the_backfill_persist_fails");
+            return;
+        }
+    }
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let dir = std::path::Path::new(&manifest).join("target/e2e").join(uniq("oi-e2e-s1b-abort"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Every other boot migration is pre-satisfied, so `changed` comes from
+    // the S1b backfill alone (user_id + pairwise_key). The listen address is
+    // invalid on purpose: if the save somehow succeeded, the bind fails fast
+    // instead of hanging, and the stderr tells the two apart.
+    let cfg = format!(
+        r#"server:
+  listen: 0.0.0.0:99999
+kubernetes:
+  namespace: mssf
+  site_image: nginx:alpine
+  node_ip: 127.0.0.1
+  max_html_bytes: 900000
+auth:
+  session_secret: {secret}
+  default_profile: basic
+  profiles:
+    - name: basic
+      max_sites_static: 5
+      max_apps: 2
+      storage_mb: 50
+      max_secrets: 10
+  users:
+    - name: oldtimer
+      role: user
+      tokens:
+        - name: principal
+          token_hash: "sha256$00"
+          expires_at: 9999999999
+"#,
+        secret = rand_hex(64),
+    );
+    let cfg_path = dir.join("config.yaml");
+    std::fs::write(&cfg_path, cfg).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    // read-only dir: the atomic tmp create fails (fallback engages);
+    // read-only file: the fallback in-place write fails too -> persist error.
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_on-internet"))
+        .env("ON_INTERNET_CONFIG", &cfg_path)
+        .env("RUST_LOG", "on_internet=debug,info")
+        .output()
+        .expect("spawn boot-abort probe");
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success(), "ac291: the boot MUST abort when the backfill persist fails");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("writing config"),
+        "ac291: the abort comes from the config persist, not something else: {stderr:.300}"
+    );
+}
+
+/// ac292: the pairwise key is generated at boot on existing installs when
+/// missing or empty, is stored 0600 with the config, never leaves via any
+/// API/MCP response, and regenerating it does not touch the account ids.
+#[tokio::test]
+async fn ac292_e2e_pairwise_key_regenerated_never_exposed() {
+    e2e_skip_if_no_ssh!();
+    let mut i = Instance::start("s1b-ac292").await;
+    let key1 = cfg_pairwise_key(&i).expect("ac292: key generated at boot");
+    assert_eq!(key1.len(), 64);
+    assert!(key1.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(i.dir.join("config.yaml")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "ac292: the key is stored 0600 with the config");
+    // missing key -> regenerated at boot, ids untouched
+    let ids_before = cfg_user_ids(&i);
+    restart_with(&mut i, |dir| {
+        let p = dir.join("config.yaml");
+        let mut cfg: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        cfg["auth"]["pairwise_key"] = serde_yaml::Value::Null;
+        std::fs::write(&p, serde_yaml::to_string(&cfg).unwrap()).unwrap();
+    })
+    .await;
+    let key2 = cfg_pairwise_key(&i).expect("ac292: missing key regenerated at boot");
+    assert_ne!(key1, key2, "ac292: a fresh key is generated");
+    assert_eq!(cfg_user_ids(&i), ids_before, "ac292: ids kept while the key is regenerated");
+    // empty key -> also regenerated (fail closed at derivation, regenerated at boot)
+    restart_with(&mut i, |dir| {
+        let p = dir.join("config.yaml");
+        let mut cfg: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        cfg["auth"]["pairwise_key"] = serde_yaml::Value::String(String::new());
+        std::fs::write(&p, serde_yaml::to_string(&cfg).unwrap()).unwrap();
+    })
+    .await;
+    let key3 = cfg_pairwise_key(&i).expect("ac292: empty key regenerated at boot");
+    assert_eq!(key3.len(), 64);
+    assert!(key3.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert_eq!(cfg_user_ids(&i), ids_before);
+}
+
+/// ac294: the ONE resolution drives both /auth/site-access and
+/// /auth/site-access-bearer — session, agent token, invalid-bearer +
+/// valid-cookie fallback on the cookie endpoint, and the unchanged
+/// bearer-only gate on /mcp.
+#[tokio::test]
+async fn ac294_e2e_single_resolution_drives_both_auth_endpoints() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("s1b-ac294").await;
+    let res = create_site(&i, &i.admin_token, "priv", "<h1>p</h1>", Some(false)).await;
+    assert_eq!(res.status(), 200, "private site created");
+    let res = create_site(&i, &i.admin_token, "pub", "<h1>p</h1>", Some(true)).await;
+    assert_eq!(res.status(), 200);
+    // admin session cookie
+    let res = i
+        .req("POST", "/auth/login")
+        .await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let admin_cookie = session_cookie(&res).expect("admin session cookie");
+    // an invited stranger (cookie) and its own agent token
+    let (_, _, alice_cookie) = invited_user(&i, "alice", "alice@test.local").await;
+    let res = i.admin("POST", "/users/alice/tokens").await
+        .json(&serde_json::json!({ "name": "t" })).send().await.unwrap();
+    let alice_token = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+
+    // /auth/site-access (cookie-capable endpoint)
+    assert_eq!(s1b_site_access(&i, "priv", None, None).await, 403, "ac294: anonymous denied on private");
+    assert_eq!(s1b_site_access(&i, "pub", None, None).await, 200, "ac294: anonymous ok on public");
+    assert_eq!(s1b_site_access(&i, "priv", Some(&admin_cookie), None).await, 200, "ac294: session via=session");
+    assert_eq!(s1b_site_access(&i, "priv", None, Some(&i.admin_token)).await, 200, "ac294: agent token via=token");
+    assert_eq!(s1b_site_access(&i, "priv", Some(&admin_cookie), Some("deadbeef")).await, 200, "ac294: invalid bearer + valid cookie falls back to the cookie");
+    assert_eq!(s1b_site_access(&i, "priv", Some(&alice_cookie), None).await, 403, "ac294: stranger cookie denied (no grant)");
+    assert_eq!(s1b_site_access(&i, "priv", None, Some(&alice_token)).await, 403, "ac294: stranger token denied");
+
+    // /auth/site-access-bearer (machine gate: NEVER a cookie fallback, ac18)
+    assert_eq!(s1b_site_access_bearer(&i, "priv", None, None).await, 401, "ac294: anonymous 401 on /mcp gate");
+    assert_eq!(s1b_site_access_bearer(&i, "priv", Some(&admin_cookie), None).await, 401, "ac294: cookie alone never opens /mcp");
+    assert_eq!(s1b_site_access_bearer(&i, "priv", Some(&admin_cookie), Some("deadbeef")).await, 401, "ac294: invalid bearer + cookie still 401 on /mcp");
+    assert_eq!(s1b_site_access_bearer(&i, "priv", None, Some(&i.admin_token)).await, 200, "ac294: owner token 200");
+    assert_eq!(s1b_site_access_bearer(&i, "priv", None, Some(&alice_token)).await, 401, "ac294: stranger token 401");
+    assert_eq!(s1b_site_access_bearer(&i, "pub", None, Some(&i.admin_token)).await, 200, "ac294: valid bearer on public site");
+}
+
+/// ac294 (visible behavior change, pinned): a must_change_password
+/// session gets NO identity from the single resolution — on a PUBLIC
+/// site /auth/site-access answers the ANONYMOUS 200 (previously the
+/// extractor's #21 gate propagated a 403 through OptionalIdentity), on
+/// a private site the anonymous 403 (proving the owner identity was NOT
+/// used), and the /<site>/mcp bearer gate (/auth/site-access-bearer)
+/// answers 401 for the flagged account's token (previously 200).
+#[tokio::test]
+async fn ac294_e2e_flagged_session_is_anonymous_on_public_site_and_401_on_mcp_gate() {
+    e2e_skip_if_no_ssh!();
+    let mut i = Instance::start("s1b-ac294f").await;
+    let res = create_site(&i, &i.admin_token, "pub", "<h1>p</h1>", Some(true)).await;
+    assert_eq!(res.status(), 200, "public site created");
+    let res = create_site(&i, &i.admin_token, "priv", "<h1>p</h1>", Some(false)).await;
+    assert_eq!(res.status(), 200, "private site created");
+    // Flag the admin account in config.yaml, then restart: the
+    // bootstrap token and any new session are now must_change_password.
+    restart_with(&mut i, |dir| {
+        let p = dir.join("config.yaml");
+        let mut cfg: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        for u in cfg["auth"]["users"].as_sequence_mut().unwrap() {
+            if u["name"].as_str() == Some("admin") {
+                u["must_change_password"] = serde_yaml::Value::Bool(true);
+            }
+        }
+        std::fs::write(&p, serde_yaml::to_string(&cfg).unwrap()).unwrap();
+    })
+    .await;
+    // Login is allowed while flagged and yields the flagged session.
+    let res = i
+        .req("POST", "/auth/login")
+        .await
+        .json(&serde_json::json!({ "login": "admin", "password": i.admin_password }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "login while flagged");
+    let cookie = session_cookie(&res).expect("flagged session cookie");
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["must_change_password"], true);
+    // PUBLIC site + flagged session: the anonymous 200, no identity.
+    assert_eq!(
+        s1b_site_access(&i, "pub", Some(&cookie), None).await,
+        200,
+        "ac294: flagged session on a PUBLIC site is anonymous -> 200"
+    );
+    // PRIVATE site + flagged session: the anonymous 403 — the owner
+    // identity is NOT used (an unflagged owner session would get 200).
+    assert_eq!(
+        s1b_site_access(&i, "priv", Some(&cookie), None).await,
+        403,
+        "ac294: flagged session on a private site is anonymous -> 403 (no identity)"
+    );
+    // The /<site>/mcp bearer gate with the flagged account's token: 401.
+    assert_eq!(
+        s1b_site_access_bearer(&i, "pub", None, Some(&i.admin_token)).await,
+        401,
+        "ac294: flagged token on the /mcp gate -> 401"
+    );
+}
+
+/// ac295: rename and role change keep the internal id; a name recreated
+/// after a delete gets a FRESH id that never reappears.
+#[tokio::test]
+async fn ac295_e2e_rename_role_keep_id_recreate_gets_fresh() {
+    e2e_skip_if_no_ssh!();
+    let i = Instance::start("s1b-ac295").await;
+    let (_, _, _) = invited_user(&i, "mia", "mia@test.local").await;
+    let id1 = user_id_of(&i, "mia");
+    assert!(valid_user_id(&id1));
+    // role change keeps the id
+    let res = i.admin("PUT", "/admin/users/mia/role").await
+        .json(&serde_json::json!({ "role": "admin" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "role up: {res:?}");
+    assert_eq!(user_id_of(&i, "mia"), id1, "ac295: role change keeps the id");
+    let res = i.admin("PUT", "/admin/users/mia/role").await
+        .json(&serde_json::json!({ "role": "user" })).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    assert_eq!(user_id_of(&i, "mia"), id1, "ac295: role change back keeps the id");
+    // rename keeps the id (admin rename, step-up = admin password)
+    let res = i.admin("PUT", "/users/mia/username").await
+        .json(&serde_json::json!({ "new_name": "mia2", "step_up": pw_proof(&i.admin_password) }))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 204, "rename: {res:?}");
+    assert_eq!(user_id_of(&i, "mia2"), id1, "ac295: rename keeps the id");
+    assert!(cfg_user_ids(&i).iter().all(|(n, _)| n != "mia"), "ac295: old name gone");
+    // delete + recreate the freed name -> FRESH id
+    let res = i.admin("DELETE", "/users/mia2").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "delete: {res:?}");
+    let res = i.admin("POST", "/users").await
+        .json(&serde_json::json!({ "name": "mia2", "role": "user" })).send().await.unwrap();
+    assert_eq!(res.status(), 201, "recreate under the freed name: {res:?}");
+    let id2 = user_id_of(&i, "mia2");
+    assert!(valid_user_id(&id2));
+    assert_ne!(id1, id2, "ac295: a recreated name gets a FRESH id");
+}
+
+/// ac299/ac293: the ids and the pairwise key survive a restart, and a
+/// restart with the RESTORED config copy keeps them (the documented manual
+/// owner copy of config.yaml, 0600, is the backup of the ids + key).
+#[tokio::test]
+async fn ac299_e2e_ids_and_key_survive_restart_and_config_restore() {
+    e2e_skip_if_no_ssh!();
+    let mut i = Instance::start("s1b-ac299").await;
+    let (_, _, _) = invited_user(&i, "joe", "joe@test.local").await;
+    let ids1 = cfg_user_ids(&i);
+    let key1 = cfg_pairwise_key(&i).expect("key at boot");
+    std::fs::copy(i.dir.join("config.yaml"), i.dir.join("config.yaml.bak")).unwrap();
+    restart_with(&mut i, |dir| {
+        std::fs::copy(dir.join("config.yaml.bak"), dir.join("config.yaml")).unwrap();
+    })
+    .await;
+    assert_eq!(cfg_user_ids(&i), ids1, "ac299/ac293: restart with the restored config keeps the ids");
+    assert_eq!(cfg_pairwise_key(&i).as_deref(), Some(key1.as_str()), "ac299: key kept");
+    // and a plain restart keeps them too
+    restart_with(&mut i, |_dir| {}).await;
+    assert_eq!(cfg_user_ids(&i), ids1, "ac299: ids stable across restart");
+    assert_eq!(cfg_pairwise_key(&i).as_deref(), Some(key1.as_str()));
+}

@@ -176,6 +176,9 @@ pub(crate) async fn create_user(
     let token = authx::generate_token();
     let user = AuthUser {
         name: req.name.trim().to_string(),
+        // E7-S1b (ac290, #152): fresh account -> fresh id, minted by the
+        // ONE constructor (a name reused after a delete gets a NEW id).
+        user_id: Some(crate::userid::UserId::mint()),
         email: None,
         role: role.clone(),
         password_hash: None,
@@ -630,6 +633,8 @@ pub(crate) async fn apply_username_rename(
                 .iter_mut()
                 .find(|u| u.name == old)
                 .expect("checked above");
+            // ac295: the rename changes the NAME only — the internal id
+            // field is untouched by design (stable across renames).
             user.name = new.to_string();
             // SEC-99 (#99, ac201): the S3 registries follow the account in
             // the SAME persisted write — the renamed user keeps their master
