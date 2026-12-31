@@ -41,19 +41,8 @@ pub(crate) fn ssh_mux_args(dir: Option<&str>) -> Vec<String> {
 /// Byte-exact variant of `run_ssh` — E5 (#28) secret values may be non
 /// UTF-8 and travel on stdin ONLY, never in any argv (ac78).
 pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Option<&[u8]>) -> Result<String> {
-    let target = format!("{}@{}", env.user, env.host);
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-o").arg("StrictHostKeyChecking=accept-new")
-        .arg("-o").arg("BatchMode=yes")
-        .arg("-o").arg("ConnectTimeout=10");
-    for a in ssh_mux_args(std::env::var("OI_SSH_CONTROL_DIR").ok().as_deref()) {
-        cmd.arg(a);
-    }
-    if let Some(id) = &env.identity_file {
-        cmd.arg("-i").arg(id);
-    }
-    cmd.arg(&target).arg(remote_cmd)
-    .stdin(if stdin.is_some() {
+    let mut cmd = ssh_command(env, remote_cmd);
+    cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -82,6 +71,239 @@ pub(crate) async fn run_ssh_bytes(env: &Environment, remote_cmd: &str, stdin: Op
         }));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Build the ssh argv for a remote command — shared by every `run_ssh`
+/// variant: BatchMode, accept-new host keys, the OPT-IN multiplexing args
+/// and the identity file.
+fn ssh_command(env: &Environment, remote_cmd: &str) -> Command {
+    ssh_command_opts(env, remote_cmd, &[])
+}
+
+/// `ssh_command` plus extra `-o` options inserted BEFORE the target (ssh
+/// takes options anywhere before the destination; anything after it is
+/// command words). The lake exec path (run_ssh_capped) passes the keepalive
+/// probes there (review r3 DeepSeek 5: a stalled transport must not hang the
+/// request — the host-side wall-clock in `lake_exec_sql` kills the child).
+fn ssh_command_opts(env: &Environment, remote_cmd: &str, extra_opts: &[&str]) -> Command {
+    let target = format!("{}@{}", env.user, env.host);
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("ConnectTimeout=10");
+    for a in ssh_mux_args(std::env::var("OI_SSH_CONTROL_DIR").ok().as_deref()) {
+        cmd.arg(a);
+    }
+    for o in extra_opts {
+        cmd.arg("-o").arg(*o);
+    }
+    if let Some(id) = &env.identity_file {
+        cmd.arg("-i").arg(id);
+    }
+    cmd.arg(&target).arg(remote_cmd);
+    cmd
+}
+
+/// Keepalive probes on the lake exec's ssh call path (review r3 DeepSeek 5):
+/// a dead transport is detected within ~10 s instead of hanging until the
+/// host-side wall-clock timeout.
+const LAKE_SSH_ALIVE_OPTS: [&str; 2] = ["ServerAliveInterval=5", "ServerAliveCountMax=2"];
+
+/// Byte cap on the retained stdout of the lake exec (C.6, review r1
+/// correctness 4; review r2 N3): 4x the delivered result size cap.
+/// Reading STOPS at cap+1 bytes — on overflow the child is KILLED, only the
+/// COMPLETE lines are kept and the call returns them with `overflow: true`,
+/// so the caller frames a `truncated: true` result instead of erroring —
+/// a pathological statement (`SELECT repeat('x',1000) FROM range(100000)`)
+/// cannot put hundreds of MB in the platform process before the caps apply.
+/// The Select wrap already bounds the ROW count (LIMIT row_cap+1); this
+/// bounds the BYTES read back.
+pub const LAKE_EXEC_STDOUT_CAP_BYTES: usize = crate::lake::LAKE_READ_CAP_BYTES;
+
+/// Review r3 DeepSeek 5: margin on top of the in-container `timeout` for the
+/// HOST-side wall-clock around the ssh/podman exec in `lake_exec_sql`
+/// (the transport + podman exec overhead must fit inside it; on expiry the
+/// ssh child is killed via kill_on_drop and the refusal maps to the same
+/// "timeout" shape as the in-container kill).
+pub const LAKE_HOST_TIMEOUT_MARGIN_SECS: u64 = 5;
+
+/// Review pass 4 DeepSeek 5 (residue): the VPS-side `timeout` wrap around
+/// the remote lake command runs +2 s OVER the IN-CONTAINER `timeout -k
+/// <secs>` (lake_run_exec_cmd), so the in-container kill fires first and
+/// its exit status 124 propagates through ssh — mapped to the friendly
+/// timeout refusal in `lake_exec_sql` below. Only a wedged transport lets
+/// the VPS-side wrap produce its own 124. The local wall-clock stays at
+/// +LAKE_HOST_TIMEOUT_MARGIN_SECS as the backstop.
+pub const LAKE_HOST_WRAP_OFFSET_SECS: u64 = 2;
+
+/// The friendly timeout refusal text — shared by the host-side wall-clock
+/// branch and the exit-124 mapping in `lake_exec_sql` (review pass 4
+/// DS5: a `timeout` kill of the remote command, in-container OR VPS-side,
+/// reports the same text as the wall-clock expiry). Review pass 5
+/// (DeepSeek r4 nit): ONE text covers BOTH deadlines — the in-container
+/// `timeout -k <secs>` and the host-side wall-clock (<secs> + margin) —
+/// so a 124 from the in-container kill no longer reports a "host-side
+/// wall-clock" that never fired. Pure — unit-pinned.
+fn lake_timeout_refusal(timeout_secs: u64) -> String {
+    format!(
+        "lake statement timeout: the {} s deadline expired (in-container timeout {} s, host-side wall-clock {} s) and the exec was killed",
+        timeout_secs, timeout_secs, timeout_secs + LAKE_HOST_TIMEOUT_MARGIN_SECS
+    )
+}
+
+/// Review pass 4 DS5 residue: exit status 124 means a `timeout` killed the
+/// remote command — the in-container `timeout -k 2 <secs>` around duckdb
+/// OR the VPS-side wrap — and it maps to the SAME friendly timeout refusal
+/// the host-side wall-clock produces. Any other exit status (or a signal
+/// kill, code None) does not map. Pure — unit-pinned below.
+fn lake_ssh_124_refusal(e: &anyhow::Error, timeout_secs: u64) -> Option<String> {
+    match ssh_exit_code(e) {
+        Some(124) => Some(lake_timeout_refusal(timeout_secs)),
+        _ => None,
+    }
+}
+
+/// Review r4 DeepSeek 5 (partial), offset in review pass 4 (DS5 residue):
+/// the host-side wall-clock in `lake_exec_sql` kills the LOCAL ssh client
+/// only (kill_on_drop) — a wedged transport could leave the remote podman
+/// exec running on the VPS past it (the in-container `timeout -k` still
+/// bounds duckdb itself). So the remote command string is ALSO run under
+/// `timeout` on the VPS — the host side of the ssh session — at
+/// `timeout_secs + LAKE_HOST_WRAP_OFFSET_SECS` (+2 s over the in-container
+/// `timeout -k <secs>`, so the in-container kill and its exit status 124
+/// win the race; the wall-clock stays at +LAKE_HOST_TIMEOUT_MARGIN_SECS).
+/// `timeout -k 2 <secs> sh -c '<cmd>'`: sshd runs the command through the
+/// remote shell anyway, so the `sh -c` wrap changes nothing semantically
+/// (shq quotes the whole command safely); `timeout` exists on the VPS
+/// (app_port_open already relies on it). Pure — unit-pinned below.
+pub(crate) fn lake_remote_cmd_host_timeout(cmd: &str, secs: u64) -> String {
+    format!("timeout -k 2 {secs} sh -c {}", shq(cmd))
+}
+
+/// The answer of a capped stdout read: the retained text plus whether the
+/// read hit the cap (review r2 N3). `stderr` is carried too (review r3
+/// DeepSeek 4): a non-empty stderr on an exit-0 run is a FAILURE on the
+/// lake exec path (`.bail on` makes preamble errors fatal; anything left
+/// on stderr is still not a silent success).
+pub(crate) struct CappedRead {
+    pub text: String,
+    pub overflow: bool,
+    pub stderr: String,
+}
+
+/// Keep only the complete lines of a capped read (review r2 N3): on
+/// overflow the trailing partial line is dropped. Pure — unit-tested below.
+fn complete_lines(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => &bytes[..pos + 1],
+        None => &[],
+    }
+}
+
+/// `run_ssh` with a hard cap on retained stdout (C.6): reads at most
+/// `cap + 1` bytes of stdout; on overflow the child is killed and only the
+/// complete lines are returned with `overflow: true` — the output is never
+/// silently truncated into a wrong answer, the caller frames it as a
+/// truncated result. stderr is drained concurrently (also capped) so a
+/// chatty child cannot deadlock on a full pipe.
+pub(crate) async fn run_ssh_capped(
+    env: &Environment,
+    remote_cmd: &str,
+    stdin: Option<&str>,
+    cap: usize,
+) -> Result<CappedRead> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // the lake exec call path: keepalive probes (review r3 DeepSeek 5) and
+    // kill_on_drop — when the host-side wall-clock in `lake_exec_sql`
+    // expires, the dropped future must take the ssh child down with it
+    let mut cmd = ssh_command_opts(env, remote_cmd, &LAKE_SSH_ALIVE_OPTS);
+    cmd.kill_on_drop(true);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("launching ssh to {}", env.host))?;
+    if let Some(data) = stdin {
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(data.as_bytes()).await?;
+            pipe.shutdown().await?;
+        }
+    }
+    // drain stderr concurrently, capped too (a killed child must not
+    // block on a full stderr pipe)
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut v: Vec<u8> = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let mut buf = [0u8; 8192];
+            loop {
+                match p.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if v.len() + n > cap + 1 {
+                            v.truncate(cap + 1);
+                            break;
+                        }
+                        v.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+        }
+        v
+    });
+    // read stdout up to cap+1 bytes
+    let mut out: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    if let Some(mut pipe) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() + n > cap + 1 {
+                        out.extend_from_slice(&buf[..cap + 1 - out.len()]);
+                        overflow = true;
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+    }
+    if overflow {
+        // review r2 N3: keep only the complete lines, kill the child and
+        // return the retained prefix with overflow=true — the caller frames
+        // it as a truncated result, never as an error
+        let kept = complete_lines(&out);
+        let text = String::from_utf8_lossy(kept).into_owned();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let err = stderr_task.await.unwrap_or_default();
+        return Ok(CappedRead {
+            text,
+            overflow: true,
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+        });
+    }
+    let status = child.wait().await?;
+    let err_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+    if !status.success() {
+        return Err(anyhow::Error::new(SshExit {
+            code: status.code(),
+            msg: format!("ssh {} : {} ({})", env.host, stderr.trim(), status),
+        }));
+    }
+    Ok(CappedRead {
+        text: String::from_utf8_lossy(&out).into_owned(),
+        overflow: false,
+        stderr,
+    })
 }
 
 /// A remote command that exited non-zero (code None: killed by a signal).
@@ -2460,68 +2682,451 @@ fn s3_env_get(pairs: &[(String, String)], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// ac242/ac243: run SQL against the app's lake catalog as the QUERY UID,
-/// inside the app's container, with the S3 credentials reaching the
-/// duckdb process ONLY through its stdin script — never argv, never the
-/// environment, never a file the SQL could read back. Contention-flavored
-/// failures are retried; a still-busy catalog surfaces as a transient
-/// error the caller may retry.
-pub async fn lake_exec_as_query_uid(
+/// Increment 3 (ac223-ac228, ADR-0026 §7): the lake tool's exec command —
+/// the SAME query-uid, no-shell, /tmp-workdir shape as
+/// `lake_query_exec_cmd`, plus the in-container hard timeout (`timeout`
+/// around the pinned duckdb — the image must provide coreutils `timeout`,
+/// stated in the lake contract) and `-json` output (the preamble switches
+/// the mode to JSON LINES — one row object per line — with a dot command,
+/// review r2 N3). The SQL itself travels on STDIN only — never in this
+/// argv, never in a shell string.
+///
+/// The duckdb CLI `-safe` flag is deliberately NOT passed (review r1 A.3):
+/// my reading of the duckdb CLI is that safe mode restricts file opens to
+/// the database's own directory and blocks extension loading — which is
+/// incompatible with the preamble below (LOAD from /opt/oi-lake/ext,
+/// ATTACH of /lake/catalog.ducklake while cwd is /tmp), and its exact
+/// duckdb-1.5 semantics cannot be verified from here. The dot-command
+/// defense is structural instead: the user statement reaches duckdb as a
+/// single ';'-terminated line (A.2), so no user text can ever start a
+/// dot-command line.
+pub fn lake_run_exec_cmd(env: &Environment, ctr: &str, timeout_secs: u64) -> String {
+    format!(
+        "{PODMAN_PREFIX}{pb} exec -i --user 65534:65534 --workdir /tmp {ctr} timeout -k 2 {timeout_secs} /opt/oi-lake/duckdb -json",
+        pb = pb(env)
+    )
+}
+
+/// A.3 preamble hardening — each candidate SET lives behind a clearly
+/// named constant so it can be flipped without touching the script logic.
+/// `SET lock_configuration=true` is ALWAYS emitted (after ATTACH, after
+/// the lockdown SETs, before the user statement): no SET of any
+/// setting can follow, so `allow_unredacted_secrets` stays false and
+/// `duckdb_secrets()` stays redacted by duckdb itself (review r1 security 1).
+pub const LAKE_SET_LOCK_CONFIGURATION: &str = "SET lock_configuration=true;";
+
+/// A.3 defense in depth (review r2, coordinator decision 11): `None` — the
+/// real e2e (ac223/ac225/ac228) showed that
+/// `SET disabled_filesystems='LocalFileSystem';` breaks EVERY DuckLake
+/// write: DuckLake's sqlite catalog commit goes through LocalFileSystem, so
+/// duckdb refuses the commit ("File system LocalFileSystem has been
+/// disabled by configuration"). STAYS OFF after the increment-3 review
+/// round 3: the engine-level lockdown (allowed_paths + allowed_directories
+/// + enable_external_access below) closes local file access without
+/// breaking the catalog commit. Had the constant stayed Some, it would have had to be
+/// emitted AFTER the ATTACH and BEFORE `lock_configuration` (a locked
+/// configuration refuses later SETs).
+pub const LAKE_SET_DISABLED_FILESYSTEMS: Option<&str> = None;
+
+/// The fixed entries of the engine-lockdown `allowed_directories` list.
+/// Review pass 5 (red-team r4 + DeepSeek r4): `/lake/` itself is GONE from
+/// the list — the catalog files are allowed as EXACT PATHS via
+/// `allowed_paths` (see `lake_allowed_paths` below), so the only directory
+/// left under /lake/ is the spill dir `/lake/.tmp/`. Review r4 (DeepSeek 10 /
+/// red-team N4) had already removed `/tmp/`: `LAKE_SET_TEMP_DIRECTORY`
+/// points the spill at `/lake/.tmp` BEFORE the lockdown, so nothing needs
+/// /tmp through the engine anymore (the workdir itself is only a cwd —
+/// it needs no allowed_directories entry). The app's OWN lake bucket
+/// DATA_PATH `s3://<bucket>/data/` is appended by `lake_hardening_tail`.
+/// Everything else — every other file under /lake/, /etc/passwd, /tmp, other
+/// buckets, http(s) URLs, glob replacement scans — is refused by the engine
+/// itself once `enable_external_access=false`. The real e2e
+/// (ac223/ac225/ac228/ac243) is the arbiter that spilling and DuckLake
+/// commits still work under this.
+pub const LAKE_ALLOWED_DIRS: [&str; 1] = ["/lake/.tmp/"];
+
+/// The sqlite side files of the catalog file that may be opened beside it
+/// (review pass 5): `-wal`/`-shm` while the catalog is in WAL mode (the
+/// wrapper flips it to WAL), `-journal` for a rollback journal.
+/// `allowed_paths` names files EXACTLY, so each side file is listed
+/// individually.
+pub const LAKE_CATALOG_SIDECARS: [&str; 3] = ["-wal", "-journal", "-shm"];
+
+/// The exact local FILES the engine lockdown allows (review pass 5,
+/// primary net): the sqlite catalog file the ATTACH uses
+/// (`lake_runtime::LAKE_CATALOG_PATH`) plus its sqlite side files. Pure —
+/// unit-pinned.
+pub fn lake_allowed_paths() -> Vec<String> {
+    let c = crate::lake_runtime::LAKE_CATALOG_PATH;
+    std::iter::once(c.to_string())
+        .chain(LAKE_CATALOG_SIDECARS.iter().map(|s| format!("{c}{s}")))
+        .collect()
+}
+
+/// DuckLake DATA_PATH of this app's lake — EXACTLY the value the ATTACH
+/// uses (and the stale-catalog gate expects): `s3://<bucket>/data/`. Pure
+/// — unit-pinned; both `lake_exec_script` (the ATTACH option) and the
+/// lockdown tail (`allowed_directories`) use it, so the two cannot drift.
+pub fn lake_data_path(bucket: &str) -> String {
+    format!("s3://{bucket}/data/")
+}
+
+/// Review r4 (DeepSeek 10 / red-team N4): redirect duckdb's temp/spill
+/// directory INTO the lake dir — always allowed, and group-writable by
+/// the query uid (the /lake host dir is prepared `0:65534` mode 2770)
+/// — BEFORE the lockdown, so '/tmp/' can leave `allowed_directories`.
+/// Emitted FIRST in the hardening tail, before the lockdown lists
+/// (duckdb appends its CURRENT temp_directory to the allowed list when
+/// the lockdown is set, so the order matters).
+pub const LAKE_SET_TEMP_DIRECTORY: &str = "SET temp_directory='/lake/.tmp';";
+
+/// A.3 engine lockdown, part 2 (review r3 red-team 1+2 / DeepSeek 2):
+/// EMITTED after the ATTACH and before `lock_configuration=true`. The
+/// earlier objection ("it also blocks S3, breaking DuckLake's S3 Parquet
+/// reads") is answered by the allow-lists above it: with external access
+/// off, duckdb still opens the exact `allowed_paths` (the catalog files)
+/// and the paths under `allowed_directories` (the spill dir and the app's
+/// own lake bucket DATA_PATH), so the catalog and the app's own lake keep
+/// working while every other external path (local files — /lake/ aside
+/// from the exact catalog files, /tmp included — other buckets, URLs) is
+/// refused. Review pass 5 tightened both lists to exactly that boundary.
+/// Red-team verified on plain duckdb 1.5.0 that this pair blocks the
+/// /etc/passwd replacement-scan and http-URL payloads; whether DuckLake
+/// commits + S3 reads still work under it is decided by the REAL e2e
+/// (ac223/ac225/ac228 must still commit and read S3).
+pub const LAKE_SET_ENABLE_EXTERNAL_ACCESS: &str = "SET enable_external_access=false;";
+
+/// The A.3 hardening tail of the exec script: emitted after ATTACH and
+/// before the user statement. Order matters and is unit-pinned:
+/// ATTACH < temp_directory < allowed_paths < allowed_directories <
+/// enable_external_access < lock_configuration < user statement (a locked
+/// configuration refuses any later SET; the temp_directory must be set
+/// BEFORE the lockdown so duckdb's auto-appended temp dir is /lake/.tmp,
+/// not /tmp/.tmp — review r4 DeepSeek 10 / red-team N4). Review pass 5
+/// (ENGINE, primary net): `allowed_paths` names the EXACT catalog files
+/// the ATTACH uses (plus their sqlite side files) and
+/// `allowed_directories` keeps only the spill dir `/lake/.tmp/` and the
+/// app's own lake bucket DATA_PATH `s3://<bucket>/data/` — every other file
+/// anywhere is refused by the engine itself. The returned tail ENDS with
+/// the lock line itself (no trailing newline — the script builder adds
+/// the line break), so the lock SET is the tail's last line. Pure —
+/// unit-pinned below.
+pub fn lake_hardening_tail(bucket: &str) -> String {
+    let mut s = String::new();
+    if let Some(set) = LAKE_SET_DISABLED_FILESYSTEMS {
+        s.push_str(set);
+        s.push('\n');
+    }
+    // review r4 (DS10/N4): the spill directory moves into /lake/ FIRST, so
+    // the allowed_directories list below needs no '/tmp/' entry
+    s.push_str(LAKE_SET_TEMP_DIRECTORY);
+    s.push('\n');
+    // review pass 5 (ENGINE, primary): the lockdown is EXACT —
+    // allowed_paths names the catalog file the ATTACH uses and its sqlite
+    // side files, allowed_directories keeps only the spill dir and the
+    // app's OWN lake bucket DATA_PATH. Each entry is sql_lit-quoted (the
+    // bucket name is a salted DNS label, but quote it safely anyway)
+    let paths = lake_allowed_paths()
+        .iter()
+        .map(|p| sql_lit(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    s.push_str(&format!("SET allowed_paths=[{paths}];\n"));
+    let dirs = LAKE_ALLOWED_DIRS
+        .iter()
+        .map(|d| sql_lit(d))
+        .chain(std::iter::once(sql_lit(&lake_data_path(bucket))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    s.push_str(&format!("SET allowed_directories=[{dirs}];\n"));
+    s.push_str(LAKE_SET_ENABLE_EXTERNAL_ACCESS);
+    s.push('\n');
+    s.push_str(LAKE_SET_LOCK_CONFIGURATION);
+    s
+}
+
+/// The full stdin script of the lake exec (pure — unit-pinned below and
+/// cross-checked against the e2e stdin log): `.bail on` first (review r3
+/// DeepSeek 4: a failed preamble line must abort the run with a non-zero
+/// exit, never a silent empty success), then the output mode JSON LINES
+/// (one row object per line, review r2 N3) and `.output /dev/null` by dot
+/// commands in the PREAMBLE ONLY — never after the user statement — then
+/// the platform preamble (extension dir, httpfs/ducklake, the temporary S3
+/// secret, the ATTACH), the A.3 hardening tail and the user statement as
+/// the LAST line. A.2 + review r2 N1: newlines outside string literals are
+/// blanked (inside a literal they stay byte-exact — `classify` refused any
+/// literal line that would start with `.`), so no user text can ever
+/// start a dot-command line.
+///
+/// Review r3 DeepSeek 3 (defense in depth): the builder RE-ASSERTS its own
+/// invariant — if any line of the final script OTHER than the platform's
+/// own preamble lines would start with `.` after trimming, it returns Err
+/// and the caller refuses to run anything.
+pub fn lake_exec_script(
+    readonly: bool,
+    bucket: &str,
+    key_id: &str,
+    secret: &str,
+    region: &str,
+    endpoint: &str,
+    user_sql: &str,
+) -> Result<String, String> {
+    use crate::lake_runtime as lr;
+    let catalog = format!("ducklake:sqlite:{}", lr::LAKE_CATALOG_PATH);
+    // the same DATA_PATH the lockdown tail allows as the bucket directory —
+    // one helper, so the ATTACH and the allow-list cannot drift (pass 5)
+    let data_path = lake_data_path(bucket);
+    let attach_opts = if readonly {
+        format!("DATA_PATH {}, READ_ONLY, busy_timeout 5000", sql_lit(&data_path))
+    } else {
+        format!("DATA_PATH {}, busy_timeout 5000", sql_lit(&data_path))
+    };
+    // A.2, defence in depth: CR/LF outside literals become spaces (a
+    // newline inside a literal is kept byte-exact — classify already
+    // refused a literal line starting with '.').
+    let stmt = format!(
+        "{};",
+        crate::lake_sql::blank_newlines_outside_literals(user_sql.trim().trim_end_matches(';'))
+    );
+    // review r3 DeepSeek 3: re-assert the dot-command invariant on the
+    // statement part (everything after the platform preamble): a line that
+    // would start with `.` after trimming refuses the whole script —
+    // never run
+    if stmt.lines().any(|l| l.trim_start().starts_with('.')) {
+        return Err(
+            "refusing to build the exec script: a statement line would start with `.` (a potential dot-command line)"
+                .to_string(),
+        );
+    }
+    let head = format!(
+        ".bail on\n.mode jsonlines\n.output /dev/null\nSET extension_directory={};\nLOAD httpfs;\nLOAD ducklake;\nCREATE SECRET __oi_lake (TYPE s3, KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}, USE_SSL {}, URL_STYLE 'path');\nATTACH {} AS lake ({});\n{}\n",
+        sql_lit(&format!("{}/ext", lr::LAKE_BIN_DIR)),
+        sql_lit(key_id),
+        sql_lit(secret),
+        sql_lit(region),
+        sql_lit(s3_endpoint_host(endpoint).0),
+        s3_endpoint_host(endpoint).1,
+        sql_lit(&catalog),
+        attach_opts,
+        lake_hardening_tail(bucket),
+    );
+    Ok(format!("{head}.output\n{stmt}\n"))
+}
+
+/// Increment 3 (ac223-ac228): run ONE classified statement against the app's
+/// lake catalog as the query uid, inside the app's LIVE container. The
+/// platform preamble (extension dir, httpfs/ducklake, the temporary S3
+/// secret, the ATTACH), the A.3 hardening tail and the user statement all
+/// travel on the duckdb process STDIN — the credentials reach the process
+/// only through that script, never through an argv, an env var or a file
+/// the SQL could read back (ac242 holds: /run/secrets stays 0400 for the
+/// app's runtime uid). `readonly` (lake_query) attaches the catalog
+/// READ_ONLY; lake_execute attaches it read-write.
+///
+/// A.2: the user statement is sent as the cleaned statement followed by
+/// ';' (rendered by `lake_exec_script`, which blanks CR/LF outside
+/// literals, sets `.bail on` + `.mode jsonlines` in the preamble only, and
+/// re-asserts that no statement line can start with `.`). C.6 + review
+/// r2 N3: the exec stdout is read with a hard byte cap (`run_ssh_capped`)
+/// and a Select is wrapped with LIMIT row_cap+1 upstream, so neither rows
+/// nor bytes can balloon the platform process — on reaching the read cap
+/// the exec is killed, only the complete lines are kept and the result
+/// is framed `truncated: true`. C.7: contention-flavored failures are
+/// retried once, read-only statements ONLY.
+///
+/// Review r3 (DeepSeek 3/4/5): the preamble starts with `.bail on` so a
+/// failed preamble line aborts with a non-zero exit; a non-empty stderr on
+/// an exit-0 run is still treated as a failure (never a silent empty
+/// success — a Drop is audited as executed only after a successful run);
+/// and the whole ssh/podman exec sits under a host-side wall-clock
+/// (`timeout_secs + LAKE_HOST_TIMEOUT_MARGIN_SECS`, kill_on_drop) with ssh
+/// keepalive probes, mapping to the same "timeout" refusal. Review r4
+/// DeepSeek 5 (partial): that wall-clock kills the LOCAL ssh client only —
+/// the in-container `timeout -k` bounds duckdb, and the remote command is
+/// additionally wrapped in a VPS-side `timeout` at +2 s over the
+/// in-container one (LAKE_HOST_WRAP_OFFSET_SECS), so a wedged transport
+/// cannot leave the podman exec running past the deadline on the VPS
+/// either. Review pass 4 DS5 residue: an exit status 124 from EITHER
+/// timeout is mapped to the same friendly timeout refusal text.
+///
+/// ac246 — this is the redaction SEAM: no exec helper that carries S3
+/// credentials returns raw stdout/stderr. Every text that leaves this
+/// function is sealed by `lake::redact_lake_text` (the app's own key id
+/// and secret in every derived form + credential shapes; error text
+/// additionally gets the fragment shapes duckdb echoes there) and the
+/// seam's `redacted` bool travels with the text, so the result framing
+/// reports the seam's flag — never a post-hoc string search. The redaction
+/// is a best-effort NET (a denylist of shapes and derived forms, ADR-0026),
+/// not a proof — the structural defenses (classifier, single-line
+/// statement, lock_configuration) are what make the residual risk small —
+/// and it runs on EVERY path here: success stdout, exec errors, the
+/// contention retry and the read-cap truncation.
+pub async fn lake_exec_sql(
     env: &Environment,
     user: &str,
     name: &str,
     preview: bool,
+    readonly: bool,
     sql: &str,
     s3_env: &[(String, String)],
-) -> Result<String> {
-    use crate::lake_runtime as lr;
+    timeout_secs: u64,
+) -> Result<crate::lake::SealedText, crate::lake::SealedText> {
     let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
-    let bucket = s3_env_get(s3_env, "LAKE_BUCKET")
-        .ok_or_else(|| anyhow!("no LAKE_BUCKET in the s3 env of {user}/{name} — enable_lake first"))?;
-    let key_id = s3_env_get(s3_env, "S3_ACCESS_KEY").ok_or_else(|| anyhow!("no S3_ACCESS_KEY in the s3 env of {user}/{name}"))?;
-    let secret = s3_env_get(s3_env, "S3_SECRET_KEY").ok_or_else(|| anyhow!("no S3_SECRET_KEY in the s3 env of {user}/{name}"))?;
-    let endpoint = s3_env_get(s3_env, "S3_ENDPOINT").ok_or_else(|| anyhow!("no S3_ENDPOINT in the s3 env of {user}/{name}"))?;
+    // missing-env errors are platform-authored (no credential material),
+    // so they leave unsealed with redacted: false
+    let bucket = s3_env_get(s3_env, "LAKE_BUCKET").ok_or_else(|| crate::lake::SealedText {
+        text: format!("no LAKE_BUCKET in the s3 env of {user}/{name} — enable_lake first"),
+        redacted: false,
+        truncated: false,
+    })?;
+    let key_id = s3_env_get(s3_env, "S3_ACCESS_KEY").ok_or_else(|| crate::lake::SealedText {
+        text: format!("no S3_ACCESS_KEY in the s3 env of {user}/{name}"),
+        redacted: false,
+        truncated: false,
+    })?;
+    let secret = s3_env_get(s3_env, "S3_SECRET_KEY").ok_or_else(|| crate::lake::SealedText {
+        text: format!("no S3_SECRET_KEY in the s3 env of {user}/{name}"),
+        redacted: false,
+        truncated: false,
+    })?;
+    let endpoint = s3_env_get(s3_env, "S3_ENDPOINT").ok_or_else(|| crate::lake::SealedText {
+        text: format!("no S3_ENDPOINT in the s3 env of {user}/{name}"),
+        redacted: false,
+        truncated: false,
+    })?;
     let region = s3_env_get(s3_env, "S3_REGION").unwrap_or_else(|| "garage".to_string());
-    // The attach pins DuckLake's busy_timeout to 5 s (ADR-0026 §3/§7) — the
-    // window the app's writer may hold the sqlite catalog before the query
-    // path surfaces a contention-flavored error.
-    let script = format!(
-        "SET extension_directory={};\nLOAD httpfs;\nLOAD ducklake;\nCREATE SECRET __oi_lake (TYPE s3, KEY_ID {}, SECRET {}, REGION {}, ENDPOINT {}, USE_SSL {}, URL_STYLE 'path');\nATTACH {} AS lake (DATA_PATH {}, busy_timeout 5000);\n{}\n",
-        sql_lit(&format!("{}/ext", lr::LAKE_BIN_DIR)),
-        sql_lit(&key_id),
-        sql_lit(&secret),
-        sql_lit(&region),
-        sql_lit(s3_endpoint_host(&endpoint).0),
-        s3_endpoint_host(&endpoint).1,
-        sql_lit(&format!("ducklake:sqlite:{}", lr::LAKE_CATALOG_PATH)),
-        sql_lit(&format!("s3://{bucket}/data/")),
-        sql.trim()
-    );
-    let cmd = lake_query_exec_cmd(env, &ctr);
-    // ADR-0026 §3: retry ONCE on a contention-flavored failure (the busy
-    // timeout already absorbed the short holds); a second busy catalog is
-    // a transient error the caller may retry.
-    let mut last: Option<String> = None;
+    // duckdb 1.5 has neither a `busy_timeout` nor a `statement_timeout`
+    // setting: the busy window is the DuckLake ATTACH option (the inc2
+    // query path, ac242/ac243), the statement timeout is the in-container
+    // `timeout -k 2 <secs>` wrapper around the duckdb process.
+    // Review r3 DeepSeek 3: the script builder re-asserts the dot-command
+    // invariant itself; a refusal here never runs anything.
+    let script = lake_exec_script(readonly, &bucket, &key_id, &secret, &region, &endpoint, sql)
+        .map_err(|e| crate::lake::SealedText {
+            text: e,
+            redacted: false,
+            truncated: false,
+        })?;
+    let cmd = lake_run_exec_cmd(env, &ctr, timeout_secs);
+    // review pass 4 DeepSeek 5 (residue): bound the remote command on the
+    // VPS side too, but +2 s OVER the in-container `timeout -k <secs>`
+    // around duckdb — the in-container kill fires first and its exit status
+    // 124 reaches the local ssh client (mapped to the friendly timeout
+    // refusal below); only a wedged transport lets the VPS-side wrap
+    // produce its own 124. The local wall-clock below stays at
+    // +LAKE_HOST_TIMEOUT_MARGIN_SECS as the backstop.
+    let wrap_deadline = timeout_secs + LAKE_HOST_WRAP_OFFSET_SECS;
+    let cmd = lake_remote_cmd_host_timeout(&cmd, wrap_deadline);
+    // ac246: the redaction seam — every text that leaves this function is
+    // sealed (own credentials in all derived forms + credential shapes;
+    // error text additionally gets the fragment shapes, review item 2)
+    // and the flag travels with the text.
+    let seal = |s: &str, fragments: bool| -> crate::lake::SealedText {
+        let (text, redacted) = crate::lake::redact_lake_text(
+            s,
+            &crate::lake::LakeCreds { key_id: &key_id, secret: &secret },
+            fragments,
+        );
+        crate::lake::SealedText {
+            text,
+            redacted,
+            truncated: false,
+        }
+    };
+    // ADR-0026 §3 + C.7 (review r1 correctness 6): retry ONCE on a
+    // contention-flavored failure — read-only (lake_query) statements
+    // ONLY: a write that committed and then produced contention-shaped
+    // stderr (a DROP that worked reporting "table does not exist") must
+    // never be applied twice. A second busy catalog is a transient error
+    // the caller may retry.
+    let mut last: Option<crate::lake::SealedText> = None;
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
-        match run_ssh(env, &cmd, Some(&script)).await {
-            Ok(out) => return Ok(out),
+        // review r3 DeepSeek 5 + r4 DS5 (partial) + pass 4 residue: a
+        // HOST-SIDE wall-clock around the whole ssh/podman exec (the
+        // in-container `timeout` + a margin). On expiry the future is
+        // dropped and kill_on_drop takes the LOCAL ssh child down — it
+        // reaches no process inside the container or on the VPS: the
+        // in-container `timeout -k` bounds duckdb, and the VPS-side
+        // `timeout -k` wrap added above (lake_remote_cmd_host_timeout, +2 s
+        // over the in-container one) bounds the whole remote podman exec
+        // even when the transport wedges. The refusal maps to the same
+        // "timeout" text as an exit-124 kill (see the Err branch below).
+        // A host-side hang is never retried.
+        let exec = run_ssh_capped(env, &cmd, Some(&script), LAKE_EXEC_STDOUT_CAP_BYTES);
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs + LAKE_HOST_TIMEOUT_MARGIN_SECS),
+            exec,
+        )
+        .await;
+        let capped = match run {
+            Ok(r) => r,
+            Err(_elapsed) => {
+                return Err(seal(&lake_timeout_refusal(timeout_secs), true));
+            }
+        };
+        match capped {
+            Ok(capped) => {
+                // review r3 DeepSeek 4: `.bail on` makes a failed preamble
+                // line abort with a non-zero exit, but a NON-EMPTY stderr on
+                // an exit-0 run is still a failure — a failed LOAD/SECRET/
+                // ATTACH must never come back as a silent empty success (and
+                // a Drop must never be audited as executed on such a run).
+                if !capped.stderr.trim().is_empty() {
+                    let sealed = seal(&capped.stderr, true);
+                    if !readonly {
+                        return Err(sealed);
+                    }
+                    let low = sealed.text.to_lowercase();
+                    if LAKE_CONTENTION_WORDS.iter().any(|w| low.contains(w)) {
+                        last = Some(sealed);
+                        continue;
+                    }
+                    return Err(sealed);
+                }
+                // review r2 N3: an overflow is NOT an error — the child was
+                // killed at the read cap, only the complete lines were kept,
+                // and the result is framed truncated=true
+                let sealed = seal(&capped.text, false);
+                return Ok(crate::lake::SealedText {
+                    text: sealed.text,
+                    redacted: sealed.redacted,
+                    truncated: capped.overflow,
+                });
+            }
             Err(e) => {
-                let msg = e.to_string().to_lowercase();
-                if LAKE_CONTENTION_WORDS.iter().any(|w| msg.contains(w)) {
-                    last = Some(e.to_string());
+                // review pass 4 DS5 residue: a `timeout` kill of the remote
+                // command (the in-container `timeout -k` around duckdb OR
+                // the VPS-side wrap) surfaces as exit status 124 — the SAME
+                // friendly timeout refusal as the wall-clock branch above,
+                // never retried
+                if let Some(text) = lake_ssh_124_refusal(&e, timeout_secs) {
+                    return Err(seal(&text, true));
+                }
+                let sealed = seal(&e.to_string(), true);
+                if !readonly {
+                    return Err(sealed);
+                }
+                let low = sealed.text.to_lowercase();
+                if LAKE_CONTENTION_WORDS.iter().any(|w| low.contains(w)) {
+                    last = Some(sealed);
                     continue;
                 }
-                return Err(e);
+                return Err(sealed);
             }
         }
     }
-    Err(anyhow!(
-        "transient busy on the lake catalog of {user}/{name} (retry later): {}",
-        last.unwrap_or_default()
-    ))
+    let last = last.unwrap_or_else(|| seal("", true));
+    Err(crate::lake::SealedText {
+        text: format!(
+            "transient busy on the lake catalog of {user}/{name} (retry later): {}",
+            last.text
+        ),
+        redacted: last.redacted,
+        truncated: false,
+    })
 }
 
 /// ac220/ac221: remove the app's /lake host dirs (live AND preview) —
@@ -2602,6 +3207,368 @@ mod tests {
     /// the dedicated query uid 65534:65534, NO shell (the pinned duckdb
     /// runs directly), workdir /tmp, the container's own read-only runtime
     /// mounts. The ac242/ac243 e2e build their exec from this rendering.
+    /// Increment 3 (ac223-ac228): the lake tool's exec command, pinned — the
+    /// query uid 65534:65534, NO shell, workdir /tmp (the same contract as
+    /// lake_query_exec_cmd, pinned above and cross-checked by the e2e
+    /// include_str!), plus the in-container `timeout` wrapper and `-json`
+    /// output. The SQL never appears here — it travels on stdin only.
+    #[test]
+    fn lake_run_exec_cmd_is_query_uid_timeout_json_no_sql() {
+        let e: Environment = serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-q\n",
+        )
+        .unwrap();
+        let ctr = app_container_name(&e, "mia", "todo");
+        let cmd = lake_run_exec_cmd(&e, &ctr, 10);
+        assert!(
+            cmd.contains("exec -i --user 65534:65534 --workdir /tmp"),
+            "the pinned query-uid exec prefix survives: {cmd}"
+        );
+        assert!(!cmd.contains("sh -c") && !cmd.contains("bash"), "NO shell wraps the duckdb: {cmd}");
+        assert!(
+            cmd.contains(&format!("{ctr} timeout -k 2 10 /opt/oi-lake/duckdb -json")),
+            "the timeout wrapper and -json: {cmd}"
+        );
+        assert!(!cmd.contains("SELECT"), "no SQL in the argv: {cmd}");
+        // a configured podman_bin is honoured, quoted
+        let e2: Environment = serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-q\npodman_bin: /x/fake-podman\n",
+        )
+        .unwrap();
+        let cmd2 = lake_run_exec_cmd(&e2, &ctr, 30);
+        assert!(cmd2.contains("'/x/fake-podman' exec -i --user 65534:65534 --workdir /tmp"), "{cmd2}");
+        assert!(cmd2.contains("timeout -k 2 30 "), "{cmd2}");
+    }
+
+    /// A.3 + A.2 (review r1, r2, r3, pass 5): the exec script's preamble order
+    /// and the hardening tail — `.bail on` first, the output mode set to JSON
+    /// lines by a dot command in the PREAMBLE only; after ATTACH and before the
+    /// user statement the tail carries the engine lockdown
+    /// (`allowed_paths` then `allowed_directories` then
+    /// `enable_external_access=false`) and `lock_configuration=true` last (a
+    /// locked configuration refuses any later SET); the user statement is
+    /// the LAST line, ';'-terminated.
+    #[test]
+    fn lake_exec_script_never_lets_adjacent_literals_concatenate() {
+        // review r6: duckdb concatenates two string literals separated by a
+        // NEWLINE ('s3:' <LF> '//x' == 's3://x'), which would split a URL
+        // marker past the classifier. The executed text has newlines outside
+        // literals blanked to spaces, and space-separated literals are a
+        // duckdb syntax error — this pin keeps that blanking load-bearing.
+        for sql in ["SELECT 's3:'\n'//x'", "SELECT 's3:'\r\n'//x'", "SELECT 's3:' --c\n'//x'"] {
+            let (class, cleaned) = crate::lake_sql::classify(sql).expect("plain select literals classify");
+            let cleaned = crate::lake_sql::to_exec_statement(class, &cleaned);
+            let s = lake_exec_script(false, "lake.mia.todo.a1b2c3", "GKaaaa", "secret", "garage", "http://oi-garage.dns.podman:3900", &cleaned).unwrap();
+            let last = s.lines().filter(|l| !l.trim().is_empty()).last().unwrap();
+            assert!(last.contains("'s3:'") && last.contains("'//x'"), "one line, both literals: {s}");
+            assert!(!s.contains("'s3:'\n") && !s.contains("'s3:'\r"), "no newline between the literals: {s}");
+        }
+    }
+
+    #[test]
+    fn lake_exec_script_preamble_hardening_and_single_line_statement() {
+        let s = lake_exec_script(
+            true,
+            "lake.mia.todo.a1b2c3",
+            "GKaaaa",
+            "secret",
+            "garage",
+            "http://oi-garage.dns.podman:3900",
+            "SELECT 1\nFROM t",
+        )
+        .unwrap();
+        // review r3 DeepSeek 4: .bail on is the very first line, before any
+        // SQL — a failed preamble line aborts the run with a non-zero exit
+        assert!(s.starts_with(".bail on\n"), "bail first: {s}");
+        // review r2 N3: the mode is set by a dot command in the preamble only,
+        // never after the user statement
+        assert!(s.starts_with(".bail on\n.mode jsonlines\n"), "the mode line is in the preamble: {s}");
+        assert_eq!(s.matches(".mode").count(), 1, "exactly one .mode, in the preamble: {s}");
+        let mode_pos = s.find(".mode jsonlines").unwrap();
+        let stmt_pos = s.rfind("SELECT 1 FROM t;").unwrap();
+        assert!(mode_pos < stmt_pos, "the mode is set before the user statement: {s}");
+        let attach = s.find("ATTACH 'ducklake:sqlite:/lake/catalog.ducklake' AS lake").expect("the attach");
+        let lock = s.find(LAKE_SET_LOCK_CONFIGURATION).expect("lock_configuration");
+        let output = s.find(".output\n").expect("the .output restore");
+        assert!(attach < lock && lock < output, "ATTACH < hardening < .output restore: {s}");
+        // inc3 (ac223/ac225/ac228): disabled_filesystems is NOT emitted (the
+        // constant is None — it broke every DuckLake write: the sqlite
+        // catalog commit goes through LocalFileSystem)
+        assert!(!s.contains("disabled_filesystems"), "disabled_filesystems is not emitted (the constant is None): {s}");
+        assert!(attach < lock, "ATTACH < lock_configuration: {s}");
+        assert!(s.contains("READ_ONLY"), "the readonly attach: {s}");
+        assert!(s.contains("CREATE SECRET __oi_lake (TYPE s3, KEY_ID 'GKaaaa', SECRET 'secret'"), "{s}");
+        assert!(s.contains("ENDPOINT 'oi-garage.dns.podman:3900', USE_SSL false"), "host:port + USE_SSL: {s}");
+        // the user statement is the last line, ';'-terminated, newlines outside
+        // literals blanked
+        let last = s.lines().last().unwrap();
+        assert_eq!(last, "SELECT 1 FROM t;", "single-line, ';'-terminated: {last:?}");
+        // a newline smuggled into the user sql cannot start a dot-command line
+        let s2 = lake_exec_script(false, "b", "k", "s", "r", "http://h:1", "SELECT 1\n.system id").unwrap();
+        assert_eq!(s2.lines().last().unwrap(), "SELECT 1 .system id;");
+        assert!(!s2.contains("\n.system"), "no dot-command line from user text: {s2}");
+        // review r2 N1: a newline INSIDE a literal stays byte-exact (classify
+        // refuses a literal line starting with '.')
+        let s3 = lake_exec_script(false, "b", "k", "s", "r", "http://h:1", "SELECT 'a\nb'").unwrap();
+        assert!(s3.ends_with("SELECT 'a\nb';\n"), "the literal keeps its newline byte-exact: {s3:?}");
+        // an already-';'-terminated statement does not get a second ';'
+        let s4 = lake_exec_script(false, "b", "k", "s", "r", "http://h:1", "DROP TABLE t;").unwrap();
+        assert_eq!(s4.lines().last().unwrap(), "DROP TABLE t;");
+        assert!(!s4.contains("READ_ONLY"), "read-write attach: {s4}");
+        // the hardening tail: disabled_filesystems only when its named
+        // constant is Some, then temp_directory, allowed_paths,
+        // allowed_directories, enable_external_access, lock_configuration last
+        let tail = lake_hardening_tail("lake.mia.todo.a1b2c3");
+        assert!(tail.ends_with(LAKE_SET_LOCK_CONFIGURATION), "lock_configuration last: {tail}");
+        let dfs_pos = tail.find("disabled_filesystems");
+        let lock_pos = tail.find(LAKE_SET_LOCK_CONFIGURATION).unwrap();
+        assert_eq!(dfs_pos.is_some(), LAKE_SET_DISABLED_FILESYSTEMS.is_some(), "{tail}");
+        if let Some(p) = dfs_pos {
+            assert!(p < lock_pos, "disabled_filesystems before lock_configuration: {tail}");
+        }
+        if LAKE_SET_DISABLED_FILESYSTEMS.is_none() {
+            assert!(!tail.contains("disabled_filesystems"), "the tail never carries disabled_filesystems while the constant is None: {tail}");
+        }
+        let td_pos = tail.find(LAKE_SET_TEMP_DIRECTORY).expect("temp_directory in the tail");
+        let ap_pos = tail.find("SET allowed_paths=[").expect("allowed_paths in the tail");
+        let ad_pos = tail.find("SET allowed_directories=[").expect("allowed_directories in the tail");
+        let ee_pos = tail.find(LAKE_SET_ENABLE_EXTERNAL_ACCESS).expect("enable_external_access in the tail");
+        // the code order is right (review r4 DS10/N4 + pass 5):
+        // temp_directory < allowed_paths < allowed_directories <
+        // enable_external_access < lock_configuration — the spill moves to
+        // /lake/.tmp BEFORE the lockdown, so '/tmp/' is not an allowed
+        // entry; when disabled_filesystems is absent (None) there is no
+        // dfs position to compare, so only the remaining order is
+        // asserted
+        assert!(
+            dfs_pos.map(|p| p < td_pos).unwrap_or(true)
+                && td_pos < ap_pos
+                && ap_pos < ad_pos
+                && ad_pos < ee_pos
+                && ee_pos < lock_pos,
+            "tail order: temp_directory < allowed_paths < allowed_directories < enable_external_access < lock: {tail}"
+        );
+        assert!(!tail.contains("'/tmp/'"), "no /tmp/ allowed entry (r4 DS10/N4): {tail}");
+        // review pass 5: the engine boundary is EXACT — the catalog files are
+        // allowed as exact PATHS, the only allowed directories are the
+        // spill dir and the app's own bucket DATA_PATH
+        assert!(!tail.contains("'/lake/'"), "no bare /lake/ directory entry (pass 5 — the catalog is allowed as exact paths): {tail}");
+        assert!(tail.contains("'/lake/.tmp/'"), "the spill dir is the fixed allowed directory (pass 5): {tail}");
+        assert!(tail.contains("'s3://lake.mia.todo.a1b2c3/data/'"), "the app's own lake bucket DATA_PATH is allowed: {tail}");
+        for p in [
+            "/lake/catalog.ducklake",
+            "/lake/catalog.ducklake-wal",
+            "/lake/catalog.ducklake-journal",
+            "/lake/catalog.ducklake-shm",
+        ] {
+            assert!(tail.contains(&format!("'{p}'")), "allowed_paths names {p}: {tail}");
+        }
+    }
+
+    /// Review r3 (red-team 1+2 / DeepSeek 2) + r4 (DS10/N4) + pass 5: the
+    /// exec script carries the ENGINE-LEVEL LOCKDOWN — unit pin on the exact
+    /// tail order ATTACH < temp_directory < allowed_paths <
+    /// allowed_directories < enable_external_access < lock_configuration <
+    /// user statement, with the exact catalog paths and the bucket DATA_PATH
+    /// entry quoted. Review r4: '/tmp/' is NO LONGER an allowed entry — the
+    /// spill dir moved to /lake/.tmp via temp_directory BEFORE the lockdown.
+    /// Review pass 5: the boundary is EXACT — the catalog files are allowed
+    /// as exact allowed_paths, and allowed_directories keeps only the
+    /// spill dir + the app's own bucket DATA_PATH (no bare '/lake/').
+    #[test]
+    fn lake_exec_script_contains_the_engine_lockdown_in_order() {
+        let s = lake_exec_script(
+            false,
+            "lake.mia.todo.a1b2c3",
+            "GKaaaa",
+            "secret",
+            "garage",
+            "http://oi-garage.dns.podman:3900",
+            "SELECT * FROM (SELECT 1) LIMIT 1001;",
+        )
+        .unwrap();
+        let attach = s.find("ATTACH 'ducklake:sqlite:").expect("attach");
+        let td = s.find(LAKE_SET_TEMP_DIRECTORY).expect("temp_directory");
+        let ap = s.find("SET allowed_paths=[").expect("allowed_paths");
+        let ad = s.find("SET allowed_directories=[").expect("allowed_directories");
+        // search AFTER allowed_directories: the same URL also appears earlier
+        // in the ATTACH's DATA_PATH
+        let bucket_entry = ad + s[ad..].find("'s3://lake.mia.todo.a1b2c3/data/'").expect("the bucket data entry");
+        let ee = s.find(LAKE_SET_ENABLE_EXTERNAL_ACCESS).expect("enable_external_access");
+        let lock = s.find(LAKE_SET_LOCK_CONFIGURATION).expect("lock_configuration");
+        let stmt = s.rfind("SELECT * FROM (SELECT 1) LIMIT 1001;").expect("the wrapped user statement");
+        assert!(attach < td, "ATTACH < temp_directory: {s}");
+        assert!(td < ap, "temp_directory < allowed_paths: {s}");
+        assert!(ap < ad, "allowed_paths < allowed_directories (the spill moves to /lake/.tmp BEFORE the lockdown): {s}");
+        assert!(ad < bucket_entry && bucket_entry < ee, "the bucket data entry sits inside allowed_directories: {s}");
+        assert!(ee < lock, "enable_external_access < lock_configuration: {s}");
+        assert!(lock < stmt, "lock_configuration < user statement: {s}");
+        // review pass 5: allowed_directories = spill dir + own bucket
+        // DATA_PATH only — no bare '/lake/' and no '/tmp/' entry
+        assert!(
+            s.contains("'/lake/.tmp/'") && !s.contains("'/tmp/'") && !s.contains("'/lake/'"),
+            "allowed_directories is the spill dir + own bucket only (pass 5): {s}"
+        );
+        // review pass 5: allowed_paths names the exact catalog files
+        for p in [
+            "/lake/catalog.ducklake",
+            "/lake/catalog.ducklake-wal",
+            "/lake/catalog.ducklake-journal",
+            "/lake/catalog.ducklake-shm",
+        ] {
+            assert!(s.contains(&format!("'{p}'")), "allowed_paths names {p}: {s}");
+        }
+        assert!(s.contains("SET temp_directory='/lake/.tmp';"), "the spill dir is /lake/.tmp: {s}");
+        assert!(!s.contains("disabled_filesystems"), "disabled_filesystems stays OFF (it broke DuckLake commits): {s}");
+        // the lockdown lines sit between ATTACH and the .output restore
+        let output = s.find(".output\n").expect("the .output restore");
+        assert!(lock < output, "the tail is before the .output restore: {s}");
+    }
+
+    /// Review pass 5 (ENGINE, primary net): the lockdown boundary is EXACT —
+    /// unit pins on the pure renderers: the catalog file + its sqlite side
+    /// files are the allowed PATHS, and the ATTACH's DATA_PATH uses the same
+    /// helper the lockdown tail allows as the bucket directory, so the two
+    /// cannot drift.
+    #[test]
+    fn lake_allowed_paths_and_data_path_are_the_exact_engine_boundary() {
+        use crate::lake_runtime as lr;
+        assert_eq!(lr::LAKE_CATALOG_PATH, "/lake/catalog.ducklake");
+        assert_eq!(
+            lake_allowed_paths(),
+            vec![
+                "/lake/catalog.ducklake".to_string(),
+                "/lake/catalog.ducklake-wal".to_string(),
+                "/lake/catalog.ducklake-journal".to_string(),
+                "/lake/catalog.ducklake-shm".to_string(),
+            ]
+        );
+        assert_eq!(lake_data_path("lake.mia.todo.a1b2c3"), "s3://lake.mia.todo.a1b2c3/data/");
+        // the ATTACH uses the same DATA_PATH the lockdown allows
+        let s = lake_exec_script(false, "lake.mia.todo.a1b2c3", "k", "s", "r", "http://h:1", "SELECT 1").unwrap();
+        assert!(s.contains("DATA_PATH 's3://lake.mia.todo.a1b2c3/data/'"), "the ATTACH DATA_PATH: {s}");
+        assert!(s.contains("'s3://lake.mia.todo.a1b2c3/data/'"), "the lockdown allows exactly that prefix: {s}");
+    }
+
+    /// Review r4 DeepSeek 5 (partial): the remote lake command is wrapped
+    /// in a VPS-side `timeout` — the host-side wall-clock in `lake_exec_sql`
+    /// kills only the LOCAL ssh client (kill_on_drop); the in-container
+    /// `timeout -k` bounds duckdb, and this wrap bounds the whole remote
+    /// podman exec on the VPS at the same deadline.
+    #[test]
+    fn lake_remote_cmd_host_timeout_wraps_the_whole_remote_command() {
+        let e: Environment = serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-q\n",
+        )
+        .unwrap();
+        let ctr = app_container_name(&e, "mia", "todo");
+        let cmd = lake_run_exec_cmd(&e, &ctr, 10);
+        let wrapped = lake_remote_cmd_host_timeout(&cmd, 15);
+        assert!(wrapped.starts_with("timeout -k 2 15 sh -c '"), "{wrapped}");
+        assert!(wrapped.ends_with('\''), "{wrapped}");
+        // the whole original command sits inside the single-quoted sh -c
+        // argument (shq escaped the embedded quotes): stripping the wrapper
+        // gives back shq(cmd), which re-evaluates to exactly cmd
+        let inner = &wrapped["timeout -k 2 15 sh -c ".len()..];
+        assert_eq!(inner, shq(&cmd), "{wrapped}");
+        // the in-container timeout and the exec shape survive inside
+        assert!(cmd.contains("timeout -k 2 10 /opt/oi-lake/duckdb -json"), "{cmd}");
+        assert!(wrapped.contains("timeout -k 2 10"), "the in-container wrapper is inside the VPS-side wrap: {wrapped}");
+        // no shell numeric-inequality token is introduced anywhere
+        assert!(
+            !wrapped.contains(concat!("-l", "t "))
+                && !wrapped.contains(concat!("-g", "t "))
+                && !wrapped.contains(concat!("-l", "e "))
+                && !wrapped.contains(concat!("-g", "e "))
+                && !wrapped.contains(concat!("-n", "e ")),
+            "never the numeric-inequality shell test: {wrapped}"
+        );
+    }
+
+    /// Review pass 4 DS5 residue: the VPS-side wrap runs +2 s over the
+    /// in-container timeout, and an exit status 124 from EITHER `timeout`
+    /// maps to the same friendly timeout refusal text the host-side
+    /// wall-clock branch produces.
+    #[test]
+    fn lake_ssh_exit_124_maps_to_the_friendly_timeout_refusal() {
+        // the wrap offset is +2 s over the in-container timeout
+        assert_eq!(LAKE_HOST_WRAP_OFFSET_SECS, 2);
+        let wrapped = lake_remote_cmd_host_timeout("true", 10 + LAKE_HOST_WRAP_OFFSET_SECS);
+        assert!(wrapped.starts_with("timeout -k 2 12 sh -c "), "{wrapped}");
+        // 124 maps, whatever the raw ssh error text was
+        for msg in [
+            "ssh 127.0.0.1 :  (exit status: 124)",
+            "ssh 127.0.0.1 : timeout: killing command (exit status: 124)",
+        ] {
+            let e = anyhow::Error::new(SshExit {
+                code: Some(124),
+                msg: msg.to_string(),
+            });
+            let t = lake_ssh_124_refusal(&e, 10).expect("124 maps to the timeout refusal");
+            assert!(t.starts_with("lake statement timeout"), "{t}");
+            assert!(t.contains("10 s"), "{t}");
+            // the SAME text the wall-clock branch produces
+            assert_eq!(t, lake_timeout_refusal(10), "{t}");
+        }
+        // any other exit status (or a signal kill, code None) does not map
+        for code in [Some(0), Some(1), Some(2), Some(5), Some(137), None] {
+            let e = anyhow::Error::new(SshExit {
+                code,
+                msg: "x".to_string(),
+            });
+            assert!(lake_ssh_124_refusal(&e, 10).is_none(), "{code:?}");
+        }
+        // a non-SshExit error does not map either
+        assert!(lake_ssh_124_refusal(&anyhow::anyhow!("launching ssh"), 10).is_none());
+    }
+
+    /// Review r3 DeepSeek 3: `lake_exec_script` re-asserts its own
+    /// dot-command invariant — a statement line that would start with `.`
+    /// after trimming refuses the whole script (Err, never run).
+    #[test]
+    fn lake_exec_script_refuses_a_dot_line_in_the_statement() {
+        // a newline INSIDE a literal that would start a dot line: refused
+        let r = lake_exec_script(false, "b", "k", "s", "r", "http://h:1", "SELECT 'a\n.system id'");
+        assert!(r.is_err(), "a literal dot-line refuses the script: {r:?}");
+        assert!(r.unwrap_err().contains("dot-command"), "the error names the reason");
+        // a newline OUTSIDE a literal is blanked first — single line, Ok
+        let s = lake_exec_script(false, "b", "k", "s", "r", "http://h:1", "SELECT 1\n  .output /tmp/x").unwrap();
+        // the platform's own preamble dot commands (.bail on / .mode
+        // jsonlines / .output ...) sit on their own lines by design — the
+        // invariant covers only the lines coming from the user statement
+        // (everything after the .output restore line)
+        let stmt_start = s.rfind(".output\n").expect("the .output restore") + ".output\n".len();
+        assert!(
+            !s[stmt_start..].lines().any(|l| l.trim_start().starts_with('.')),
+            "no dot line survives in the user statement: {s}"
+        );
+        assert_eq!(s.lines().last().unwrap(), "SELECT 1   .output /tmp/x;");
+        // a leading dot in the raw sql: blanked/newlined? it stays on the
+        // first line (mid-line after blanking is impossible — the first
+        // line starts with the statement itself, but a raw leading-dot
+        // input is refused too when it would start a line)
+        let r2 = lake_exec_script(false, "b", "k", "s", "r", "http://h:1", ".mode csv\nSELECT 1");
+        assert!(r2.is_err(), "a leading dot-command line is refused: {r2:?}");
+    }
+
+    /// C.6: the exec stdout read cap is 4x the delivered result size cap.
+    #[test]
+    fn lake_exec_stdout_cap_is_four_times_the_size_cap() {
+        assert_eq!(LAKE_EXEC_STDOUT_CAP_BYTES, 4 * crate::lake::LAKE_SIZE_CAP_BYTES);
+        assert_eq!(LAKE_EXEC_STDOUT_CAP_BYTES, crate::lake::LAKE_READ_CAP_BYTES);
+    }
+
+    /// review r2 N3: on an overflow only the COMPLETE lines are kept — the
+    /// trailing partial line is dropped.
+    #[test]
+    fn capped_read_keeps_only_complete_lines() {
+        assert_eq!(complete_lines(b"{\"a\":1}\n{\"a\":2}\n{\"a\":3"), b"{\"a\":1}\n{\"a\":2}\n".as_slice());
+        assert_eq!(complete_lines(b"{\"a\":1}\n{\"a\":2"), b"{\"a\":1}\n".as_slice());
+        assert_eq!(complete_lines(b"{\"a\":1"), b"".as_slice(), "no complete line: nothing kept");
+        assert_eq!(complete_lines(b""), b"".as_slice());
+        assert_eq!(complete_lines(b"\n\n"), b"\n\n".as_slice(), "blank lines are complete lines");
+    }
+
     #[test]
     fn lake_query_exec_cmd_is_query_uid_no_shell() {
         let e: Environment = serde_yaml::from_str(

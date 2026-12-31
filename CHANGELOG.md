@@ -6,6 +6,518 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — per-app DuckLake agent surface, increment 3 (E5, #19)
+- Two new platform-MCP tools, `lake_query {site, sql}` and
+  `lake_execute {site, sql, proof?}`, run ONE classified SQL statement
+  against the caller's own lake app as the unprivileged query uid (65534)
+  inside the app's LIVE container (`podman exec`, no shell, cwd /tmp):
+  `lake_query` is Select-only and attaches the catalog READ-ONLY,
+  `lake_execute` runs row writes/DDL read-write, and a DROP (or
+  `CREATE OR REPLACE TABLE`) additionally requires a step-up proof
+  (password or TOTP) verified with the platform's existing step-up code
+  and budgets. The SQL reaches duckdb on stdin only — never argv, never a
+  shell string; the S3 credentials reach the duckdb process only through
+  that stdin script (the query uid still cannot read /run/secrets).
+- A pure statement classifier (`src/lake_sql.rs`) strips `--`/`/* */`
+  comments (nested, outside literals), splits on `;` outside literals,
+  refuses 0 or >1 statements (even with a proof), and refuses forbidden
+  tokens anywhere in the statement (secret readers incl. `duckdb_settings`
+  and `current_setting('s3_%')`, file/S3/HTTP-reading functions,
+  path/URL-looking string literals, ATTACH/COPY/PRAGMA/SET/...).
+- Caps and framing (ADR-0026 §7): statement timeout 10 s (container
+  `timeout` wrapper + duckdb `statement_timeout`), row cap 1,000, result
+  cap 64 KiB cut on a UTF-8 boundary with `truncated: true`; every result
+  carries the DATA-only note, `row_count` and `elapsed_ms`.
+- Owner-only: another user's app answers the same 404-style error as a
+  missing site and audits `lake_access_denied` (admin included); an app
+  without a lake runtime answers an explicit error naming `enable_lake` /
+  `lake: true` + redeploy. Refused DROP proofs audit `lake_step_up_denied`.
+- Tests: unit tests for every class, every forbidden literal form and
+  ac245 payload; e2e ac223-ac228 and ac245 (real podman + real Garage for
+  ac223/ac225/ac228, fake podman for ac224/ac226/ac227/ac245).
+
+### Security — anti-injection guardrail on the lake query path, increment 3 (E5, #19)
+- ac246: every `lake_query` / `lake_execute` result and error is sealed
+  before it leaves the platform. The redaction seam (`lake::redact_lake_text`,
+  called by `vps::lake_exec_sql`) replaces the app's own key id and secret
+  in every derived form (lowercase, hex, base64, reversed, non-alphanumerics
+  stripped — not weaker than the vault precedent) plus any credential-shaped
+  string: a Garage key id `GK`+24 hex, a 64-hex secret, and in error text the
+  truncated fragments duckdb echoes (`GK`+8-24 hex, hex runs of 32+). The
+  success result carries a top-level `redacted`, an error carries the marker
+  in its text plus a fixed suffix, and the MCP `isError` payload gains
+  `redacted: true`. Redaction runs before the row cap, the size cap and the
+  UTF-8 cut; the flag is the seam's returned bool, never a post-hoc search.
+  Nested values, JSON keys and `\xNN`-escaped BLOB cells are sealed at the
+  value level in `frame_lake_result`. The second, unredacted exec helper
+  (`lake_exec_as_query_uid`, no callers) is removed — no exec helper that
+  carries S3 credentials returns raw stdout.
+- ac247: instruction-shaped row text is flagged, never hidden. Rows are
+  returned unchanged; `injection_suspects` lists `{row, field, pattern_id}`
+  from a pinned 9-pattern table (case-insensitive, word-boundaried, verb
+  within N chars of the URL), capped at 20 with delivered-row indices; the
+  note starts with a fixed warning naming only the count; `text_render`
+  wraps every string cell in `⟨data⟩…⟨/data⟩` while `rows` stays
+  byte-identical. Error text is scanned too. Detection is advisory and
+  never blocks a query.
+- Tests: unit tests in `src/lake.rs` for every pattern (positive +
+  near-miss) and every bypass the spec review listed (fragment shapes,
+  derived forms, nested/BLOB, ordering vs caps, key straddling the cut);
+  e2e `ac246_*` / `ac247_*` on the fake podman (planted rows and planted
+  exec error).
+
+### Security — lake query path, review round 1 fixes (E5 inc3, #19)
+- Lexer-desync inputs are refused outright (Forbidden) before anything is
+  tokenized: any statement containing a backslash, a `$`, a backtick, or a
+  string literal prefixed by `E'`/`e'`/`X'`/`x'`/`B'`/`b'`/`U&'`/`u&'` —
+  `SELECT E'\'' ; DROP TABLE t; --'`, `$$..$$` and backtick payloads can
+  no longer make the classifier and duckdb disagree on where a string
+  ends. A backtick also lexes as punctuation (a `;` inside it splits the
+  statement).
+- The statement sent to duckdb is the cleaned single statement (comments
+  blanked, newlines replaced by spaces) followed by `;`, as the LAST line
+  of the stdin script — no user text can ever start a dot-command line.
+  The preamble now emits `SET lock_configuration=true;` after ATTACH and
+  before the user statement, so no `SET` can follow and
+  `allow_unredacted_secrets` stays false (`duckdb_secrets()` stays
+  redacted by duckdb itself). The duckdb-level local-file kill switches
+  (`enable_external_access`, `disabled_filesystems`) live behind clearly
+  named constants and are OFF: the DuckLake catalog is itself a local
+  sqlite file whose COMMIT goes through LocalFileSystem, so either would
+  break every DuckLake write (and `enable_external_access=false` also
+  blocks the S3 data). The duckdb CLI
+  `-safe` flag is not passed for the same reason (safe mode restricts file
+  opens/extension loading, incompatible with the preamble); the dot-command
+  defense is the structural single-line statement.
+- Drop-class widened (step-up gated): any `CREATE OR REPLACE ...` (table,
+  view, schema, macro, ...) and `ALTER ... DROP ...` (column, constraint),
+  not just `DROP`/`CREATE OR REPLACE TABLE`. `CREATE [OR REPLACE] SECRET`
+  stays Forbidden — a proof never unlocks creating one.
+- Denylist widened: `query`/`query_table`, every `read_`/`ducklake_`/
+  `duckdb_`/`sqlite_`/`parquet_`/`pragma_` name and every `*_scan` function
+  (`read_parquet` included — agents read DuckLake tables), `current_setting`
+  with ANY argument, `glob`/`getenv`/`which_secret`; string-literal
+  CONTENTS are scanned for the same names (defeats
+  `query('select * from duckdb_secrets()')`), and literals containing
+  `..` or starting with `./` or `proc/` are refused alongside the existing
+  path/URL forms.
+- Bounded memory: a Select is wrapped as `SELECT * FROM (<stmt>) LIMIT
+  1001` so duckdb enforces the row cap itself (the +1 row proves the
+  truncation in `row_count_total`), and the exec stdout is read with a
+  hard cap of 4x the size cap (256 KiB — reading stops, the child is
+  killed, the call errors clearly) before any parsing.
+- Contention retry is now read-only (`lake_query`) only — a write that
+  committed and then produced contention-shaped stderr is never applied
+  twice.
+- The ac224 "no lake runtime" mapping matches only the pre-exec shapes
+  (missing container / missing `/opt/oi-lake/duckdb` binary), never any
+  stderr merely mentioning `/opt/oi-lake`; the lake contract
+  (`src/deploy.rs` note + the `enable_lake` tool description) now states
+  the image must provide coreutils `timeout` (busybox is not assumed).
+- A DROP refused for a MISSING proof and a successful gated DROP are now
+  both audited (`lake_step_up_denied` / `lake_drop_executed`) — never with
+  SQL text or secrets.
+- Redaction stays a best-effort net (a denylist of shapes and derived
+  forms, per ADR-0026) and still runs on every path: success stdout, exec
+  errors, the contention retry and the read-cap error.
+- Tests: unit tests for every payload above (`src/lake_sql.rs`,
+  `src/providers/vps.rs`); e2e ac223/ac224/ac226/ac228/ac245 updated and
+  new `ac248` (real podman: a local-file read fails while a normal lake
+  read works, the preamble carries the hardening and the single-line
+  ';'-terminated wrapped statement). `docs/local-dev.md` caps corrected to
+  1,000 rows / 64 KiB.
+
+### Security — lake query path, review round 2 fixes (E5 inc3, #19)
+- Function denials now apply only to the CALL shape: an identifier is
+  denied only when the next token is `(` — plain identifiers named `query`,
+  `read_x` or `x_scan` stay usable as column or alias names
+  (`SELECT src AS query`, `INSERT INTO lake.rows(query) VALUES ('x')`).
+  Leading digits are stripped from a word before the name checks
+  (`1getenv` is `getenv`).
+- ANY qualified call `<ident>.<fn>(...)` is refused (`lake.expire_snapshots(...)`,
+  `main.f()`); the INSERT INTO target's column list and a CREATE INDEX ...
+  ON target `(...)` stay allowed (table argument lists, not calls). The
+  DuckLake maintenance functions are denied by exact name, bare and
+  qualified: `expire_snapshots`, `cleanup_old_files`, `delete_orphaned_files`,
+  `merge_adjacent_files`, `rewrite_data_files`, `set_option`,
+  `flush_inlined_data`.
+- Literal-content scan narrowed to the call shape: a literal is refused only
+  when it contains a denied function name directly followed by `(`
+  (spaces allowed) — `query('select * from duckdb_secrets()')` is still
+  refused, `'my query'` / `'Hello...'` are plain data. Path rule narrowed to
+  `../`, `/..`, a `./` or `proc/` start; scheme rule is now
+  `^[a-z][a-z0-9+.-]*://` (case-insensitive) plus `file:`.
+- After `CREATE OR REPLACE`, only table/view/schema/index/macro are
+  Drop-class; any other word (`persistent`, `type`, `function`, `secret`,
+  ...) is Forbidden.
+- Newlines are replaced by spaces only OUTSIDE string literals and quoted
+  identifiers — inside them they stay byte-exact (`INSERT ... VALUES
+  (1,'line1\nline2','x')` stores the newline). A literal containing a
+  newline makes the statement multi-line and is refused when any line
+  after the first would begin with `.` after leading whitespace; otherwise
+  it is sent as is (inside a literal it cannot start a dot-command line).
+- Size cap honored as truncation: duckdb runs with `.mode jsonlines`
+  (one row object per line, set by a dot command in the PREAMBLE only), the
+  exec stdout is read up to the 256 KiB platform read cap (4x the 64 KiB
+  result cap) — on reaching it the exec is killed, only the complete lines
+  are kept and the result is returned with `truncated: true` (never an
+  error); `parse_rows` parses JSON lines and keeps the legacy whole-array
+  form; the result `caps` now report `read_cap_bytes`.
+- The ac224 "no lake runtime" mapping now also matches the REAL
+  podman/crun/runc messages: `executable file \`/opt/oi-lake/duckdb\` not
+  found`, `no such file or directory` combined with `/opt/oi-lake/duckdb`,
+  `can only create exec sessions on running containers`, `no such container`,
+  `oci runtime exec failed`, `unable to start container process` — each
+  pinned by a unit test and an ac224 e2e pin.
+- Missing-proof DROP refusals are aggregated per (actor, target) over a
+  60 s window — one `lake_step_up_denied` event per window carrying the
+  count — so a looping agent can no longer flood the audit ring (cap 1000)
+  and evict genuine security events.
+- Error text returned to a lake caller is capped at 4 KiB on a UTF-8
+  boundary, after the redaction seam ran.
+- Defense in depth: the preamble emits `SET lock_configuration=true;` after
+  ATTACH and before the user statement (always, behind its named constant).
+  `SET disabled_filesystems='LocalFileSystem';` stays OFF (its named
+  constant is `None`): the real e2e (ac223/ac225/ac228) showed it breaks
+  every DuckLake write — DuckLake's sqlite catalog commit goes through
+  LocalFileSystem, so duckdb refuses the commit ("File system LocalFileSystem
+  has been disabled by configuration"). Local file access is closed by the
+  ac249 allow-list instead (no table/file function calls, the path and scheme
+  literal rules) plus the lock; ac248 asserts a normal lake read still works
+  and a local-file read fails.
+- Tests: unit tests per rule above (`src/lake_sql.rs`, `src/lake.rs`,
+  `src/providers/vps.rs`, `src/api/lake.rs`); e2e ac224/ac228/ac245/ac248
+  updated (ac228 restores the 64-row size-cap query asserting
+  `truncated=true`; the over-read-cap query now returns truncated, not an
+  error).
+
+### Security — lake statement classifier becomes an allow-list (E5 inc3 r3, #19, ac249)
+
+- ac249 (owner decision 2026-12-15): `lake_query` / `lake_execute` now accept
+  ONLY allow-listed statement forms — SELECT / WITH...SELECT / VALUES
+  (both tools), INSERT/UPDATE/DELETE, CREATE TABLE/VIEW, ALTER TABLE
+  ... ADD/RENAME, and the Drop-class DROP TABLE/VIEW, ALTER TABLE ... DROP
+  and CREATE OR REPLACE TABLE/VIEW behind the ac226 step-up. Everything
+  else (MERGE, CREATE/DROP SCHEMA|INDEX|SECRET|MACRO, ATTACH, COPY, SET,
+  PRAGMA, SHOW, set operations, WITH RECURSIVE, a CTE attached to DML, ...)
+  is Forbidden.
+- Every function CALL (an identifier directly followed by `(`) must name a
+  function of one pinned const array (`ALLOWED_FN`, lowercase,
+  case-insensitive): aggregates (count/sum/avg/min/max/string_agg/list),
+  scalar string (lower/upper/length/trim/ltrim/rtrim/substr/substring/
+  replace/concat/starts_with/ends_with/contains/strpos/left/right/lpad/
+  rpad), numeric (abs/round/floor/ceil/greatest/least), date/time
+  (now/current_date/current_timestamp/date_trunc/date_part/extract/
+  strftime/strptime/epoch), conditional (coalesce/nullif/ifnull) and
+  cast/try_cast (CASE works). Window functions (row_number/rank/
+  dense_rank/percent_rank/ntile/lag/lead/first_value/last_value/nth_value)
+  are allowed only with OVER. A qualified call `x.f(...)` is refused; a
+  call in a FROM/JOIN position (a table function — range(), generate_series(),
+  read_csv(), ...) is refused; FROM names tables or views only, optionally
+  qualified (lake.rows) plus subqueries. Keyword parentheses (VALUES (...),
+  IN (...), EXISTS (...), ON (...), INSERT INTO t (cols), CREATE TABLE t
+  (cols), OVER (...), a CTE header `WITH t (cols)`) are not calls.
+- The refusal names the function or form and says to ask the platform
+  owner to add it to the lake allow-list. The ac245 deny-list stays as a
+  second net, as do all standing refusals: one statement per call,
+  lexer-desync input (backslash/`$`/backtick/prefixed literals), path/URL
+  literals, forbidden names directly followed by `(` inside a literal,
+  comment stripping, newline handling, the Drop-class step-up,
+  lock_configuration, the LIMIT row-cap wrap, the bounded read, redaction
+  and the injection flags.
+- Tests: one unit test per allowed form, per allowed function family, the
+  normal agent queries (GROUP BY/JOIN/ORDER BY/window/CTE) accepted,
+  60+ refused payloads (all earlier-review bypasses plus table functions,
+  unknown functions, window-without-OVER, qualified calls, set operations),
+  and the refusal-detail naming pins (`src/lake_sql.rs`); e2e ac223/ac228
+  now generate rows with INSERT ... SELECT from an existing table (no
+  range()/recursive CTE/repeat()), ac245 pins the new refusals and the
+  "ask the platform owner" message. The `lake_query` / `lake_execute`
+  tool descriptions carry the allow-list summary.
+
+### Security — lake query path, review round 3 fixes (E5 inc3, #19; two independent adversarial reviews)
+
+- ENGINE-LEVEL LOCKDOWN (primary fix for the file-read/SSRF findings): the
+  exec preamble now emits, after the ATTACH and before
+  `SET lock_configuration=true;`, `SET allowed_directories=['/lake/', '/tmp/',
+  's3://<the app's own lake bucket>/'];` then
+  `SET enable_external_access=false;`. With external access off, duckdb
+  only opens paths under the allowed directories — the sqlite catalog
+  (+WAL) under /lake/, the exec workdir /tmp/ (duckdb's temp/spill dir), and
+  the app's own lake bucket in S3 — so /etc/passwd replacement scans, glob
+  classes, other buckets and http(s) URLs are refused by the engine itself.
+  `disabled_filesystems` STAYS OFF (it broke every DuckLake commit). The real
+  e2e (ac223/ac225/ac228) decides that commits + S3 reads still work under
+  the pair; unit-pinned order: ATTACH < allowed_directories <
+  enable_external_access < lock_configuration < user statement.
+- Classifier (defense in depth, second net):
+  - the keyword-paren previous-word skip is gone: a word followed by `(`
+    after ON/IN/EXISTS/USING/VALUES/... is a CALL and is checked
+    (`ON getenv(`, `IN getenv(`, `IN main.getenv(` are refused; the
+    deny-list runs FIRST on every call). The table-argument skip applies
+    only to a real table-name column list (INSERT INTO <name>(,
+    CREATE TABLE|VIEW <name>();
+  - every string literal AND quoted identifier is scanned for a
+    path/glob/URL shape anywhere in the statement (`/`, `..`, `://`, a glob
+    char together with a `.`, a file-extension-looking suffix), and a
+    string literal in any TABLE position (FROM/JOIN/comma in a FROM list/
+    INTO/UPDATE/TABLE/VIEW/DESCRIBE/SUMMARIZE, subqueries included) is
+    refused outright — duckdb replacement-scans literals and quoted names
+    in table position as files;
+  - `ALTER TABLE <name>` is Ddl only when the verb is ADD or RENAME;
+    `ALTER ... DROP` stays Drop-class; any other verb (ALTER COLUMN ...
+    TYPE / SET DATA TYPE / USING, SET DEFAULT, ...) is Forbidden naming
+    the form;
+  - unbalanced parentheses are refused (negative depth or non-zero at
+    the end);
+  - SHOW / DESCRIBE / SUMMARIZE / PRAGMA / PIVOT / ATTACH / COPY / ... are
+    refused ANYWHERE, including inside subqueries (`SELECT * FROM (SHOW
+    ALL TABLES)`);
+  - keyword parenthesized forms (LIMIT (...), OFFSET (...), ROW(1,2),
+    ANY/ALL/SOME (...)) are refused naming the KEYWORD, not a "function";
+  - every payload from both review reports is a Forbidden unit case with
+    its expected refusal substring, plus regression pins that normal agent
+    queries (JOIN ... ON a.x = b.y, IN (1,2,3), IN (SELECT ...), EXISTS
+    (SELECT ...), OVER (...), FILTER (WHERE ...), CTEs, VALUES lists,
+    INSERT INTO t(a,b) VALUES ...) stay accepted.
+- Exec robustness: the preamble starts with `.bail on` (a failed preamble
+  line aborts with a non-zero exit) and a non-empty stderr on an exit-0
+  run is treated as a failure (never a silent empty success; a Drop is
+  audited as executed only after a successful run); `lake_exec_script`
+  re-asserts its own dot-command invariant and refuses (error, never run)
+  if any non-preamble line would start with `.`; the ssh/podman exec sits
+  under a host-side wall-clock (in-container timeout + 5 s margin,
+  kill_on_drop) with `ServerAliveInterval=5`/`ServerAliveCountMax=2`,
+  mapping to the same "timeout" refusal.
+- MCP: lake tool errors now carry the core's HTTP-like status as
+  `structuredContent: {"status": <code>}` besides the text (the capped
+  payload is not serialized a second time there); ac226 asserts the
+  successful gated DROP's effect (statement_class "drop"); real-podman
+  skips (ac223/ac225/ac228/ac248) are recorded in the end-of-run skip
+  census like the ssh-gate skips and fail loud under E2E_REQUIRE_SSH=1;
+  ac223/ac248 pin the red-team file-read/URL payloads refused at the MCP
+  level on the live app and the lockdown lines in the exec stdin.
+- ADR-0026 gains an amendment note (lockdown + allow-list hardening); the
+  `lake_query` / `lake_execute` tool descriptions and `docs/local-dev.md`
+  describe the engine lockdown as the primary net and the classifier as
+  the second.
+
+### Security — lake query path, review round 4 fixes (E5 inc3 pass 3, #19; red-team round 2 + DeepSeek round 2)
+
+- N1 (HIGH): any non-ASCII character OUTSIDE a string literal or quoted
+  identifier (comments are blanked first) is refused naming its code point
+  ("non-ASCII character U+200B outside a string literal"); any ASCII control
+  char other than tab/CR/LF outside literals is refused too. duckdb treats
+  U+200B/U+2060/U+FEFF/U+00A0 between a name and `(` as a token separator,
+  so `repeat<ZWSP>(...)`, `range<ZWSP>(3)`, `duckdb_secrets<ZWSP>()`,
+  `query<ZWSP>(...)`, `ducklake_expire_snapshots<ZWSP>(...)` classified as
+  Select and ran under the lockdown, bypassing the whole function
+  allow-list. Unicode inside literals and quoted identifiers stays
+  byte-exact data (accented letters, CJK, emoji); a quoted identifier used as a CALL name
+  (`"repeat"(`) is still checked as a call.
+- N2 (HIGH) / DS11: any identifier — Word or Quoted, any qualification
+  part, case-insensitive — starting with `__ducklake` or `ducklake_` is
+  refused in ANY position, reads and writes alike: `DELETE FROM
+  __ducklake_metadata_lake.ducklake_snapshot` (also the quoted form) bricked
+  the lake and `INSERT INTO lake.ducklake_data_file(...)` corrupted the
+  catalog, both bypassing the Drop step-up.
+- N3 / DS8 (MEDIUM, over-refusal — with the engine lockdown as the primary
+  net): the path/glob/URL literal rules now apply ONLY in TABLE position —
+  a string literal there (FROM/JOIN/comma-in-FROM/LATERAL/ONLY/INTO/
+  UPDATE/TABLE/VIEW/DESCRIBE/SUMMARIZE, subqueries included) is refused
+  outright, a quoted identifier there must not carry a path shape — while
+  everywhere else a literal is plain data (`'bob@example.com'`, `'1.25'`,
+  `'12.99'`, `'app.js'`, `'2026-01-01 10:00:00.123'`, `'12/31/2026'`,
+  `'text/plain'`, `'%d/%m/%Y'`, `'What? Ok.'` are accepted). Type names
+  followed by `(` in a type position (after AS / `::` / inside a table-arg
+  list: `DECIMAL(10,2)`, `VARCHAR(20)`), clause/operator keywords followed
+  by `(` (THEN/WHEN/ELSE/CASE/LIKE/ILIKE/SIMILAR/BETWEEN/IS/LATERAL,
+  AND/OR/NOT), and the `* EXCLUDE (...)` / `* REPLACE (...)` star modifiers
+  are not calls (`* COLUMNS (...)` stays refused). `from` in
+  `IS [NOT] DISTINCT FROM` and in `substring(x FROM y)` / `extract(x FROM y)`
+  / `trim(... FROM y)` is not a table position. `ALTER TABLE IF EXISTS t
+  ADD|RENAME ...` is Ddl. The anywhere keyword ban dropped
+  LOAD/COPY/USE/BEGIN/COMMIT/ROLLBACK/MERGE/TRANSACTION/SECRET (they
+  cannot start a nested statement inside a single SELECT and are refused at
+  statement start) — a column named `secret`, `load` or `copy` works.
+- N4 / DS9 (LOW): table position is no longer lost after ON/USING when a
+  comma or LATERAL/ONLY follows (`FROM t JOIN u ON a=b, 'x'`,
+  `FROM a, LATERAL 'x'`, `FROM ONLY 'x'`).
+- DS10 / N4 (LOW): `SET temp_directory='/lake/.tmp';` is emitted BEFORE the
+  lockdown and `/tmp/` left `allowed_directories` (it was there only as
+  duckdb's default spill dir — the code comment that added it said so); the
+  tail order is now ATTACH < temp_directory < allowed_directories <
+  enable_external_access < lock_configuration < user statement, unit-pinned
+  and pinned by ac248. The real e2e (ac223/ac225/ac228) decides that spilling
+  and DuckLake commits still work under it.
+- DS5 (partial): the host-side wall-clock around the ssh exec kills only the
+  LOCAL ssh client (kill_on_drop) — documented in the code; the in-container
+  `timeout -k` bounds duckdb, and the remote lake command is now additionally
+  wrapped in a VPS-side `timeout -k 2 <secs+margin> sh -c '...'` at the
+  same deadline, so a wedged transport cannot leave the podman exec running
+  past it on the VPS either.
+- Tests: every N1-N4/DS8/DS11 payload from both round-2 reports is a unit
+  case with its expected class or refusal substring (`src/lake_sql.rs`),
+  the tail-order and VPS-side-timeout pins live in `src/providers/vps.rs`,
+  ac248's lockdown pin updated (temp_directory before allowed_directories,
+  no '/tmp/' entry); the `lake_query` / `lake_execute` tool descriptions and
+  the refusal message in `src/api/lake.rs` match the new rules; ADR-0026
+  gains a round-4 amendment note.
+
+### Security — lake query path, review pass 4 fixes (E5 inc3, #19; red-team round 3 + DeepSeek round 3 reports)
+
+- Table position is now computed in ONE forward pass (`src/lake_sql.rs`):
+  a stack of per-paren-depth states (`in_from_list` / `expect_table`) is
+  walked once and `table_pos[j]` records whether token j is a table
+  reference with the state AT j — pushed on `(`, popped on `)`. The old
+  two-pass form read the END state, so a trailing WHERE/ORDER erased the
+  FROM list (a literal in table position was accepted and duckdb
+  replacement-scanned it: `SELECT * FROM lake.rows, '/lake/../etc/passwd'
+  WHERE true`, `..., "data.csv" WHERE true`, `DELETE FROM lake.t USING
+  lake.t AS u, '...' WHERE false`) and a closed subquery leaked its FROM
+  state (`SELECT a, 'x' FROM lake.t` was refused). Clearing words
+  (where/group/having/order/limit/offset/qualify/window/returning/set/
+  values/select/union/except/intersect, not preceded by `.`) end the FROM
+  list at that depth; when/then/else/end/on/using do NOT (a comma after
+  `ON CASE WHEN ... END` is still a FROM-list comma); a single `:` after
+  an identifier in table position is a duckdb prefix alias (`FROM a:
+  '...'`) and opens table position. Every red-team A payload is a
+  Forbidden unit pin with its refusal substring, plus the accepted
+  regressions (sibling subqueries, `SELECT (SELECT 1 FROM t), 'x' FROM u`,
+  `INSERT INTO lake.t VALUES (1, 'a/b.csv')`, `INSERT INTO lake.t SELECT
+  1, 'x' FROM lake.u`, ...).
+- Red-team C: type names after `schema.name(` in CREATE TABLE are types
+  (`CREATE TABLE lake.d (a DECIMAL(10,2), b VARCHAR(20))` -> Ddl), and
+  `ALTER TABLE IF EXISTS lake.t ADD COLUMN IF NOT EXISTS c varchar(10)`
+  -> Ddl.
+- DeepSeek LOW: the `ducklake_` prefix refusal is scoped — refused in a
+  table position, as any part of a qualified name (`x.ducklake_*`,
+  `ducklake_*.y`) and as a function name; `__ducklake*` stays refused
+  everywhere; a bare `ducklake_id` column in an expression is allowed (the
+  N2 unit test is updated explicitly).
+- Red-team D (info): table references to engine introspection views that
+  expose the catalog path / metadata DDL (the sqlite_master family, the
+  duckdb_* views, pragma_database_list, information_schema.*) are refused
+  naming the view; information_schema.tables / .columns stay allowed
+  (own-catalog object names only).
+- DS5 residue (`src/providers/vps.rs`): the VPS-side `timeout` wrap around
+  the remote lake command now runs +2 s over the in-container one
+  (`LAKE_HOST_WRAP_OFFSET_SECS`) so the in-container kill wins the race,
+  and exit status 124 from either timeout maps to the same friendly
+  timeout refusal text as the host-side wall-clock; unit-pinned.
+- ADR-0026 gains a pass-4 amendment note.
+
+### Security — lake query path, review pass 5 fixes (E5 inc3, #19; red-team round 4 + DeepSeek round 4 reports)
+
+- ENGINE boundary tightened (primary net): the exec preamble now emits,
+  after the ATTACH and before `SET lock_configuration=true;`,
+  `SET allowed_paths=['/lake/catalog.ducklake', '/lake/catalog.ducklake-wal',
+  '/lake/catalog.ducklake-journal', '/lake/catalog.ducklake-shm'];` then
+  `SET allowed_directories=['/lake/.tmp/', 's3://<the app's own lake
+  bucket>/data/'];` then `SET enable_external_access=false;`. The engine
+  now allows EXACTLY the catalog file the ATTACH uses plus its sqlite side
+  files as files, and only the spill dir `/lake/.tmp/` and the app's own
+  bucket DATA_PATH `s3://<bucket>/data/` (the same value the ATTACH uses —
+  one helper, `lake_data_path`) as directories: every other file under
+  /lake/ and everything outside it is refused by duckdb itself. Tail order
+  unit-pinned and pinned by ac248: ATTACH < temp_directory < allowed_paths <
+  allowed_directories < enable_external_access < lock_configuration < user
+  statement. The real e2e (ac223/ac225/ac228/ac243) decides that DuckLake
+  commits + S3 reads still work under it (the coordinator verified the pair
+  on duckdb 1.5.0: INSERT into the attached db works, another file in the same
+  dir is refused with "file system operations are disabled by
+  configuration").
+- Classifier (second net, documented as best-effort over DuckDB grammar —
+  not a proof; the engine boundary is the real net):
+  - A1: a `(` that is itself in table position keeps the consumed flag, so
+    the tokens inside a parenthesized FROM group are table positions —
+    `FROM (F CROSS JOIN t)`, nested, POSITIONAL JOIN, `JOIN (F ...) ON true`,
+    `INSERT ... FROM (F ...)` and `FROM ('/lake/x.csv')` / `USING (...)` are
+    refused; a following SELECT/VALUES/FROM/WITH inside clears at the new
+    depth as today (`FROM (SELECT ...) x`, `JOIN (SELECT ...) y ON ...`,
+    `IN (SELECT ...)`, `ON a IN ('x','y')` stay accepted).
+  - A2: `from` is suppressed only for the unquoted Word sequence
+    IS [NOT] DISTINCT FROM (one parenthesized group allowed) — an alias or
+    quoted `distinct` (`SELECT s AS distinct FROM F`, `SELECT 1 AS
+    "distinct" FROM F`) no longer suppresses the FROM opener.
+  - A3: `set` and `values` are no longer FROM-list clearing words (they are
+    legal aliases — `FROM lake.t set, F` is refused now); UPDATE ... SET
+    never opened a FROM list; VALUES lists stay accepted.
+  - A4: the substring/extract/... FROM exemption no longer applies when the
+    word before the paren is a table name after INTO/TABLE/VIEW (possibly
+    qualified) or when `from` directly follows the `(` — `INSERT INTO
+    lake.trim (FROM F)` is refused.
+  - E: IF/NOT/EXISTS pass a pending table expectation through to the real
+    object name (`ALTER TABLE IF EXISTS 't' RENAME TO t9`, `DROP TABLE IF
+    EXISTS 't'` are refused), and every part of a qualified table name gets
+    the literal/path check (`FROM main."/lake/x.csv"`).
+  - F: every `duckdb_*` / `sqlite_*` / `pragma_*` table reference is
+    refused BY PREFIX (not just the enumerated 11 names);
+    information_schema.tables/.columns stay allowed (own-catalog object
+    names; the __ducklake_metadata_* names they list are refused by name
+    anyway).
+  - Nits: `ALTER TABLE lake.t ADD c varchar(10)` (COLUMN omitted) is Ddl;
+    one timeout text now covers both deadlines (in-container 10 s and
+    host-side wall-clock).
+- Tests: Forbidden unit pins for every payload in both round-4 reports
+  plus accepted over-refusal pins (`src/lake_sql.rs`); the tail-order and
+  boundary unit pins (`src/providers/vps.rs`); ac248's stdin assertions
+  updated to the new tail.
+- ADR-0026 gains a pass-5 amendment note (engine boundary = exact catalog
+  paths + tmp + own bucket data prefix; classifier = second net, best-effort
+  over DuckDB grammar).
+
+### Security — lake query path, review pass 6 fixes (E5 inc3, #19; red-team round 5 + DeepSeek round 5 reports)
+
+- HIGH-1 (engine, verified on duckdb 1.5.0 + a fake S3 by the red-team):
+  the `s3` entry of `allowed_directories` is only a TEXTUAL PREFIX check —
+  `?s3_endpoint=`/`s3_url_style`/credential query parameters retarget the
+  endpoint, and `..` segments are normalised on the wire after the check
+  (`s3://bkt/data/../../other/x.csv` reads outside `data/`; COPY to
+  `s3://bkt/data/../planted.csv` writes `PUT /bkt/planted.csv`). So
+  `allowed_directories` does NOT confine s3 URLs. Recorded in the ADR-0026
+  pass-6 amendment; residual reach is bounded by the app's `--internal`
+  network (oi-garage only) and Garage SigV4 path signing (SigV4 signs the
+  non-normalised path, so the `..` cross-bucket form should 403 on real
+  Garage — inferred, not run against Garage).
+- HIGH-2 (classifier, end-to-end bypass, run by the red-team):
+  `INSERT INTO lake.s AS trim (SELECT * FROM 's3://bkt/data/../../other/x.csv?s3_endpoint=...')`
+  was accepted and executed — `from_in_fn_call` treated `AS trim (` as a
+  call, so the inner FROM was not a table position (also with
+  substring/extract/date_part as the alias, a quoted-identifier URL, and as
+  a comma join). Fixed at the root: the FROM exemption no longer applies
+  when the word before the function name is `as` (an alias — the `(` then
+  opens a subquery) or when the `(` is followed by select/with/values/from
+  (a subquery); the redundant `table_arg` clause in that walk was dropped
+  (a `from` inside a table-arg list always directly follows the `(`).
+- ROBUST NET (both reports): ANY string literal or quoted identifier, in
+  ANY position, whose content contains (case-insensitive) `s3://`,
+  `s3a://`, `s3n://`, `gcs://`, `gs://`, `r2://`, `az://`, `abfss://`,
+  `hf://`, `http://`, `https://`, `/lake/` or `s3_endpoint` is refused —
+  DuckDB only opens remote/lake storage through such a literal and
+  table-position tracking is best-effort. This intentionally refuses
+  URL-shaped DATA too ('https://example.com' as a value must use another
+  representation or ask the owner) — the refusal message ("URL-shaped
+  string literals are refused in lake statements") and the
+  `lake_query`/`lake_execute` tool descriptions say so.
+- DeepSeek r5 BLOCKER regression fixed: a `(` in table position followed
+  by VALUES/SELECT/WITH/FROM now opens a subquery with a clean scope, so
+  `SELECT * FROM (VALUES (1,'a'),(2,'b')) v` and `... (VALUES ('a'),('b')) v`
+  are accepted again; the round-4 A1 join-tree group forms stay refused.
+- The `lake_query` / `lake_execute` tool descriptions and the refusal
+  message in `src/api/lake.rs` now state the exact engine boundary
+  (allowed_paths = the catalog file + its -wal/-journal/-shm, spill dir
+  /lake/.tmp, own bucket data/ prefix) and the URL-literal refusal.
+- Tests: unit pins for every HIGH-2 payload form (AS trim/substring/
+  extract/date_part alias, quoted-identifier URL, comma join), the '..'
+  and '?s3_endpoint=' forms, mixed-case 'S3://', URL-shaped data in any
+  position, and both VALUES forms accepted (`src/lake_sql.rs`); the ac245
+  e2e forbidden list gains the HIGH-2 payload and the '..' /
+  '?s3_endpoint=' forms as MCP-level refusals, plus the VALUES subquery as
+  accepted-and-runs (exec count recounted); the ac223 real-podman phase
+  pins the same refusals on the live app. ADR-0026 gains a pass-6
+  amendment note.
+
 ### Added — per-app DuckLake runtime, increment 2 (E5, #19)
 - A lake app now runs a real DuckLake: pinned `duckdb` 1.5.0, `litestream`
   0.5.20 and `sqlite3` 3.55.0 (sha256-checked by `deploy/install.sh`, with a

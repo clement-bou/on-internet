@@ -155,7 +155,7 @@ fn lake_contract(s3_env: Option<&[(String, String)]>) -> Option<crate::domain::L
             "/run/secrets/S3_ACCESS_KEY".to_string(),
             "/run/secrets/S3_SECRET_KEY".to_string(),
         ],
-        note: "S3_ENDPOINT is a URL: a DuckDB S3 secret takes ENDPOINT as host:port without the scheme plus USE_SSL false for http, URL_STYLE path. /bin/sh (POSIX) + glibc base image required, running as ROOT in the container (no USER directive — /lake and the 0400 secret files are owned by uid 0); the pinned lake runtime (litestream/duckdb/sqlite3 + extension cache) is mounted read-only at /opt/oi-lake — never INSTALL extensions; S3_BUCKET remains a plain linked bucket, the lake appears only as LAKE_BUCKET (disjoint contracts)".to_string(),
+        note: "S3_ENDPOINT is a URL: a DuckDB S3 secret takes ENDPOINT as host:port without the scheme plus USE_SSL false for http, URL_STYLE path. /bin/sh (POSIX) + glibc base image required, running as ROOT in the container (no USER directive — /lake and the 0400 secret files are owned by uid 0); the image must also provide coreutils `timeout` (the platform's lake query tools wrap the pinned duckdb in `timeout -k 2 <secs>` inside the container); the pinned lake runtime (litestream/duckdb/sqlite3 + extension cache) is mounted read-only at /opt/oi-lake — never INSTALL extensions; S3_BUCKET remains a plain linked bucket, the lake appears only as LAKE_BUCKET (disjoint contracts)".to_string(),
     })
 }
 

@@ -102,6 +102,86 @@ $ scripts/dev-app.sh promote todo-app                   # prints the manual prod
 - Warm redeploys are seconds to tens of seconds; the first deploy of a
   project pulls its base image (a one-off cost).
 
+## Query a lake app over MCP (E5, increment 3)
+
+On the running stack, once a lake app is deployed (enable the lake, then
+redeploy the app so the pinned runtime mounts), the platform `/mcp` exposes
+two agent tools that exec the pinned duckdb inside the app's LIVE container
+as the query uid:
+
+```console
+$ TOKEN=$(cat /tmp/oi-dev-stack/config.yaml.bootstrap-token)
+$ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    http://127.0.0.1:8181/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+      "params":{"name":"lake_query","arguments":{"site":"todo-app",
+        "sql":"SELECT * FROM lake.rows ORDER BY id"}}}'
+# lake_execute runs one INSERT/UPDATE/DELETE/CREATE/ALTER free; a DROP needs
+# "proof": {"password": "..."} (or a TOTP code) in the same call.
+```
+
+One statement per call (multi-statement is refused even with a proof),
+timeout 10 s, row cap 1,000, result cap 64 KiB (`truncated: true`); the
+platform reads at most 256 KiB of duckdb output (4x the result cap — duckdb
+runs with `.mode jsonlines`, one row object per line, set by a dot command
+in the preamble only; on reaching the read cap the exec is killed and the
+complete lines are returned with `truncated: true`); error text is capped
+at 4 KiB. Results are DATA only. A SELECT is wrapped with `LIMIT 1001` inside
+duckdb, the statement runs as the cleaned statement followed by `;` (CR/LF
+outside string literals are blanked; inside a literal they stay byte-exact,
+and a literal line that would start with `.` is refused — no user text can
+start a dot-command line), with the duckdb ENGINE LOCKED DOWN after the
+ATTACH and before the statement: `SET temp_directory='/lake/.tmp';` then
+`SET allowed_paths=['/lake/catalog.ducklake', '/lake/catalog.ducklake-wal',
+'/lake/catalog.ducklake-journal', '/lake/catalog.ducklake-shm'];` (the exact
+catalog files the ATTACH uses) then
+`SET allowed_directories=['/lake/.tmp/', 's3://<the app's own lake bucket>/data/'];`
+then `SET enable_external_access=false;` (every other local file — /tmp and
+the other files under /lake/ included — every other bucket, URL and glob
+scan is refused by duckdb itself) and finally
+`SET lock_configuration=true;` — no `SET` can follow. The preamble starts
+with `.bail on` so a failed preamble line aborts the run, and a non-empty
+stderr is treated as a failure. `disabled_filesystems` stays off because
+DuckLake's sqlite catalog commit goes through LocalFileSystem, so
+disabling it breaks every lake write (ac223/ac225/ac228) — the
+allowed_paths + allowed_directories + enable_external_access lockdown
+closes local file access instead, and the real e2e ac223/ac225/ac228 proves
+commits + S3 reads still work under it. The classifier (`src/lake_sql.rs`)
+is the SECOND net behind the engine lockdown (best-effort over DuckDB
+grammar, not a proof).
+Statements containing a backslash, a `$`, a backtick or an `E'..'`/`x'..'`/
+`b'..'`/`U&'..'`-prefixed literal are refused outright, as are unbalanced
+parentheses, any SHOW/DESCRIBE/SUMMARIZE/PRAGMA/PIVOT/... anywhere
+(including inside subqueries), and keyword paren forms (LIMIT (...),
+ROW(1,2), ANY (...)). Any function CALL (name followed by `(`) of
+`query`/`query_table`, `glob`/`getenv`/`which_secret`, `current_setting`,
+the DuckLake maintenance functions
+(`expire_snapshots`/`cleanup_old_files`/`delete_orphaned_files`/
+`merge_adjacent_files`/`rewrite_data_files`/`set_option`/
+`flush_inlined_data`), every `read_`/`ducklake_`/`duckdb_`/`sqlite_`/
+`parquet_`/`pragma_` name and every `*_scan` name is refused (a plain
+identifier with one of those names stays usable as a column or alias),
+as is ANY qualified call `<ident>.<fn>(...)`. A word followed by `(`
+after ON/IN/EXISTS/... is a call too — `ON getenv('HOME')` is refused.
+Any non-ASCII character outside a string literal or quoted identifier is
+refused naming its code point (duckdb lexes U+200B/U+2060/U+FEFF/U+00A0 as
+token separators — Unicode inside literals and quoted identifiers is fine
+data), and so is any identifier starting with `__ducklake` anywhere, or with
+`ducklake_` in a table position, as a qualified part or as a function name
+(the DuckLake metadata catalog is never exposed, reads and writes alike;
+a bare `ducklake_id` column is fine). A string literal in a table position
+(FROM/JOIN/comma-in-FROM/LATERAL/ONLY/INTO/...) is refused outright and a
+quoted identifier there carrying a path/glob/URL shape (a `/`, `..`,
+`://`, a glob char together with a `.`, or a file-extension-looking suffix)
+is refused — duckdb replacement-scans those as files; everywhere else a
+literal is plain data (`'bob@example.com'`, `'1.25'`, `'12/31/2026'`,
+`'text/plain'` are fine). Engine introspection views as table references
+(sqlite_master, the duckdb_* views, pragma_database_list,
+information_schema.* except .tables/.columns) are refused naming the
+view. `ALTER TABLE` is Ddl only for the ADD/RENAME verbs (IF EXISTS
+included).
+An app without a lake runtime answers an error naming `enable_lake` +
+redeploy.
+
 ## Restore an E4 snapshot with a lake app running (ac244)
 
 The E4 snapshot copies the Garage data dir — lake buckets included — but a

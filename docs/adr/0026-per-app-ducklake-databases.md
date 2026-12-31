@@ -272,7 +272,9 @@ supplies it in the conversation or acts in the panel.
   allocation, so `delete_lake` works by REGISTRY identity (owner +
   bucket entry), never by a live site: it never 404s an existing lake,
   purges the bucket with its data, releases the allocation, and keeps
-  the step-up gate (spec ac246, ac247).
+  the step-up gate (§8; the spec's delete_lake step-up ACs — the ids
+  ac246/ac247 now belong to the increment-3 anti-injection guardrail
+  below).
 - **User rename**: lake buckets are `storage.buckets` entries, so the
   existing SEC-99 rename carries ownership in the same persisted write
   (ac201); bucket names keep the old username, the registry is truth.
@@ -286,6 +288,292 @@ supplies it in the conversation or acts in the panel.
 `lake_restore`, `lake_expire`, `lake_quota_exceeded`,
 `lake_access_denied` — actor, target `<owner>/<site>`, source
 (`mcp` | `panel` | `rest` | `admin`); never a credential, value or row.
+
+## Amendment 2026-12-15 — S3 credentials on the agent query path (owner decision)
+
+Increment 3 showed that the query uid cannot work without the app's S3
+key: rows beyond data inlining live as Parquet in the lake bucket, and
+even an `UPDATE` writes a new Parquet file. Without the key, `lake_query`
+sees only inlined rows and most `lake_execute` writes fail.
+
+Decision (owner, 2026-12-15): the query process receives the app's S3 key
+as a temporary in-process DuckDB secret, sent on the exec's stdin (never
+argv, env or a file the query uid can read). §5 changes accordingly: the
+query uid still cannot read `/run/secrets/*`, but the key is present in
+the memory of the duckdb process that runs the agent's statement.
+
+Why it is acceptable: the caller is the owner's own agent, acting with
+the owner's rights, and every MCP call is approved by the owner; the key
+opens only this app's buckets, which the same tools already read and
+write. The residual threat is prompt injection through visitor-written
+rows that steers the agent into printing the key. Three layers stand
+against it: (1) the statement classifier refuses every secret or setting
+reader (`duckdb_secrets()`, `which_secret()`, `duckdb_settings()`,
+`current_setting('s3_…')`, `getenv()`, SECRET statements, file and URL
+readers); (2) every result and error is sealed before it leaves the
+platform — the app's own key id and secret in every derived form
+(lowercase, hex, base64, reversed, separators stripped), any
+credential-shaped string (a `GK`+hex key id, a 64-hex secret, and in
+error text the truncated fragments duckdb echoes there) is replaced
+with `[redacted]` and the result carries `redacted: true` (spec ac246);
+(3) instruction-shaped row text is flagged, never hidden — rows are
+returned unchanged with `injection_suspects` (pattern ids from a pinned
+table) and a spotlit `text_render` (spec ac247).
+
+Follow-up (not in this increment): a throwaway Garage key per statement,
+created for the app's bucket and deleted right after, so a leaked key is
+dead within seconds.
+
+## Amendment 2026-12-16 — engine lockdown + allow-list hardening (increment 3, review round 3)
+
+Two independent adversarial reviews of the increment-3 agent surface
+(a Sonnet red-team with payloads verified against the pinned duckdb
+1.5.0, and a static DeepSeek pass) found bypasses of the classifier-only
+defense: replacement-scan file reads through string literals and quoted
+identifiers in table positions (`FROM '/etc/passw[.csv?d]'`,
+`FROM "https://evil.example/x.csv"`), a function-call bypass after the
+ON/IN/EXISTS keywords (`ON getenv('HOME')`, `IN main.getenv(...)`),
+a too-wide `ALTER TABLE` (any verb classed as Ddl), unbalanced
+parentheses, and `SHOW` inside a subquery.
+
+Decision: two nets, engine first.
+
+1. ENGINE LOCKDOWN (primary): the exec preamble (`vps::lake_exec_script`)
+   now emits, after the ATTACH and before `SET lock_configuration=true;`,
+   `SET allowed_directories=['/lake/', '/tmp/', 's3://<the app's own lake
+   bucket>/'];` then `SET enable_external_access=false;`. With external
+   access off, duckdb only opens paths under the allowed directories: the
+   sqlite catalog and its WAL side files under /lake/, the exec workdir
+   /tmp/ (duckdb's temp/spill directory), and the app's own lake bucket in
+   S3. Every other local file, other bucket, URL and glob replacement scan
+   is refused by duckdb itself. `disabled_filesystems` stays OFF (it broke
+   every DuckLake commit — the catalog commit goes through
+   LocalFileSystem); the lockdown pair does not. The real e2e
+   (ac223/ac225/ac228) is the arbiter that commits and S3 reads still work
+   under the pair; the tail order is unit-pinned (ATTACH <
+   allowed_directories < enable_external_access < lock_configuration <
+   user statement).
+2. CLASSIFIER (second net, `src/lake_sql.rs`): the keyword-paren skip now
+   applies only to a real table-name column list (`INSERT INTO <name>(`,
+   `CREATE TABLE|VIEW <name>(`); a word followed by `(` after any other
+   keyword is a call and the deny-list runs first on every call. Every
+   string literal and quoted identifier is scanned for a path/glob/URL
+   shape anywhere (`/`, `..`, `://`, a glob char with a `.`, an
+   extension-looking suffix), and a string literal in any table position is
+   refused outright. `ALTER TABLE` is Ddl only for ADD/RENAME (DROP stays
+   Drop-class, anything else Forbidden); unbalanced parentheses are
+   refused; SHOW/DESCRIBE/SUMMARIZE/PRAGMA/PIVOT/... are refused anywhere,
+   including subqueries; keyword paren forms (LIMIT (...), ROW(...)) name
+   the keyword in the refusal. The exec path also hardened: `.bail on`
+   first in the preamble, non-empty stderr is a failure, the script builder
+   re-asserts the dot-command invariant, and the ssh exec runs under a
+   host-side wall-clock with keepalive probes.
+
+## Amendment 2026-12-17 — round-4 hardening of the classifier and exec path (increment 3, review round 2 reports)
+
+The second adversarial round (a Sonnet red-team whose payloads were run
+against the pinned duckdb 1.5.0 with a local DuckLake extension and sqlite
+catalog, plus a static DeepSeek pass) found four bypass classes of the
+round-3 classifier and one over-refusal class. The engine lockdown above
+stays the primary net for files/URLs (verified); the classifier is the
+second net and must stop what the engine cannot — functions that act
+inside the allowed lake (`expire_snapshots`, `cleanup_old_files`,
+`query()`, `range()` DoS, metadata-catalog writes, Drop-class) — without
+refusing ordinary agent SQL.
+
+- N1 (HIGH): zero-width/format characters (U+200B, U+2060, U+FEFF,
+  U+00A0) between a function name and `(` are token separators for duckdb
+  but not for the classifier's lexer, so `repeat<ZWSP>('A',20)`,
+  `range<ZWSP>(3)`, `duckdb_secrets<ZWSP>()`, `query<ZWSP>('...')` and
+  `ducklake_expire_snapshots<ZWSP>(...)` all classified as Select and ran
+  under the lockdown. Decision: any non-ASCII character outside a string
+  literal or quoted identifier (comments are blanked first) is refused
+  naming its code point; any ASCII control char other than tab/CR/LF
+  outside literals likewise. Unicode inside literals and quoted
+  identifiers remains byte-exact data; a quoted identifier used as a call
+  name (`"repeat"(`) is still checked as a call.
+- N2 (HIGH) / DS11: writes to the DuckLake metadata catalog —
+  `DELETE FROM __ducklake_metadata_lake.ducklake_snapshot` (also the quoted
+  `"__ducklake_metadata_lake".main.` form), `UPDATE ... SET end_snapshot`,
+  `INSERT INTO lake.ducklake_data_file(...)` — bricked the lake
+  ("No snapshot found") and bypassed the Drop step-up. Decision: any
+  identifier (Word or Quoted, any qualification part, case-insensitive)
+  starting with `__ducklake` or `ducklake_` is refused in any position,
+  reads and writes alike; the catalog is only ever touched through the
+  ATTACH.
+- N3 / DS8 (MEDIUM, over-refusal): with the engine lockdown in place, the
+  path/glob/URL literal rules were scoped to TABLE position only (a string
+  literal there is refused outright; a quoted identifier there must not
+  carry a path shape) — everywhere else a literal is plain data
+  ('bob@example.com', '1.25', '12/31/2026', 'text/plain', '%d/%m/%Y' are
+  accepted). Type names followed by `(` in a type position (DECIMAL(10,2)
+  in a column definition, `cast(x AS decimal(10,2))`, `x::varchar(10)`),
+  clause/operator keywords followed by `(` (THEN/WHEN/ELSE/CASE/LIKE/
+  ILIKE/SIMILAR/BETWEEN/IS/LATERAL, AND/OR/NOT) and the `* EXCLUDE (...)` /
+  `* REPLACE (...)` star modifiers are not calls; `* COLUMNS (...)` stays
+  refused. `from` in `IS [NOT] DISTINCT FROM` and in `substring(x FROM y)`
+  / `extract(x FROM y)` / `trim(... FROM y)` is not a table position;
+  `ALTER TABLE IF EXISTS t ADD|RENAME ...` is Ddl; the anywhere keyword ban
+  dropped the words that cannot start a nested statement inside a single
+  SELECT (LOAD/COPY/USE/BEGIN/COMMIT/ROLLBACK/MERGE/TRANSACTION/SECRET —
+  refused at statement start instead), so a column named `secret` works.
+- N4 / DS9 (LOW): FROM-list table position is no longer lost after
+  ON/USING when a comma or LATERAL/ONLY follows.
+- DS10 / N4 (LOW): `SET temp_directory='/lake/.tmp';` is emitted before the
+  lockdown and `/tmp/` left `allowed_directories` — the code comment that
+  added it said it was there only as duckdb's default temp/spill
+  directory. The real e2e (ac223/ac225/ac228) is the arbiter that spilling
+  and DuckLake commits still work under it; if duckdb needs /tmp for
+  anything else, the entry goes back in.
+- DS5 (partial): the host-side wall-clock around the ssh exec kills only
+  the local ssh client; the in-container `timeout -k` bounds duckdb. The
+  remote lake command is now additionally wrapped in a VPS-side
+  `timeout -k 2 <secs+margin> sh -c '...'` at the same deadline, so a
+  wedged transport cannot leave the podman exec running past it on the
+  VPS either.
+
+## Amendment 2026-12-31 — pass-4 fix of the table-position rule (increment 3, review round 3 reports)
+
+The third adversarial round (a Sonnet red-team whose payloads were run
+against the pinned duckdb 1.5.0, plus a static DeepSeek pass) found that
+the round-4 table-position rule was still TWO passes: `from_depths` was
+built over all tokens first and then read at the END state, so a trailing
+WHERE/ORDER erased the FROM list (string literals and path-shaped quoted
+names in table position were accepted and replacement-scanned —
+`FROM lake.rows, '/lake/../etc/passwd' WHERE true`, the `FROM a: '...'`
+prefix alias, `... ON CASE WHEN ... END, '/lake/x.csv'`) while a closed
+subquery leaked its FROM state and ordinary SQL was refused. Decision:
+ONE forward pass with a per-paren-depth stack (`in_from_list` /
+`expect_table`, pushed on `(`, popped on `)`), clearing words that end
+the FROM list at their own depth (not when/then/else/end/on/using, and
+not when preceded by `.`), and a single `:` after a table-position
+identifier treated as a duckdb prefix alias. Also in this pass: type
+names after `schema.name(` are types (`CREATE TABLE lake.d (a
+DECIMAL(10,2))` is Ddl), `ALTER ... ADD COLUMN IF NOT EXISTS c
+varchar(10)` is a type position, the `ducklake_*` refusal is scoped to
+table position / qualified parts / function names (`__ducklake*` stays
+refused everywhere; a bare `ducklake_id` column is allowed), engine
+introspection views (the sqlite_master family, the duckdb_* views,
+pragma_database_list, information_schema.* except .tables/.columns —
+own-catalog object names only) are refused as table references, and the
+VPS-side timeout wrap runs +2 s over the in-container one with exit 124
+mapped to the friendly timeout refusal. The engine lockdown above stays
+the primary net for files/URLs; the real e2e (ac223/ac225/ac228, ac245)
+is the arbiter.
+
+## Amendment 2026-12-31 — pass-5: exact engine boundary + the reported classifier shapes (increment 3, review round 4 reports)
+
+The fourth adversarial round (a Sonnet red-team whose payloads were run
+against the pinned duckdb 1.5.0, plus a static DeepSeek pass) found that
+the classifier's table-position tracker keeps being bypassed by grammar it
+does not model — parenthesized FROM groups (`FROM (F CROSS JOIN t)`,
+POSITIONAL JOIN, `JOIN (F ...) ON true`, `INSERT ... FROM (F ...)`,
+`FROM ('/lake/x.csv')`), `distinct` used as an alias, `set`/`values` as
+aliases clearing the FROM list, a table named like a string function
+(`INSERT INTO lake.trim (FROM F)`), IF/EXISTS taking the table position,
+and only the first part of a qualified name being checked. Every bypass is
+bounded by the engine lockdown to the app's own /lake dir and own bucket,
+so this pass tightens the ENGINE boundary (primary) and closes the reported
+classifier shapes (secondary).
+
+1. ENGINE (primary): the lockdown is now EXACT. After the ATTACH and
+   before `SET lock_configuration=true;` the preamble emits
+   `SET allowed_paths=['/lake/catalog.ducklake', '/lake/catalog.ducklake-wal',
+   '/lake/catalog.ducklake-journal', '/lake/catalog.ducklake-shm'];` (the
+   sqlite catalog file the ATTACH uses plus its side files — named as
+   exact paths), then
+   `SET allowed_directories=['/lake/.tmp/', 's3://<bucket>/data/'];` (the
+   spill dir and the app's own lake bucket DATA_PATH — the same value the
+   ATTACH's DATA_PATH uses), then `SET enable_external_access=false;`.
+   With external access off, duckdb opens only those exact files and those
+   two directory prefixes: every other file (anywhere, other files under
+   /lake/ included), other buckets and URLs are refused by the engine
+   itself. Verified on duckdb 1.5.0 (INSERT into the attached catalog works;
+   another file in the same dir is refused with "file system operations
+   are disabled by configuration"); the real e2e (ac223/ac225/ac228/ac243)
+   decides that DuckLake commits + S3 reads still work under it. Tail
+   order unit-pinned and pinned by ac248: ATTACH < temp_directory <
+   allowed_paths < allowed_directories < enable_external_access <
+   lock_configuration < user statement.
+2. CLASSIFIER (second net — documented here as BEST-EFFORT over DuckDB
+   grammar, not a proof; the engine boundary above is the real net for
+   files/URLs): the reported shapes are closed — a `(` that is itself in
+   table position keeps the consumed flag (parenthesized FROM groups are
+   table positions; `ON a IN ('x','y')` and `substring(x FROM 1)` still
+   start clean because their `(` is not in table position); `from` is
+   suppressed only for the unquoted Word sequence IS [NOT] DISTINCT FROM
+   (one parenthesized group allowed), never for an alias or quoted
+   `distinct`; `set`/`values` no longer clear the FROM list (legal aliases);
+   the substring/extract/trim FROM exemption no longer applies when the word
+   before the paren is a table name after INTO/TABLE/VIEW or when `from`
+   directly follows the `(`; IF/NOT/EXISTS pass a pending table
+   expectation through to the real object name; every part of a qualified
+   table name gets the literal/path check; every `duckdb_*` / `sqlite_*` /
+   `pragma_*` table reference is refused by prefix
+   (information_schema.tables/.columns stay allowed — own-catalog object
+   names only; the __ducklake_metadata_* names they list are refused by name
+   in any position). `ALTER TABLE ... ADD c varchar(10)` (COLUMN omitted)
+   is Ddl; one timeout text covers both deadlines (in-container and
+   host-side wall-clock).
+
+## Amendment 2026-12-31 — pass-6: allowed_directories does not confine s3 URLs; the URL-literal refusal is the control (increment 3, review round 5 reports)
+
+The fifth adversarial round (a Sonnet red-team whose payloads were RUN
+against the pinned duckdb 1.5.0 with a fake S3 on 127.0.0.1, plus a static
+DeepSeek pass) established, at the engine level:
+
+- the `s3` entry of `allowed_directories` is only a TEXTUAL PREFIX check:
+  a query parameter overrides the endpoint
+  (`s3://bkt/data/a.csv?s3_endpoint=HOST:PORT` sends the request to any
+  host and returns its response; `s3_url_style` and the credential
+  parameters are accepted the same way), and dot segments are normalised
+  on the wire AFTER the check (`s3://bkt/data/../../other/x.csv` sends
+  `GET /other/x.csv`; COPY to `s3://bkt/data/../planted.csv` sends
+  `PUT /bkt/planted.csv`). So `allowed_directories` does NOT confine s3
+  URLs to the own bucket `data/` prefix. (SigV4 signs the NON-normalised
+  path, so real Garage should 403 the `..` cross-bucket form — inferred,
+  not run against Garage; app networks are `--internal`, so residual reach
+  is the oi-garage network (incl. other ports), not the internet.)
+- the classifier had an end-to-end bypass on top (HIGH-2):
+  `INSERT INTO lake.s AS trim (SELECT * FROM 's3://bkt/data/../../other/x.csv?s3_endpoint=...')`
+  was accepted and executed — `from_in_fn_call` treated `AS trim (` as a
+  function call, so the inner FROM was not seen as a table position (also
+  with substring/extract/date_part as the alias, a quoted-identifier URL,
+  and as a comma join).
+
+Decisions this pass:
+
+1. CLASSIFIER (the control for s3 URLs): ANY string literal or quoted
+   identifier, in ANY position, whose content contains (case-insensitive)
+   `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://`, `r2://`, `az://`,
+   `abfss://`, `hf://`, `http://`, `https://`, `/lake/` or `s3_endpoint`
+   is refused — DuckDB only opens remote/lake storage through a constant
+   literal table reference or a table function; table functions are refused
+   in table position and file/URL table functions are not allow-listed;
+   computed values never become paths through plain SQL (subquery, CTE,
+   view, column) — verified on duckdb 1.5.0 — and table-position tracking
+   is best-effort. This intentionally
+   refuses URL-shaped DATA too: an agent storing 'https://example.com' as
+   a value must use a different representation or ask the owner (the
+   refusal message and the tool descriptions say so).
+2. CLASSIFIER (root cause of HIGH-2): the substring/extract/date_part/trim
+   FROM exemption no longer applies when the word before the function name
+   is `as` (an ALIAS — the `(` then opens a parenthesized source query)
+   or when the `(` is followed by select/with/values/from (a subquery).
+   The redundant `table_arg` clause inside the exemption walk was dropped
+   (a `from` inside a table/DDL argument list always directly follows the
+   `(`, which the next-token check already refuses).
+3. CLASSIFIER (regression fix): a `(` in table position followed by
+   VALUES/SELECT/WITH/FROM opens a subquery and pushes a clean scope, so
+   `SELECT * FROM (VALUES (1,'a'),(2,'b')) v` is accepted again; only a
+   `(` in table position NOT followed by those keywords is a join-tree
+   group (the round-4 A1 forms stay refused).
+4. ENGINE (unchanged, and now documented as NOT confining s3 URLs): the
+   preamble still emits `allowed_paths` = the exact catalog files,
+   `allowed_directories` = ['/lake/.tmp/', 's3://<bucket>/data/'],
+   `enable_external_access=false`. Residual reach of a URL literal that
+   somehow still reached the engine is bounded by the app's `--internal`
+   network (oi-garage only) and Garage SigV4 path signing.
 
 ## Alternatives
 
