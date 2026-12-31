@@ -25,13 +25,22 @@
 
 use anyhow::{anyhow, Result};
 
-/// sha256 of the pinned litestream binary (spike: v0.5.20, official
-/// release). The coordinator sets the real value; until then the
-/// placeholder below matches no file and every lake deploy is refused.
-pub const LITESTREAM_SHA256: &str = "0ca229bea9eded73f715375a2785041e4a5d588860a12c44dd5a0901bcfe5e8c";
+/// sha256 of the pinned litestream binary (v0.5.21, official release —
+/// 2026-12-31 security bump: CVE-2026-97044 fixed; go-jose
+/// CVE-2026-116587 still open upstream, impact low here: litestream
+/// only ever talks to the S3 endpoint). The coordinator sets the real
+/// value; until then the placeholder below matches no file and every
+/// lake deploy is refused. Keep identical to LITESTREAM_SHA256 in
+/// deploy/install.sh.
+pub const LITESTREAM_SHA256: &str = "acd166111abbe570617208bf6e5e5a18d41d804e4b29ad0608e8cf0c84430a58";
 
-/// sha256 of the pinned duckdb CLI binary (spike: v1.5.0, official
-/// release). The coordinator sets the real value.
+/// sha256 of the pinned duckdb CLI binary (v1.5.0, official release).
+/// Stays on 1.5.0 on purpose (2026-12-31 audit): the 1.5.x patch line
+/// ships a DuckLake extension that requires catalog format 1.0 and refuses
+/// a 0.4 catalog without AUTOMATIC_MIGRATION — once migrated, an app still
+/// on duckdb 1.5.0 can no longer read its own catalog. A bump needs its own
+/// story (migration + app images in lockstep). Keep identical to
+/// DUCKDB_SHA256 in deploy/install.sh.
 pub const DUCKDB_SHA256: &str = "d4aedabf9277fc1be1d7502a2210d3a9582d9e703352aead50eb307162e4295d";
 
 /// sha256 of the pinned sqlite3 binary used for the WAL flip. The

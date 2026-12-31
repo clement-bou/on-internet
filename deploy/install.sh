@@ -61,9 +61,9 @@ LAKE_RUNTIME_DIR=$(sed -n 's/^  lake_runtime_dir: *//p' "$CONFIG" | head -1 | tr
 # Two pins per tool: the downloaded archive (checked before unpacking) and
 # the installed binary (the server checks these at every lake deploy; keep
 # them equal to src/lake_runtime.rs).
-LITESTREAM_URL=https://github.com/benbjohnson/litestream/releases/download/v0.5.20/litestream-0.5.20-linux-x86_64.tar.gz
-LITESTREAM_ARCHIVE_SHA256=4e1688865b0b3e064de9ca3c6b4145389c4835b05c416e584f034b9c3bf424f6
-LITESTREAM_SHA256=0ca229bea9eded73f715375a2785041e4a5d588860a12c44dd5a0901bcfe5e8c
+LITESTREAM_URL=https://github.com/benbjohnson/litestream/releases/download/v0.5.21/litestream-0.5.21-linux-x86_64.tar.gz
+LITESTREAM_ARCHIVE_SHA256=c6bf22d41d4d33a1b7bdcab72babba74f412d20b3404ac4079dd32902c914cb6
+LITESTREAM_SHA256=acd166111abbe570617208bf6e5e5a18d41d804e4b29ad0608e8cf0c84430a58
 DUCKDB_URL=https://github.com/duckdb/duckdb/releases/download/v1.5.0/duckdb_cli-linux-amd64.zip
 DUCKDB_ARCHIVE_SHA256=179a481edf048dd1fef0f097d66933b4b5f5a5737d4034c645e415ec722c0292
 DUCKDB_SHA256=d4aedabf9277fc1be1d7502a2210d3a9582d9e703352aead50eb307162e4295d
@@ -106,7 +106,7 @@ lake_verify() { # <file> <sha256>
 
 mkdir -p "$LAKE_RUNTIME_DIR"
 
-# litestream v0.5.20 (linux amd64 tarball): the replication daemon.
+# litestream v0.5.21 (linux amd64 tarball): the replication daemon.
 lake_fetch "$LITESTREAM_URL" "$lake_tmp/litestream.tar.gz"
 lake_verify "$lake_tmp/litestream.tar.gz" "$LITESTREAM_ARCHIVE_SHA256"
 tar -xzf "$lake_tmp/litestream.tar.gz" -C "$lake_tmp"
