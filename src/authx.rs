@@ -97,6 +97,15 @@ impl AuthToken {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthUser {
     pub name: String,
+    /// E7-S1b (ac290, #152): immutable internal account id, minted ONCE
+    /// by the single constructor in module userid at every creation site
+    /// and backfilled at boot (ac291) before the listener binds. None
+    /// only on a pre-S1b config not yet backfilled. NEVER returned by
+    /// any API/MCP/UI — apps only ever see the pairwise derivation
+    /// (ac296). Rename and role change keep it (ac295); a recreated name
+    /// gets a FRESH id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<crate::userid::UserId>,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -179,6 +188,26 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 /// Session secret: never falls back to an empty string (fail-closed).
 pub fn session_secret(cfg: &crate::store::Config) -> Option<String> {
     cfg.auth.session_secret.clone().filter(|s| !s.is_empty())
+}
+
+/// E7-S1b (ac292, #152): the pairwise key is well-formed only as 64
+/// lowercase hex chars — the format generated at boot (32 random
+/// bytes hex, the deploy/install.sh `openssl rand -hex 32` pattern).
+pub fn is_valid_pairwise_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The platform pairwise key, only when present and well-formed.
+/// Missing, empty or malformed -> None (fail closed: no identity is
+/// derived, ac292). Never exposed by any API/MCP/log — read from the
+/// config (0600) only.
+// Used by the S1c emission path (and unit tests) — not yet by a handler.
+#[allow(dead_code)]
+pub fn pairwise_key(cfg: &crate::store::Config) -> Option<String> {
+    cfg.auth
+        .pairwise_key
+        .clone()
+        .filter(|k| is_valid_pairwise_key(k))
 }
 
 /// Strict email validation (invites, resets, grants): no
@@ -475,35 +504,173 @@ impl Identity {
     }
 }
 
-/// Resolves ONLY an `Authorization: Bearer <token>` header into an
-/// Identity (no cookie fallback). Used by the internal endpoint
-/// /auth/site-access-bearer: the apps' MCP endpoints require a
-/// token, never a browser session (ADR-0013).
-pub fn identity_from_bearer(
+/// E7-S1b (ac294, #152): the credential kind a resolution used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityVia {
+    /// Server session, or a legacy HMAC cookie.
+    Session,
+    /// Agent token in `tokens[]` without a client_id (UI-created), or a
+    /// legacy `token_hash` credential.
+    Token,
+    /// A stored token carrying an OAuth `client_id` (src/oauth.rs).
+    Oauth,
+}
+
+/// E7-S1b (ac294, #152): the single credential resolution —
+/// (internal id, name, role, via, token name). Both internal auth
+/// endpoints (/auth/site-access and /auth/site-access-bearer) call
+/// [`resolve_identity_and_context`] and their access decision (and, in
+/// S1c, the emitted identity headers) is driven by its result.
+#[derive(Debug, Clone)]
+pub struct ResolvedIdentity {
+    pub user_id: crate::userid::UserId,
+    pub name: String,
+    pub role: String,
+    pub via: IdentityVia,
+    pub token_name: Option<String>,
+}
+
+/// ac294 fail-closed core: a must_change_password account (#21) or an
+/// account without an internal id yet (pre-backfill) resolves to NO
+/// identity. The id lookup reads cfg.auth.users by the RESOLVED name
+/// only (ac298) — never by anything taken from the request.
+fn resolved_from_user(
+    cfg: &crate::store::Config,
+    user: &AuthUser,
+    via: IdentityVia,
+    token_name: Option<String>,
+) -> Option<ResolvedIdentity> {
+    if user.must_change_password {
+        return None;
+    }
+    let user_id = user.user_id.clone()?;
+    Some(ResolvedIdentity {
+        user_id,
+        name: user.name.clone(),
+        role: user.role.clone(),
+        via,
+        token_name,
+    })
+}
+
+/// E7-S1b (ac294, #152): ONE resolution of the request credential.
+/// Precedence: Bearer first — a valid SCOPED token yields NO account
+/// identity (even with a valid cookie present: no fallback); a valid
+/// account token resolves via=oauth when it carries a client_id, else
+/// via=token with its name; a legacy `token_hash` credential resolves
+/// via=token with NO token name; an INVALID or non-matching Bearer plus
+/// a valid cookie falls back to the cookie (via=session — the former
+/// `identity_from_bearer` + extractor behavior, src/authx.rs:604-675).
+/// Then the cookie: server sessions, then legacy HMAC cookies (every
+/// homonymous cookie value is tried). Anonymous -> None.
+/// Both /auth/site-access endpoints are exempt from the namespace gate
+/// (nsorigin::is_exempt_path), so no namespace check runs here.
+pub fn resolve_identity_and_context(
     state: &crate::store::AppState,
     headers: &axum::http::HeaderMap,
-) -> Option<Identity> {
-    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
-    let token = value.strip_prefix("Bearer ")?;
-    let hash = hash_token(token);
-    let now = now_epoch();
-    let mut cfg = state.cfg.write().expect("lock config");
-    for user in &mut cfg.auth.users {
-        if let Some(tok) = user.tokens.iter_mut().find(|t| {
-            t.token_hash == hash
-                && t.scope.is_none() // scoped tokens are not identities
-                && t.expires_at.map(|e| e > now).unwrap_or(false)
-        }) {
-            if tok.last_used_at.map(|t| now - t > 3600).unwrap_or(true) {
-                tok.last_used_at = Some(now);
+) -> Option<ResolvedIdentity> {
+    // 1) Bearer: agent tokens (tokens[] + legacy token_hash). The WRITE
+    //    lock carries the last_used_at refresh, as the extractor did.
+    if let Some(value) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(token) = value.strip_prefix("Bearer ") {
+            let hash = hash_token(token);
+            let now = now_epoch();
+            // (resolved name, via, token name) of the matching credential.
+            let mut matched: Option<(String, IdentityVia, Option<String>)> = None;
+            let mut scoped = false;
+            {
+                let mut cfg = state.cfg.write().expect("lock config");
+                for user in &mut cfg.auth.users {
+                    if let Some(tok) = user.tokens.iter_mut().find(|t| t.token_hash == hash) {
+                        if tok.scope.is_some() {
+                            // Scoped share token: never an account
+                            // identity, and NO cookie fallback (ac294).
+                            scoped = true;
+                            break;
+                        }
+                        if tok.expires_at.map(|e| e > now).unwrap_or(false) {
+                            if tok.last_used_at.map(|t| now - t > 3600).unwrap_or(true) {
+                                tok.last_used_at = Some(now);
+                            }
+                            let via = if tok.client_id.is_some() {
+                                IdentityVia::Oauth
+                            } else {
+                                IdentityVia::Token
+                            };
+                            matched = Some((user.name.clone(), via, Some(tok.name.clone())));
+                        }
+                        break;
+                    }
+                    if user.token_hash.as_deref() == Some(hash.as_str()) {
+                        // Legacy single token: via=token, NO token name.
+                        matched = Some((user.name.clone(), IdentityVia::Token, None));
+                        break;
+                    }
+                }
             }
-            return Some(Identity {
-                name: user.name.clone(),
-                role: user.role.clone(),
-            });
+            if scoped {
+                return None;
+            }
+            if let Some((name, via, token_name)) = matched {
+                let cfg = state.cfg.read().expect("lock config");
+                let user = cfg.auth.users.iter().find(|u| u.name == name)?;
+                return resolved_from_user(&cfg, user, via, token_name);
+            }
+            // Invalid/non-matching Bearer: fall through to the cookie.
+        }
+    }
+    // 2) Cookie fallback: server sessions, then legacy HMAC cookies.
+    if let Some(value) = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let candidates = session_cookie_values(value);
+        for token in &candidates {
+            if let Some(session) = crate::sessions::lookup(state, token) {
+                let cfg = state.cfg.read().expect("lock config");
+                if let Some(user) = cfg.auth.users.iter().find(|u| u.name == session.user) {
+                    return resolved_from_user(&cfg, user, IdentityVia::Session, None);
+                }
+            }
+        }
+        for token in &candidates {
+            let cfg = state.cfg.read().expect("lock config");
+            if let Some(secret) = session_secret(&cfg) {
+                if let Some((purpose, user_name)) = verify_token(&secret, token) {
+                    if purpose == "session" {
+                        if let Some(user) = cfg.auth.users.iter().find(|u| u.name == user_name) {
+                            return resolved_from_user(&cfg, user, IdentityVia::Session, None);
+                        }
+                    }
+                }
+            }
         }
     }
     None
+}
+
+/// E7-S1b (ac297/ac298, #152): the owner half of the pairwise id is
+/// `meta.owner` (Option, src/access.rs) resolved to the owner's
+/// internal id from cfg.auth.users — by NAME only. When meta.owner is
+/// absent or the owner record is missing -> None (fail closed: no
+/// identity is emitted).
+// Used by the S1c emission path (and unit tests) — not yet by a handler.
+#[allow(dead_code)]
+pub fn owner_id_of(
+    cfg: &crate::store::Config,
+    meta_owner: Option<&str>,
+) -> Option<crate::userid::UserId> {
+    let owner = meta_owner?;
+    cfg
+        .auth
+        .users
+        .iter()
+        .find(|u| u.name == owner)?
+        .user_id
+        .clone()
 }
 
 /// True if the Authorization header holds a valid SCOPED token that
@@ -1093,5 +1260,143 @@ mod tests {
         // Expired: rejected.
         let expired = sign_token(secret, "invite", "clement", -1);
         assert!(verify_token(secret, &expired).is_none());
+    }
+
+    // ---------- E7-S1b (#152, ac292/ac294/ac297) ----------
+
+    /// Builds a real AppState in a temp dir (config_path + sessions file
+    /// live there). Users are built by DESERIALIZATION, never by a
+    /// literal, so the ac290 ratchet over the AuthUser sites stays exact.
+    fn s1b_state(auth_users_yaml: &str) -> crate::store::AppState {
+        let dir = std::env::temp_dir().join(format!("oi-authx-s1b-{}", generate_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_yaml = format!(
+            "server:\n  listen: 127.0.0.1:0\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\nauth:\n  session_secret: {}\n  users:\n{auth_users_yaml}",
+            generate_token()
+        );
+        let cfg: crate::store::Config = serde_yaml::from_str(&cfg_yaml).unwrap();
+        crate::store::AppState {
+            cfg: std::sync::Arc::new(std::sync::RwLock::new(cfg)),
+            config_path: dir.join("config.yaml").display().to_string(),
+            sessions: std::sync::Arc::new(std::sync::RwLock::new(crate::sessions::SessionFile::default())),
+            audit: std::sync::Arc::new(crate::audit::AuditLog::default()),
+        }
+    }
+
+    fn s1b_headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn s1b_users_yaml() -> String {
+        let agent_hash = hash_token("agent-tok");
+        let oauth_hash = hash_token("oauth-tok");
+        let legacy_hash = hash_token("legacy-tok");
+        let flagged_hash = hash_token("flagged-tok");
+        let scoped_hash = hash_token("scoped-tok");
+        let expired_hash = hash_token("expired-tok");
+        let noid_hash = hash_token("noid-tok");
+        let future = now_epoch() + 3600;
+        format!(
+            "    - name: mia\n      role: user\n      user_id: u_aaaaaaaaaaaaaaaaaaaaaaaaaa\n      tokens:\n        - {{ name: agent, token_hash: \"{agent_hash}\", expires_at: {future} }}\n        - {{ name: oauth, token_hash: \"{oauth_hash}\", expires_at: {future}, client_id: \"cc-xyz\" }}\n        - {{ name: scoped, token_hash: \"{scoped_hash}\", expires_at: {future}, scope: \"site#mia#todo#x@y.z#api\" }}\n        - {{ name: expired, token_hash: \"{expired_hash}\", expires_at: 1 }}\n    - name: legacy\n      role: user\n      user_id: u_bbbbbbbbbbbbbbbbbbbbbbbbbb\n      token_hash: \"{legacy_hash}\"\n    - name: flagged\n      role: user\n      user_id: u_cccccccccccccccccccccccccc\n      must_change_password: true\n      tokens:\n        - {{ name: ftok, token_hash: \"{flagged_hash}\", expires_at: {future} }}\n    - name: noid\n      role: user\n      tokens:\n        - {{ name: ntok, token_hash: \"{noid_hash}\", expires_at: {future} }}\n"
+        )
+    }
+
+    /// ac294: the full resolution matrix — session, agent token, oauth
+    /// token, legacy token_hash, scoped token (no identity even with a
+    /// valid cookie), invalid bearer + valid cookie fallback, expired
+    /// token fallback, must_change_password and missing id fail closed,
+    /// anonymous.
+    #[test]
+    fn ac294_resolve_identity_and_context_matrix() {
+        let state = s1b_state(&s1b_users_yaml());
+        let mia_session = crate::sessions::create(&state, "mia", None).expect("session").id;
+        let cookie = format!("{SESSION_COOKIE}={mia_session}");
+        let bearer = |t: &str| {
+            let v = format!("Bearer {t}");
+            s1b_headers(&[("authorization", v.as_str())])
+        };
+        let cookie_h = s1b_headers(&[("cookie", cookie.as_str())]);
+        let both = s1b_headers(&[("authorization", "Bearer nope"), ("cookie", cookie.as_str())]);
+
+        // session
+        let r = resolve_identity_and_context(&state, &cookie_h).expect("session identity");
+        assert_eq!(r.name, "mia");
+        assert_eq!(r.role, "user");
+        assert_eq!(r.via, IdentityVia::Session);
+        assert_eq!(r.token_name, None);
+        assert_eq!(r.user_id.as_str(), "u_aaaaaaaaaaaaaaaaaaaaaaaaaa");
+        // agent token
+        let r = resolve_identity_and_context(&state, &bearer("agent-tok")).unwrap();
+        assert_eq!((r.name.as_str(), r.via, r.token_name.as_deref()), ("mia", IdentityVia::Token, Some("agent")));
+        // oauth token (client_id set)
+        let r = resolve_identity_and_context(&state, &bearer("oauth-tok")).unwrap();
+        assert_eq!((r.name.as_str(), r.via, r.token_name.as_deref()), ("mia", IdentityVia::Oauth, Some("oauth")));
+        // legacy token_hash: via=token, NO token name
+        let r = resolve_identity_and_context(&state, &bearer("legacy-tok")).unwrap();
+        assert_eq!((r.name.as_str(), r.via, r.token_name), ("legacy", IdentityVia::Token, None));
+        // scoped bearer: NO identity even with a valid cookie present
+        let scoped_with_cookie = s1b_headers(&[("authorization", "Bearer scoped-tok"), ("cookie", cookie.as_str())]);
+        assert!(resolve_identity_and_context(&state, &bearer("scoped-tok")).is_none(), "scoped alone");
+        assert!(resolve_identity_and_context(&state, &scoped_with_cookie).is_none(), "scoped + valid cookie: still none");
+        // invalid bearer + valid cookie -> cookie fallback (via=session)
+        let r = resolve_identity_and_context(&state, &both).expect("fallback");
+        assert_eq!(r.via, IdentityVia::Session);
+        assert_eq!(r.name, "mia");
+        // expired token + no cookie -> none; expired + cookie -> session
+        assert!(resolve_identity_and_context(&state, &bearer("expired-tok")).is_none());
+        let exp_both = s1b_headers(&[("authorization", "Bearer expired-tok"), ("cookie", cookie.as_str())]);
+        assert_eq!(resolve_identity_and_context(&state, &exp_both).unwrap().via, IdentityVia::Session);
+        // must_change_password -> NO identity (token and cookie alike)
+        assert!(resolve_identity_and_context(&state, &bearer("flagged-tok")).is_none());
+        let flagged_session = crate::sessions::create(&state, "flagged", None).unwrap().id;
+        let flagged_cookie = s1b_headers(&[("cookie", format!("{SESSION_COOKIE}={flagged_session}").as_str())]);
+        assert!(resolve_identity_and_context(&state, &flagged_cookie).is_none());
+        // account without an internal id (pre-backfill) -> NO identity
+        assert!(resolve_identity_and_context(&state, &bearer("noid-tok")).is_none());
+        // anonymous -> None
+        assert!(resolve_identity_and_context(&state, &s1b_headers(&[])).is_none());
+        assert!(resolve_identity_and_context(&state, &s1b_headers(&[("authorization", "Bearer unknown")])).is_none());
+    }
+
+    /// ac292: the pairwise key accessor fails closed on missing, empty
+    /// or malformed values; a boot-generated 64-hex key is accepted.
+    #[test]
+    fn ac292_pairwise_key_fail_closed() {
+        let mut state = s1b_state(&s1b_users_yaml());
+        {
+            let cfg = state.cfg.read().unwrap();
+            assert!(pairwise_key(&cfg).is_none(), "absent key -> None");
+        }
+        for bad in ["", "abcd", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"] {
+            state.cfg.write().unwrap().auth.pairwise_key = Some(bad.to_string());
+            assert!(pairwise_key(&state.cfg.read().unwrap()).is_none(), "key {bad:?} -> None");
+            assert!(!is_valid_pairwise_key(bad));
+        }
+        let good = generate_token();
+        state.cfg.write().unwrap().auth.pairwise_key = Some(good.clone());
+        assert_eq!(pairwise_key(&state.cfg.read().unwrap()).as_deref(), Some(good.as_str()));
+        assert!(is_valid_pairwise_key(&good));
+    }
+
+    /// ac297/ac298: the owner half is meta.owner resolved BY NAME to the
+    /// owner's internal id; absent owner or missing record -> None.
+    #[test]
+    fn ac297_owner_id_of_meta_owner() {
+        let state = s1b_state(&s1b_users_yaml());
+        let cfg = state.cfg.read().unwrap();
+        assert_eq!(
+            owner_id_of(&cfg, Some("mia")).map(|i| i.as_str().to_string()),
+            Some("u_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())
+        );
+        assert!(owner_id_of(&cfg, None).is_none(), "absent meta.owner -> None");
+        assert!(owner_id_of(&cfg, Some("ghost")).is_none(), "missing owner record -> None");
+        assert!(owner_id_of(&cfg, Some("noid")).is_none(), "owner without an id -> None");
     }
 }

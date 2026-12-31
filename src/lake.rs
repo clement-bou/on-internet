@@ -1205,6 +1205,7 @@ mod tests {
         let mut c = cfg();
         c.auth.users.push(crate::authx::AuthUser {
             name: "mia".into(),
+            user_id: Some(crate::userid::UserId::mint()),
             email: None,
             role: role.into(),
             password_hash: None,

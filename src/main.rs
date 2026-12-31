@@ -23,6 +23,7 @@ mod secrets;
 mod sessions;
 mod storage;
 mod store;
+mod userid;
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -144,6 +145,9 @@ async fn main() -> Result<()> {
             };
             c.auth.users.push(authx::AuthUser {
                 name: "admin".to_string(),
+                // E7-S1b (ac290, #152): the internal id is minted by the
+                // ONE constructor at every creation site.
+                user_id: Some(userid::UserId::mint()),
                 email: None,
                 role: authx::ROLE_ADMIN.to_string(),
                 password_hash: (!password_hash.is_empty()).then_some(password_hash),
@@ -240,8 +244,18 @@ async fn main() -> Result<()> {
         );
         std::process::exit(1);
     }
-    if c.auth.session_secret.is_none() {
+        if c.auth.session_secret.is_none() {
             c.auth.session_secret = Some(authx::generate_token());
+            changed = true;
+        }
+        // E7-S1b (ac291/ac292, #152): backfill a stable internal id for
+        // every pre-existing account and generate the pairwise key when
+        // missing — idempotent, under THIS write lock, BEFORE the
+        // listener binds (TcpListener::bind below). The persist is
+        // ATOMIC (tmp 0600 in the same dir + fsync + rename) and a
+        // failure ABORTS the boot (`?`): the platform never serves
+        // with unpersisted ids.
+        if store::backfill_stable_ids_and_pairwise_key(&mut c) {
             changed = true;
         }
         if changed {

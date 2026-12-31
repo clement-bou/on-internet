@@ -803,3 +803,120 @@ mod sec_batch2_ratchet {
         assert!(!super::name_owns_leftovers(&cfg, "other"), "other names clean");
     }
 }
+
+/// E7-S1b (ac290, #152): ratchet over the account creation sites. The
+/// internal id is minted by ONE constructor (userid::UserId::mint —
+/// compiler-enforced: the newtype's inner field is private, so only
+/// that module can build an id, and a struct-update syntax can only
+/// copy an existing one). This TEXT layer walks EVERY .rs file under
+/// CARGO_MANIFEST_DIR/src recursively at test time (std::fs, not
+/// include_str!) and fails the build if an AuthUser construction
+/// literal appears in a file outside the allowlist below, if an
+/// allowlisted file's literal or mint count drifts, or if a
+/// user_id-None assignment appears outside the cfg(test) helpers of
+/// userid.rs / store.rs. The needles are concat-built so this
+/// module's own source is never counted.
+#[cfg(test)]
+mod e7s1b_ratchet {
+    /// (path under src/, expected construction-literal count, expected
+    /// mint-call count). store.rs carries two literals (the
+    /// cfg(test) helper's return-type signature + its literal) and two
+    /// mints (the helper + the boot backfill in
+    /// backfill_stable_ids_and_pairwise_key); authx.rs carries the
+    /// struct definition itself (no mint).
+    const ALLOWLIST: &[(&str, usize, usize)] = &[
+        ("authx.rs", 1, 0),
+        ("main.rs", 1, 1),
+        ("api/users.rs", 1, 1),
+        ("api/auth_routes.rs", 3, 3),
+        ("mcp.rs", 1, 1),
+        ("store.rs", 2, 2),
+        ("lake.rs", 1, 1),
+        ("storage.rs", 1, 1),
+    ];
+
+    fn count(hay: &str, needle: &str) -> usize {
+        hay.match_indices(needle).count()
+    }
+
+    /// Recursively collect every .rs file under `dir`.
+    fn walk_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk_rs(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn authuser_literals_stay_on_the_allowlist_and_mint_their_id() {
+        // needles concat-built: this file's own source must not match them
+        let lit_space = ["AuthUser", " {"].concat();
+        let lit_tight = ["AuthUser", "{"].concat();
+        let mint = ["UserId", "::mint()"].concat();
+        let none_space = ["user_id", ": None"].concat();
+        let none_tight = ["user_id", ":None"].concat();
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk_rs(&src_root, &mut files);
+        assert!(!files.is_empty(), "the src walk found no .rs files");
+        let mut seen: Vec<String> = Vec::new();
+        for f in &files {
+            let rel = f
+                .strip_prefix(&src_root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src = std::fs::read_to_string(f).expect("read src file");
+            let literals = count(&src, &lit_space) + count(&src, &lit_tight);
+            match ALLOWLIST.iter().find(|(p, _, _)| *p == rel.as_str()) {
+                Some((_, want_literals, want_mints)) => {
+                    assert_eq!(
+                        literals, *want_literals,
+                        "{rel}: construction-literal count drifted from the allowlist — mint the id with the userid constructor at an allowed site instead"
+                    );
+                    let mints = count(&src, &mint);
+                    assert_eq!(
+                        mints, *want_mints,
+                        "{rel}: every construction literal must mint its id via the ONE constructor ({mints} mints for {literals} literals)"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        literals, 0,
+                        "{rel}: a construction literal appeared outside the allowlist — mint the id with the userid constructor at an allowed site instead"
+                    );
+                }
+            }
+            // a None user_id is tolerated ONLY inside the cfg(test)
+            // helpers of userid.rs / store.rs (everything after a
+            // cfg(test) marker).
+            let test_start = src.lines().position(|l| l.contains("#[cfg(test)]"));
+            for (i, line) in src.lines().enumerate() {
+                if line.contains(&none_space) || line.contains(&none_tight) {
+                    let in_test_helper = matches!(rel.as_str(), "userid.rs" | "store.rs")
+                        && test_start.is_some_and(|t| i > t);
+                    assert!(
+                        in_test_helper,
+                        "{rel}:{}: user_id must be minted (Some(mint())), never None, outside the cfg(test) helpers of userid.rs/store.rs",
+                        i + 1
+                    );
+                }
+            }
+            seen.push(rel);
+        }
+        // every allowlisted file exists in the walk
+        for (p, _, _) in ALLOWLIST {
+            assert!(
+                seen.iter().any(|s| s.as_str() == *p),
+                "allowlisted file {p} not found under src/"
+            );
+        }
+        // the struct definition lives in authx.rs (concat-built needle)
+        let authx = std::fs::read_to_string(src_root.join("authx.rs")).expect("read authx.rs");
+        assert!(authx.contains(&["pub struct AuthUser", " {"].concat()));
+    }
+}

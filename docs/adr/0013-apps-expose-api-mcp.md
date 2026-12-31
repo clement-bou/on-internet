@@ -120,3 +120,26 @@ nor in a REST response. Delivery model:
   (previous value revoked). Tokens stay hashed at rest.
 - Owner-side rollout: `POST /sites/{name}/shares/rollout` (session);
   unshare revokes the scoped token immediately.
+
+## Amendment 2026-12-31 (rev 4, E7-S1b #152): stable account ids, pairwise key, config backup
+
+- Every account carries an immutable **internal id**
+  (`^u_[a-z2-7]{26}$`, minted once by the single constructor
+  `userid::UserId::mint`, backfilled at boot before the listener binds),
+  stored as `auth.users[].user_id` in config.yaml (0600). It NEVER leaves
+  the platform: no API, MCP tool, UI or log returns it. Apps only ever
+  see the **pairwise** id derived from it at emission time (S1c):
+  `u_` + 26 base32 chars of HMAC-SHA256(pairwise_key, owner_id || caller_id).
+- The **pairwise key** lives in the exact config field `auth.pairwise_key`
+  (32 random bytes hex, generated at boot when missing, stored 0600 with
+  the config, never returned by any API/MCP/UI). Missing or empty key
+  means NO identity is emitted (fail closed). **Rotation is BREAKING**
+  (every pairwise id changes) and is an explicit owner action: edit
+  config.yaml + restart.
+- E4 backups snapshot only the Garage data dir + the manifest `storage:`
+  section, NOT config.yaml (`src/backup.rs`). The ids and the pairwise
+  key are therefore backed up by a **manual owner copy of config.yaml
+  (0600)** kept alongside the owner's /opt/on-internet backup. A rollback
+  restores the config copy together with the old binary — serde would
+  drop the unknown `user_id`/`pairwise_key` fields on rewrite, re-minting
+  on re-upgrade and orphaning app-side permissions.

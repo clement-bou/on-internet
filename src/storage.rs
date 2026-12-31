@@ -1138,6 +1138,7 @@ mod tests {
         let mut cfg: Config = serde_yaml::from_str("server:\n  listen: 127.0.0.1:0\n  public_url: http://x\nauth:\n  users: []\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\n").unwrap();
         cfg.auth.users.push(crate::authx::AuthUser {
             name: "mia".into(),
+            user_id: Some(crate::userid::UserId::mint()),
             email: None,
             role: "user".into(),
             password_hash: None,

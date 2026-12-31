@@ -1833,6 +1833,8 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
                     let default_max_sites = wcfg.auth.default_max_sites;
                     wcfg.auth.users.push(crate::authx::AuthUser {
                         name: name.clone(),
+                        // E7-S1b (ac290): minted by the ONE constructor.
+                        user_id: Some(crate::userid::UserId::mint()),
                         email: Some(email.clone()),
                         role: role.clone(),
                         password_hash: None,

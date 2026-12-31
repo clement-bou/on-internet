@@ -6,6 +6,58 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — E7-S1b stable account ids (#152, ac290-ac299)
+- Every account now carries an immutable internal id (`^u_[a-z2-7]{26}$`,
+  `u_` + 26 lowercase base32 chars of 128 random bits from /dev/urandom),
+  stored as `auth.users[].user_id` in config.yaml (0600) and NEVER
+  returned by any API/MCP/UI. The id is a newtype (`src/userid.rs`)
+  constructible only in its module, minted by ONE constructor
+  (`UserId::mint`) at every creation site — bootstrap admin (main.rs),
+  POST /users, create_invite / share_accept / approve_invite_core
+  (auth_routes.rs), the MCP invite_user tool — plus a build-time ratchet
+  (src/api/mod.rs) that fails if a new construction literal appears.
+- Boot backfill (main.rs, before the listener binds, under the config
+  write lock): every pre-existing account gets an id exactly once
+  (idempotent), and the config persist is now ATOMIC (tmp file 0600 in
+  the same dir + fsync + rename, `store::write_private_atomic` used by
+  `Config::save`); a persist failure aborts the boot. Exception: when
+  the config DIRECTORY is not writable or the file is a bind mount
+  (EACCES/EPERM/EXDEV/EBUSY/EROFS), the save falls back to the previous
+  in-place 0600 write (not atomic) with one warning per process; a
+  symlinked config path writes the link's target.
+- New `auth.pairwise_key` config field (32 random bytes hex, generated
+  at boot when missing, stored 0600 with the config, never exposed):
+  the HMAC key of the per-owner pairwise ids. Missing/empty key means
+  no identity is derived (fail closed). Rotation is BREAKING and an
+  explicit owner action (config edit + restart). E4 backups do not
+  cover config.yaml: the ids and the key are backed up by a manual
+  owner copy of config.yaml (0600) — see ADR-0013 rev 4.
+- One credential resolution, `authx::resolve_identity_and_context`
+  returning (internal id, name, role, via, token name), now drives both
+  /auth/site-access and /auth/site-access-bearer: via is session, token
+  or oauth (token with client_id); an invalid bearer falls back to a
+  valid cookie; a legacy token_hash resolves via=token without a name; a
+  scoped bearer yields no account identity even with a valid cookie; a
+  must_change_password account gets no identity. The /mcp bearer gate
+  stays bearer-only. Rename/role change keep the id; a recreated name
+  gets a fresh id. The pure pairwise derivation
+  (`userid::pairwise_user_id`, HMAC-SHA256 over owner||caller id) is
+  ready for S1c emission.
+- Tests: unit (id format/validator/serde, HMAC derivation, resolution
+  matrix, backfill idempotence, atomic persist) and e2e ac290-ac299
+  (mint at each site, backfill + abort-on-fail + restart stability,
+  key generation/never-exposed, resolution matrix, rename/role/recreate).
+
+### Changed — E7-S1b visible behavior for flagged accounts (#21 + ac294)
+- A `must_change_password` session on a PUBLIC site now gets the
+  anonymous 200 (no identity) from /auth/site-access — previously the
+  #21 gate's 403 propagated through the extractor. No privilege change:
+  it is exactly what an anonymous visitor gets. Pinned by e2e
+  ac294_e2e_flagged_session_is_anonymous_on_public_site_and_401_on_mcp_gate.
+- The /<site>/mcp bearer gate (/auth/site-access-bearer) now answers
+  401 for a `must_change_password` account's token (previously 200):
+  the single resolution fails closed for flagged accounts. Same e2e pin.
+
 ### Security — dependency bump from the 2026-12-31 audit
 - litestream 0.5.20 to 0.5.21 (pins in deploy/install.sh and
   src/lake_runtime.rs): fixes CVE-2026-97044 (golang.org/x/net).

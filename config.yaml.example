@@ -46,6 +46,15 @@ auth:
   # No token is permanent: on expiry, the agent must be
   # reconfigured (rollout from the UI) or go through the OAuth refresh again.
   token_ttl_secs: 7776000
+  # E7-S1b (#152): platform pairwise key - 32 random bytes hex, generated
+  # at boot when missing, stored 0600 with this file and NEVER exposed by
+  # any API/MCP/UI. Rotation is BREAKING (all pairwise app ids change):
+  # edit + restart, owner action only. Each account also carries an
+  # immutable internal id (user_id, "u_" + 26 base32 chars), minted at
+  # creation and backfilled at boot; it never leaves the platform.
+  # Back up this file manually (0600 copy) with the /opt/on-internet backup:
+  # the E4 snapshots do not cover config.yaml.
+  # pairwise_key: <64 hex chars>
   # Quota profiles (ADR-0012): max number of sites + aggregated object
   # storage (MB) PER USER. The default profile applies to users
   # without an explicit assignment.
