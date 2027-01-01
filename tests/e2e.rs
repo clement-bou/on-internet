@@ -15571,13 +15571,13 @@ fn s1a_set_ctr_nets(i: &Instance, ctr: &str, nets: &str) {
 }
 fn s1a_append_ctr(i: &Instance, line: &str) {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(i.dir.join("podman.state/ctr")).unwrap();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(i.dir.join("podman.state/ctr")).unwrap();
     writeln!(f, "{line}").unwrap();
 }
 fn s1a_add_net(i: &Instance, net: &str) {
     use std::io::Write;
     if !s1a_nets(i).lines().any(|l| l == net) {
-        let mut f = std::fs::OpenOptions::new().append(true).open(i.dir.join("podman.state/nets")).unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(i.dir.join("podman.state/nets")).unwrap();
         writeln!(f, "{net}").unwrap();
     }
 }
