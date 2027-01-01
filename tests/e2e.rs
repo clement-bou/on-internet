@@ -12764,7 +12764,7 @@ admin_token = "{admin_token}"
     assert!(
         lake_ssh_ok(&format!(
             "podman run -d --name oi-garage --network podman --label oi-e2e-lake=1 \
-            "--sysctl net.ipv4.ip_forward=0 \\",
+             --sysctl net.ipv4.ip_forward=0 \
              -v '{toml}:/etc/garage/garage.toml:ro,Z' -v '{meta}:/var/lib/garage/meta:Z' -v '{data}:/var/lib/garage/data:Z' \
              -p 127.0.0.1:3900:3900 {E2E_GARAGE_IMAGE}"
         )),
@@ -13808,7 +13808,7 @@ async fn ac244_restore_older_replica_real() {
     assert!(
         lake_ssh_ok(&format!(
             "podman run -d --name oi-garage --network podman --label oi-e2e-lake=1 \
-            "--sysctl net.ipv4.ip_forward=0 \\",
+             --sysctl net.ipv4.ip_forward=0 \
              -v {toml}:/etc/garage/garage.toml:ro,Z -v {meta}:/var/lib/garage/meta:Z -v {data}:/var/lib/garage/data:Z \
              -p 127.0.0.1:3900:3900 {E2E_GARAGE_IMAGE}"
         )),
@@ -15707,8 +15707,9 @@ async fn ac281_preview_names_paths_net_and_publish_refusal() {
     m["preview_port"] = serde_json::json!(29999);
     std::fs::write(&mp, m.to_string()).unwrap();
     let res = i.admin("POST", "/sites/pv2/publish-preview").await.send().await.unwrap();
+    let st = res.status();
     let body = res.text().await.unwrap();
-    assert_eq!(res.status(), 409, "ac281: publish of a pre-upgrade preview is refused: {res:?} {body}");
+    assert_eq!(st, 409, "ac281: publish of a pre-upgrade preview is refused: {body}");
     assert!(body.contains("rebuild the preview"), "ac281: the refusal says 'rebuild the preview': {body}");
     assert!(legacy.exists(), "ac281: the old dir is never moved or removed");
 }
@@ -16078,8 +16079,9 @@ async fn ac289_reserved_suffixes_and_legacy_pv_site() {
     std::fs::write(arc.join("index.html"), "<h1>archived</h1>").unwrap();
     let res = i.admin("POST", "/archive/arc-pv/restore").await
         .json(&serde_json::json!({ "environment": "vps-test" })).send().await.unwrap();
+    let st = res.status();
     let body = res.text().await.unwrap();
-    assert!(!res.status().is_success(), "ac289: restoring arc-pv refused: {res:?}");
+    assert!(!st.is_success(), "ac289: restoring arc-pv refused: {st}");
     assert!(body.contains("reserved") && body.contains("manually"), "ac289: the refusal carries the manual recovery note: {body}");
     assert!(arc.join("index.html").exists(), "ac289: the archive entry is untouched");
 }
