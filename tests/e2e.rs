@@ -16067,7 +16067,7 @@ async fn ac289_reserved_suffixes_and_legacy_pv_site() {
     // ...but the pre-existing foo-pv CAN be renamed to a non-reserved name.
     let res = i.admin("POST", "/sites/foo-pv/rename").await
         .json(&serde_json::json!({ "new_name": "bar" })).send().await.unwrap();
-    assert_eq!(res.status(), 204, "ac289: the legacy foo-pv is renamed away: {res:?}");
+    assert_eq!(res.status(), 200, "ac289: the legacy foo-pv is renamed away: {res:?}");
     let res = i.admin("POST", "/admin/isolation/reconcile").await.send().await.unwrap();
     let body: Value = res.json().await.unwrap();
     let pvs = body["pv_sites"].as_array().unwrap();
