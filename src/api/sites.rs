@@ -609,7 +609,15 @@ pub(crate) async fn publish_preview_site(
         st.environment
     })), &user, &name, s3_env.as_deref())
         .await
-        .map_err(|e| super::internal_err("publish_preview", e))?;
+        .map_err(|e| {
+            // E7-S1a (ac281): the owner must read the refusal, not a 500.
+            let msg = e.to_string();
+            if msg.starts_with("rebuild the preview") {
+                (StatusCode::CONFLICT, msg)
+            } else {
+                super::internal_err("publish_preview", e)
+            }
+        })?;
     crate::git::schedule_sync(&state);
     // ac248: publish keeps the live lake (do not copy preview data)
     // The preview lake should be cleaned up (discard releases preview bucket, key and allocation)
@@ -1049,6 +1057,9 @@ pub(crate) async fn restore_site(
                 Err((StatusCode::FORBIDDEN, msg))
             } else if msg.contains("already exists") {
                 Err((StatusCode::CONFLICT, "a site with this name already exists".to_string()))
+            } else if msg.contains("are reserved (E7-S1a ac289)") {
+                // The owner needs the manual recovery note, not a 500.
+                Err((StatusCode::BAD_REQUEST, msg))
             } else {
                 Err(super::internal_err("restore_archived", e))
             }

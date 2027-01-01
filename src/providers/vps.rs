@@ -2578,8 +2578,10 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: 
     if !has_new {
         let has_old = run_ssh(env, &format!("test -d {}", shq(&old_pd)), None).await.is_ok();
         if has_old {
+            // The server path goes to the log only, never into the refusal.
+            tracing::warn!("E7-S1a ac281: publish of {user}/{name} refused, preview sources still in {old_pd}");
             return Err(anyhow!(
-                "rebuild the preview: the preview sources of {name} are still in the pre-upgrade location {old_pd} — run a new preview build (update preview) first; the old directory is never moved automatically"
+                "rebuild the preview: the preview sources of {name} are still in the pre-upgrade location — run a new preview build (update preview) first; the old directory is never moved automatically"
             ));
         }
         return Err(anyhow!("no preview sources found for {name} (neither {pd} nor {old_pd})"));

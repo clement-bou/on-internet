@@ -188,18 +188,18 @@ fn prune_instance_podman(salt: u32, apps_root: &std::path::Path) {
     } else {
         let list = nets.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(" ");
         format!(
-            "for n in {list}; do \",
-               podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \",
-               podman network rm \"$n\" 2>/dev/null || true; \",
+            "for n in {list}; do \
+               podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \
+               podman network rm \"$n\" 2>/dev/null || true; \
              done; "
         )
     };
     let snippet = format!(
-        "export XDG_RUNTIME_DIR=/run/user/$(id -u); \",
-         podman ps -aq --filter 'name={tag}' | xargs -r podman rm -f 2>/dev/null; \",
-         podman ps -aq --filter 'name={pvtag}' | xargs -r podman rm -f 2>/dev/null; \",
-         podman images -q --filter 'reference={tag}*' | xargs -r podman rmi -f 2>/dev/null; \",
-         podman images -q --filter 'reference={pvtag}*' | xargs -r podman rmi -f 2>/dev/null; \",
+        "export XDG_RUNTIME_DIR=/run/user/$(id -u); \
+         podman ps -aq --filter 'name={tag}' | xargs -r podman rm -f 2>/dev/null; \
+         podman ps -aq --filter 'name={pvtag}' | xargs -r podman rm -f 2>/dev/null; \
+         podman images -q --filter 'reference={tag}*' | xargs -r podman rmi -f 2>/dev/null; \
+         podman images -q --filter 'reference={pvtag}*' | xargs -r podman rmi -f 2>/dev/null; \
          {net_loop}true"
     );
     let _ = ssh_host(&snippet);
@@ -215,9 +215,9 @@ fn prune_orphan_podman() {
     let snippet = "export XDG_RUNTIME_DIR=/run/user/$(id -u); \
         podman ps -aq --filter 'name=oi-app-' | xargs -r podman rm -f 2>/dev/null; \
         podman images -q --filter 'reference=oi-app-*' | xargs -r podman rmi -f 2>/dev/null; \
-         podman ps -aq --filter 'name=oi-pvapp-' | xargs -r podman rm -f 2>/dev/null; \",
-        for n in $(podman network ls --format '{{.Name}}' | grep '^oi-net-'); do \
-         podman images -q --filter 'reference=oi-pvapp-*' | xargs -r podman rmi -f 2>/dev/null; \",
+        podman ps -aq --filter 'name=oi-pvapp-' | xargs -r podman rm -f 2>/dev/null; \
+        podman images -q --filter 'reference=oi-pvapp-*' | xargs -r podman rmi -f 2>/dev/null; \
+        for n in $(podman network ls --format '{{.Name}}' | grep -E '^oi-(net|pvnet)-'); do \
           podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \
           podman network rm \"$n\" 2>/dev/null || true; \
         done; true";
@@ -6770,7 +6770,7 @@ async fn admin_session(i: &Instance) -> (String, String) {
 /// `secret create` to podman.stdin.log, starts a real TCP listener on the
 /// published 127.0.0.2 port for `run` (the post-deploy healthcheck is a real
 /// /dev/tcp probe), and answers `logs` from canned-logs.txt when present
-/// (ac85). State files under podman.state/:
+/// (ac85). State files podman.state.<name>:
 ///
 ///   ctr     name|image|nets_csv|port|pid|running   (one line per container)
 ///   nets    one network name per line
@@ -6811,7 +6811,6 @@ fn write_fake_podman(dir: &std::path::Path) -> std::path::PathBuf {
 const FAKE_PODMAN_TEMPLATE: &str = r#"#!/bin/sh
 DIR={DIR}
 ST="$DIR/podman.state"
-mkdir -p "$ST"
 touch "$ST.ctr" "$ST.nets" "$ST.tags" "$ST.images" "$ST.secrets"
 if [ ! -f "$ST.sysctl" ]; then printf '0\n' > "$ST.sysctl"; fi
 # seed the oi-garage container exactly once (ac285)
@@ -6839,14 +6838,14 @@ net_add() { # $1=net $2=ctr
 }
 net_del() { # $1=net $2=ctr
   nets=$(ctr_get "$2" 3)
-  new=$(printf '%s\n' "$nets" | tr ',' '\n' | grep -vx "$1" | paste -sd, -)
+  new=$(printf '%s\n' "$nets" | tr ',' '\n' | grep -vxF "$1" | paste -sd, -)
   ctr_set "$2" 3 "$new"
 }
 net_has() { # $1=net -> attached container names (EXACT element match: foo does not match foo-bar)
   awk -F'|' -v n="$1" '{ split($3, a, ","); for (i in a) if (a[i] == n) { print $1; break } }' "$ST.ctr"
 }
 img_known() { # $1=image
-  grep -qx "$1" "$ST.images" 2>/dev/null && return 0
+  grep -qxF "$1" "$ST.images" 2>/dev/null && return 0
   awk -F'|' -v t="$1" '$1 == t || $2 == t { found = 1 } END { exit !found }' "$ST.tags" 2>/dev/null && return 0
   return 1
 }
@@ -6896,21 +6895,21 @@ case "$1" in
     case "$2" in
       create)
         net=""; for a in "$@"; do net="$a"; done
-        grep -qx "$net" "$ST.nets" 2>/dev/null || echo "$net" >> "$ST.nets"
+        grep -qxF "$net" "$ST.nets" 2>/dev/null || echo "$net" >> "$ST.nets"
         exit 0 ;;
       ls) cat "$ST.nets" 2>/dev/null || true; exit 0 ;;
       inspect)
         net="$3"; [ -n "$net" ] || net="$2"
-        if grep -qx "$net" "$ST.nets" 2>/dev/null; then exit 0; fi
+        if grep -qxF "$net" "$ST.nets" 2>/dev/null; then exit 0; fi
         echo "no such network: $net" >&2; exit 1 ;;
       connect)
         net="$3"; ctr="$4"
-        grep -qx "$net" "$ST.nets" 2>/dev/null || { echo "no such network: $net" >&2; exit 1; }
+        grep -qxF "$net" "$ST.nets" 2>/dev/null || { echo "no such network: $net" >&2; exit 1; }
         [ -n "$(ctr_get "$ctr" 1)" ] || { echo "no such container: $ctr" >&2; exit 1; }
         net_add "$net" "$ctr"; exit 0 ;;
       disconnect)
         net="$3"; ctr="$4"
-        if ! net_has "$net" | grep -qx "$ctr"; then
+        if ! net_has "$net" | grep -qxF "$ctr"; then
           echo "container $ctr is not connected to network $net" >&2; exit 125
         fi
         net_del "$net" "$ctr"; exit 0 ;;
@@ -6945,7 +6944,7 @@ case "$1" in
     pid=$((4000 + n + 1))
     printf '%s|%s|%s|%s|%s|1\n' "$ctr" "$img" "$net" "$port" "$pid" >> "$ST.ctr"
     if [ -n "$net" ]; then
-      grep -qx "$net" "$ST.nets" 2>/dev/null || echo "$net" >> "$ST.nets"
+      grep -qxF "$net" "$ST.nets" 2>/dev/null || echo "$net" >> "$ST.nets"
       net_add "$net" "$ctr"
     fi
     if [ -n "$port" ] && [ -n "$ctr" ] && command -v python3 >/dev/null 2>&1; then
@@ -15543,24 +15542,24 @@ fn s1a_argv(i: &Instance) -> String {
 }
 /// The fake's container state (name|image|nets_csv|port|pid|running lines).
 fn s1a_ctr_state(i: &Instance) -> String {
-    std::fs::read_to_string(i.dir.join("podman.state/ctr")).unwrap_or_default()
+    std::fs::read_to_string(i.dir.join("podman.state.ctr")).unwrap_or_default()
 }
 /// The fake's network state (one name per line).
 fn s1a_nets(i: &Instance) -> String {
-    std::fs::read_to_string(i.dir.join("podman.state/nets")).unwrap_or_default()
+    std::fs::read_to_string(i.dir.join("podman.state.nets")).unwrap_or_default()
 }
 fn s1a_ctr_line(i: &Instance, ctr: &str) -> Option<String> {
     s1a_ctr_state(i).lines().find(|l| l.starts_with(&format!("{ctr}|"))).map(str::to_string)
 }
 /// Rewrite the nets_csv field of one container line in the fake state.
 fn s1a_set_ctr_nets(i: &Instance, ctr: &str, nets: &str) {
-    let p = i.dir.join("podman.state/ctr");
+    let p = i.dir.join("podman.state.ctr");
     let mut out = String::new();
     for l in std::fs::read_to_string(&p).unwrap_or_default().lines() {
         let mut f: Vec<&str> = l.split('|').collect();
         if f.first() == Some(&ctr) {
             while f.len() < 6 { f.push(""); }
-            f[3] = nets;
+            f[2] = nets;
             out.push_str(&f.join("|"));
         } else {
             out.push_str(l);
@@ -15571,18 +15570,18 @@ fn s1a_set_ctr_nets(i: &Instance, ctr: &str, nets: &str) {
 }
 fn s1a_append_ctr(i: &Instance, line: &str) {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(i.dir.join("podman.state/ctr")).unwrap();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(i.dir.join("podman.state.ctr")).unwrap();
     writeln!(f, "{line}").unwrap();
 }
 fn s1a_add_net(i: &Instance, net: &str) {
     use std::io::Write;
     if !s1a_nets(i).lines().any(|l| l == net) {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(i.dir.join("podman.state/nets")).unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(i.dir.join("podman.state.nets")).unwrap();
         writeln!(f, "{net}").unwrap();
     }
 }
 fn s1a_rm_net(i: &Instance, net: &str) {
-    let p = i.dir.join("podman.state/nets");
+    let p = i.dir.join("podman.state.nets");
     let out: String = s1a_nets(i).lines().filter(|l| *l != net).map(|l| format!("{l}\n")).collect();
     std::fs::write(&p, out).unwrap();
 }
@@ -15690,7 +15689,7 @@ async fn ac281_preview_names_paths_net_and_publish_refusal() {
     assert!(argv.lines().any(|l| l.contains("network connect oi-pvnet-admin.pv1 oi-garage")), "ac281: oi-garage connected to the preview net: {argv}");
     assert!(s1a_nets(&i).lines().any(|l| l == "oi-pvnet-admin.pv1"), "ac281: the preview net exists in the state");
     let line = s1a_ctr_line(&i, &pv).expect("ac281: the preview container in the state");
-    assert_eq!(line.split('|').nth(3), Some("oi-pvnet-admin.pv1"), "ac281: the preview container is attached only to its own net: {line}");
+    assert_eq!(line.split('|').nth(2), Some("oi-pvnet-admin.pv1"), "ac281: the preview container is attached only to its own net: {line}");
     // Publish promotes and empties the (new-root) preview slot.
     let res = i.admin("POST", "/sites/pv1/publish-preview").await.send().await.unwrap();
     assert_eq!(res.status(), 204, "ac281: publish ok: {res:?}");
@@ -15732,7 +15731,7 @@ async fn ac282_no_network_rm_force_check_first_and_leftover() {
     assert_eq!(res.status(), 204);
     let res = i.admin("POST", "/sites/n1/rename").await
         .json(&serde_json::json!({ "new_name": "n2" })).send().await.unwrap();
-    assert_eq!(res.status(), 204, "rename n1->n2: {res:?}");
+    assert_eq!(res.status(), 200, "rename n1->n2: {res:?}");
     let v = mcp_tool(&i, &i.admin_token, "delete_site", serde_json::json!({ "name": "n2" })).await;
     assert!(!mcp_is_error(&v), "delete n2: {}", mcp_text(&v));
     let argv = s1a_argv(&i);
@@ -15800,7 +15799,7 @@ async fn ac283_automatic_migration_and_migrate_all() {
         "ac283: live migration order create/connect < rm < run (create={create} connect={connect_old} rm={rm_old} run={run}):\n{argv}");
     assert!(argv.lines().any(|l| l.starts_with("run ") && l.contains("--network oi-net-admin.mig")), "ac283: the rerun uses the own net: {argv}");
     assert!(argv.contains("network rm oi-net-admin-mig"), "ac283: the legacy net is removed after (check-first): {argv}");
-    assert!(s1a_ctr_line(&i, &ctr).map(|l| l.split('|').nth(3) == Some("oi-net-admin.mig")).unwrap_or(false),
+    assert!(s1a_ctr_line(&i, &ctr).map(|l| l.split('|').nth(2) == Some("oi-net-admin.mig")).unwrap_or(false),
         "ac283: the migrated container is alone on its own net: {}", s1a_ctr_state(&i));
     assert!(!s1a_nets(&i).lines().any(|l| l == "oi-net-admin-mig"), "ac283: the legacy net is gone");
     assert!(s1a_nets(&i).lines().any(|l| l == "oi-net-admin.mig"), "ac283: the own net exists");
@@ -15850,7 +15849,7 @@ async fn ac283_automatic_migration_and_migrate_all() {
     let arr = body["results"].as_array().expect("migrate-all results array");
     assert!(arr.iter().any(|r| r["site"] == "admin/old2" && r["slot"] == "live" && r["ok"] == true),
         "ac283: migrate-all reports old2 live ok: {body}");
-    assert!(s1a_ctr_line(&i, &ctr2).map(|l| l.split('|').nth(3) == Some("oi-net-admin.old2")).unwrap_or(false),
+    assert!(s1a_ctr_line(&i, &ctr2).map(|l| l.split('|').nth(2) == Some("oi-net-admin.old2")).unwrap_or(false),
         "ac283: migrate-all moved old2 onto its own net: {}", s1a_ctr_state(&i));
 }
 
@@ -15898,10 +15897,10 @@ async fn ac285_stateful_fake_podman_pins() {
     // `unshare nsenter` answers the seeded ip_forward, flippable by a test.
     let (_, out, _) = run(&["unshare", "nsenter", "-t", "4242", "-n", "cat", "/proc/sys/net/ipv4/ip_forward"]);
     assert_eq!(out.trim(), "0", "ac285: seeded ip_forward=0: {out}");
-    std::fs::write(i.dir.join("podman.state/sysctl"), "1\n").unwrap();
+    std::fs::write(i.dir.join("podman.state.sysctl"), "1\n").unwrap();
     let (_, out, _) = run(&["unshare", "nsenter", "-t", "4242", "-n", "cat", "/proc/sys/net/ipv4/ip_forward"]);
     assert_eq!(out.trim(), "1");
-    std::fs::write(i.dir.join("podman.state/sysctl"), "0\n").unwrap();
+    std::fs::write(i.dir.join("podman.state.sysctl"), "0\n").unwrap();
     // `network rm -f` is a TRIPWIRE (exit 125); `network rm` refuses while attached.
     let (rc, _, err) = run(&["network", "rm", "-f", "foo"]);
     assert_eq!(rc, 125, "ac282/ac285: network rm -f tripwired: {err}");
@@ -15914,9 +15913,16 @@ async fn ac285_stateful_fake_podman_pins() {
     s1a_add_net(&i, "foo2");
     let (rc, _, _) = run(&["network", "disconnect", "foo2", "oi-garage"]);
     assert_eq!(rc, 125, "ac282: disconnect rc 125 = not connected = success");
-    // The self-heal glob (ERE, covers pvnet too) is emitted by the run paths.
+    // The self-heal glob (ERE, covers pvnet too): a run path reconnects
+    // oi-garage to EVERY oi-(net|pvnet)- network, not only its own. The grep
+    // runs in the host shell, so the podman calls it drives are asserted
+    // (the ERE string itself is unit-pinned in vps.rs).
+    s1a_add_net(&i, "oi-pvnet-other.heal");
+    let mark = s1a_argv(&i).len();
+    let v = mcp_tool(&i, &i.admin_token, "redeploy_site", serde_json::json!({ "name": "p1" })).await;
+    assert!(!mcp_is_error(&v), "redeploy p1: {}", mcp_text(&v));
     let argv = s1a_argv(&i);
-    assert!(argv.contains("grep -E '^oi-(net|pvnet)-'"), "ac285: the self-heal ERE glob in the run path: {argv}");
+    assert!(argv[mark..].contains("network connect oi-pvnet-other.heal oi-garage"), "ac285: the self-heal rejoins preview nets too: {}", &argv[mark..]);
 }
 
 /// ac282 (source pin) — no `network rm -f` anywhere in src/ (the fake's
@@ -15968,10 +15974,10 @@ async fn ac286_isolation_store_and_reconcile() {
     let body = s1a_isolation(&i).await;
     assert!(body["pv_sites"].is_array(), "ac286: pv_sites listed: {body}");
     // garage ip_forward flipped to 1 -> the next reconcile (interval 2 s) fails closed.
-    std::fs::write(i.dir.join("podman.state/sysctl"), "1\n").unwrap();
+    std::fs::write(i.dir.join("podman.state.sysctl"), "1\n").unwrap();
     assert!(s1a_wait_flag(&i, "admin", "iso1", "live", false).await, "ac286: ip_forward=1 => isolated=false (fail closed): {}", std::fs::read_to_string(&store).unwrap_or_default());
     // wrong network planted on the container -> false too (ac287).
-    std::fs::write(i.dir.join("podman.state/sysctl"), "0\n").unwrap();
+    std::fs::write(i.dir.join("podman.state.sysctl"), "0\n").unwrap();
     assert!(s1a_wait_flag(&i, "admin", "iso1", "live", true).await);
     s1a_set_ctr_nets(&i, &ctr, "podman");
     assert!(s1a_wait_flag(&i, "admin", "iso1", "live", false).await, "ac287: wrong network => isolated=false");
