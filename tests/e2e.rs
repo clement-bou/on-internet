@@ -8891,7 +8891,7 @@ async fn ac111_publish_preview_key_without_secret_is_refused_untouched() {
         bug89_log(i, "podman.argv.log"),
         bug89_log(i, "podman.stdin.log"),
         file(&format!("apps/admin/{site}/main.py")),
-        file(&format!("apps/admin/{site}-pv/main.py")),
+        std::fs::read_to_string(i.pv_src("admin", &site).join("main.py")).unwrap(),
         file(&format!("www/admin/{site}/.on-internet.json")),
     );
     let before = state();
@@ -11245,7 +11245,7 @@ async fn ac184_successful_rename_carries_everything() {
     assert!(run.contains("target=/run/secrets/A_KEY"), "ac184: vault mount: {run}");
     assert!(stdin.contains(&key) && stdin.contains(&bucket), "ac184: key and bucket values: {stdin}");
     assert!(i.dir.join(format!("apps/admin/{fresh}/main.py")).exists());
-    assert!(i.dir.join(format!("apps/admin/{fresh}-pv/main.py")).exists());
+    assert!(i.pv_src("admin", &fresh).join("main.py").exists(), "ac184: preview sources follow the rename (ac281 root)");
 
     // MCP, to a name whose stale key was never allowed on the bucket
     let m = bug89_mark(i);
