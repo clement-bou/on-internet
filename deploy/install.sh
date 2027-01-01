@@ -29,6 +29,37 @@ else
     echo "existing secret reused"
 fi
 
+# --- 1b. E7-S1a (#152): previews root + per-env isolation store (convenience) ---
+# The SERVER creates <previews_root> and the env subdir itself at boot
+# (0750, idempotent), so this step is only a convenience for the
+# prod-upgrade path. The isolation file is created 0600 ONLY WHEN ABSENT
+# — an existing isolation store is NEVER truncated (it is the boot-load
+# mirror of the in-process snapshot; empty/unparsable loads as all flags
+# false and boot does not abort).
+VPS_USER=$(sed -n 's/^    user: *//p' "$CONFIG" | head -1 | tr -d "\"' \r")
+[ -n "$VPS_USER" ] || VPS_USER=deploy
+APPS_ROOT=$(sed -n 's/^    apps_root: *//p' "$CONFIG" | head -1 | tr -d "\"' \r")
+[ -n "$APPS_ROOT" ] || APPS_ROOT=/var/lib/on-internet/apps
+WEBROOT=$(sed -n 's/^    webroot: *//p' "$CONFIG" | head -1 | tr -d "\"' \r")
+[ -n "$WEBROOT" ] || WEBROOT=/var/www/on-internet
+PREVIEWS_ROOT="$APPS_ROOT/../previews"
+install -d -o "$VPS_USER" -g "$VPS_USER" -m 0750 "$PREVIEWS_ROOT"
+# env salt: FNV-1a 32 over the trimmed webroot, %08x — the exact salt of
+# src/store.rs env_salt_u32 (same loop as scripts/dev-stack.sh webroot_salt).
+_s="${WEBROOT%/}"; _h=2166136261
+for _b in $(printf '%s' "$_s" | od -An -tu1); do
+  _h=$(( ((_h ^ _b) * 16777619) & 0xFFFFFFFF ))
+done
+SALT=$(printf '%08x' "$_h")
+install -d -o "$VPS_USER" -g "$VPS_USER" -m 0750 "$PREVIEWS_ROOT/$SALT"
+ISO="$PREVIEWS_ROOT/$SALT/isolation.json"
+if [ ! -e "$ISO" ]; then
+  install -o "$VPS_USER" -g "$VPS_USER" -m 0600 /dev/null "$ISO"
+  echo "created $ISO (0600) — an existing isolation file is never truncated"
+else
+  echo "existing isolation store kept: $ISO"
+fi
+
 # --- 2. Nginx vhosts (placeholder substitution, the secret is hex so sed-safe) ---
 for v in apex api subdomains; do
     sed "s|__INTERNAL_AUTH_SECRET__|$SECRET|g" "$SRC_DIR/nginx/on-internet-$v.conf" > "$SITES_AVAILABLE/on-internet-$v"

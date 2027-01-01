@@ -763,10 +763,53 @@ pub struct Environment {
     /// records argv and stdin separately (ac78).
     #[serde(default = "default_podman_bin")]
     pub podman_bin: String,
+    /// E7-S1a (#152, ac281): root of the preview SOURCES — the preview
+    /// sources live at `<previews_root>/<env_salt>/<user>/<name>` (env_salt
+    /// the per-env FNV-1a webroot hash formatted `{:08x}`, as in the
+    /// container names). An Option RESOLVED at use to
+    /// `<apps_root>/../previews` (it cannot be a serde default fn because
+    /// it depends on another field). `Config::load` REFUSES a resolved
+    /// value EQUAL to, INSIDE, or CONTAINING any env's `apps_root` — boot
+    /// aborts with a clear error (round-8 DS1: without this refusal a set
+    /// field equal to apps_root would make a preview dir equal an app_dir
+    /// and `rm -rf {pd}` could wipe a live app's sources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previews_root: Option<String>,
+    /// E7-S1a (#152, ac286): per-env isolation store — ONE FILE PER ENV,
+    /// resolved at use to `<previews_root>/<env_salt>/isolation.json`.
+    /// Written LOCALLY by the server (atomic tmp+rename at 0600, NEVER
+    /// over SSH; the file is only the boot-load mirror of the in-process
+    /// snapshot the auth endpoints read under the one lock). A REMOTE-SSH
+    /// env SHALL set an explicit path (the default describes the local
+    /// host only). The resolved path likewise SHALL NOT be equal to,
+    /// inside, or contain any apps_root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_store: Option<String>,
+    /// E7-S1a (#152, ac286): isolation reconcile interval in seconds.
+    /// Default 300; 0 = deploy/boot only (no periodic task). The reconcile
+    /// runs REGARDLESS of ops.enabled.
+    #[serde(default = "default_isolation_interval_secs")]
+    pub isolation_interval_secs: u64,
 }
 
 fn default_podman_bin() -> String {
     "podman".to_string()
+}
+
+fn default_isolation_interval_secs() -> u64 {
+    300
+}
+
+/// Per-environment salt (FNV-1a 32 over the trimmed webroot) — the ONE
+/// implementation, shared by the container/network names
+/// (src/providers/vps.rs) and the resolved isolation-store env level, so
+/// both compute the SAME env tag. Formatted `{:08x}` at use.
+pub fn env_salt_u32(webroot: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in webroot.trim_end_matches('/').bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    h
 }
 
 fn default_vps_user() -> String {
@@ -782,6 +825,37 @@ fn default_apps_root() -> String {
 }
 
 impl Environment {
+    /// E7-S1a (ac281): the resolved previews root — the set value when
+    /// non-empty, else the default `<apps_root>/../previews` (next to
+    /// apps_root; it cannot be a serde default fn depending on another
+    /// field).
+    pub fn resolved_previews_root(&self) -> String {
+        match self.previews_root.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => p.to_string(),
+            None => format!("{}/../previews", self.apps_root.trim_end_matches('/')),
+        }
+    }
+
+    /// E7-S1a (ac286): the resolved per-env isolation store file —
+    /// `<previews_root>/<env_salt>/isolation.json` (one file per env;
+    /// env_salt `{:08x}` as in the container names).
+    pub fn resolved_isolation_store(&self) -> String {
+        match self.isolation_store.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => p.to_string(),
+            None => format!(
+                "{}/{:08x}/isolation.json",
+                self.resolved_previews_root().trim_end_matches('/'),
+                env_salt_u32(&self.webroot)
+            ),
+        }
+    }
+
+    /// E7-S1a (ac286): the isolation reconcile interval (0 = deploy/boot
+    /// only).
+    pub fn isolation_interval(&self) -> u64 {
+        self.isolation_interval_secs
+    }
+
     /// Canonical URL of a site (ADR-0009): the subdomain is the NAMESPACE
     /// (owner's username), the first path segment is the page.
     /// https://<user>.<base>/<name>/
@@ -800,6 +874,89 @@ impl Environment {
             .unwrap_or_else(|| format!("http://{}/", self.host));
         format!("{}/{user}/{page}/", base.trim_end_matches('/'))
     }
+}
+
+/// E7-S1a (ac281, rev 10.1): lexical normalization of a path into
+/// components — `.` and `..` segments resolved LEXICALLY (no filesystem
+/// access), trailing slashes stripped. An absolute path carries a
+/// sentinel first component so absolute and relative paths never compare
+/// equal. The comparison used by the root refusal is COMPONENT-WISE on
+/// this form, NOT textual equality: an `apps_root` written with a
+/// trailing slash or a `..` segment must not make the DEFAULT
+/// `<apps_root>/../previews` test as "inside".
+pub(crate) fn normalize_path_components(p: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if p.starts_with('/') {
+        out.push(String::from("\u{0}abs"));
+    }
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s.to_string()),
+        }
+    }
+    out
+}
+
+/// How two lexically-normalized paths relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathRel {
+    Equal,
+    /// a is inside b (b is a proper prefix of a).
+    AInsideB,
+    /// b is inside a.
+    BInsideA,
+    Disjoint,
+}
+
+/// Component-wise path relationship after lexical normalization.
+pub(crate) fn path_rel(a: &str, b: &str) -> PathRel {
+    let pa = normalize_path_components(a);
+    let pb = normalize_path_components(b);
+    if pa == pb {
+        return PathRel::Equal;
+    }
+    if pb.len() < pa.len() && pa[..pb.len()] == pb[..] {
+        return PathRel::AInsideB;
+    }
+    if pa.len() < pb.len() && pb[..pa.len()] == pa[..] {
+        return PathRel::BInsideA;
+    }
+    PathRel::Disjoint
+}
+
+/// E7-S1a (ac281, round-8 DS1 HIGH): root refusal — `Config::load` (and
+/// first use) REFUSES any resolved `previews_root` EQUAL to, INSIDE, or
+/// CONTAINING any env's `apps_root` (boot aborts with a clear error), and
+/// the resolved `isolation_store` path likewise SHALL NOT lie under (or
+/// equal/contain) an apps_root. Only with this refusal is the ac281
+/// "collision impossible by construction" proof true.
+pub fn validate_env_roots(cfg: &Config) -> anyhow::Result<()> {
+    let apps_roots: Vec<&str> = cfg
+        .environments
+        .values()
+        .map(|e| e.apps_root.trim())
+        .collect();
+    for (name, env) in &cfg.environments {
+        let pv = env.resolved_previews_root();
+        let iso = env.resolved_isolation_store();
+        for ar in &apps_roots {
+            for (label, p) in [("previews_root", pv.as_str()), ("isolation_store", iso.as_str())] {
+                match path_rel(p, ar) {
+                    PathRel::Equal | PathRel::AInsideB | PathRel::BInsideA => {
+                        anyhow::bail!(
+                            "environment {name}: resolved {label} '{p}' is equal to, inside, or contains apps_root '{ar}' — refused (E7-S1a ac281 root refusal: the previews root must be a different root from every app_dir)"
+                        );
+                    }
+                    PathRel::Disjoint => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl GitConfig {
@@ -850,6 +1007,10 @@ impl Config {
         if cfg.smtp.port == 0 {
             cfg.smtp.port = default_smtp_port();
         }
+        // E7-S1a (ac281, round-8 DS1): root refusal — boot aborts with a
+        // clear error when a resolved previews_root / isolation_store is
+        // equal to, inside, or contains any env's apps_root.
+        validate_env_roots(&cfg).with_context(|| format!("invalid environment roots in config: {path}"))?;
         Ok((cfg, path))
     }
 
@@ -1385,5 +1546,102 @@ mod s1b_tests {
         // and the key still round-trips through serde untouched
         let raw = serde_yaml::to_string(&cfg).unwrap();
         assert!(raw.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    }
+}
+
+#[cfg(test)]
+mod s1a_tests {
+    use super::*;
+
+    fn cfg_with_env(env_yaml: &str) -> Config {
+        serde_yaml::from_str(&format!(
+            "server:\n  listen: 127.0.0.1:0\nkubernetes:\n  namespace: x\n  site_image: x\n  node_ip: 127.0.0.1\n  max_html_bytes: 900000\nauth:\n  users: []\ndefault_environment: vps-test\nenvironments:\n  vps-test:\n{env_yaml}"
+        ))
+        .unwrap()
+    }
+
+    const ENV_BASE: &str = "    type: vps\n    host: 127.0.0.1\n    user: deploy\n    webroot: /var/www/on-internet\n    apps_root: /var/lib/on-internet/apps\n";
+
+    /// ac281 (rev 10.1) UNIT PIN: the DEFAULT `<apps_root>/../previews`
+    /// is ACCEPTED (lexical normalization: `..` resolved, so it is the
+    /// SIBLING of apps_root, disjoint), and the isolation store default
+    /// `<previews_root>/<env_salt>/isolation.json` likewise.
+    #[test]
+    fn ac281_root_refusal_default_accepted() {
+        let cfg = cfg_with_env(ENV_BASE);
+        validate_env_roots(&cfg).expect("default previews root accepted");
+        let env = &cfg.environments["vps-test"];
+        assert_eq!(env.resolved_previews_root(), "/var/lib/on-internet/apps/../previews");
+        let salt = env_salt_u32("/var/www/on-internet");
+        assert_eq!(
+            env.resolved_isolation_store(),
+            format!("/var/lib/on-internet/apps/../previews/{salt:08x}/isolation.json")
+        );
+        assert_eq!(env.isolation_interval(), 300, "default reconcile interval");
+    }
+
+    /// ac281 (rev 10.1) UNIT PIN: `<apps_root>/x` is REFUSED (inside), a
+    /// previews_root EQUAL to apps_root is refused, and one CONTAINING
+    /// apps_root is refused; the isolation_store under apps_root too.
+    #[test]
+    fn ac281_root_refusal_set_values_refused() {
+        for bad in [
+            "    previews_root: /var/lib/on-internet/apps/x\n",
+            "    previews_root: /var/lib/on-internet/apps\n",
+            "    previews_root: /var/lib/on-internet\n",
+            "    isolation_store: /var/lib/on-internet/apps/isolation.json\n",
+            "    isolation_store: /var/lib/on-internet/apps\n",
+        ] {
+            let cfg = cfg_with_env(&format!("{ENV_BASE}{bad}"));
+            assert!(validate_env_roots(&cfg).is_err(), "refused: {bad}");
+        }
+        // a disjoint explicit root is accepted, and an explicit
+        // isolation_store outside apps_root too
+        let cfg = cfg_with_env(&format!(
+            "{ENV_BASE}    previews_root: /var/lib/on-internet/previews\n    isolation_store: /var/lib/on-internet/previews/iso.json\n    isolation_interval_secs: 0\n"
+        ));
+        validate_env_roots(&cfg).expect("disjoint explicit roots accepted");
+        let env = &cfg.environments["vps-test"];
+        assert_eq!(env.resolved_previews_root(), "/var/lib/on-internet/previews");
+        assert_eq!(env.resolved_isolation_store(), "/var/lib/on-internet/previews/iso.json");
+        assert_eq!(env.isolation_interval(), 0, "0 = deploy/boot only");
+    }
+
+    /// ac281 (rev 10.1): the comparison is COMPONENT-WISE after LEXICAL
+    /// normalization — an apps_root written with a trailing slash or a
+    /// `..` segment must NOT make the default test as "inside" (boot on a
+    /// valid config must not abort).
+    #[test]
+    fn ac281_root_refusal_lexical_normalization() {
+        for ar in [
+            "/var/lib/on-internet/apps/",
+            "/var/lib/on-internet/b/../apps",
+            "/var/lib//on-internet/./apps",
+        ] {
+            let cfg = cfg_with_env(&format!(
+                "    type: vps\n    host: 127.0.0.1\n    user: deploy\n    webroot: /var/www/on-internet\n    apps_root: {ar}\n"
+            ));
+            validate_env_roots(&cfg).unwrap_or_else(|e| panic!("apps_root {ar} must not abort boot on the default: {e:#}"));
+        }
+        // component-wise, not textual: /a/apps2 is NOT inside /a/apps
+        assert_eq!(path_rel("/a/apps2", "/a/apps"), PathRel::Disjoint);
+        assert_eq!(path_rel("/a/apps/x", "/a/apps"), PathRel::AInsideB);
+        assert_eq!(path_rel("/a/apps", "/a/apps/x"), PathRel::BInsideA);
+        assert_eq!(path_rel("/a/apps/", "/a/apps"), PathRel::Equal);
+        assert_eq!(path_rel("/a/b/../apps/../previews", "/a/apps"), PathRel::Disjoint);
+        assert_eq!(normalize_path_components("/a//b/./c/../d"), normalize_path_components("/a/b/d"));
+    }
+
+    /// E7-S1a: the env salt is the ONE shared FNV-1a implementation —
+    /// vps.rs container names and the isolation-store env level compute
+    /// the same tag.
+    #[test]
+    fn s1a_env_salt_is_fnv1a_of_trimmed_webroot() {
+        assert_eq!(env_salt_u32("/var/www/on-internet"), env_salt_u32("/var/www/on-internet/"));
+        // hand-computed FNV-1a 32 of "x"
+        let mut h: u32 = 2166136261;
+        h = (h ^ b'x' as u32).wrapping_mul(16777619);
+        assert_eq!(env_salt_u32("x"), h);
+        assert_eq!(format!("{:08x}", env_salt_u32("/var/www/on-internet")).len(), 8);
     }
 }

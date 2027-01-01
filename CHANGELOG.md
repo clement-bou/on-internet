@@ -6,6 +6,52 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added — E7-S1a per-app network isolation (#152, ac280-ac289)
+- Site names ending in `-pv` or `-lake` are RESERVED for new names and rename
+  targets (REST, MCP, archive restore), refused with a clear message plus a
+  manual recovery note for archive restores; pre-existing `-pv` sites are
+  grandfathered (still served, renamable, detected at boot/reconcile and
+  listed for the owner; their base's preview slot is suppressed and never
+  re-run on any path).
+- Each app and each preview slot gets its OWN `--internal` network
+  (`oi-net-<user>.<name>`, `oi-pvnet-<user>.<name>`) created and joined to
+  `oi-garage` BEFORE the container is replaced; preview containers run as
+  `oi-pvapp-<env_salt>-<user>.<name>` with sources under
+  `<previews_root>/<env_salt>/<user>/<name>` (default
+  `<apps_root>/../previews`, refused at boot when it collides with any
+  apps_root); publishing a pre-upgrade preview is refused ("rebuild the
+  preview", the old dir is never moved).
+- NO `podman network rm -f` anywhere: networks are removed check-first
+  (peers via `ps -a` names ∩ per-container inspect, `ps -a --filter
+  network=` exact-match as fast path; disconnect rc 125 = success; a
+  network with a foreign container is left in place and surfaced),
+  containers always before their networks; legacy `-` networks and
+  live-net previews migrate automatically on redeploy (image read +
+  `podman tag` before removal, preview_port freed before the new run) and
+  via the owner "migrate all" admin action (POST /admin/migrate-networks).
+- Port allocation now counts `app_port` AND `preview_port` of all metas,
+  serialized with the meta write (in-process reservation until claimed).
+- ALL podman calls (lifecycle + reconcile probes) go through the
+  `podman_bin` seam; the garage self-heal glob is `^oi-(net|pvnet)-`.
+- Per-env isolation store (`<previews_root>/<env_salt>/isolation.json`,
+  one file per env, written locally 0600, fail-closed parse) with its own
+  reconcile task (regardless of ops.enabled, at boot and every deploy):
+  own-net-only, peers exactly {slot container, oi-garage}, garage
+  ip_forward=0 via `podman unshare nsenter`, published
+  127.0.0.2:<meta port> unique across metas; one in-process lock, the slot
+  is set false before any mutation, delete/rename drop the record; status
+  at GET /admin/isolation, on-demand POST /admin/isolation/reconcile. A
+  false/absent record means NO identity is emitted for the slot (fail
+  closed; the request is still proxied) — emission itself is E7-S1c.
+- ADR-0015 amended (2026-12-31 amendment appended); dev-stack garage runs
+  with `--sysctl net.ipv4.ip_forward=0` and its teardown removes the
+  preview containers/networks; install.sh creates the previews root and
+  the isolation store only when absent (never truncates).
+- Tests: unit pins for every rule, a stateful fake podman (network/attach
+  state, exact-match filter, inspect formats, tag, unshare nsenter, seeded
+  oi-garage, `network rm -f` tripwire), e2e ac280-ac289 incl. a real-podman
+  cross-network TCP negative, and an ADR-amendment content test.
+
 ### Added — E7-S1b stable account ids (#152, ac290-ac299)
 - Every account now carries an immutable internal id (`^u_[a-z2-7]{26}$`,
   `u_` + 26 lowercase base32 chars of 128 random bits from /dev/urandom),

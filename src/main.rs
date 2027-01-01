@@ -9,6 +9,7 @@ mod deploy;
 mod feedback;
 mod domain;
 mod git;
+mod isolation;
 mod lake;
 mod lake_runtime;
 mod lake_sql;
@@ -304,6 +305,51 @@ async fn main() -> Result<()> {
         config_path,
         audit: Arc::new(audit::AuditLog::default()),
     };
+    audit::set_global_audit(state.audit.clone());
+    // E7-S1a (ac281/ac286/ac289): per-env previews dirs + isolation store
+    // boot load (empty/unparsable = all flags FALSE, boot does NOT abort),
+    // the boot `-pv` detection (listed for owner rename), the reconcile
+    // task (REGARDLESS of ops.enabled) and a best-effort initial
+    // reconcile — a failure sets flags false and is surfaced, NEVER
+    // aborts the boot.
+    {
+        let c = state.cfg.read().expect("lock config").clone();
+        let mut boot_envs: Vec<(String, store::Environment)> = Vec::new();
+        for (env_name, env) in &c.environments {
+            if env.type_ != store::ENV_VPS || env.host.is_empty() {
+                continue;
+            }
+            if let Err(e) = providers::vps::ensure_previews_dirs(env) {
+                tracing::warn!("E7-S1a ac281: cannot create the previews dirs of {env_name}: {e:#}");
+            }
+            isolation::load_env_from_file(env_name, &isolation::load_file(env));
+            boot_envs.push((env_name.clone(), env.clone()));
+        }
+        let cfg2 = state.cfg.clone();
+        isolation::spawn_reconcile_task(cfg2.clone());
+        tokio::spawn(async move {
+            for (env_name, env) in &boot_envs {
+                // ac289: boot `-pv` detection (ALL site metas, any kind) —
+                // listed for owner rename (admin panel + ops notification).
+                match providers::vps::list_pv_sites(env).await {
+                    Ok(list) => {
+                        let n = list.len();
+                        isolation::set_pv_sites(list.into_iter().map(|(u, nm)| (env_name.clone(), u, nm)).collect());
+                        if n > 0 {
+                            tracing::warn!(
+                                "E7-S1a ac289: {n} site(s) ending in -pv detected on {env_name} — listed for owner rename (admin panel + ops notification); their owners' previews are suppressed"
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!("E7-S1a ac289: boot -pv detection failed on {env_name}: {e:#}"),
+                }
+                let cc = cfg2.read().expect("lock config").clone();
+                if let Err(e) = isolation::reconcile_env(&cc, env_name).await {
+                    tracing::warn!("E7-S1a ac286: boot reconcile of {env_name} failed — flags false, surfaced (boot NOT aborted): {e:#}");
+                }
+            }
+        });
+    }
     // E4 (#17): nightly Garage-data snapshot beside the git mirror (armed
     // only when backup.enabled). Needs the full state (audit ring), so it
     // is armed after the state exists, before the serve loop.

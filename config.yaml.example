@@ -40,6 +40,19 @@ environments:
     # Capacity (admission control: deployment is refused when exceeded)
     # max_sites_per_host: 50
     # min_free_disk_mb: 1024        # default: 1024
+    # E7-S1a (#152, ADR-0015 amendment): preview sources root. Default
+    # <apps_root>/../previews; a resolved value equal to, inside, or
+    # containing ANY env's apps_root is REFUSED at boot (clear error).
+    # previews_root: /var/lib/on-internet/previews
+    # Per-env isolation store (one file per env). Default
+    # <previews_root>/<env_salt>/isolation.json, written LOCALLY by the
+    # server (atomic 0600, never over SSH). A remote-SSH env SHALL set an
+    # explicit path. The resolved path likewise SHALL NOT lie under an
+    # apps_root.
+    # isolation_store: /var/lib/on-internet/previews/<env_salt>/isolation.json
+    # Isolation reconcile interval in seconds (default 300, 0 = deploy/boot
+    # only); the reconcile runs regardless of ops.enabled.
+    # isolation_interval_secs: 300
 
 auth:
   # Lifetime of agent tokens, in seconds (default: 90 days).

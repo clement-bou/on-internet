@@ -618,6 +618,11 @@ pub fn router(state: AppState) -> Router {
         // E4 (#17): backups — status/settings + manual snapshot run (admin only).
         .route("/admin/backups", get(admin::get_backups).put(admin::update_backups))
         .route("/admin/backups/snapshot", post(admin::run_backup))
+        // E7-S1a (#152, ac283/ac286/ac289): isolation state + reconcile +
+        // the owner-run "migrate all" (admin only).
+        .route("/admin/isolation", get(admin::get_isolation))
+        .route("/admin/isolation/reconcile", post(admin::reconcile_isolation))
+        .route("/admin/migrate-networks", post(admin::migrate_networks))
         .route("/admin/smtp/test", post(admin::test_smtp))
         .route("/admin/git/test", post(admin::test_git))
         .route("/metrics/host", get(metrics::metrics_host))

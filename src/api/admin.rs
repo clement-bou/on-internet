@@ -1122,6 +1122,66 @@ pub(crate) async fn update_backups(
     Ok(Json(out))
 }
 
+// ---------- E7-S1a (#152, ac283/ac286/ac289): isolation admin actions ----------
+
+/// E7-S1a (ac286/ac289): the per-slot isolation state + the `-pv`
+/// discovery list — the admin panel listing (owner rename queue).
+#[derive(Serialize)]
+pub struct IsolationAdminStatus {
+    pub records: Vec<crate::isolation::SlotRecord>,
+    /// (env, user, name) of every site whose name ends in `-pv`.
+    pub pv_sites: Vec<(String, String, String)>,
+}
+
+/// GET /admin/isolation — read the in-process snapshot (under the one
+/// lock) + the `-pv` list.
+pub(crate) async fn get_isolation(
+    _admin: AdminOnly,
+    State(_state): State<AppState>,
+) -> Json<IsolationAdminStatus> {
+    Json(IsolationAdminStatus {
+        records: crate::isolation::records(),
+        pv_sites: crate::isolation::pv_sites(),
+    })
+}
+
+/// POST /admin/isolation/reconcile — run the isolation reconcile NOW on
+/// every vps env (the periodic task and the deploy/boot hooks also run
+/// it; this is the owner-triggered pass).
+pub(crate) async fn reconcile_isolation(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let mut envs = Vec::new();
+    for (env_name, env) in &cfg.environments {
+        if env.type_ != crate::store::ENV_VPS || env.host.is_empty() {
+            continue;
+        }
+        let r = crate::isolation::reconcile_env(&cfg, env_name).await;
+        envs.push(serde_json::json!({
+            "env": env_name, "ok": r.is_ok(), "error": r.err().map(|e| e.to_string()),
+        }));
+    }
+    Json(serde_json::json!({
+        "environments": envs,
+        "records": crate::isolation::records(),
+        "pv_sites": crate::isolation::pv_sites(),
+    }))
+}
+
+/// POST /admin/migrate-networks — the owner-runnable "migrate all"
+/// (ac283): every app/preview still on a legacy or shared network is
+/// migrated now, without waiting for a redeploy.
+pub(crate) async fn migrate_networks(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    let cfg = state.cfg.read().expect("lock config").clone();
+    let results = crate::deploy::migrate_all_networks(&cfg).await;
+    Json(serde_json::json!({ "results": results }))
+}
+
 #[cfg(test)]
 mod s5_tests {
     use super::*;

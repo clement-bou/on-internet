@@ -177,11 +177,26 @@ pub const RESERVED_SITE_PREFIXES: &[&str] = &[
     "i18n-b", "i18n-c", "favicon", "well-known", "fonts",
 ];
 
-/// Full validation for a site name: DNS form + no reserved prefix.
+/// E7-S1a (ac289): suffixes RESERVED for NEW site names and rename
+/// targets — `-pv` is the preview slot of `<name>`, `-lake` the lake
+/// dirs (which stay under apps_root). The refusal lives ONLY here (and
+/// the early pre-quota checks that call this fn): `validate_name` and
+/// every existing-name path keep accepting them, so USERNAMES and
+/// pre-existing `-pv`/`-lake` sites are unrestricted.
+pub const RESERVED_SITE_SUFFIXES: &[&str] = &["-pv", "-lake"];
+
+/// Full validation for a site name: DNS form + no reserved prefix +
+/// no reserved suffix (E7-S1a ac289).
 pub fn validate_site_name(name: &str) -> Result<()> {
     validate_name(name)?;
     if RESERVED_SITE_PREFIXES.contains(&name) {
         anyhow::bail!("site name is reserved by the platform");
+    }
+    if let Some(sfx) = RESERVED_SITE_SUFFIXES.iter().find(|s| name.ends_with(**s)) {
+        anyhow::bail!(
+            "site name ending in '{sfx}' is reserved: '{sfx}' denotes the {}",
+            if *sfx == "-pv" { "preview slot of the base name (E7-S1a)" } else { "lake dirs of the base name (E7-S1a)" }
+        );
     }
     Ok(())
 }
@@ -422,6 +437,42 @@ pub fn inject_icon(html: &str, icon: Option<&str>) -> String {
         }
     }
     format!("{tag}{html}")
+}
+
+#[cfg(test)]
+mod s1a_name_tests {
+    use super::*;
+
+    /// ac289 UNIT PIN: create and rename targets refuse any name ending
+    /// in `-pv` (reserved for the preview slot) or `-lake` (reserved for
+    /// the lake dirs) — via `validate_site_name` ONLY.
+    #[test]
+    fn ac289_validate_site_name_refuses_pv_and_lake_suffixes() {
+        for bad in ["foo-pv", "a-pv", "x-lake", "foo-pv-lake", "bar-lake"] {
+            assert!(validate_site_name(bad).is_err(), "refused: {bad}");
+        }
+        // the message names the reservation
+        let e = validate_site_name("foo-pv").unwrap_err().to_string();
+        assert!(e.contains("-pv") && e.contains("reserved"), "clear message: {e}");
+        let e = validate_site_name("foo-lake").unwrap_err().to_string();
+        assert!(e.contains("-lake") && e.contains("reserved"), "clear message: {e}");
+        // ordinary names pass
+        for ok in ["foo", "foo-pv2", "pvv", "foo-lakehouse", "a", "my-app-2"] {
+            assert!(validate_site_name(ok).is_ok(), "accepted: {ok}");
+        }
+    }
+
+    /// ac289: `validate_name` (and `validate_username`, which calls it)
+    /// are UNCHANGED — they keep accepting `-pv`/`-lake`, so usernames
+    /// and pre-existing `-pv`/`-lake` sites stay valid on every
+    /// existing-name path.
+    #[test]
+    fn ac289_validate_name_still_accepts_suffixes_for_existing_names() {
+        assert!(validate_name("foo-pv").is_ok());
+        assert!(validate_name("foo-lake").is_ok());
+        assert!(validate_username("foo-pv").is_ok(), "usernames are NOT restricted");
+        assert!(validate_username("admin").is_err(), "reserved namespace still refused");
+    }
 }
 
 #[cfg(test)]

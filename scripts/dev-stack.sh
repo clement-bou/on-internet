@@ -173,7 +173,14 @@ start_garage() {
   # model work: app deploys connect this container to their per-app internal
   # network, and oi-garage.dns.podman resolves there. The pasta default
   # breaks both.
+  # E7-S1a (ADR-0015 amendment item 4): --sysctl net.ipv4.ip_forward=0 —
+  # oi-garage is the only platform peer on each app/preview network and must
+  # never forward between them (a container's ip_forward defaults to 1);
+  # until a garage is recreated with this sysctl every isolation flag stays
+  # false and no identity is emitted (runbook step with downtime: Garage
+  # storage is unavailable during the recreate).
   podman run -d --name "$GARAGE_CTR" --network podman \
+    --sysctl net.ipv4.ip_forward=0 \
     --label "$STACK_LABEL=1" \
     -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml \
     -v "$STACK_DIR/garage.toml:/etc/garage/garage.toml:ro,Z" \
@@ -365,7 +372,14 @@ prune_apps() {
   salt="$(webroot_salt "$webroot")"
   podman ps -aq --filter "name=oi-app-$salt-" 2>/dev/null \
     | xargs -r podman rm -f >/dev/null 2>&1 || true
+  # E7-S1a (ADR-0015 amendment item 4, round-8 Sonnet 6): the teardown
+  # also removes the preview containers (oi-pvapp-<env_salt>-*) and the
+  # preview networks (oi-pvnet-*).
+  podman ps -aq --filter "name=oi-pvapp-$salt-" 2>/dev/null \
+    | xargs -r podman rm -f >/dev/null 2>&1 || true
   podman images -q --filter "reference=oi-app-$salt-*" 2>/dev/null \
+    | xargs -r podman rmi -f >/dev/null 2>&1 || true
+  podman images -q --filter "reference=oi-pvapp-$salt-*" 2>/dev/null \
     | xargs -r podman rmi -f >/dev/null 2>&1 || true
   local nets=() u a
   if [ -d "$APPS_ROOT" ]; then
@@ -374,6 +388,7 @@ prune_apps() {
       for a in "$u"/*/; do
         [ -d "$a" ] || continue
         nets+=("oi-net-$(basename "$u").$(basename "$a")")
+        nets+=("oi-pvnet-$(basename "$u").$(basename "$a")")
       done
     done
   fi

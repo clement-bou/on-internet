@@ -153,18 +153,22 @@ fn env_salt(webroot: &str) -> u32 {
 /// #44 root cause: remove on the host the podman artifacts this instance
 /// spawned (containers survive the server process: --restart=always).
 /// Containers/images are matched by the salt tag (exact, instance-unique).
-/// Networks `oi-net-<user>.<app>` are NOT salted — they are shared by name
-/// across instances — so only the networks of THIS instance's own apps
-/// (read from its apps_root) are removed, and never with --force: podman
-/// refuses while a container is attached, so a parallel instance's network
-/// is never pulled from under it (that exact race broke ac26 in run5:
-/// a global oi-net-* sweep deleted a just-created network in the window
-/// between `network create` and `podman run --network`).
+/// Networks `oi-net-<user>.<app>` and `oi-pvnet-<user>.<app>` (E7-S1a) are
+/// NOT salted — they are shared by name across instances — so only the
+/// networks of THIS instance's own apps (read from its apps_root) are
+/// removed, and never with --force: podman refuses while a container is
+/// attached, so a parallel instance's network is never pulled from under it
+/// (that exact race broke ac26 in run5: a global oi-net-* sweep deleted a
+/// just-created network in the window between `network create` and
+/// `podman run --network`).
 fn prune_instance_podman(salt: u32, apps_root: &std::path::Path) {
     if !ssh_ready() {
         return;
     }
     let tag = format!("oi-app-{salt:08x}-");
+    // E7-S1a ac281/ac285: preview containers carry the salt too, but under
+    // the oi-pvapp- prefix.
+    let pvtag = format!("oi-pvapp-{salt:08x}-");
     // Networks of this instance's own apps: apps_root/<user>/<app>.
     let mut nets: Vec<String> = Vec::new();
     if let Ok(users) = std::fs::read_dir(apps_root) {
@@ -172,7 +176,9 @@ fn prune_instance_podman(salt: u32, apps_root: &std::path::Path) {
             let user = u.file_name().to_string_lossy().to_string();
             if let Ok(apps) = std::fs::read_dir(u.path()) {
                 for a in apps.flatten() {
-                    nets.push(format!("oi-net-{user}.{}", a.file_name().to_string_lossy()));
+                    let app = a.file_name().to_string_lossy().to_string();
+                    nets.push(format!("oi-net-{user}.{app}"));
+                    nets.push(format!("oi-pvnet-{user}.{app}"));
                 }
             }
         }
@@ -182,21 +188,22 @@ fn prune_instance_podman(salt: u32, apps_root: &std::path::Path) {
     } else {
         let list = nets.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(" ");
         format!(
-            "for n in {list}; do \
-               podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \
-               podman network rm \"$n\" 2>/dev/null || true; \
+            "for n in {list}; do \",
+               podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \",
+               podman network rm \"$n\" 2>/dev/null || true; \",
              done; "
         )
     };
     let snippet = format!(
-        "export XDG_RUNTIME_DIR=/run/user/$(id -u); \
-         podman ps -aq --filter 'name={tag}' | xargs -r podman rm -f 2>/dev/null; \
-         podman images -q --filter 'reference={tag}*' | xargs -r podman rmi -f 2>/dev/null; \
+        "export XDG_RUNTIME_DIR=/run/user/$(id -u); \",
+         podman ps -aq --filter 'name={tag}' | xargs -r podman rm -f 2>/dev/null; \",
+         podman ps -aq --filter 'name={pvtag}' | xargs -r podman rm -f 2>/dev/null; \",
+         podman images -q --filter 'reference={tag}*' | xargs -r podman rmi -f 2>/dev/null; \",
+         podman images -q --filter 'reference={pvtag}*' | xargs -r podman rmi -f 2>/dev/null; \",
          {net_loop}true"
     );
     let _ = ssh_host(&snippet);
 }
-
 /// #44: env-gated preflight prune of orphaned oi-app-* artifacts left by
 /// killed runs (SIGKILL bypasses Drop). Solo / full-suite runs only — NEVER
 /// set this while another e2e suite runs in parallel on the same host.
@@ -204,11 +211,13 @@ fn prune_orphan_podman() {
     if std::env::var("OI_E2E_PRUNE_ORPHANS").is_err() || !ssh_ready() {
         return;
     }
-    eprintln!("[e2e] OI_E2E_PRUNE_ORPHANS=1: pruning orphaned oi-app-* containers/images and unused oi-net-* networks");
+    eprintln!("[e2e] OI_E2E_PRUNE_ORPHANS=1: pruning orphaned oi-app-*/oi-pvapp-* containers/images and unused oi-net-*/oi-pvnet-* networks");
     let snippet = "export XDG_RUNTIME_DIR=/run/user/$(id -u); \
         podman ps -aq --filter 'name=oi-app-' | xargs -r podman rm -f 2>/dev/null; \
         podman images -q --filter 'reference=oi-app-*' | xargs -r podman rmi -f 2>/dev/null; \
+         podman ps -aq --filter 'name=oi-pvapp-' | xargs -r podman rm -f 2>/dev/null; \",
         for n in $(podman network ls --format '{{.Name}}' | grep '^oi-net-'); do \
+         podman images -q --filter 'reference=oi-pvapp-*' | xargs -r podman rmi -f 2>/dev/null; \",
           podman network disconnect \"$n\" oi-garage 2>/dev/null || true; \
           podman network rm \"$n\" 2>/dev/null || true; \
         done; true";
@@ -492,6 +501,12 @@ impl Drop for Instance {
 }
 
 impl Instance {
+    /// E7-S1a ac281: preview sources live at <previews_root>/<salt>/<user>/<name>
+    /// (previews_root = apps_root/../previews), NOT at apps_root/<user>/<name>-pv.
+    fn pv_src(&self, user: &str, name: &str) -> std::path::PathBuf {
+        self.dir.join(format!("previews/{:08x}/{user}/{name}", self.salt))
+    }
+
     async fn start(tag: &str) -> Instance {
         Self::start_with(tag, false).await
     }
@@ -3060,7 +3075,8 @@ async fn ac20_app_preview_workflow() {
         .send().await.unwrap();
     assert_eq!(res.status(), 200, "live app created");
     assert!(i.dir.join("apps/admin/pvapp/Dockerfile").exists());
-    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "no preview slot at first");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "no legacy preview slot");
+    assert!(!i.pv_src("admin", "pvapp").exists(), "no preview slot at first");
 
     // Iterating on the preview: the live does not move.
     let files_v2 = serde_json::json!({
@@ -3074,7 +3090,8 @@ async fn ac20_app_preview_workflow() {
         .json(&serde_json::json!({ "preview": true, "files": files_v2 }))
         .send().await.unwrap();
     assert_eq!(res.status(), 204, "preview deployed");
-    assert!(i.dir.join("apps/admin/pvapp-pv/Dockerfile").exists(), "separate preview sources");
+    assert!(i.pv_src("admin", "pvapp").join("Dockerfile").exists(), "separate preview sources (E7-S1a ac281)");
+    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "no legacy -pv dir");
     let live_src = std::fs::read_to_string(i.dir.join("apps/admin/pvapp/src/main.rs")).unwrap();
     assert!(live_src.contains("v1"), "the live is intact: {live_src}");
     // The preview flag is visible in the listing.
@@ -3092,7 +3109,7 @@ async fn ac20_app_preview_workflow() {
     assert_eq!(res.status(), 204, "publish ok");
     let live_src = std::fs::read_to_string(i.dir.join("apps/admin/pvapp/src/main.rs")).unwrap();
     assert!(live_src.contains("v2-preview"), "live = sources preview: {live_src}");
-    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "preview slot emptied");
+    assert!(!i.pv_src("admin", "pvapp").exists(), "preview slot emptied");
     let res = i.get(&i.admin_token, "/sites").await;
     let sites: Value = res.json().await.unwrap();
     let s = sites.as_array().unwrap().iter().find(|s| s["name"] == "pvapp").unwrap();
@@ -3106,14 +3123,14 @@ async fn ac20_app_preview_workflow() {
         .json(&serde_json::json!({ "preview": true, "files": files_v2 }))
         .send().await.unwrap();
     assert_eq!(res.status(), 204);
-    assert!(i.dir.join("apps/admin/pvapp-pv").exists());
+    assert!(i.pv_src("admin", "pvapp").exists());
     let res = i
         .req("POST", "/sites/pvapp/discard-preview")
         .await
         .bearer_auth(&i.admin_token)
         .send().await.unwrap();
     assert_eq!(res.status(), 204, "discard ok");
-    assert!(!i.dir.join("apps/admin/pvapp-pv").exists(), "slot emptied after discard");
+    assert!(!i.pv_src("admin", "pvapp").exists(), "slot emptied after discard");
 }
 
 /// ADR-0008/0009: a share link ALWAYS offers both choices —
@@ -3268,11 +3285,11 @@ async fn ac22_mcp_full_catalog() {
         let files2 = serde_json::json!({ "Dockerfile": "FROM alpine\nCMD [\"sleep\",\"infinity\"]\n", "v.txt": "v2" });
         let r = call(&client, &url, &tok, "update_site", serde_json::json!({ "name": "mcp-app", "files": files2, "preview": true })).await;
         assert!(!text(&r).contains("isError"), "update_site preview: {r}");
-        assert!(i.dir.join("apps/admin/mcp-app-pv/v.txt").exists(), "preview slot created");
+        assert!(i.pv_src("admin", "mcp-app").join("v.txt").exists(), "preview slot created");
         let r = call(&client, &url, &tok, "publish_preview", serde_json::json!({ "name": "mcp-app" })).await;
         assert!(!text(&r).contains("isError"), "publish_preview: {r}");
         assert!(i.dir.join("apps/admin/mcp-app/v.txt").exists(), "live = preview");
-        assert!(!i.dir.join("apps/admin/mcp-app-pv").exists(), "slot emptied");
+        assert!(!i.pv_src("admin", "mcp-app").exists(), "slot emptied");
         // delete via MCP.
         let r = call(&client, &url, &tok, "delete_site", serde_json::json!({ "name": "mcp-app" })).await;
         assert!(!text(&r).contains("isError"), "delete_site: {r}");
@@ -6746,21 +6763,95 @@ async fn admin_session(i: &Instance) -> (String, String) {
     (cookie, csrf)
 }
 
-/// Fake podman script (E5 e2e): records argv to podman.argv.log and the
-/// stdin of `secret create` to podman.stdin.log, keeps a tiny state dir,
-/// starts a real TCP listener on the published 127.0.0.2 port for `run`
-/// (the post-deploy healthcheck is a real /dev/tcp probe), and answers
-/// `logs` from canned-logs.txt when present (ac85). Never sees the real
-/// podman: the whole point is that argv/stdin are inspectable.
+/// Fake podman script (E5 e2e + E7-S1a ac285): a STATEFUL fake — it models
+/// podman's container/network state so tests assert POST-CONDITIONS
+/// (attached containers per network, existing networks, published ports),
+/// not just argv. It still records argv to podman.argv.log and the stdin of
+/// `secret create` to podman.stdin.log, starts a real TCP listener on the
+/// published 127.0.0.2 port for `run` (the post-deploy healthcheck is a real
+/// /dev/tcp probe), and answers `logs` from canned-logs.txt when present
+/// (ac85). State files under podman.state/:
+///
+///   ctr     name|image|nets_csv|port|pid|running   (one line per container)
+///   nets    one network name per line
+///   tags    src|dst                                (podman tag records)
+///   images  one image name per line
+///   sysctl  the value answered to `unshare nsenter -t <pid> -n cat
+///           /proc/sys/net/ipv4/ip_forward` (seeded 0 — the garage runs with
+///           --sysctl net.ipv4.ip_forward=0; a test flips it to 1)
+///   seeded  marker: the oi-garage container is seeded exactly once
+///
+/// ac285 model: attach on `run --network <net>`, detach on container `rm`;
+/// `ps -a --filter network=<net>` is EXACT match (podman 6.2.1: a container
+/// on `foo-bar` is NOT listed by `network=foo` — pinned by foo vs foo-bar),
+/// running AND stopped containers; `ps -a --format '{{.Names}}'` lists all
+/// names, `ps --format '{{.Names}}'` the running ones, `ps --filter name=X`
+/// the exact name; `inspect -f '{{.State.Pid}}'`, the published ports
+/// (`{{json .NetworkSettings.Ports}}`), the per-container attached networks
+/// (`{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}`) and
+/// `{{.ImageName}}` (the container's current, possibly re-tagged image) are
+/// answered from the state (plus `network ls` enumeration); `network
+/// create/ls/inspect/connect/disconnect/rm` track attachments and `rm`
+/// REFUSES while any container is attached (real podman behavior, ac185
+/// precedent) — and `network rm -f` is a TRIPWIRE (exit 125: no code path
+/// may use it, ac282). `podman tag <src> <dst>` is recorded (image aliasing
+/// — the ac283 preview migration reuses the already-present image) and
+/// re-tags the containers wearing the source image, so `inspect -f
+/// '{{.ImageName}}'` answers the re-tagged name (rev 10.1). A seeded
+/// `oi-garage` container is present from the first call.
 fn write_fake_podman(dir: &std::path::Path) -> std::path::PathBuf {
-    let script = format!(
-        r#"#!/bin/sh
-DIR={dir}
-printf '%s\n' "$*" >> "$DIR/podman.argv.log"
+    let script = FAKE_PODMAN_TEMPLATE.replace("{DIR}", &dir.display().to_string());
+    let p = dir.join("fake-podman");
+    std::fs::write(&p, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+const FAKE_PODMAN_TEMPLATE: &str = r#"#!/bin/sh
+DIR={DIR}
 ST="$DIR/podman.state"
-touch "$ST.ctr" "$ST.secrets"
-# E5 inc2 (ac217): route `podman image inspect -f <fmt> <img>` to the inspect
-# branch below so it answers the lake runtime ORIGINAL-entrypoint probe.
+mkdir -p "$ST"
+touch "$ST.ctr" "$ST.nets" "$ST.tags" "$ST.images" "$ST.secrets"
+if [ ! -f "$ST.sysctl" ]; then printf '0\n' > "$ST.sysctl"; fi
+# seed the oi-garage container exactly once (ac285)
+if [ ! -f "$ST.seeded" ]; then
+  printf 'oi-garage|oi-garage-img|podman||4242|1\n' >> "$ST.ctr"
+  echo podman >> "$ST.nets"
+  touch "$ST.seeded"
+fi
+printf '%s\n' "$*" >> "$DIR/podman.argv.log"
+
+ctr_get() { # $1=name $2=field(1..6)
+  awk -F'|' -v n="$1" -v f="$2" '$1 == n { print $f; exit }' "$ST.ctr"
+}
+ctr_set() { # $1=name $2=field $3=value
+  awk -F'|' -v OFS='|' -v n="$1" -v f="$2" -v v="$3" '$1 == n { $f = v } { print }' "$ST.ctr" > "$ST.ctr.tmp" && mv "$ST.ctr.tmp" "$ST.ctr"
+}
+ctr_del() { # $1=name
+  awk -F'|' -v n="$1" '$1 != n { print }' "$ST.ctr" > "$ST.ctr.tmp" && mv "$ST.ctr.tmp" "$ST.ctr"
+}
+net_add() { # $1=net $2=ctr
+  nets=$(ctr_get "$2" 3)
+  case ",$nets," in *",$1,"*) return 0 ;; esac
+  if [ -n "$nets" ]; then nets="$nets,$1"; else nets="$1"; fi
+  ctr_set "$2" 3 "$nets"
+}
+net_del() { # $1=net $2=ctr
+  nets=$(ctr_get "$2" 3)
+  new=$(printf '%s\n' "$nets" | tr ',' '\n' | grep -vx "$1" | paste -sd, -)
+  ctr_set "$2" 3 "$new"
+}
+net_has() { # $1=net -> attached container names (EXACT element match: foo does not match foo-bar)
+  awk -F'|' -v n="$1" '{ split($3, a, ","); for (i in a) if (a[i] == n) { print $1; break } }' "$ST.ctr"
+}
+img_known() { # $1=image
+  grep -qx "$1" "$ST.images" 2>/dev/null && return 0
+  awk -F'|' -v t="$1" '$1 == t || $2 == t { found = 1 } END { exit !found }' "$ST.tags" 2>/dev/null && return 0
+  return 1
+}
+
+# E5 inc2 (ac217): route `podman image inspect -f <fmt> <img>` to the inspect branch below.
 if [ "$1 $2" = "image inspect" ]; then set -- inspect "$3" "$4" "$5"; fi
 case "$1" in
   secret)
@@ -6771,22 +6862,93 @@ case "$1" in
         printf 'secret %s\n' "$3" >> "$ST.secrets"
         exit 0 ;;
       rm)
-        sed -i "\|^secret $3\$|d" "$ST.secrets" 2>/dev/null || true
+        awk -v n="secret $3" '$0 != n { print }' "$ST.secrets" > "$ST.secrets.tmp" 2>/dev/null && mv "$ST.secrets.tmp" "$ST.secrets"
         exit 0 ;;
       ls) cat "$ST.secrets" 2>/dev/null || true; exit 0 ;;
     esac
     exit 0 ;;
-  build|image|network|tag) exit 0 ;;
+  build)
+    img=""; prev=""
+    for a in "$@"; do if [ "$prev" = "-t" ]; then img="$a"; fi; prev="$a"; done
+    [ -n "$img" ] && echo "$img" >> "$ST.images"
+    exit 0 ;;
+  tag)
+    # ac285: record the alias and re-tag the containers wearing the source
+    # image (inspect -f '{{.ImageName}}' then answers the new name)
+    src="$2"; dst="$3"
+    printf '%s|%s\n' "$src" "$dst" >> "$ST.tags"
+    echo "$dst" >> "$ST.images"
+    awk -F'|' -v OFS='|' -v s="$src" -v d="$dst" '$2 == s { $2 = d } { print }' "$ST.ctr" > "$ST.ctr.tmp" && mv "$ST.ctr.tmp" "$ST.ctr"
+    exit 0 ;;
+  image)
+    case "$2" in
+      prune) exit 0 ;;
+      exists) if img_known "$3"; then exit 0; else echo "no such image: $3" >&2; exit 1; fi ;;
+    esac
+    exit 0 ;;
+  container)
+    if [ "$2" = "exists" ]; then
+      if [ -n "$(ctr_get "$3" 1)" ]; then exit 0; fi
+      echo "no such container: $3" >&2; exit 1
+    fi
+    exit 0 ;;
+  network)
+    case "$2" in
+      create)
+        net=""; for a in "$@"; do net="$a"; done
+        grep -qx "$net" "$ST.nets" 2>/dev/null || echo "$net" >> "$ST.nets"
+        exit 0 ;;
+      ls) cat "$ST.nets" 2>/dev/null || true; exit 0 ;;
+      inspect)
+        net="$3"; [ -n "$net" ] || net="$2"
+        if grep -qx "$net" "$ST.nets" 2>/dev/null; then exit 0; fi
+        echo "no such network: $net" >&2; exit 1 ;;
+      connect)
+        net="$3"; ctr="$4"
+        grep -qx "$net" "$ST.nets" 2>/dev/null || { echo "no such network: $net" >&2; exit 1; }
+        [ -n "$(ctr_get "$ctr" 1)" ] || { echo "no such container: $ctr" >&2; exit 1; }
+        net_add "$net" "$ctr"; exit 0 ;;
+      disconnect)
+        net="$3"; ctr="$4"
+        if ! net_has "$net" | grep -qx "$ctr"; then
+          echo "container $ctr is not connected to network $net" >&2; exit 125
+        fi
+        net_del "$net" "$ctr"; exit 0 ;;
+      rm)
+        force=0; net=""
+        for a in "$@"; do case "$a" in -f|--force) force=1 ;; *) net="$a" ;; esac; done
+        if [ "$force" = 1 ]; then
+          echo "network rm -f refused by the stateful fake (ac282: no code path may use network rm -f)" >&2
+          exit 125
+        fi
+        if [ -n "$(net_has "$net")" ]; then
+          echo "network $net still has attached containers: $(net_has "$net" | tr '\n' ' ')" >&2
+          exit 1
+        fi
+        awk -v n="$net" '$0 != n { print }' "$ST.nets" > "$ST.nets.tmp" && mv "$ST.nets.tmp" "$ST.nets"
+        exit 0 ;;
+    esac
+    exit 0 ;;
   run)
     if [ -f "$DIR/fail-run" ]; then echo "run refused" >&2; exit 125; fi
-    ctr=""; port=""; prev=""
+    ctr=""; port=""; net=""; img=""; prev=""; want_img=0
     for a in "$@"; do
+      if [ "$want_img" = 1 ]; then img="$a"; want_img=0; fi
+      case "$a" in 127.0.0.2:*:*) p="${a#127.0.0.2:}"; port="${p%%:*}"; want_img=1 ;; esac
       if [ "$prev" = "--name" ]; then ctr="$a"; fi
-      case "$a" in 127.0.0.2:*:*) p="${{a#127.0.0.2:}}"; port="${{p%%:*}}" ;; esac
+      if [ "$prev" = "--network" ]; then net="$a"; fi
       prev="$a"
     done
-    printf '%s\n' "$ctr" >> "$ST.ctr"
-    if [ -n "$port" ] && command -v python3 >/dev/null 2>&1; then
+    [ -n "$img" ] || img="$ctr"
+    ctr_del "$ctr"
+    n=$(wc -l < "$ST.ctr" 2>/dev/null || echo 0)
+    pid=$((4000 + n + 1))
+    printf '%s|%s|%s|%s|%s|1\n' "$ctr" "$img" "$net" "$port" "$pid" >> "$ST.ctr"
+    if [ -n "$net" ]; then
+      grep -qx "$net" "$ST.nets" 2>/dev/null || echo "$net" >> "$ST.nets"
+      net_add "$net" "$ctr"
+    fi
+    if [ -n "$port" ] && [ -n "$ctr" ] && command -v python3 >/dev/null 2>&1; then
       nohup python3 -c 'import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.2", int(sys.argv[1]))); s.listen(16)
@@ -6800,44 +6962,77 @@ while True:
     fi
     exit 0 ;;
   rm|rmi)
-    last=""; for a in "$@"; do last="$a"; done
-    if [ -n "$last" ]; then
-      sed -i "\|^$last\$|d" "$ST.ctr" 2>/dev/null || true
-      if [ -f "$ST.pid.$last" ]; then kill "$(cat "$ST.pid.$last")" 2>/dev/null || true; rm -f "$ST.pid.$last"; fi
-    fi
+    for a in "$@"; do
+      case "$a" in -*) continue ;; esac
+      ctr_del "$a"
+      if [ -f "$ST.pid.$a" ]; then kill "$(cat "$ST.pid.$a")" 2>/dev/null || true; rm -f "$ST.pid.$a"; fi
+    done
     exit 0 ;;
   ps)
-    if [ "$2" = "--filter" ]; then
-      name="${{3#name=}}"; grep -x "$name" "$ST.ctr" 2>/dev/null || true
-    else
-      cat "$ST.ctr" 2>/dev/null || true
-    fi
+    all=0; name=""; netf=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--filter" ]; then
+        case "$a" in name=*) name="${a#name=}";; network=*) netf="${a#network=}";; esac
+      fi
+      if [ "$a" = "-a" ] || [ "$a" = "--all" ]; then all=1; fi
+      prev="$a"
+    done
+    if [ -n "$netf" ]; then net_has "$netf"; exit 0; fi
+    if [ -n "$name" ]; then awk -F'|' -v n="$name" '$1 == n { print $1 }' "$ST.ctr"; exit 0; fi
+    if [ "$all" = 1 ]; then awk -F'|' '{ print $1 }' "$ST.ctr"; else awk -F'|' '$6 == 1 { print $1 }' "$ST.ctr"; fi
     exit 0 ;;
   inspect)
     fmt=""; prev=""
     for a in "$@"; do if [ "$prev" = "-f" ]; then fmt="$a"; fi; prev="$a"; done
-    last=""; for a in "$@"; do last="$a"; done
-    if [ "$fmt" = '{{{{.ImageName}}}}' ]; then echo "img-$last"
-    elif [ "$fmt" = '{{{{json .Config.Entrypoint}}}}|{{{{json .Config.Cmd}}}}|{{{{json .Config.User}}}}' ]; then echo 'null|["python3","/app/app.py"]|""'
-    else echo "{{}}"; fi
-    exit 0 ;;
+    target="$prev"
+    case "$fmt" in
+      '{{.ImageName}}')
+        img=$(ctr_get "$target" 2)
+        if [ -z "$img" ]; then
+          if img_known "$target"; then img="$target"; else echo "no such image: $target" >&2; exit 1; fi
+        fi
+        echo "$img"; exit 0 ;;
+      '{{.State.Pid}}')
+        pid=$(ctr_get "$target" 5)
+        if [ -z "$pid" ]; then echo "no such container: $target" >&2; exit 1; fi
+        echo "$pid"; exit 0 ;;
+      '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}')
+        if [ -z "$(ctr_get "$target" 1)" ]; then echo "no such container: $target" >&2; exit 1; fi
+        nets=$(ctr_get "$target" 3)
+        out=""
+        oldifs="$IFS"; IFS=','
+        for n in $nets; do out="$out$n "; done
+        IFS="$oldifs"
+        printf '%s\n' "$out"
+        exit 0 ;;
+      '{{json .NetworkSettings.Ports}}')
+        port=$(ctr_get "$target" 4)
+        if [ -n "$port" ] && [ -n "$(ctr_get "$target" 1)" ]; then
+          printf '{"8080/tcp":[{"HostIp":"127.0.0.2","HostPort":"%s"}]}\n' "$port"
+        else
+          echo '{}'
+        fi
+        exit 0 ;;
+      '{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{json .Config.User}}')
+        echo 'null|["python3","/app/app.py"]|""'; exit 0 ;;
+      *) echo '{}'; exit 0 ;;
+    esac ;;
+  unshare)
+    case "$2" in
+      nsenter) cat "$ST.sysctl" 2>/dev/null || echo 0; exit 0 ;;
+      *) exit 0 ;;
+    esac ;;
   logs)
     cat "$DIR/canned-logs.txt" 2>/dev/null || true
     exit 0 ;;
   exec)
-    # E5 increment 3 (ac223-ac228, ac245): the lake tools' `podman exec` —
-    # record the stdin script (the SQL travels there, NEVER in the argv
-    # logged above), answer canned-exec.txt when present (the caps tests),
-    # and fail like a container without the runtime mounts when
-    # fail-exec exists (ac224).
+    # E5 increment 3 (ac223-ac228, ac245): the lake tools' `podman exec`.
     cat > "$DIR/podman.exec.stdin.log" 2>/dev/null || true
     if [ -f "$DIR/fail-exec" ]; then
       echo "Error: executable file not found: /opt/oi-lake/duckdb" >&2
       exit 127
     fi
-    # E5 increment 3 (ac246/ac247): a planted exec ERROR — canned-exec-err.txt
-    # goes to stderr with exit 1 (duckdb echoes a truncated credential
-    # preamble in its errors; the platform must seal it)
     if [ -f "$DIR/canned-exec-err.txt" ]; then
       cat "$DIR/canned-exec-err.txt" >&2
       exit 1
@@ -6846,15 +7041,7 @@ while True:
     exit 0 ;;
 esac
 exit 0
-"#,
-        dir = dir.display()
-    );
-    let p = dir.join("fake-podman");
-    std::fs::write(&p, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
-}
+"#;
 
 /// E5 instance: same boot shape as start_inner plus a `secrets:` section
 /// (store + key inside the test dir, OUTSIDE the git workdir) and,
@@ -6936,6 +7123,7 @@ environments:
     path_base: http://127.0.0.1:{port}
     subdomain_base: e2e.local
     podman_bin: {podman_bin}
+    isolation_interval_secs: 2
 auth_request_secret: {internal_secret}
 secrets:
   backend: builtin
@@ -8517,7 +8705,7 @@ fn bug89_live_run(i: &Instance, m: &Bug89Mark) -> (String, String) {
     let argv = bug89_log(i, "podman.argv.log");
     let run = argv[m.argv..]
         .lines()
-        .filter(|l| l.strip_prefix("run -d --name ").is_some_and(|r| !r.split(' ').next().unwrap().ends_with("-pv")))
+        .filter(|l| l.strip_prefix("run -d --name ").is_some_and(|r| r.split(' ').next().unwrap().starts_with("oi-app-")))
         .last()
         .unwrap_or_else(|| panic!("no live run line after the call:\n{}", &argv[m.argv..]))
         .to_string();
@@ -8641,7 +8829,7 @@ async fn ac108_publish_preview_real_podman_mounted_values() {
     let (st, body) = bug89_publish_rest(i, &s.site).await;
     assert_eq!(st, 204, "publish: {body}");
     let names = ssh_host_out("podman ps --format '{{.Names}}'").unwrap_or_default();
-    let ctr = names.lines().find(|l| l.contains(&s.site) && !l.ends_with("-pv")).expect("live container running").to_string();
+    let ctr = names.lines().find(|l| l.starts_with("oi-app-") && l.contains(&s.site)).expect("live container running").to_string();
     let exec = |cmd: &str| ssh_host_out(&format!("podman exec {ctr} {cmd}")).unwrap_or_default();
     assert_eq!(exec("cat version.txt"), "preview-v2", "the published sources run");
     let bucket = format!("admin.{}-data", s.site);
@@ -9676,7 +9864,7 @@ async fn ac149_rotate_real_podman_live_container_still_mounts_s3() {
     let res = i.admin("POST", "/secrets/REAL_ROT/rotate").await.send().await.unwrap();
     assert_eq!(res.status(), 200, "ac149 rotate: {}", res.text().await.unwrap());
     let names = ssh_host_out("podman ps --format '{{.Names}}'").unwrap_or_default();
-    let ctr = names.lines().find(|l| l.contains(&s.site) && !l.ends_with("-pv")).expect("ac149: live container running").to_string();
+    let ctr = names.lines().find(|l| l.starts_with("oi-app-") && l.contains(&s.site)).expect("ac149: live container running").to_string();
     let exec = |cmd: &str| ssh_host_out(&format!("podman exec {ctr} {cmd}")).unwrap_or_default();
     let bucket = format!("admin.{}-data", s.site);
     for (k, want) in [
@@ -10641,6 +10829,18 @@ async fn sec107_site(i: &Instance, name: &str, public: bool) {
     assert_eq!(status, 200, "create {name}: {}", res.text().await.unwrap());
 }
 
+/// E7-S1a (ac289): plant a PRE-EXISTING site directly on disk (the pre-upgrade
+/// world). Creating a NEW name ending in `-pv`/`-lake` over REST/MCP is now
+/// refused, so tests that need a legacy `-pv` site write its webroot dir and
+/// meta by hand — the site then behaves exactly like a grandfathered one.
+fn sec107_plant_site(i: &Instance, name: &str, public: bool) {
+    let d = i.webroot(name);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("index.html"), "<h1>x</h1>").unwrap();
+    let meta = serde_json::json!({ "owner": "admin", "public": public, "kind": "static" });
+    std::fs::write(d.join(".on-internet.json"), meta.to_string()).unwrap();
+}
+
 /// An app's metadata, without building a container.
 fn sec107_app_meta(i: &Instance, name: &str, expose_mcp: bool) {
     std::fs::create_dir_all(i.webroot(name)).unwrap();
@@ -10682,7 +10882,7 @@ async fn ac173_private_site_named_like_a_preview() {
     sec107_site(&i, "priv", false).await;
     // Base public, private, absent.
     for site in ["pub-pv", "priv-pv", "none-pv"] {
-        sec107_site(&i, site, false).await;
+        sec107_plant_site(&i, site, false);
         assert_eq!(sec107_check(&i, SEC107_WEB, site, None).await, 403, "ac173 anonymous {site}");
         assert_eq!(sec107_check(&i, SEC107_WEB, site, Some(&stranger)).await, 403, "ac173 web {site}");
         assert_eq!(sec107_check(&i, SEC107_MCP, site, Some(&stranger)).await, 401, "ac173 mcp {site}");
@@ -10691,7 +10891,7 @@ async fn ac173_private_site_named_like_a_preview() {
     }
     // A public page of that name does not open a private base (its preview).
     sec107_site(&i, "base", false).await;
-    sec107_site(&i, "base-pv", true).await;
+    sec107_plant_site(&i, "base-pv", true);
     assert_eq!(sec107_check(&i, SEC107_WEB, "base-pv", Some(&stranger)).await, 403, "ac173 private base");
 }
 
@@ -10725,7 +10925,7 @@ async fn ac176_scoped_token_opens_only_its_page() {
     if !e2e_ssh_gate_strict("ac176_scoped_token_opens_only_its_page") { return; }
     let i = Instance::start("sec107-ac176").await;
     for site in ["shop", "shop-pv", "bad", "gone-pv"] {
-        sec107_site(&i, site, false).await;
+        if site.ends_with("-pv") { sec107_plant_site(&i, site, false); } else { sec107_site(&i, site, false).await; }
     }
     // A site of that name whose metadata cannot be read.
     std::fs::create_dir_all(i.webroot("bad-pv")).unwrap();
@@ -10764,7 +10964,7 @@ async fn ac176_exact_token_refused_when_the_base_is_an_app() {
     // A real site <base>-pv whose base is an app: nginx may serve the app's
     // preview at that address, so the exact-name token must not open it.
     sec107_app_meta(&i, "app", true);
-    sec107_site(&i, "app-pv", false).await;
+    sec107_plant_site(&i, "app-pv", false);
     let (api, mcp) = sec107_tokens(&i, "app-pv").await;
     assert_eq!(sec107_check(&i, SEC107_WEB, "app-pv", Some(&api)).await, 403, "ac176 app base web");
     assert_eq!(sec107_check(&i, SEC107_MCP, "app-pv", Some(&mcp)).await, 401, "ac176 app base mcp");
@@ -12564,7 +12764,7 @@ admin_token = "{admin_token}"
     assert!(
         lake_ssh_ok(&format!(
             "podman run -d --name oi-garage --network podman --label oi-e2e-lake=1 \
-             -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml \
+            "--sysctl net.ipv4.ip_forward=0 \\",
              -v '{toml}:/etc/garage/garage.toml:ro,Z' -v '{meta}:/var/lib/garage/meta:Z' -v '{data}:/var/lib/garage/data:Z' \
              -p 127.0.0.1:3900:3900 {E2E_GARAGE_IMAGE}"
         )),
@@ -13290,7 +13490,7 @@ async fn ac222_credential_confinement_live_and_preview() {
     assert!(!mcp_is_error(&v), "ac222: the preview lake deploy: {}", mcp_text(&v));
     let argv = bug89_log(&i, "podman.argv.log");
     let pv_run = argv[m2.argv..].lines()
-        .filter(|l| l.strip_prefix("run -d --name ").is_some_and(|r| r.split(' ').next().unwrap().ends_with("-pv")))
+        .filter(|l| l.strip_prefix("run -d --name ").is_some_and(|r| r.split(' ').next().unwrap().contains("oi-pvapp-")))
         .last().expect("ac222: the preview run line").to_string();
     ac222_check_lake_run(&pv_run, ".pv", "ac222app", &rt, &canary, &i.dir.join("apps").join("admin").join("ac222app-pv-lake").display().to_string());
 
@@ -13608,7 +13808,7 @@ async fn ac244_restore_older_replica_real() {
     assert!(
         lake_ssh_ok(&format!(
             "podman run -d --name oi-garage --network podman --label oi-e2e-lake=1 \
-             -e GARAGE_CONFIG_FILE=/etc/garage/garage.toml \
+            "--sysctl net.ipv4.ip_forward=0 \\",
              -v {toml}:/etc/garage/garage.toml:ro,Z -v {meta}:/var/lib/garage/meta:Z -v {data}:/var/lib/garage/data:Z \
              -p 127.0.0.1:3900:3900 {E2E_GARAGE_IMAGE}"
         )),
@@ -15331,3 +15531,605 @@ async fn ac299_e2e_ids_and_key_survive_restart_and_config_restore() {
     assert_eq!(cfg_user_ids(&i), ids1, "ac299: ids stable across restart");
     assert_eq!(cfg_pairwise_key(&i).as_deref(), Some(key1.as_str()));
 }
+
+// ===========================================================================
+// E7-S1a (#152, ac280-ac289): per-app network isolation — e2e pins over the
+// stateful fake podman (write_fake_podman) + one real-podman TCP negative.
+// ===========================================================================
+
+/// Fake-podman argv log of an instance.
+fn s1a_argv(i: &Instance) -> String {
+    std::fs::read_to_string(i.dir.join("podman.argv.log")).unwrap_or_default()
+}
+/// The fake's container state (name|image|nets_csv|port|pid|running lines).
+fn s1a_ctr_state(i: &Instance) -> String {
+    std::fs::read_to_string(i.dir.join("podman.state/ctr")).unwrap_or_default()
+}
+/// The fake's network state (one name per line).
+fn s1a_nets(i: &Instance) -> String {
+    std::fs::read_to_string(i.dir.join("podman.state/nets")).unwrap_or_default()
+}
+fn s1a_ctr_line(i: &Instance, ctr: &str) -> Option<String> {
+    s1a_ctr_state(i).lines().find(|l| l.starts_with(&format!("{ctr}|"))).map(str::to_string)
+}
+/// Rewrite the nets_csv field of one container line in the fake state.
+fn s1a_set_ctr_nets(i: &Instance, ctr: &str, nets: &str) {
+    let p = i.dir.join("podman.state/ctr");
+    let mut out = String::new();
+    for l in std::fs::read_to_string(&p).unwrap_or_default().lines() {
+        let mut f: Vec<&str> = l.split('|').collect();
+        if f.first() == Some(&ctr) {
+            while f.len() < 6 { f.push(""); }
+            f[3] = nets;
+            out.push_str(&f.join("|"));
+        } else {
+            out.push_str(l);
+        }
+        out.push('\n');
+    }
+    std::fs::write(&p, out).unwrap();
+}
+fn s1a_append_ctr(i: &Instance, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(i.dir.join("podman.state/ctr")).unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+fn s1a_add_net(i: &Instance, net: &str) {
+    use std::io::Write;
+    if !s1a_nets(i).lines().any(|l| l == net) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(i.dir.join("podman.state/nets")).unwrap();
+        writeln!(f, "{net}").unwrap();
+    }
+}
+fn s1a_rm_net(i: &Instance, net: &str) {
+    let p = i.dir.join("podman.state/nets");
+    let out: String = s1a_nets(i).lines().filter(|l| *l != net).map(|l| format!("{l}\n")).collect();
+    std::fs::write(&p, out).unwrap();
+}
+fn s1a_app_ctr(i: &Instance, user: &str, name: &str) -> String {
+    format!("oi-app-{:08x}-{user}.{name}", i.salt)
+}
+fn s1a_pv_ctr(i: &Instance, user: &str, name: &str) -> String {
+    format!("oi-pvapp-{:08x}-{user}.{name}", i.salt)
+}
+fn s1a_old_pv_ctr(i: &Instance, user: &str, name: &str) -> String {
+    format!("{}-pv", s1a_app_ctr(i, user, name))
+}
+/// Poll GET /admin/isolation until the slot flag equals want (~10 s).
+async fn s1a_wait_flag(i: &Instance, user: &str, name: &str, slot: &str, want: bool) -> bool {
+    for _ in 0..40 {
+        let b = s1a_isolation(i).await;
+        if s1a_flag(&b, user, name, slot) == Some(want) { return true; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("s1a: timeout waiting for {user}/{name}/{slot} == {want}");
+    false
+}
+/// Poll up to ~10 s (sync closure).
+async fn s1a_wait_until(what: &str, mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..40 {
+        if f() { return true; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("s1a: timeout waiting for {what}");
+    false
+}
+async fn s1a_isolation(i: &Instance) -> Value {
+    let res = i.admin("GET", "/admin/isolation").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "GET /admin/isolation: {res:?}");
+    res.json().await.unwrap()
+}
+fn s1a_flag(body: &Value, user: &str, name: &str, slot: &str) -> Option<bool> {
+    body["records"].as_array()?.iter()
+        .find(|r| r["user"] == user && r["name"] == name && r["slot"] == slot)
+        .and_then(|r| r["isolated"].as_bool())
+}
+fn s1a_preview_files() -> serde_json::Value {
+    serde_json::json!({ "Dockerfile": "FROM scratch\nCOPY . .\n", "main.py": "print('pv')\n" })
+}
+
+/// ac280 — port allocation counts app_port AND preview_port of ALL metas
+/// (serialized with the meta write) and each run publishes
+/// 127.0.0.2:<its meta port>:8080.
+#[tokio::test]
+async fn ac280_port_allocation_counts_preview_ports() {
+    if !e2e_ssh_gate_strict("ac280_port_allocation_counts_preview_ports") { return; }
+    let i = start_secrets_instance("s1a-ac280", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "app1").await;
+    let p1 = i.meta_on_disk("app1")["app_port"].as_u64().expect("app_port in meta") as u16;
+    assert!(p1 > 0);
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "app1", "preview": true, "files": s1a_preview_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "preview of app1: {}", mcp_text(&v));
+    let pv1 = i.meta_on_disk("app1")["preview_port"].as_u64().expect("preview_port in meta") as u16;
+    assert!(pv1 > 0 && pv1 != p1, "ac280: preview_port distinct from app_port: {pv1} vs {p1}");
+    // A second app must skip BOTH ports of app1 (the pre-existing bug counted
+    // only app_port).
+    mcp_create_app(&i, &i.admin_token, "app2").await;
+    let p2 = i.meta_on_disk("app2")["app_port"].as_u64().unwrap() as u16;
+    assert!(p2 != p1 && p2 != pv1, "ac280: app2's port skips app1's preview_port too: p1={p1} pv1={pv1} p2={p2}");
+    let argv = s1a_argv(&i);
+    let live = s1a_app_ctr(&i, "admin", "app1");
+    let pv = s1a_pv_ctr(&i, "admin", "app1");
+    assert!(
+        argv.lines().any(|l| l.starts_with("run ") && l.contains(&format!("--name {live}")) && l.contains(&format!("-p 127.0.0.2:{p1}:8080"))),
+        "ac280: the live run publishes its meta app_port: {argv}"
+    );
+    assert!(
+        argv.lines().any(|l| l.starts_with("run ") && l.contains(&format!("--name {pv}")) && l.contains(&format!("-p 127.0.0.2:{pv1}:8080"))),
+        "ac280: the preview run publishes its meta preview_port: {argv}"
+    );
+}
+
+/// ac281 — the preview slot: own network `oi-pvnet-<user>.<name>`, container
+/// `oi-pvapp-<env_salt>-<user>.<name>`, sources under
+/// `<previews_root>/<env_salt>/<user>/<name>` (default root
+/// `<apps_root>/../previews`); publish refuses a pre-upgrade preview dir
+/// ("rebuild the preview", never moves it).
+#[tokio::test]
+async fn ac281_preview_names_paths_net_and_publish_refusal() {
+    if !e2e_ssh_gate_strict("ac281_preview_names_paths_net_and_publish_refusal") { return; }
+    let i = start_secrets_instance("s1a-ac281", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "pv1").await;
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "pv1", "preview": true, "files": s1a_preview_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "preview of pv1: {}", mcp_text(&v));
+    let salt = format!("{:08x}", i.salt);
+    // Sources under the previews root at the env-salt level — NOT apps/<user>/<name>-pv.
+    assert_eq!(i.pv_src("admin", "pv1"), i.dir.join(format!("previews/{salt}/admin/pv1")), "ac281: default previews_root = apps_root/../previews");
+    assert!(i.pv_src("admin", "pv1").join("Dockerfile").exists(), "ac281: preview sources in the previews root");
+    assert!(!i.dir.join("apps/admin/pv1-pv").exists(), "ac281: no legacy -pv dir under apps_root");
+    let argv = s1a_argv(&i);
+    let pv = s1a_pv_ctr(&i, "admin", "pv1");
+    let pvrun = argv.lines().find(|l| l.starts_with("run ") && l.contains(&format!("--name {pv}"))).expect("ac281: the preview run line");
+    assert!(pvrun.contains("--network oi-pvnet-admin.pv1"), "ac281: the preview runs on its OWN net: {pvrun}");
+    assert!(!pvrun.contains("--network oi-net-admin.pv1"), "ac281: the preview does NOT run on the live net: {pvrun}");
+    assert!(argv.lines().any(|l| l.contains("network create --internal oi-pvnet-admin.pv1")), "ac281: the preview net is created --internal: {argv}");
+    assert!(argv.lines().any(|l| l.contains("network connect oi-pvnet-admin.pv1 oi-garage")), "ac281: oi-garage connected to the preview net: {argv}");
+    assert!(s1a_nets(&i).lines().any(|l| l == "oi-pvnet-admin.pv1"), "ac281: the preview net exists in the state");
+    let line = s1a_ctr_line(&i, &pv).expect("ac281: the preview container in the state");
+    assert_eq!(line.split('|').nth(3), Some("oi-pvnet-admin.pv1"), "ac281: the preview container is attached only to its own net: {line}");
+    // Publish promotes and empties the (new-root) preview slot.
+    let res = i.admin("POST", "/sites/pv1/publish-preview").await.send().await.unwrap();
+    assert_eq!(res.status(), 204, "ac281: publish ok: {res:?}");
+    assert!(!i.pv_src("admin", "pv1").exists(), "ac281: the preview slot is emptied after publish");
+    // A preview BUILT BEFORE the upgrade (sources only in the old dir):
+    // publish refuses with "rebuild the preview" and never moves the old dir.
+    mcp_create_app(&i, &i.admin_token, "pv2").await;
+    let legacy = i.dir.join("apps/admin/pv2-pv");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("Dockerfile"), "FROM scratch\n").unwrap();
+    // give pv2 a preview_port without new-root sources: write the meta directly
+    let mp = i.webroot("pv2").join(".on-internet.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&mp).unwrap()).unwrap();
+    m["preview_port"] = serde_json::json!(29999);
+    std::fs::write(&mp, m.to_string()).unwrap();
+    let res = i.admin("POST", "/sites/pv2/publish-preview").await.send().await.unwrap();
+    let body = res.text().await.unwrap();
+    assert_eq!(res.status(), 409, "ac281: publish of a pre-upgrade preview is refused: {res:?} {body}");
+    assert!(body.contains("rebuild the preview"), "ac281: the refusal says 'rebuild the preview': {body}");
+    assert!(legacy.exists(), "ac281: the old dir is never moved or removed");
+}
+
+/// ac282 + ac284 — NO `network rm -f` anywhere; check-before-disconnect
+/// (net created + garage connected BEFORE the container is replaced);
+/// containers before networks; a network with a foreign container is LEFT
+/// in place; post-conditions from the fake state.
+#[tokio::test]
+async fn ac282_no_network_rm_force_check_first_and_leftover() {
+    if !e2e_ssh_gate_strict("ac282_no_network_rm_force_check_first_and_leftover") { return; }
+    let i = start_secrets_instance("s1a-ac282", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "n1").await;
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "n1", "preview": true, "files": s1a_preview_files(),
+    })).await;
+    assert!(!mcp_is_error(&v));
+    // Discard the preview, rename, convert-free delete at the end.
+    let res = i.admin("POST", "/sites/n1/discard-preview").await.send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let res = i.admin("POST", "/sites/n1/rename").await
+        .json(&serde_json::json!({ "new_name": "n2" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "rename n1->n2: {res:?}");
+    let v = mcp_tool(&i, &i.admin_token, "delete_site", serde_json::json!({ "name": "n2" })).await;
+    assert!(!mcp_is_error(&v), "delete n2: {}", mcp_text(&v));
+    let argv = s1a_argv(&i);
+    assert!(!argv.contains("network rm -f") && !argv.contains("network rm --force"),
+        "ac282: no `network rm -f` on any path (create/preview/discard/rename/delete): {argv}");
+    // The live net is created (or inspected) and oi-garage connected BEFORE
+    // the container run that uses it.
+    let ctr = s1a_app_ctr(&i, "admin", "n1");
+    let run_idx = argv.lines().position(|l| l.starts_with("run ") && l.contains(&format!("--name {ctr}")))
+        .expect("the live run line");
+    let create_idx = argv.lines().position(|l| l.contains("network create --internal oi-net-admin.n1") || l.contains("network inspect oi-net-admin.n1"))
+        .expect("the net create/inspect line");
+    let conn_idx = argv.lines().position(|l| l.contains("network connect oi-net-admin.n1 oi-garage"))
+        .expect("the garage connect line");
+    assert!(create_idx < run_idx && conn_idx < run_idx,
+        "ac282/ac283: net created + garage connected BEFORE the container run (create={create_idx} connect={conn_idx} run={run_idx})");
+    // Post-conditions after the delete: container AND both nets gone.
+    assert!(s1a_ctr_line(&i, &ctr).is_none(), "ac284: the live container is gone after delete");
+    assert!(!s1a_nets(&i).lines().any(|l| l == "oi-net-admin.n2"), "ac284: the live net is gone after delete");
+    assert!(!s1a_nets(&i).lines().any(|l| l == "oi-pvnet-admin.n1"), "ac284: the preview net is gone after discard");
+    // Foreign container attached to the net: the network is LEFT in place
+    // (check-first), the delete still succeeds.
+    mcp_create_app(&i, &i.admin_token, "n3").await;
+    let ctr3 = s1a_app_ctr(&i, "admin", "n3");
+    s1a_append_ctr(&i, &format!("foreign-ctr|img|oi-net-admin.n3||5555|1"));
+    let mark = bug89_mark(&i).argv;
+    let v = mcp_tool(&i, &i.admin_token, "delete_site", serde_json::json!({ "name": "n3" })).await;
+    assert!(!mcp_is_error(&v), "delete n3 with a foreign container on its net: {}", mcp_text(&v));
+    let argv_full = s1a_argv(&i);
+    let argv2 = &argv_full[mark..];
+    assert!(!argv2.contains("network rm oi-net-admin.n3"),
+        "ac282: the net with a foreign container is NOT removed (check-first): {argv2}");
+    assert!(s1a_nets(&i).lines().any(|l| l == "oi-net-admin.n3"), "ac282: the leftover net stays in place (surfaced)");
+    assert!(s1a_ctr_line(&i, &ctr3).is_none(), "ac282/ac284: the site's own container IS removed (containers before networks)");
+}
+
+/// ac283 — automatic migration: a live app on its legacy `-` net is moved to
+/// its own `oi-net-<user>.<name>` on redeploy (net created + old container
+/// connected BEFORE rm, legacy net removed after); a preview container still
+/// on the LIVE net is migrated to `oi-pvnet-` with its image read (ImageName)
+/// and `podman tag`-ed BEFORE the old container is removed (freeing
+/// preview_port before the new run); the owner "migrate all" admin action.
+#[tokio::test]
+async fn ac283_automatic_migration_and_migrate_all() {
+    if !e2e_ssh_gate_strict("ac283_automatic_migration_and_migrate_all") { return; }
+    let i = start_secrets_instance("s1a-ac283", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "mig").await;
+    let ctr = s1a_app_ctr(&i, "admin", "mig");
+    // Simulate the pre-E7-S1a world: the live container sits on the legacy
+    // `-` network, the own net does not exist.
+    s1a_set_ctr_nets(&i, &ctr, "oi-net-admin-mig");
+    s1a_add_net(&i, "oi-net-admin-mig");
+    s1a_rm_net(&i, "oi-net-admin.mig");
+    let mark = bug89_mark(&i).argv;
+    let v = mcp_tool(&i, &i.admin_token, "redeploy_site", serde_json::json!({ "name": "mig" })).await;
+    assert!(!mcp_is_error(&v), "redeploy mig: {}", mcp_text(&v));
+    let argv_full = s1a_argv(&i);
+    let argv = &argv_full[mark..];
+    let pos = |needle: &str| argv.lines().position(|l| l.contains(needle));
+    let create = pos("network create --internal oi-net-admin.mig").or_else(|| pos("network inspect oi-net-admin.mig")).expect("net create/inspect");
+    let connect_old = pos(&format!("network connect oi-net-admin.mig {ctr}")).expect("the old container joins the new net BEFORE removal");
+    let rm_old = pos(&format!("rm -f {ctr}")).expect("the old container removed");
+    let run = pos(&format!("run -d --name {ctr}")).expect("the new run");
+    assert!(create < rm_old && connect_old < rm_old && rm_old < run,
+        "ac283: live migration order create/connect < rm < run (create={create} connect={connect_old} rm={rm_old} run={run}):\n{argv}");
+    assert!(argv.lines().any(|l| l.starts_with("run ") && l.contains("--network oi-net-admin.mig")), "ac283: the rerun uses the own net: {argv}");
+    assert!(argv.contains("network rm oi-net-admin-mig"), "ac283: the legacy net is removed after (check-first): {argv}");
+    assert!(s1a_ctr_line(&i, &ctr).map(|l| l.split('|').nth(3) == Some("oi-net-admin.mig")).unwrap_or(false),
+        "ac283: the migrated container is alone on its own net: {}", s1a_ctr_state(&i));
+    assert!(!s1a_nets(&i).lines().any(|l| l == "oi-net-admin-mig"), "ac283: the legacy net is gone");
+    assert!(s1a_nets(&i).lines().any(|l| l == "oi-net-admin.mig"), "ac283: the own net exists");
+
+    // Preview migration: a pre-S1a preview container still on the LIVE net,
+    // holding the preview_port. A new preview build must read its image
+    // (ImageName), `podman tag` it for the new name, and rm it BEFORE the
+    // new run on oi-pvnet- (freeing the port first).
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "mig", "preview": true, "files": s1a_preview_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "first preview: {}", mcp_text(&v));
+    let pvport = i.meta_on_disk("mig")["preview_port"].as_u64().unwrap() as u16;
+    let old_pv = s1a_old_pv_ctr(&i, "admin", "mig");
+    // plant the pre-S1a preview container on the LIVE net, holding pvport
+    s1a_append_ctr(&i, &format!("{old_pv}|old-pv-img|oi-net-admin.mig|{pvport}|6001|1"));
+    let mark = bug89_mark(&i).argv;
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "mig", "preview": true, "files": s1a_preview_files(),
+    })).await;
+    assert!(!mcp_is_error(&v), "second preview: {}", mcp_text(&v));
+    let argv_full = s1a_argv(&i);
+    let argv = &argv_full[mark..];
+    let pos = |needle: &str| argv.lines().position(|l| l.contains(needle));
+    let img = pos(&format!("inspect -f {{{{.ImageName}}}} {old_pv}")).expect("the old pv image is READ before removal");
+    let tag = pos("tag old-pv-img").or_else(|| pos(&format!("tag \"$img_old\"")));
+    let rm_old_pv = pos(&format!("rm -f {old_pv}")).expect("the old pv container removed");
+    let pvrun = pos(&format!("run -d --name {}", s1a_pv_ctr(&i, "admin", "mig"))).expect("the new preview run");
+    assert!(img < rm_old_pv && rm_old_pv < pvrun,
+        "ac283: preview migration order ImageName < rm-old < run (img={img:?} rm={rm_old_pv} run={pvrun}):\n{argv}");
+    if let Some(t) = tag { assert!(img < t && t < rm_old_pv, "ac283: podman tag between read and rm: {argv}"); }
+    let runline = argv.lines().find(|l| l.starts_with("run ") && l.contains(&format!("--name {}", s1a_pv_ctr(&i, "admin", "mig")))).unwrap();
+    assert!(runline.contains("--network oi-pvnet-admin.mig"), "ac283: the new preview runs on oi-pvnet-: {runline}");
+    assert!(runline.contains(&format!("-p 127.0.0.2:{pvport}:8080")),
+        "ac283: the new preview reuses the preview_port freed BEFORE the run: {runline}");
+    assert!(s1a_ctr_line(&i, &old_pv).is_none(), "ac283: the old -pv container is gone");
+
+    // The owner "migrate all" admin action migrates a still-legacy app.
+    mcp_create_app(&i, &i.admin_token, "old2").await;
+    let ctr2 = s1a_app_ctr(&i, "admin", "old2");
+    s1a_set_ctr_nets(&i, &ctr2, "oi-net-admin-old2");
+    s1a_add_net(&i, "oi-net-admin-old2");
+    s1a_rm_net(&i, "oi-net-admin.old2");
+    let res = i.admin("POST", "/admin/migrate-networks").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "migrate all: {res:?}");
+    let body: Value = res.json().await.unwrap();
+    let arr = body["results"].as_array().expect("migrate-all results array");
+    assert!(arr.iter().any(|r| r["site"] == "admin/old2" && r["slot"] == "live" && r["ok"] == true),
+        "ac283: migrate-all reports old2 live ok: {body}");
+    assert!(s1a_ctr_line(&i, &ctr2).map(|l| l.split('|').nth(3) == Some("oi-net-admin.old2")).unwrap_or(false),
+        "ac283: migrate-all moved old2 onto its own net: {}", s1a_ctr_state(&i));
+}
+
+/// ac285 — the stateful fake podman itself (pinned by direct invocation) +
+/// the self-heal glob in the run paths.
+#[tokio::test]
+async fn ac285_stateful_fake_podman_pins() {
+    if !e2e_ssh_gate_strict("ac285_stateful_fake_podman_pins") { return; }
+    let i = start_secrets_instance("s1a-ac285", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "p1").await;
+    let fake = i.dir.join("fake-podman");
+    let run = |args: &[&str]| {
+        let o = Command::new(&fake).args(args).output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    // Seeded oi-garage present exactly once.
+    let (rc, out, _) = run(&["ps", "-a", "--format", "{{.Names}}"]);
+    assert_eq!(rc, 0);
+    assert_eq!(out.lines().filter(|l| *l == "oi-garage").count(), 1, "ac285: seeded oi-garage: {out}");
+    // EXACT-match `ps -a --filter network=`: foo does not list foo-bar.
+    s1a_append_ctr(&i, "ctr-foo|img|foo||7001|1");
+    s1a_append_ctr(&i, "ctr-foo-bar|img|foo-bar||7002|1");
+    let (rc, out, _) = run(&["ps", "-a", "--filter", "network=foo", "--format", "{{.Names}}"]);
+    assert_eq!(rc, 0);
+    assert_eq!(out.trim(), "ctr-foo", "ac285: exact-match filter: foo-bar NOT listed by network=foo: {out}");
+    let (_, out, _) = run(&["ps", "-a", "--filter", "network=foo-bar", "--format", "{{.Names}}"]);
+    assert_eq!(out.trim(), "ctr-foo-bar");
+    // inspect formats: Pid / per-container networks / ports / ImageName.
+    let (_, out, _) = run(&["inspect", "-f", "{{.State.Pid}}", "oi-garage"]);
+    assert_eq!(out.trim(), "4242", "ac285: garage pid: {out}");
+    let (_, out, _) = run(&["inspect", "-f", "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}", "ctr-foo"]);
+    assert_eq!(out.trim(), "foo", "ac285: per-container networks: {out}");
+    let (_, out, _) = run(&["inspect", "-f", "{{json .NetworkSettings.Ports}}", "ctr-foo"]);
+    assert_eq!(out.trim(), "{}", "ac285: no published port: {out}");
+    s1a_append_ctr(&i, "ctr-p|img|foo|21001|7003|1");
+    let (_, out, _) = run(&["inspect", "-f", "{{json .NetworkSettings.Ports}}", "ctr-p"]);
+    assert!(out.contains("127.0.0.2") && out.contains("21001"), "ac285: published port answered: {out}");
+    let (_, out, _) = run(&["inspect", "-f", "{{.ImageName}}", "ctr-foo"]);
+    assert_eq!(out.trim(), "img");
+    // `podman tag` re-tags the containers wearing the source image.
+    let (rc, _, _) = run(&["tag", "img", "img-renamed"]);
+    assert_eq!(rc, 0);
+    let (_, out, _) = run(&["inspect", "-f", "{{.ImageName}}", "ctr-foo"]);
+    assert_eq!(out.trim(), "img-renamed", "ac285: tag re-tags the container's ImageName: {out}");
+    // `unshare nsenter` answers the seeded ip_forward, flippable by a test.
+    let (_, out, _) = run(&["unshare", "nsenter", "-t", "4242", "-n", "cat", "/proc/sys/net/ipv4/ip_forward"]);
+    assert_eq!(out.trim(), "0", "ac285: seeded ip_forward=0: {out}");
+    std::fs::write(i.dir.join("podman.state/sysctl"), "1\n").unwrap();
+    let (_, out, _) = run(&["unshare", "nsenter", "-t", "4242", "-n", "cat", "/proc/sys/net/ipv4/ip_forward"]);
+    assert_eq!(out.trim(), "1");
+    std::fs::write(i.dir.join("podman.state/sysctl"), "0\n").unwrap();
+    // `network rm -f` is a TRIPWIRE (exit 125); `network rm` refuses while attached.
+    let (rc, _, err) = run(&["network", "rm", "-f", "foo"]);
+    assert_eq!(rc, 125, "ac282/ac285: network rm -f tripwired: {err}");
+    let (rc, _, _) = run(&["network", "rm", "foo"]);
+    assert_eq!(rc, 1, "ac285: network rm refuses while attached");
+    run(&["rm", "ctr-foo", "ctr-p"]);
+    let (rc, _, _) = run(&["network", "rm", "foo"]);
+    assert_eq!(rc, 0, "ac285: network rm succeeds once empty");
+    // disconnect of a non-attached container answers rc 125 (counts as success).
+    s1a_add_net(&i, "foo2");
+    let (rc, _, _) = run(&["network", "disconnect", "foo2", "oi-garage"]);
+    assert_eq!(rc, 125, "ac282: disconnect rc 125 = not connected = success");
+    // The self-heal glob (ERE, covers pvnet too) is emitted by the run paths.
+    let argv = s1a_argv(&i);
+    assert!(argv.contains("grep -E '^oi-(net|pvnet)-'"), "ac285: the self-heal ERE glob in the run path: {argv}");
+}
+
+/// ac282 (source pin) — no `network rm -f` anywhere in src/ (the fake's
+/// tripwire guards the runtime; this guards the source).
+#[test]
+fn ac282_no_network_rm_force_in_src() {
+    fn walk(dir: &std::path::Path, bad: &mut Vec<String>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() { walk(&p, bad); }
+                else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+                    let c = std::fs::read_to_string(&p).unwrap_or_default();
+                    // code lines only (comments and test asserts may name the forbidden form)
+                    let code: String = c.lines().filter(|l| { let t = l.trim_start(); !t.starts_with("//") && !t.contains("assert!") }).collect::<Vec<_>>().join("\n");
+                    if code.contains("network rm -f") || code.contains("network rm --force") {
+                        bad.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    walk(std::path::Path::new("src"), &mut bad);
+    assert!(bad.is_empty(), "ac282: `network rm -f` in src: {bad:?}");
+}
+
+/// ac286 — the per-env isolation store + reconcile: the store file lives at
+/// `<previews_root>/<salt>/isolation.json` (written locally, 0600), a healthy
+/// slot reconciles to isolated=true (visible on GET /admin/isolation), a
+/// flipped garage ip_forward or a wrong-network plant flips it false
+/// (fail closed), an unparsable store loads as all-false without aborting,
+/// and the reconcile runs with ops.enabled=false (interval task).
+#[tokio::test]
+async fn ac286_isolation_store_and_reconcile() {
+    if !e2e_ssh_gate_strict("ac286_isolation_store_and_reconcile") { return; }
+    // The secrets-instance template sets isolation_interval_secs: 2 with
+    // ops.enabled: false — the reconcile is independent of ops.enabled.
+    let i = start_secrets_instance("s1a-ac286", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "iso1").await;
+    let ctr = s1a_app_ctr(&i, "admin", "iso1");
+    let store = i.dir.join(format!("previews/{:08x}/isolation.json", i.salt));
+    // Boot/deploy reconcile wrote the store locally.
+    assert!(s1a_wait_until("isolation store written", || store.exists()).await, "ac286: the store file appears at {store:?}");
+    let mode = std::fs::metadata(&store).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(mode.mode() & 0o777, 0o600, "ac286: the store is 0600");
+    assert!(s1a_wait_flag(&i, "admin", "iso1", "live", true).await, "ac286: live slot reconciles to isolated=true: {}", std::fs::read_to_string(&store).unwrap_or_default());
+    let body = s1a_isolation(&i).await;
+    assert!(body["pv_sites"].is_array(), "ac286: pv_sites listed: {body}");
+    // garage ip_forward flipped to 1 -> the next reconcile (interval 2 s) fails closed.
+    std::fs::write(i.dir.join("podman.state/sysctl"), "1\n").unwrap();
+    assert!(s1a_wait_flag(&i, "admin", "iso1", "live", false).await, "ac286: ip_forward=1 => isolated=false (fail closed): {}", std::fs::read_to_string(&store).unwrap_or_default());
+    // wrong network planted on the container -> false too (ac287).
+    std::fs::write(i.dir.join("podman.state/sysctl"), "0\n").unwrap();
+    assert!(s1a_wait_flag(&i, "admin", "iso1", "live", true).await);
+    s1a_set_ctr_nets(&i, &ctr, "podman");
+    assert!(s1a_wait_flag(&i, "admin", "iso1", "live", false).await, "ac287: wrong network => isolated=false");
+    s1a_set_ctr_nets(&i, &ctr, "oi-net-admin.iso1");
+    assert!(s1a_wait_flag(&i, "admin", "iso1", "live", true).await);
+    // An UNPARSABLE store: reconcile still answers 200 and recomputes (the
+    // boot-load fail-closed parse is unit-pinned in isolation.rs).
+    std::fs::write(&store, "{ not json").unwrap();
+    let res = i.admin("POST", "/admin/isolation/reconcile").await.send().await.unwrap();
+    assert_eq!(res.status(), 200, "ac286: reconcile over a corrupt store answers 200: {res:?}");
+    assert!(s1a_wait_until("store rewritten valid", || {
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&store).unwrap_or_default()).map(|v| v["slots"].is_array()).unwrap_or(false)
+    }).await, "ac286: the store is rewritten valid after reconcile");
+    assert_eq!(s1a_flag(&s1a_isolation(&i).await, "admin", "iso1", "live"), Some(true));
+}
+
+
+/// ac287 — fail closed at the slot: a wrong-network slot is isolated=false
+/// AND the app still serves (the request is still proxied; S1a emits NO
+/// identity header at all — the emission is S1c).
+#[tokio::test]
+async fn ac287_fail_closed_wrong_network_still_served() {
+    if !e2e_ssh_gate_strict("ac287_fail_closed_wrong_network_still_served") { return; }
+    let i = start_secrets_instance("s1a-ac287", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "fc1").await;
+    let ctr = s1a_app_ctr(&i, "admin", "fc1");
+    let port = i.meta_on_disk("fc1")["app_port"].as_u64().unwrap() as u16;
+    assert!(s1a_wait_flag(&i, "admin", "fc1", "live", true).await);
+    // Plant the wrong network: the flag goes false...
+    s1a_set_ctr_nets(&i, &ctr, "podman");
+    assert!(s1a_wait_flag(&i, "admin", "fc1", "live", false).await, "ac287: wrong network => isolated=false");
+    // ...and the app's published port still accepts (the request is still
+    // proxied — the fake listener is real).
+    let stream = std::net::TcpStream::connect(("127.0.0.2", port));
+    assert!(stream.is_ok(), "ac287: with the flag false the request is still proxied (port open)");
+    // S1a emits NO identity header to the app (that is S1c): the flag being
+    // false is what the (future) emission reads — fail closed.
+    assert_eq!(s1a_flag(&s1a_isolation(&i).await, "admin", "fc1", "live"), Some(false));
+}
+
+/// ac289 — reserved suffixes + legacy `-pv` grandfathering: a pre-existing
+/// private `foo-pv` stays 403 to anonymous, is detected/listed, its base's
+/// preview is suppressed (never re-run, no inspect/rm of the `-pv` name),
+/// and can be renamed away; new `-pv`/`-lake` names and rename targets are
+/// refused on REST and MCP; an archived `arc-pv` restore is refused with the
+/// manual recovery note.
+#[tokio::test]
+async fn ac289_reserved_suffixes_and_legacy_pv_site() {
+    if !e2e_ssh_gate_strict("ac289_reserved_suffixes_and_legacy_pv_site") { return; }
+    let i = start_secrets_instance("s1a-ac289", false, true).await;
+    mcp_create_app(&i, &i.admin_token, "foo").await;
+    // Plant a PRE-EXISTING private legacy site foo-pv (on disk, pre-upgrade).
+    sec107_plant_site(&i, "foo-pv", false);
+    assert_eq!(sec108_page_access(&i, "foo-pv").await.status(), 403, "ac289: pre-existing private foo-pv stays 403 to anonymous");
+    // Detected + listed after a reconcile.
+    let res = i.admin("POST", "/admin/isolation/reconcile").await.send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    let pvs = body["pv_sites"].as_array().expect("pv_sites array");
+    assert!(pvs.iter().any(|p| p.as_array().map(|a| a.len() == 3 && a[2] == "foo-pv").unwrap_or(false)),
+        "ac289: foo-pv is listed in pv_sites: {body}");
+    // The preview of foo is SUPPRESSED: the update is refused and NO preview
+    // container is ever run; no inspect/rm of the `<name>-pv` container name.
+    let mark = bug89_mark(&i).argv;
+    let v = mcp_tool(&i, &i.admin_token, "update_site", serde_json::json!({
+        "name": "foo", "preview": true, "files": s1a_preview_files(),
+    })).await;
+    assert!(mcp_is_error(&v) && mcp_text(&v).contains("suppressed"),
+        "ac289: the preview build of foo is refused (suppressed): {}", mcp_text(&v));
+    let argv_full = s1a_argv(&i);
+    let argv = &argv_full[mark..];
+    assert!(!argv.contains("oi-pvapp-"), "ac289: no preview container run for the suppressed slot: {argv}");
+    assert!(!argv.contains("foo-pv"), "ac289: no inspect/rm of the `<name>-pv` name for the suppressed slot: {argv}");
+    // New reserved names are refused on REST and MCP; rename targets too.
+    let res = create_site(&i, &i.admin_token, "newpv-pv", "<h1>x</h1>", None).await;
+    assert_eq!(res.status(), 400, "ac289: REST create of newpv-pv refused: {res:?}");
+    let res = create_site(&i, &i.admin_token, "newlake-lake", "<h1>x</h1>", None).await;
+    assert_eq!(res.status(), 400, "ac289: REST create of newlake-lake refused: {res:?}");
+    let v = mcp_tool(&i, &i.admin_token, "create_site", serde_json::json!({
+        "name": "mcppv-pv", "kind": "static", "html": "<h1>x</h1>",
+    })).await;
+    assert!(mcp_is_error(&v) && mcp_text(&v).contains("reserved"), "ac289: MCP create of mcppv-pv refused: {}", mcp_text(&v));
+    let v = mcp_tool(&i, &i.admin_token, "create_site", serde_json::json!({
+        "name": "mcplake-lake", "kind": "static", "html": "<h1>x</h1>",
+    })).await;
+    assert!(mcp_is_error(&v) && mcp_text(&v).contains("reserved"), "ac289: MCP create of mcplake-lake refused: {}", mcp_text(&v));
+    let res = i.admin("POST", "/sites/foo/rename").await
+        .json(&serde_json::json!({ "new_name": "foo2-pv" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "ac289: rename TO foo2-pv refused: {res:?}");
+    let res = i.admin("POST", "/sites/foo/rename").await
+        .json(&serde_json::json!({ "new_name": "foo-lake" })).send().await.unwrap();
+    assert_eq!(res.status(), 400, "ac289: rename TO foo-lake refused: {res:?}");
+    // ...but the pre-existing foo-pv CAN be renamed to a non-reserved name.
+    let res = i.admin("POST", "/sites/foo-pv/rename").await
+        .json(&serde_json::json!({ "new_name": "bar" })).send().await.unwrap();
+    assert_eq!(res.status(), 204, "ac289: the legacy foo-pv is renamed away: {res:?}");
+    let res = i.admin("POST", "/admin/isolation/reconcile").await.send().await.unwrap();
+    let body: Value = res.json().await.unwrap();
+    let pvs = body["pv_sites"].as_array().unwrap();
+    assert!(!pvs.iter().any(|p| p.as_array().map(|a| a[2] == "foo-pv").unwrap_or(false)),
+        "ac289: foo-pv no longer listed after the rename: {body}");
+    // Restoring an archived arc-pv is refused with the manual recovery note.
+    let arc = i.dir.join("repo-work/archive/vps-test/admin/arc-pv");
+    std::fs::create_dir_all(&arc).unwrap();
+    std::fs::write(arc.join("index.html"), "<h1>archived</h1>").unwrap();
+    let res = i.admin("POST", "/archive/arc-pv/restore").await
+        .json(&serde_json::json!({ "environment": "vps-test" })).send().await.unwrap();
+    let body = res.text().await.unwrap();
+    assert!(!res.status().is_success(), "ac289: restoring arc-pv refused: {res:?}");
+    assert!(body.contains("reserved") && body.contains("manually"), "ac289: the refusal carries the manual recovery note: {body}");
+    assert!(arc.join("index.html").exists(), "ac289: the archive entry is untouched");
+}
+
+/// ac288 — REAL podman TCP negative: two apps on distinct `--internal`
+/// networks cannot reach each other (exec into A, connect to B's net IP).
+#[tokio::test]
+async fn ac288_real_podman_cross_net_tcp_refused() {
+    if !e2e_ssh_gate_strict("ac288_real_podman_cross_net_tcp_refused") { return; }
+    if !podman_ready() { eprintln!("[e2e] ac288: no rootless podman — skipping"); return; }
+    let _podman_lock = PodmanLock::acquire().await;
+    let i = start_secrets_instance("s1a-ac288", false, false).await; // real podman
+    mcp_create_app_real(&i, &i.admin_token, "iso-a").await;
+    mcp_create_app_real(&i, &i.admin_token, "iso-b").await;
+    let ca = s1a_app_ctr(&i, "admin", "iso-a");
+    let cb = s1a_app_ctr(&i, "admin", "iso-b");
+    let na = "oi-net-admin.iso-a";
+    let nb = "oi-net-admin.iso-b";
+    let pre = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
+    // Structural pins: both nets exist, are --internal, distinct; each
+    // container is attached to exactly its own net.
+    for n in [na, nb] {
+        let out = ssh_host_out(&format!("{pre}podman network inspect {n} --format '{{{{.Internal}}}}'")).unwrap_or_default();
+        assert_eq!(out.trim(), "true", "ac288: {n} is --internal: {out}");
+    }
+    assert_ne!(na, nb);
+    for (c, n) in [(&ca, na), (&cb, nb)] {
+        let out = ssh_host_out(&format!("{pre}podman inspect -f '{{{{range $k,$v := .NetworkSettings.Networks}}}}{{{{$k}}}} {{{{end}}}}' {c}")).unwrap_or_default();
+        assert_eq!(out.trim(), n, "ac288: {c} is attached only to {n}: {out}");
+    }
+    // B's IP on its own net.
+    let nets_json = ssh_host_out(&format!("{pre}podman inspect {cb} --format '{{{{json .NetworkSettings.Networks}}}}'")).unwrap_or_default();
+    let v: Value = serde_json::from_str(nets_json.trim()).expect("networks json");
+    let ip_b = v[nb]["IPAddress"].as_str().expect("B's IP on its net").to_string();
+    assert!(!ip_b.is_empty());
+    // The TCP negative: from inside A, connect to B's net IP:8080 — refused.
+    let out = ssh_host_out(&format!(
+        "{pre}podman exec {ca} sh -c 'wget -q -T 3 -O /dev/null http://{ip_b}:8080 2>&1; echo rc=$?'"
+    )).unwrap_or_default();
+    assert!(out.contains("rc=") && !out.contains("rc=0"), "ac288: A must NOT reach B's network at {ip_b}:8080: {out}");
+    // Route-level proof of the isolation: no route from A to B's net...
+    let out = ssh_host_out(&format!("{pre}podman exec {ca} sh -c 'ip route get {ip_b} >/dev/null 2>&1; echo rc=$?'")).unwrap_or_default();
+    assert!(!out.contains("rc=0"), "ac288: no route from A to {ip_b}: {out}");
+    // ...while a control container on A's OWN net CAN route to A's IP.
+    let nets_a = ssh_host_out(&format!("{pre}podman inspect {ca} --format '{{{{json .NetworkSettings.Networks}}}}'")).unwrap_or_default();
+    let va: Value = serde_json::from_str(nets_a.trim()).unwrap();
+    let ip_a = va[na]["IPAddress"].as_str().unwrap().to_string();
+    assert!(ssh_host(&format!("{pre}podman run -d --name oi-e2e-ctl --network {na} alpine sleep infinity")), "control container on A's net");
+    let out = ssh_host_out(&format!("{pre}podman exec oi-e2e-ctl sh -c 'ip route get {ip_a} >/dev/null 2>&1; echo rc=$?'")).unwrap_or_default();
+    assert!(out.contains("rc=0"), "ac288: control — same-net routing works (isolation is per-network): {out}");
+    let _ = ssh_host(&format!("{pre}podman rm -f oi-e2e-ctl"));
+}
+

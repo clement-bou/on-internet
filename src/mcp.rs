@@ -787,7 +787,10 @@ async fn call_tool(state: &AppState, tool: &str, args: &Value, identity: &Identi
             // flag — refused EXPLICITLY, never silently ignored.
             if args.get("lake").and_then(|v| v.as_bool()) == Some(true) {
                 Err("lake: true is not a create_site argument — create the app first, then call enable_lake".to_string())
-            } else if let Err(e) = crate::domain::validate_name(&name) {
+            } else if let Err(e) = crate::domain::validate_site_name(&name) {
+                // E7-S1a (ac289): the early pre-quota check refuses the
+                // reserved `-pv`/`-lake` suffixes on MCP before any
+                // SSH/quota work.
                 Err(e.to_string())
             } else if let Err(e) = crate::access::check_quota(&cfg, identity, kind).await {
                 Err(e.to_string())

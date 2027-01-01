@@ -8,11 +8,25 @@
 //! grow memory without bound.
 
 use std::collections::VecDeque;
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::Serialize;
 
+/// E7-S1a (ac282): a global handle so provider-layer code (no AppState in
+/// reach, e.g. vps::remove_network) can still surface a condition into the
+/// queryable audit ring. Set once at boot; absent = no-op.
+static GLOBAL_AUDIT: OnceLock<Arc<AuditLog>> = OnceLock::new();
+pub fn set_global_audit(log: Arc<AuditLog>) {
+    let _ = GLOBAL_AUDIT.set(log);
+}
+pub fn record_global(ev: AuditEvent) {
+    if let Some(l) = GLOBAL_AUDIT.get() {
+        l.push(ev);
+    }
+}
+
 /// Ring capacity — bounds memory; oldest events are evicted first.
+
 pub const AUDIT_RING_CAP: usize = 1000;
 
 /// One parsed audit event — the queryable shape of `GET /admin/audit`.

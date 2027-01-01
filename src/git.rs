@@ -657,6 +657,20 @@ pub async fn restore_archived(
         return Err(anyhow!("access denied: archive belongs to another user"));
     }
     crate::domain::validate_name(name)?;
+    // E7-S1a (ac289): restoring an archived site whose name ends in
+    // `-pv`/`-lake` is REFUSED with a clear message AND a manual recovery
+    // note — the suffixes are reserved for new names (the restore goes
+    // through create_site, git.rs -> deploy.rs, whose validate_site_name
+    // would refuse it anyway; the note is stated here where the archive
+    // lives). The archive entry is left UNTOUCHED.
+    if let Some(sfx) = crate::domain::RESERVED_SITE_SUFFIXES
+        .iter()
+        .find(|s| name.ends_with(**s))
+    {
+        return Err(anyhow!(
+            "cannot restore '{name}': names ending in '{sfx}' are reserved (E7-S1a ac289) — the archive is untouched; recover the content manually by creating a new site under a non-reserved name and copying the archived files over"
+        ));
+    }
     crate::access::check_quota(&cfg, identity, crate::domain::KIND_STATIC).await?;
     // Archive metadata (grants, visibility): restored if present.
     let meta: Option<crate::providers::vps::VpsMeta> = std::fs::read_to_string(

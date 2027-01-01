@@ -140,6 +140,41 @@ async fn send_alert(cfg: &Config, subject: &str, body: &str) -> Result<()> {
     crate::mail::send(cfg, &to, subject, body).await
 }
 
+/// E7-S1a (ac289): ops notification listing the `-pv`-suffixed sites
+/// detected at boot / by the reconcile — "needs rename by the owner".
+/// Gated like the other alerts (one per cooldown window per env), and
+/// only when ops.enabled with a resolvable recipient.
+pub fn pv_sites_alert(cfg: &Config, env: &str, sites: &[(String, String)]) {
+    if !cfg.ops.enabled || sites.is_empty() {
+        return;
+    }
+    let key = format!("pv-sites:{env}");
+    if !gate_notification(&key, true, cfg.ops.cooldown_secs as i64) {
+        return;
+    }
+    let list = sites
+        .iter()
+        .map(|(u, n)| format!("{u}/{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let subject = format!("on-internet ops: {n} site(s) named *-pv need a rename by the owner ({env})", n = sites.len());
+    let body = format!(
+        "The E7-S1a boot/reconcile discovery found {n} site(s) whose name ends in -pv on environment {env}:\n\n{list}\n\n\
+         The -pv suffix is RESERVED (preview slot) for NEW names — these pre-existing sites keep working (readable, access-checked, mapped, deletable, renamable from), \
+         but while any of them exists for a user, that user's preview map entries are suppressed and the affected preview slots get no identity.\n\n\
+         Action (owner): rename each listed site to a non-reserved name.\n\n(one alert per {cooldown}s window while the condition persists)",
+        cooldown = cfg.ops.cooldown_secs,
+        n = sites.len(),
+    );
+    let cfg = cfg.clone();
+    let subject = mail_safe(&subject);
+    tokio::spawn(async move {
+        if let Err(e) = send_alert(&cfg, &subject, &body).await {
+            tracing::warn!("ops pv-sites alert: {e}");
+        }
+    });
+}
+
 /// Deploy-failure alert (event, not a polled condition): fires on the
 /// first failure of a site and then at most once per cooldown window.
 /// The async half of the alert; see [`deploy_failed_hook`].

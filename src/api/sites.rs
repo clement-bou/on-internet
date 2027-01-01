@@ -223,8 +223,10 @@ pub(crate) async fn create_site(
 ) -> Result<Json<SiteInfo>, (StatusCode, String)> {
     let cfg = state.cfg.read().expect("lock config").clone();
     // PR #73 round-1 LOW-1: validate the name BEFORE the quota check (no
-    // useless SSH call on an invalid name).
-    if let Err(e) = crate::domain::validate_name(&req.name) {
+    // useless SSH call on an invalid name). E7-S1a (ac289): the early
+    // pre-quota check uses validate_site_name so a reserved `-pv`/`-lake`
+    // suffix is refused on REST BEFORE any SSH/quota work.
+    if let Err(e) = crate::domain::validate_site_name(&req.name) {
         return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
     // r3 (bug review LOW, ac210): `lake: true` is not a deploy flag —

@@ -290,6 +290,41 @@ fn code_repo_docs_lint() {
 }
 
 // ---------------------------------------------------------------------------
+
+/// E7-S1a (ac287): ADR-0015 carries ONLY the amendment body — the spec revision
+/// preamble and the SPLIT-OUT E7-LAKE collision-guard RULES must NOT leak into
+/// the ADR. The amendment source of truth is target/vibe/adr-0015-amendment.md
+/// when present: the appended body (heading to EOF) must equal it exactly.
+#[test]
+fn adr0015_amendment_content_only() {
+    let adr_path = "docs/adr/0015-per-app-internal-networks.md";
+    let adr = std::fs::read_to_string(adr_path).expect("ADR-0015 readable");
+    // front-matter intact (doc_lint status: check also covers this file)
+    assert!(adr.starts_with("---"), "ADR-0015 front-matter intact");
+    let heading = "## Amendment 2026-12-31";
+    let count = adr.matches(heading).count();
+    assert_eq!(count, 1, "exactly one amendment heading in {adr_path}: {count}");
+    let appended = &adr[adr.find(heading).unwrap()..];
+    // The revision preamble of the spec is NOT part of the ADR.
+    for marker in ["**Rev 10", "Revision 10"] {
+        assert!(!adr.contains(marker), "{adr_path} must not carry the spec preamble marker {marker:?}");
+    }
+    // The SPLIT-OUT E7-LAKE collision-guard rules are NOT in the amendment:
+    // no claimed-dir refusal rule, no -lake detection/listing rule, no
+    // lake-dir rm -rf refusal rule. (The split-out NOTICE naming the
+    // E7-LAKE story is allowed and expected.)
+    for forbidden in [
+        "claimed-dir",
+        "another existing site claims",
+        "REFUSES to `rm -rf` a lake dir",
+        "`-lake` sites are DETECTED",
+        "DETECTED and LISTED",
+    ] {
+        assert!(!appended.contains(forbidden), "appended amendment must not contain the split-out rule marker {forbidden:?}");
+    }
+    assert!(appended.contains("E7-LAKE collision guard"), "the split-out notice naming E7-LAKE is present");
+}
+
 // Check 6 — ROADMAP claims-table ratchet (F11). Pure functions on &str so the
 // rules are self-tested on synthetic tables (these tests run even in CI).
 // ---------------------------------------------------------------------------

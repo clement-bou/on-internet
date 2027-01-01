@@ -130,11 +130,12 @@ const VPS_SRC: &str = include_str!("../src/providers/vps.rs");
 
 #[test]
 fn network_rm_always_disconnects_garage() {
-    for line in VPS_SRC.lines().filter(|l| l.contains("network rm -f")) {
-        assert!(
-            line.contains("network disconnect") && line.contains("oi-garage"),
-            "#31: network rm -f without disconnecting Garage first: {line}"
-        );
+    // E7-S1a (ac282) tightens #31: a forced network removal DELETES the
+    // containers attached to it, so the VPS provider never uses it at all
+    // (check first, disconnect oi-garage, then a plain `network rm`).
+    let forced = concat!("network rm", " -f");
+    for line in VPS_SRC.lines().filter(|l| l.contains(forced)) {
+        panic!("#31/ac282: forced network removal in the VPS provider: {line}");
     }
 }
 

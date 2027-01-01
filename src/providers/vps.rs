@@ -654,9 +654,30 @@ impl RenameProbe {
     }
 }
 
-/// The three directories of a site, shell-quoted.
+/// The three directories of a site, shell-quoted. E7-S1a (ac284, round-8
+/// Sonnet 4): the preview dir is the NEW path
+/// `<previews_root>/<env_salt>/<user>/<name>`.
 fn rename_dirs(env: &Environment, user: &str, name: &str) -> [String; 3] {
-    [site_dir(env, user, name), app_dir(env, user, name), pv_app_dir(env, user, name)].map(|d| shq(&d))
+    [site_dir(env, user, name), app_dir(env, user, name), pv_source_dir(env, user, name)].map(|d| shq(&d))
+}
+
+/// The parent directories of the three rename destinations (shell-quoted,
+/// deduped) — rename_move creates them before `mv -T` (ac284: the
+/// previews-root parent may not exist yet).
+fn rename_dst_parents(env: &Environment, user: &str, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in [
+        site_dir(env, user, name),
+        app_dir(env, user, name),
+        pv_source_dir(env, user, name),
+    ] {
+        let parent = d.rsplit_once('/').map(|(p, _)| p).unwrap_or("/").to_string();
+        let q = shq(&parent);
+        if !out.contains(&q) {
+            out.push(q);
+        }
+    }
+    out
 }
 
 async fn rename_probe(env: &Environment, user: &str, from: &str, to: &str) -> Result<RenameProbe> {
@@ -757,8 +778,16 @@ pub async fn rename_move(env: &Environment, user: &str, from: &str, to: &str, pr
         taken_dst.push(' ');
         taken_dst.push_str(&lake_moves.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" "));
     }
+    // E7-S1a (ac284): create the destination PARENTS first — the new
+    // preview path under the previews root may not exist yet.
+    let parents = rename_dst_parents(env, user, to);
+    let mkdir = if parents.is_empty() {
+        String::new()
+    } else {
+        format!("mkdir -p {}; ", parents.join(" "))
+    };
     let mut remote = format!(
-        "taken() {{ for t in {taken_dst}; do if [ -e \"$t\" ] || [ -L \"$t\" ]; then exit {MOVE_TAKEN}; fi; done; }}; taken; "
+        "{mkdir}taken() {{ for t in {taken_dst}; do if [ -e \"$t\" ] || [ -L \"$t\" ]; then exit {MOVE_TAKEN}; fi; done; }}; taken; "
     );
     let mut undo = String::new();
     for k in probe.moving() {
@@ -904,18 +933,29 @@ pub async fn rename_container(
         None => ("", ""),
     };
     let pb = pb(env);
+    // E7-S1a (ac283/ac284/ac285): the NEW live net is created (--internal)
+    // and oi-garage connected BEFORE the old container is removed; the
+    // old container joins the new net first (connect works live); all
+    // podman calls through {pb}.
+    let ensure_new = ensure_slot_net(&pb, &new_net);
     let remote = format!(
         "{PODMAN_PREFIX}set -e; \
-         ({pb} network inspect {new_net} >/dev/null 2>&1 || {pb} network create --internal {new_net}); \
-         ({pb} ps --format '{{{{.Names}}}}' | grep -qx oi-garage && {pb} network connect {new_net} oi-garage) 2>/dev/null || true; \
+         {ensure_new}; \
+         ({pb} network connect {new_net} {old_ctr} 2>/dev/null || true); ({pb} network connect {new_net} {old_ctr_legacy} 2>/dev/null || true); \
          img=$({pb} inspect -f '{{{{.ImageName}}}}' {old_ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_ctr_legacy} 2>/dev/null || echo {old_ctr}); \
          ({pb} rm -f {old_ctr} 2>/dev/null || true); ({pb} rm -f {old_ctr_legacy} 2>/dev/null || true); \
          {pb} run -d --name {new_ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {new_net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"{lake_post}; \
-         {pb} tag \"$img\" {new_ctr} 2>/dev/null || true; \
-         ({pb} network disconnect {old_net} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net} 2>/dev/null || true); \
-         ({pb} network disconnect {old_net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {old_net_legacy} 2>/dev/null || true)"
+         {pb} tag \"$img\" {new_ctr} 2>/dev/null || true"
     );
     run_ssh(env, &remote, None).await?;
+    // E7-S1a (ac282/ac284): the old live + legacy + old preview networks
+    // are removed per the check-first rule AFTER the containers (never
+    // forced network removal).
+    for n in [&old_net, &old_net_legacy, &pv_network_name(user, from)] {
+        if let Err(e) = remove_network(env, n, &new_ctr).await {
+            tracing::warn!("E7-S1a ac282: network {n} not removed on rename {user}/{from}->{to}: {e:#}");
+        }
+    }
     // ac92: the S3 secrets moved to the new name — sweep the old-name ones.
     let _ = remove_s3_podman_secrets(env, user, from).await;
     // inc2 r1 (bug MED 8): the old name's PREVIEW container cannot travel
@@ -937,8 +977,21 @@ pub async fn rename_container(
     // name's live container names (the `-pv` suffix collision); never
     // remove the container the rename just started.
     let live_to = app_container_name(env, user, to);
-    let pv_from = rename_pv_sweep_name(&live_to, pv_container(env, user, from));
-    let pv_from_legacy = rename_pv_sweep_name(&live_to, legacy_pv_container(env, user, from));
+    // E7-S1a (ac289): the sweep of OLD `-pv` containers SKIPS `<from>-pv`
+    // whenever a legacy site literally named `<from>-pv` exists (its live
+    // container wears that name) — no inspect or rm of that name. The
+    // E7-S1a preview container name is always swept (fixed prefix, no
+    // collision possible).
+    let suppressed = pv_site_suppressed(env, user, from).await?;
+    let pv_new = pv_container_name(env, user, from);
+    let (pv_from, pv_from_legacy) = if suppressed {
+        (String::new(), String::new())
+    } else {
+        (
+            rename_pv_sweep_name(&live_to, pv_container(env, user, from)),
+            rename_pv_sweep_name(&live_to, legacy_pv_container(env, user, from)),
+        )
+    };
     let pv_lake_from_raw = crate::lake_runtime::lake_host_dir(
         env.apps_root.trim_end_matches('/'),
         user,
@@ -953,7 +1006,7 @@ pub async fn rename_container(
     let _ = run_ssh(
         env,
         &format!(
-            "{PODMAN_PREFIX}{pb} rm -f {pv_from} {pv_from_legacy} 2>/dev/null || true{pv_dir_rm}"
+            "{PODMAN_PREFIX}{pb} rm -f {pv_new} {pv_from} {pv_from_legacy} 2>/dev/null || true{pv_dir_rm}"
         ),
         None,
     )
@@ -978,9 +1031,22 @@ pub async fn rename_abandon(env: &Environment, user: &str, from: &str, to: &str)
     // abandon too (its name is baked, it cannot travel) — the pv lake dir
     // is NOT swept here (the rename did not commit), so the container
     // would keep running against it forever once the old name is freed.
-    let pv = pv_container(env, user, from);
-    let pv_legacy = legacy_pv_container(env, user, from);
-    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} {ctr_legacy} {pv} {pv_legacy} 2>/dev/null || true", pb = pb(env)), None).await;
+    // E7-S1a (ac289): the OLD `-pv` names are skipped when a legacy site
+    // `<from>-pv` exists; the fixed-prefix preview name is always swept.
+    let suppressed = pv_site_suppressed(env, user, from).await.unwrap_or(false);
+    let pv = pv_container_name(env, user, from);
+    let pv_sweep = if suppressed {
+        String::new()
+    } else {
+        format!(" {} {}", pv_container(env, user, from), legacy_pv_container(env, user, from))
+    };
+    let pb = pb(env);
+    let _ = run_ssh(env, &format!("{PODMAN_PREFIX}{pb} rm -f {ctr} {ctr_legacy} {pv}{pv_sweep} 2>/dev/null || true"), None).await;
+    // E7-S1a (ac282): containers first, then the networks per the
+    // check-first rule (best effort on the abandon path).
+    for n in [&app_network_name(user, from), &legacy_app_network_name(user, from), &pv_network_name(user, from)] {
+        let _ = remove_network(env, n, &ctr).await;
+    }
     let _ = remove_s3_podman_secrets(env, user, to).await;
     // E5 (#19, r2): the abandoned new name's preview-slot secrets too.
     let _ = remove_pv_s3_podman_secrets(env, user, to).await;
@@ -1050,13 +1116,11 @@ const APP_BASE_PORT: u16 = 21000;
 
 /// Per-environment salt (webroot hash): container names and port bases
 /// differ from one instance to another on the SAME host (the e2e tests
-/// run several instances on 127.0.0.1; in prod, a single salt).
-fn env_salt(env: &Environment) -> u32 {
-    let mut h: u32 = 2166136261;
-    for b in env.webroot.trim_end_matches('/').bytes() {
-        h = (h ^ b as u32).wrapping_mul(16777619);
-    }
-    h
+/// run several instances on 127.0.0.1; in prod, a single salt). The ONE
+/// implementation lives in store (shared with the resolved isolation-store
+/// env level — E7-S1a ac286), formatted `{:08x}` at use.
+pub(crate) fn env_salt(env: &Environment) -> u32 {
+    crate::store::env_salt_u32(&env.webroot)
 }
 /// Container-internal port (v1 contract: the app listens on 8080).
 const APP_CONTAINER_PORT: u16 = 8080;
@@ -1092,12 +1156,12 @@ fn rename_pv_sweep_name(live_to: &str, pv_name: String) -> String {
 /// (`podman rm -f` before `run`) or mount its credentials. Apps created
 /// before SEC-99 carry the legacy `-` join (no dot); every operation
 /// resolves both names (ac200).
-fn app_container_name(env: &Environment, user: &str, name: &str) -> String {
+pub(crate) fn app_container_name(env: &Environment, user: &str, name: &str) -> String {
     format!("oi-app-{:08x}-{user}.{name}", env_salt(env))
 }
 
 /// SEC-99: the pre-SEC-99 `-` join, still worn by existing apps.
-fn legacy_app_container_name(env: &Environment, user: &str, name: &str) -> String {
+pub(crate) fn legacy_app_container_name(env: &Environment, user: &str, name: &str) -> String {
     format!("oi-app-{:08x}-{user}-{name}", env_salt(env))
 }
 
@@ -1110,39 +1174,315 @@ fn legacy_app_container_name(env: &Environment, user: &str, name: &str) -> Strin
 /// reachable via `http://oi-garage.dns.podman:3900`.
 /// joignable via `http://oi-garage.dns.podman:3900`.
 /// SEC-99 (#99): `.` join — see app_container_name.
-fn app_network_name(user: &str, name: &str) -> String {
+pub(crate) fn app_network_name(user: &str, name: &str) -> String {
     format!("oi-net-{user}.{name}")
 }
 
 /// SEC-99: the legacy `-` network join of pre-SEC-99 apps.
-fn legacy_app_network_name(user: &str, name: &str) -> String {
+pub(crate) fn legacy_app_network_name(user: &str, name: &str) -> String {
     format!("oi-net-{user}-{name}")
 }
 
-/// Preview slot: -pv suffix on the sources dir, the container, the URL.
-/// The preview inherits the site's visibility (auth on the base name).
-fn pv_name(name: &str) -> String { format!("{name}-pv") }
-fn pv_app_dir(env: &Environment, user: &str, name: &str) -> String {
+/// Preview slot: the `-pv` suffix on the URL page / meta key. The preview
+/// inherits the site's visibility (auth on the base name). With `-pv`
+/// RESERVED for new names (ac289), `"<name>-pv"` ALWAYS denotes the preview
+/// slot of `"<name>"` for every name that can still be created.
+pub(crate) fn pv_name(name: &str) -> String { format!("{name}-pv") }
+
+/// E7-S1a (ac281): the resolved previews root of the env.
+pub fn previews_root(env: &Environment) -> String {
+    env.resolved_previews_root()
+}
+
+/// E7-S1a (ac281): the preview SOURCE dir —
+/// `<previews_root>/<env_salt>/<user>/<name>` (env_salt the per-env FNV-1a
+/// webroot hash formatted `{:08x}` as in the container names; the env
+/// level keeps two envs sharing a root from wiping each other's preview
+/// sources). The root is refused at boot when equal to / inside /
+/// containing any apps_root, so no app_dir (`<apps_root>/<user>/<name>`)
+/// can ever equal a preview dir — collision impossible by construction.
+pub fn pv_source_dir(env: &Environment, user: &str, name: &str) -> String {
+    format!(
+        "{}/{:08x}/{user}/{name}",
+        previews_root(env).trim_end_matches('/'),
+        env_salt(env)
+    )
+}
+
+/// E7-S1a (ac281): the LEGACY preview source dir
+/// (`<apps_root>/<user>/<name>-pv`) — kept only to DETECT a preview built
+/// before the upgrade (publish_preview refuses with "rebuild the preview"
+/// and NEVER moves the old dir — it may be a real legacy site's sources)
+/// and to leave it in place (inert: apps_root is outside the webroot).
+pub(crate) fn legacy_pv_app_dir(env: &Environment, user: &str, name: &str) -> String {
     app_dir(env, user, &pv_name(name))
 }
-fn pv_container(env: &Environment, user: &str, name: &str) -> String {
+
+/// E7-S1a (ac281): the preview CONTAINER name —
+/// `oi-pvapp-<env_salt>-<user>.<name>` (env_salt `{:08x}` exactly as
+/// app_container_name). Fixed prefix `oi-pvapp-` differs from every
+/// `oi-app-` form at index 3, so the preview-name set is disjoint from
+/// EVERY real or legacy container name whatever the user/name charsets
+/// (unit-pinned below).
+pub(crate) fn pv_container_name(env: &Environment, user: &str, name: &str) -> String {
+    format!("oi-pvapp-{:08x}-{user}.{name}", env_salt(env))
+}
+
+/// E7-S1a (ac281): the preview NETWORK — `oi-pvnet-<user>.<name>`, created
+/// `--internal`. The preview does NOT run on the live app's network
+/// (reverses the ADR-0015:54-58 shared-network clause). Fixed prefix
+/// `oi-pvnet-` differs from every `oi-net-` form at index 3.
+pub(crate) fn pv_network_name(user: &str, name: &str) -> String {
+    format!("oi-pvnet-{user}.{name}")
+}
+
+/// LEGACY `-pv` container name of a pre-E7-S1a preview — still swept on
+/// migration/removal, but SKIPPED whenever a legacy site literally named
+/// `<name>-pv` exists (its live container wears exactly this name —
+/// ac289; see pv_site_suppressed).
+pub(crate) fn pv_container(env: &Environment, user: &str, name: &str) -> String {
     format!("{}-pv", app_container_name(env, user, name))
 }
 /// SEC-99 (#99, ac200): the legacy `-pv` container of a pre-SEC-99 preview.
-fn legacy_pv_container(env: &Environment, user: &str, name: &str) -> String {
+pub(crate) fn legacy_pv_container(env: &Environment, user: &str, name: &str) -> String {
     format!("{}-pv", legacy_app_container_name(env, user, name))
+}
+
+/// ac289: while a site literally named `<name>-pv` (ANY kind — the
+/// discovery scans all site metas, not only the kind=app grep) exists for
+/// user, the preview slot of `<name>` is SUPPRESSED: never re-run or
+/// migrated on ANY path (build, rerun, rename, preview build, the secrets
+/// rollout included), and no inspect or rm of the `<name>-pv` container
+/// name is performed for it.
+pub(crate) async fn pv_site_suppressed(env: &Environment, user: &str, name: &str) -> Result<bool> {
+    Ok(site_meta(env, user, &pv_name(name)).await?.is_some())
+}
+
+/// ac289: EVERY site of any kind whose name ends in `-pv` (the boot and
+/// reconcile discovery — scans ALL site metas under the webroot).
+pub async fn list_pv_sites(env: &Environment) -> Result<Vec<(String, String)>> {
+    let root = shq(env.webroot.trim_end_matches('/'));
+    let remote = format!(
+        "if [ -d {root} ]; then find {root} -name .on-internet.json -type f 2>/dev/null | sort | while IFS= read -r f; do n=$(basename \"$(dirname \"$f\")\"); case \"$n\" in *-pv) u=$(basename \"$(dirname \"$(dirname \"$f\")\")\"); printf '%s|%s\\n' \"$u\" \"$n\" ;; esac; done; fi"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let (u, n) = l.trim().split_once('|')?;
+            Some((u.to_string(), n.to_string()))
+        })
+        .collect())
 }
 
 /// Podman prefix: non-interactive SSH has no XDG_RUNTIME_DIR, required
 /// for the user's rootless socket.
-const PODMAN_PREFIX: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
+pub(crate) const PODMAN_PREFIX: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
 
 /// E5 (#28) config seam (ADR-0001): podman binary used by the remote
 /// commands. Default `podman`; the e2e harness substitutes a fake that
 /// records argv and stdin separately (ac78). Quoted for the remote shell.
-fn pb(env: &Environment) -> String {
+/// E7-S1a (ac285): pub(crate) so the isolation reconcile probes use the
+/// same seam.
+pub(crate) fn pb(env: &Environment) -> String {
     let b = env.podman_bin.trim();
     shq(if b.is_empty() { "podman" } else { b })
+}
+
+/// E7-S1a (ac285): ALL podman calls — lifecycle AND reconcile probes — go
+/// through pb(env)/podman_bin, so the substituted fake observes them.
+/// (The literal `podman` sites — ensure_net, app_running, the rollback
+/// cleanups, discard_preview, prepare_lake_run's `unshare chown` — are
+/// converted to {pb} by this story.)
+
+/// E7-S1a (ac282/ac285): shell library prepended to the remote commands
+/// that manage networks. The peer set of a network is
+/// `ps -a --format '{{.Names}}'` INTERSECTED with each listed container's
+/// OWN `inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}
+/// {{end}}' <ctr>` (per-container inspect — not `ps --filter` semantics
+/// alone); `ps -a --filter network=<net>` is EXACT match on podman (a
+/// container on `foo-bar` is NOT listed by `network=foo`) and is kept as
+/// FAST PATH only (unioned into the candidates). NO code path ever uses
+/// forced network removal: net_remove_safe checks FIRST, disconnects oi-garage
+/// (a "not connected"/"no such network" answer, rc 125, counts as
+/// success), and removes the network only when no other container is
+/// attached; otherwise it reports OI_NET_LEFT on stderr and returns 42 —
+/// the network is LEFT in place and the condition surfaced (log + audit
+/// + site status), the slot's flag stays false.
+pub(crate) fn net_lib(pb: &str) -> String {
+    format!(
+        "net_peers() {{ # $1=net: containers attached to net\n\
+         \x20 {pb} ps -a --format '{{{{.Names}}}}' 2>/dev/null | while IFS= read -r c; do\n\
+         \x20   [ -n \"$c\" ] || continue\n\
+         \x20   ns=$({pb} inspect -f '{{{{range $k,$v := .NetworkSettings.Networks}}}}{{{{$k}}}} {{{{end}}}}' \"$c\" 2>/dev/null || true)\n\
+         \x20   case \" $ns\" in *\" $1 \"*) printf '%s\\n' \"$c\" ;; esac\n\
+         \x20 done\n\
+         }}\n\
+         net_remove_safe() {{ # $1=net $2=own container (may be empty)\n\
+         \x20 foreign=\"\"\n\
+         \x20 for c in $(net_peers \"$1\") $({pb} ps -a --filter network=\"$1\" --format '{{{{.Names}}}}' 2>/dev/null); do\n\
+         \x20   case \"$foreign\" in *\" $c \"*) continue ;; esac\n\
+         \x20   [ \"$c\" = \"oi-garage\" ] && continue\n\
+         \x20   [ -n \"$2\" ] && [ \"$c\" = \"$2\" ] && continue\n\
+         \x20   foreign=\"$foreign $c\"\n\
+         \x20 done\n\
+         \x20 if [ -n \"$foreign\" ]; then echo \"OI_NET_LEFT $1 foreign:$foreign\" >&2; return 42; fi\n\
+         \x20 {pb} network disconnect \"$1\" oi-garage 2>/dev/null || {{ rc=$?; [ \"$rc\" = 125 ] || exit \"$rc\"; }}\n\
+         \x20 {pb} network rm \"$1\"\n\
+         }}\n",
+        pb = pb
+    )
+}
+
+/// E7-S1a (ac282/ac285): the peer set of a network, computed as the pure
+/// intersection ps-names ∩ per-container inspect networks, with the
+/// EXACT-match `ps -a --filter network=` list unioned in (fast path).
+/// Unit-pinned below (incl. foo vs foo-bar).
+pub(crate) fn peer_set(
+    ps_names: &[String],
+    inspect_networks: &[(String, Vec<String>)],
+    fast_filter: &[String],
+    net: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for c in ps_names.iter().chain(fast_filter.iter()) {
+        if !seen.insert(c.clone()) {
+            continue;
+        }
+        let nets = inspect_networks
+            .iter()
+            .find(|(n, _)| n == c)
+            .map(|(_, ns)| ns.clone())
+            .unwrap_or_default();
+        if nets.iter().any(|n| n == net) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// E7-S1a (ac283/ac285): create the slot's network (`--internal`) and
+/// connect oi-garage to it BEFORE any container is replaced. The
+/// self-heal loop reconnects a recreated oi-garage to EVERY
+/// `oi-(net|pvnet)-` network — glob `grep -E '^oi-(net|pvnet)-'` (ERE;
+/// the old BRE `grep '^oi-net-'` never rejoined preview nets).
+fn ensure_slot_net(pb: &str, net: &str) -> String {
+    format!(
+        "( {pb} network inspect {net} >/dev/null 2>&1 || {pb} network create --internal {net} ) && \
+         ( {pb} ps --format '{{{{.Names}}}}' 2>/dev/null | grep -qx oi-garage && {{ \
+         \x20   {pb} network connect {net} oi-garage 2>/dev/null || true; \
+         \x20   for n in $({pb} network ls --format '{{{{.Name}}}}' 2>/dev/null | grep -E '^oi-(net|pvnet)-'); do {pb} network connect \"$n\" oi-garage 2>/dev/null || true; done; \
+         }} 2>/dev/null; true )",
+        pb = pb,
+        net = net
+    )
+}
+
+/// E7-S1a (ac282): remove a network per the ac282 rules, over {pb}.
+/// Ok(true) = removed; Ok(false) = LEFT in place (a foreign container is
+/// attached — surfaced: log now, audit/site-status via the caller, the
+/// slot's flag stays false); Err = a real failure (verified exit status,
+/// never `|| true`). Removal order containers-before-network is the
+/// caller's (containers are rm'd before this runs).
+pub(crate) async fn remove_network(env: &Environment, net: &str, own_ctr: &str) -> Result<bool> {
+    let pb = pb(env);
+    let remote = format!(
+        "{PODMAN_PREFIX}{lib}net_remove_safe {n} {o}; rc=$?; exit \"$rc\"",
+        lib = net_lib(&pb),
+        n = shq(net),
+        o = shq(own_ctr)
+    );
+    match run_ssh(env, &remote, None).await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            if ssh_exit_code(&e) == Some(42) {
+                tracing::warn!("E7-S1a ac282: network {net} left in place (foreign containers attached) — surfaced: {e}");
+                // ac282: the leftover is surfaced as log + AUDIT event; the
+                // slot's isolation flag stays false (site status via
+                // /admin/isolation) until the foreign container is gone.
+                crate::audit::record_global(crate::audit::event(
+                    crate::authx::now_epoch(),
+                    "net_left_in_place",
+                    "system",
+                    net,
+                    Some("foreign containers attached — network left in place (ac282)"),
+                    None,
+                    None,
+                    Some("vps"),
+                ));
+                return Ok(false);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// E7-S1a (ac283): the attached networks of each candidate container
+/// name (per-container `inspect -f '{{range ...Networks}}{{$k}} {{end}}'`
+/// — the ac286 wrong-network probe format), through {pb}. Returns only
+/// the names that exist.
+pub async fn container_networks(env: &Environment, ctrs: &[String]) -> Result<Vec<(String, Vec<String>)>> {
+    let pb = pb(env);
+    let list = ctrs.join(" ");
+    let remote = format!(
+        "{PODMAN_PREFIX}for c in {list}; do ns=$({pb} inspect -f '{{{{range $k,$v := .NetworkSettings.Networks}}}}{{{{$k}}}} {{{{end}}}}' \"$c\" 2>/dev/null || true); if [ -n \"$ns\" ]; then printf '%s|%s\\n' \"$c\" \"$ns\"; fi; done"
+    );
+    let out = run_ssh(env, &remote, None).await?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let (c, ns) = l.trim().split_once('|')?;
+            let nets = ns.split_whitespace().map(str::to_string).collect();
+            Some((c.to_string(), nets))
+        })
+        .collect())
+}
+
+/// E7-S1a (ac283): "needs migration" = any slot container NOT alone on
+/// its own network — an app on a legacy `-` net OR a preview container
+/// still attached to its app's LIVE net. No container at all ⇒ no
+/// migration (nothing running).
+pub async fn slot_needs_migration(env: &Environment, user: &str, name: &str, preview: bool) -> Result<bool> {
+    let own = if preview { pv_network_name(user, name) } else { app_network_name(user, name) };
+    let ctrs: Vec<String> = if preview {
+        vec![
+            pv_container_name(env, user, name),
+            pv_container(env, user, name),
+            legacy_pv_container(env, user, name),
+        ]
+    } else {
+        vec![app_container_name(env, user, name), legacy_app_container_name(env, user, name)]
+    };
+    let found = container_networks(env, &ctrs).await?;
+    if found.is_empty() {
+        return Ok(false);
+    }
+    Ok(found.iter().any(|(_, nets)| nets.len() != 1 || nets[0] != own))
+}
+
+/// E7-S1a (ac281/ac286, round-8 DS2): the SERVER creates
+/// `<previews_root>` and the env subdir `<previews_root>/<env_salt>`
+/// itself, 0750, at boot or first use, idempotently, surfacing a failure.
+/// Local write (server state, like the config — never over SSH).
+pub fn ensure_previews_dirs(env: &Environment) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = previews_root(env);
+        let salted = format!("{}/{:08x}", root.trim_end_matches('/'), env_salt(env));
+        for d in [&root, &salted] {
+            std::fs::create_dir_all(d)
+                .with_context(|| format!("E7-S1a: cannot create the previews dir {d}"))?;
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o750));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(previews_root(env))?;
+        Ok(())
+    }
 }
 
 /// E5 (#28): podman secret name per grant — `oi-sec-<16 hex grant id>`,
@@ -1415,13 +1755,30 @@ pub async fn rerun_app_container(
     lake_runtime_dir: &str,
 ) -> Result<()> {
     check_ns(user, name)?;
-    let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
+    // E7-S1a (ac289): a suppressed preview slot (a legacy site literally
+    // named `<name>-pv` exists) is NEVER re-run on ANY path — the secrets
+    // rollout included — and no inspect or rm of the `<name>-pv` name is
+    // performed for it.
+    if preview && pv_site_suppressed(env, user, name).await? {
+        tracing::warn!(
+            "E7-S1a ac289: preview slot of {user}/{name} suppressed (site {}-pv exists) — never re-run",
+            pv_name(name)
+        );
+        return Ok(());
+    }
+    // E7-S1a (ac281): the preview runs on its OWN network
+    // (oi-pvnet-…) under the fixed-prefix container name — NOT on the
+    // live app's network.
+    let ctr = if preview { pv_container_name(env, user, name) } else { app_container_name(env, user, name) };
     // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
     // resolve both so the re-run replaces the legacy container instead of
     // leaving a zombie on the old port.
     let ctr_legacy = if preview { legacy_pv_container(env, user, name) } else { legacy_app_container_name(env, user, name) };
-    let net = app_network_name(user, name);
+    let net = if preview { pv_network_name(user, name) } else { app_network_name(user, name) };
     let net_legacy = legacy_app_network_name(user, name);
+    // pre-E7-S1a preview container names (the `-pv` suffix) — migrated here.
+    let old_pv = pv_container(env, user, name);
+    let old_pv_legacy = legacy_pv_container(env, user, name);
     let mounts = materialize_app_secrets(env, user, name).await?;
     // E5-S1b (#83, ac89/ac90): S3 values travel as podman secrets created
     // from SSH stdin, mounted ro at /run/secrets/S3_* — NEVER as `--env`.
@@ -1451,11 +1808,16 @@ pub async fn rerun_app_container(
     let lake = match s3_lake_bucket(s3_env) {
         Some(bucket) => {
             let pb0 = pb(env);
+            // E7-S1a: for the preview slot the image probe also tries the
+            // OLD `-pv` container names (the pre-migration preview).
+            let probe = if preview {
+                format!("{pb0} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {old_pv} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {old_pv_legacy} 2>/dev/null || echo {ctr}")
+            } else {
+                format!("{pb0} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}")
+            };
             let img = run_ssh(
                 env,
-                &format!(
-                    "{PODMAN_PREFIX}img=$({pb0} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb0} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}); printf '%s' \"$img\""
-                ),
+                &format!("{PODMAN_PREFIX}img=$({probe}); printf '%s' \"$img\""),
                 None,
             )
             .await?;
@@ -1478,8 +1840,34 @@ pub async fn rerun_app_container(
         None => ("", ""),
     };
     let pb = pb(env);
+    // E7-S1a (ac283/ac285): the slot's network is created (--internal) and
+    // oi-garage connected BEFORE the old container is removed
+    // (ensure_slot_net, all through {pb}). Migration pre-steps: the old
+    // container joins the new net (connect works on a live container);
+    // for the preview, the OLD `-pv`/live-net container's image is READ
+    // (ImageName) and TAGGED for the new oi-pvapp- name BEFORE it is
+    // removed — it still holds preview_port, so it is freed BEFORE the
+    // new run (else the new container fails to bind).
+    let ensure = ensure_slot_net(&pb, &net);
+    let lib = net_lib(&pb);
+    let mig = if preview {
+        format!(
+            "img_old=$({pb} inspect -f '{{{{.ImageName}}}}' {old_pv} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_pv_legacy} 2>/dev/null || true); \
+             if [ -n \"$img_old\" ]; then {pb} tag \"$img_old\" {ctr} 2>/dev/null || true; fi; \
+             ({pb} rm -f {old_pv} 2>/dev/null || true); ({pb} rm -f {old_pv_legacy} 2>/dev/null || true); "
+        )
+    } else {
+        format!(
+            "({pb} network connect {net} {ctr} 2>/dev/null || true); ({pb} network connect {net} {ctr_legacy} 2>/dev/null || true); "
+        )
+    };
+    let img_chain = if preview {
+        format!("{pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_pv} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_pv_legacy} 2>/dev/null || echo {ctr}")
+    } else {
+        format!("{pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}")
+    };
     let remote = format!(
-        "{PODMAN_PREFIX}img=$({pb} inspect -f '{{{{.ImageName}}}}' {ctr} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {ctr_legacy} 2>/dev/null || echo {ctr}); ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"{lake_post}; ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
+        "{PODMAN_PREFIX}{lib}{ensure} && {{ {mig}img=$({img_chain}); ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} \"$img\"{lake_post}; }}"
     );
     if let Err(e) = run_ssh(env, &remote, None).await {
         for m in &mounts {
@@ -1489,6 +1877,16 @@ pub async fn rerun_app_container(
             let _ = remove_podman_secret(env, sn).await;
         }
         return Err(e);
+    }
+    // E7-S1a (ac282): the legacy `-` network of a LIVE slot is removed
+    // per the check-first rule (its containers were removed above —
+    // removal order is always containers before their network). A
+    // foreign container on it ⇒ left in place + surfaced (Ok(false)).
+    // The preview rerun never touches the live legacy net.
+    if !preview {
+        if let Err(e) = remove_network(env, &net_legacy, &ctr).await {
+            tracing::warn!("E7-S1a ac282: legacy network {net_legacy} of {user}/{name} not removed: {e:#}");
+        }
     }
     // SEC-99 (ac200): the replaced legacy container's S3 secret files must
     // not linger on the host (the new-name ones are live: keep them).
@@ -1509,20 +1907,103 @@ async fn sweep_run_secrets(env: &Environment, mounts: &[SecretMount], s3: &Mater
     }
 }
 
-/// Free localhost port for a new app: max(app_port)+1 (the platform is
-/// single-process, no race). Fails if a port is already used by another
-/// service (guardrail via podman ps).
-pub async fn allocate_app_port(env: &Environment) -> Result<u16> {
+/// ac280: in-process port reservations. The platform is single-process;
+/// a port allocated but whose meta is NOT written yet stays reserved
+/// here, so two concurrent allocations can never pick the same port in
+/// the window before the meta write — the port is claimed only when the
+/// meta carrying it is written (the on-host meta is then the
+/// authoritative record). The allocation holds this lock while scanning
+/// the host metas, serializing allocation with the meta write.
+#[derive(Default)]
+struct PortReservations {
+    reserved: std::collections::HashSet<u16>,
+}
+static PORT_RESERVATIONS: std::sync::OnceLock<tokio::sync::Mutex<PortReservations>> =
+    std::sync::OnceLock::new();
+fn port_reservations() -> &'static tokio::sync::Mutex<PortReservations> {
+    PORT_RESERVATIONS.get_or_init(|| tokio::sync::Mutex::new(PortReservations::default()))
+}
+
+/// ac280: a port allocated by `allocate_app_port`. `claim()` marks it
+/// claimed (the meta carrying it was written); dropping WITHOUT claim
+/// releases it back (the meta was never written / was rolled back).
+pub struct PortAllocation {
+    port: u16,
+    claimed: bool,
+}
+impl PortAllocation {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    /// The meta carrying the port has been written: the port is claimed
+    /// (the on-host meta is the authoritative record; the in-process
+    /// reservation becomes permanent, harmless).
+    pub fn claim(&mut self) {
+        self.claimed = true;
+    }
+    /// Rollback: the meta carrying the port was removed — release the
+    /// in-process reservation.
+    pub fn release(&mut self) {
+        self.claimed = false;
+    }
+}
+impl Drop for PortAllocation {
+    fn drop(&mut self) {
+        if !self.claimed {
+            if let Ok(mut g) = port_reservations().try_lock() {
+                g.reserved.remove(&self.port);
+            }
+        }
+    }
+}
+
+/// ac280: parse the ports claimed by site metas from the grep output —
+/// BOTH `"app_port":N` AND `"preview_port":N` (the pre-existing bug
+/// grepped only app_port, so a preview port could be handed a second
+/// time to a later app/preview).
+pub(crate) fn parse_claimed_ports(grep_out: &str) -> Vec<u16> {
+    grep_out
+        .lines()
+        .filter_map(|l| {
+            let (_, v) = l.trim().split_once(':')?;
+            v.trim().parse::<u16>().ok()
+        })
+        .collect()
+}
+
+/// ac280: next free port — max(claimed)+1 over the salted base, skipping
+/// the in-process reserved set.
+pub(crate) fn next_free_port(
+    claimed: &[u16],
+    reserved: &std::collections::HashSet<u16>,
+    base: u16,
+) -> u16 {
+    let max = claimed.iter().copied().max().unwrap_or(0);
+    let mut p = base.max(max.saturating_add(1));
+    while reserved.contains(&p) {
+        p = p.saturating_add(1);
+    }
+    p
+}
+
+/// Free localhost port for a new app/preview: max over app_port AND
+/// preview_port of ALL metas (ac280), +1, skipping the in-process
+/// reserved set; the returned allocation holds the port reserved until
+/// `claim()` (meta written) or drop (rollback).
+pub async fn allocate_app_port(env: &Environment) -> Result<PortAllocation> {
+    let mut g = port_reservations().lock().await;
     let root = shq(env.webroot.trim_end_matches('/'));
     let remote = format!(
-        "grep -rho '\"app_port\":[0-9]*' {root} --include=.on-internet.json 2>/dev/null | cut -d: -f2 | sort -n | tail -1"
+        "grep -rhoE '\"(app_port|preview_port)\":[0-9]+' {root} --include=.on-internet.json 2>/dev/null | cut -d: -f2 | sort -n"
     );
     let out = run_ssh(env, &remote, None).await?;
-    let max = out.trim().parse::<u16>().unwrap_or(0);
+    let claimed = parse_claimed_ports(&out);
     // Environment-salted base: parallel e2e instances do not steal each
     // other's ports; in prod the salt is stable (one webroot).
     let base = APP_BASE_PORT.wrapping_add((env_salt(env) % 2000) as u16);
-    Ok(base.max(max.saturating_add(1)))
+    let port = next_free_port(&claimed, &g.reserved, base);
+    g.reserved.insert(port);
+    Ok(PortAllocation { port, claimed: false })
 }
 
 /// Writes the app's source files (one SSH round-trip per file, content via
@@ -1688,12 +2169,28 @@ async fn build_run_app(
     preview: bool,
     lake_runtime_dir: &str,
 ) -> Result<()> {
-    let d = shq(&if preview { pv_app_dir(env, user, name) } else { app_dir(env, user, name) });
-    let ctr = if preview { pv_container(env, user, name) } else { app_container_name(env, user, name) };
+    // E7-S1a (ac289): a suppressed preview slot is NEVER re-run on ANY
+    // path (preview build included) — no container is started for it.
+    if preview && pv_site_suppressed(env, user, name).await? {
+        tracing::warn!(
+            "E7-S1a ac289: preview slot of {user}/{name} suppressed (site {}-pv exists) — preview build skipped",
+            pv_name(name)
+        );
+        return Ok(());
+    }
+    // E7-S1a (ac281): the preview sources live under the previews root at
+    // <previews_root>/<env_salt>/<user>/<name>, the preview container is
+    // oi-pvapp-<env_salt>-<user>.<name> on its own oi-pvnet- network.
+    let d = shq(&if preview { pv_source_dir(env, user, name) } else { app_dir(env, user, name) });
+    let ctr = if preview { pv_container_name(env, user, name) } else { app_container_name(env, user, name) };
     // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
     // remove it too on rebuild, or it would keep serving on its port
     // forever (a zombie twin of the freshly built container).
     let ctr_legacy = if preview { legacy_pv_container(env, user, name) } else { legacy_app_container_name(env, user, name) };
+    // pre-E7-S1a preview container names — removed before the new run
+    // (they still hold preview_port).
+    let old_pv = pv_container(env, user, name);
+    let old_pv_legacy = legacy_pv_container(env, user, name);
     let net_legacy = legacy_app_network_name(user, name);
     // E5-S1b (#83, ac89/ac90): the per-app S3 credentials are NO longer
     // injected as `--env` (they leaked through ssh/podman argv, podman
@@ -1723,22 +2220,38 @@ async fn build_run_app(
         }
         env_flags.push_str(&s3.env_flags);
     }
-    // F1+F2 (audit 2026-10-30): per-app internal network. Created if absent;
-    // the oi-garage storage container is connected to it if it is running
-    // (best effort: without configured storage, the app lives alone on its
-    // network, isolated and without egress — the intended default).
-    // #31 (prod incident 2026-11-01): self-heal — Garage is connected to ALL
-    // the networks of live apps, not just the one of the site being deployed.
-    // A recreated Garage (crash, systemd restart) that lost its attachments is
-    // repaired at the next deployment.
-    let net = app_network_name(user, name);
-    let ensure_net = format!(
-        "(podman network inspect {net} >/dev/null 2>&1 || podman network create --internal {net}) \
-         && ( (podman ps --format '{{{{.Names}}}}' | grep -qx oi-garage \
-              && for n in $(podman network ls --format '{{{{.Name}}}}' | grep '^oi-net-'); do \
-                   podman network connect \"$n\" oi-garage 2>/dev/null || true; done) 2>/dev/null; true )"
-    );
+    // F1+F2 (audit 2026-10-30): per-slot internal network. Created if
+    // absent; the oi-garage storage container is connected to it if it is
+    // running (best effort: without configured storage, the app lives
+    // alone on its network, isolated and without egress — the intended
+    // default). #31 (prod incident 2026-11-01): self-heal — Garage is
+    // connected to ALL oi-(net|pvnet)- networks, not just the one of the
+    // site being deployed. E7-S1a (ac283/ac285): the slot's network is
+    // created and oi-garage connected BEFORE the old container is removed,
+    // and EVERY podman call goes through {pb} (the old bare `podman` here
+    // is converted).
+    let net = if preview { pv_network_name(user, name) } else { app_network_name(user, name) };
     let pb = pb(env);
+    let ensure_net = ensure_slot_net(&pb, &net);
+    let lib = net_lib(&pb);
+    // E7-S1a (ac283) migration pre-steps, run after the slot net exists and
+    // BEFORE the old containers are removed: the old container joins the
+    // new net (connect works on a live container); for the preview, the
+    // OLD `-pv`/live-net preview container's image is READ and TAGGED for
+    // the new oi-pvapp- name, then the old preview containers are removed
+    // (they still hold preview_port — freed BEFORE the new run).
+    let mig = if preview {
+        format!(
+            "img_old=$({pb} inspect -f '{{{{.ImageName}}}}' {old_pv} 2>/dev/null || {pb} inspect -f '{{{{.ImageName}}}}' {old_pv_legacy} 2>/dev/null || true); \
+             if [ -n \"$img_old\" ]; then {pb} tag \"$img_old\" {ctr} 2>/dev/null || true; fi; \
+             ({pb} rm -f {old_pv} 2>/dev/null || true); ({pb} rm -f {old_pv_legacy} 2>/dev/null || true); \
+             ({pb} network connect {net} {ctr} 2>/dev/null || true); ({pb} network connect {net} {ctr_legacy} 2>/dev/null || true);"
+        )
+    } else {
+        format!(
+            "({pb} network connect {net} {ctr} 2>/dev/null || true); ({pb} network connect {net} {ctr_legacy} 2>/dev/null || true);"
+        )
+    };
     // ac217: the lake branch builds FIRST (the wrapper's args — the image's
     // original entrypoint+cmd — only exist once the image is built), then
     // prepares the lake plan; the run command below drops the build part.
@@ -1768,11 +2281,11 @@ async fn build_run_app(
     };
     let remote = if lake.is_some() {
         format!(
-            "{PODMAN_PREFIX}{ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && ({pb} rm -f {ctr_legacy} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr}{lake_post} && {pb} image prune -f && ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true) && ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
+            "{PODMAN_PREFIX}{lib}{ensure_net} && {{ {mig} ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} {lake_pre} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr}{lake_post} && {pb} image prune -f; }}"
         )
     } else {
         format!(
-            "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {ensure_net} && ({pb} rm -f {ctr} 2>/dev/null || true) && ({pb} rm -f {ctr_legacy} 2>/dev/null || true) && {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f && ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true) && ({pb} network rm -f {net_legacy} 2>/dev/null || true)"
+            "{PODMAN_PREFIX}cd {d} && {pb} build -t {ctr} . && {lib}{ensure_net} && {{ {mig} ({pb} rm -f {ctr} 2>/dev/null || true); ({pb} rm -f {ctr_legacy} 2>/dev/null || true); {pb} run -d --name {ctr} --restart=always --memory {APP_MEMORY} --cpus {APP_CPUS} --network {net} {env_flags} {secret_flags} -p {APP_LOOPBACK}:{port}:{APP_CONTAINER_PORT} {ctr} && {pb} image prune -f; }}"
         )
     };
     if let Err(e) = run_ssh(env, &remote, None).await {
@@ -1780,6 +2293,14 @@ async fn build_run_app(
         // removed, the app must never keep a stale grant value (T8/ac81).
         sweep_run_secrets(env, &mounts, &s3).await;
         return Err(e);
+    }
+    // E7-S1a (ac282): the legacy `-` network of a LIVE slot is removed
+    // per the check-first rule (containers first, above). Never for the
+    // preview slot (the legacy net is the live slot's).
+    if !preview {
+        if let Err(e) = remove_network(env, &net_legacy, &ctr).await {
+            tracing::warn!("E7-S1a ac282: legacy network {net_legacy} of {user}/{name} not removed: {e:#}");
+        }
     }
     // SEC-99 (ac200): sweep the replaced legacy app's S3 secret files (the
     // new-name ones are live mounts of the running container: keep them).
@@ -1817,8 +2338,10 @@ pub async fn app_running(env: &Environment, user: &str, name: &str) -> Result<bo
     // SEC-99 (#99, ac200): a pre-SEC-99 app runs under its legacy name —
     // either name means the app is up.
     let ctr_legacy = legacy_app_container_name(env, user, name);
+    // E7-S1a (ac285): through the podman_bin seam.
     let remote = format!(
-        "{PODMAN_PREFIX}podman ps --format '{{{{.Names}}}}'"
+        "{PODMAN_PREFIX}{pb} ps --format '{{{{.Names}}}}'",
+        pb = pb(env)
     );
     let out = run_ssh(env, &remote, None).await?;
     Ok(out.lines().any(|l| l.trim() == ctr || l.trim() == ctr_legacy))
@@ -1857,7 +2380,10 @@ pub async fn create_app(
     if run_ssh(env, &exists, None).await?.trim() == "yes" {
         return Err(anyhow!("a site with this name already exists"));
     }
-    let port = allocate_app_port(env).await?;
+    // ac280: the port is reserved in-process until the meta carrying it
+    // is written (claim below); a rollback releases it.
+    let mut alloc = allocate_app_port(env).await?;
+    let port = alloc.port();
     let meta = VpsMeta {
         owner: owner
             .filter(|o| o.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))
@@ -1877,15 +2403,22 @@ pub async fn create_app(
         None,
     )
     .await?;
+    // ac280: the meta carrying the port is written — the port is claimed.
+    alloc.claim();
     write_app_files(env, user, name, files).await?;
     let _ = &s3_env; // see build_run_app below
     // Full rollback if the build/run fails: NEVER a half-created site
     // (metadata without a container, or a broken container).
     if let Err(e) = build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await {
+        // E7-S1a (ac282/ac284/ac285): rollback order — container FIRST,
+        // then the network per the check-first rule (never `network rm
+        // -f`), then the dirs; all podman calls through {pb}.
+        let pb = pb(env);
         let cleanup = format!(
-            "{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); (podman network disconnect {net} oi-garage 2>/dev/null || true); (podman network rm -f {net} 2>/dev/null || true); rm -rf {d} {ad} {ld} {pvd}",
+            "{PODMAN_PREFIX}{lib}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {d} {ad} {ld} {pvd}",
+            lib = net_lib(&pb),
             ctr = app_container_name(env, user, name),
-            net = app_network_name(user, name),
+            ctr_legacy = legacy_app_container_name(env, user, name),
             d = shq(&site_dir(env, user, name)),
             ad = shq(&app_dir(env, user, name)),
             // inc2 r1 (sec review MED): the rollback removes the lake host
@@ -1894,6 +2427,9 @@ pub async fn create_app(
             pvd = shq(&crate::lake_runtime::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, true))
         );
         let _ = run_ssh(env, &cleanup, None).await;
+        let _ = remove_network(env, &app_network_name(user, name), &app_container_name(env, user, name)).await;
+        // ac280: the rollback removed the meta — release the port.
+        alloc.release();
         // The SSH stderr contains the full podman build log: only the TAIL is
         // returned to the caller (REST 422 / MCP isError) so that the AGENT
         // fixes its Dockerfile — that is the point. Content framed as NOT
@@ -1949,18 +2485,40 @@ pub async fn update_app_preview(
     if meta.kind.as_deref() != Some(crate::domain::KIND_APP) {
         return Err(anyhow!("preview only applies to apps (kind=app)"));
     }
-    let port = match meta.preview_port {
-        Some(p) if p > 0 => p,
-        _ => allocate_app_port(env).await?,
+    // E7-S1a (ac289): while a legacy site literally named `<name>-pv`
+    // exists, the preview slot is suppressed — a new preview build is
+    // refused (it would never be mapped nor re-run anyway).
+    if pv_site_suppressed(env, user, name).await? {
+        return Err(anyhow!(
+            "previews are suppressed for this user: a site named {}-pv exists (legacy) — rename it first (owner action), then rebuild the preview",
+            pv_name(name)
+        ));
+    }
+    // ac280: a fresh preview port is reserved in-process until the meta
+    // carrying it is written (claim below).
+    let mut alloc = match meta.preview_port {
+        Some(p) if p > 0 => None,
+        _ => Some(allocate_app_port(env).await?),
+    };
+    let port = match &alloc {
+        Some(a) => a.port(),
+        None => meta.preview_port.unwrap_or(0),
     };
     meta.preview_port = Some(port);
     write_meta(env, user, name, &meta).await?;
-    let pd = shq(&pv_app_dir(env, user, name));
+    if let Some(a) = alloc.as_mut() {
+        a.claim();
+    }
+    // E7-S1a (ac281/ac286): the preview sources live under the previews
+    // root; the SERVER creates <previews_root> and the env subdir itself
+    // (0750, local, idempotent) at boot or first use.
+    ensure_previews_dirs(env)?;
+    let pd = shq(&pv_source_dir(env, user, name));
     run_ssh(env, &format!("rm -rf {pd} && mkdir -p {pd}"), None).await?;
     // write the sources into the preview dir
     crate::domain::validate_project_files(files)?;
     for (path, content) in files {
-        let dest = format!("{}/{}", pv_app_dir(env, user, name), path);
+        let dest = format!("{}/{}", pv_source_dir(env, user, name), path);
         let parent = dest.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let remote = format!(
             "mkdir -p {pp} && cat > {d}",
@@ -1970,9 +2528,21 @@ pub async fn update_app_preview(
         run_ssh(env, &remote, Some(content.as_str())).await?;
     }
     if let Err(e) = build_run_app(env, user, name, port, s3_env, true, lake_runtime_dir).await {
-        let ctr = pv_container(env, user, name);
-        let cleanup = format!("{PODMAN_PREFIX}(podman rm -f {ctr} 2>/dev/null || true); rm -rf {pd}");
+        // E7-S1a (ac284/ac285): failure cleanup — the preview container
+        // FIRST, then oi-garage is disconnected and the preview net
+        // removed when empty (ac282, through {pb}); the LIVE slot is
+        // untouched. Then the sources and the meta.
+        let pb = pb(env);
+        let pv_ctr = pv_container_name(env, user, name);
+        let cleanup = format!(
+            "{PODMAN_PREFIX}{lib}({pb} rm -f {pv_ctr} {pv_legacy} {old_pv} {old_pv_legacy} 2>/dev/null || true); rm -rf {pd}",
+            lib = net_lib(&pb),
+            pv_legacy = legacy_pv_container(env, user, name),
+            old_pv = pv_container(env, user, name),
+            old_pv_legacy = legacy_pv_container(env, user, name),
+        );
         let _ = run_ssh(env, &cleanup, None).await;
+        let _ = remove_network(env, &pv_network_name(user, name), &pv_ctr).await;
         let mut m2 = site_meta(env, user, name).await?.unwrap_or(meta);
         m2.preview_port = None;
         let _ = write_meta(env, user, name, &m2).await;
@@ -1996,8 +2566,25 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: 
     if meta.preview_port.is_none() {
         return Err(anyhow!("no preview in progress"));
     }
+    // E7-S1a (ac281): the preview sources are read from the NEW root
+    // (<previews_root>/<env_salt>/<user>/<name>). A preview BUILT BEFORE
+    // the upgrade still has its sources in the OLD dir
+    // (<apps_root>/<user>/<name>-pv): publish REFUSES with a clear
+    // "rebuild the preview" message and NEVER moves the old dir (it may
+    // be a real legacy site's sources when a site `<name>-pv` exists).
+    let pd = pv_source_dir(env, user, name);
+    let old_pd = legacy_pv_app_dir(env, user, name);
+    let has_new = run_ssh(env, &format!("test -d {}", shq(&pd)), None).await.is_ok();
+    if !has_new {
+        let has_old = run_ssh(env, &format!("test -d {}", shq(&old_pd)), None).await.is_ok();
+        if has_old {
+            return Err(anyhow!(
+                "rebuild the preview: the preview sources of {name} are still in the pre-upgrade location {old_pd} — run a new preview build (update preview) first; the old directory is never moved automatically"
+            ));
+        }
+        return Err(anyhow!("no preview sources found for {name} (neither {pd} nor {old_pd})"));
+    }
     // Read the preview sources and update live with them.
-    let pd = pv_app_dir(env, user, name);
     let out = run_ssh(env, &format!("cd {pd} && find . -type f | sort"), None).await?;
     let mut files = std::collections::BTreeMap::new();
     for rel in out.lines().filter(|l| !l.trim().is_empty()) {
@@ -2019,10 +2606,16 @@ pub async fn publish_preview(env: &Environment, user: &str, name: &str, s3_env: 
 /// DISCARD: empties the preview slot (container + sources + nginx entry).
 pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Result<()> {
     check_ns(user, name)?;
-    let ctr = pv_container(env, user, name);
-    // SEC-99 (#99, ac200): a pre-SEC-99 preview wears its legacy name.
-    let ctr_legacy = legacy_pv_container(env, user, name);
-    let pd = shq(&pv_app_dir(env, user, name));
+    // E7-S1a (ac289): sweeps of OLD `-pv` containers SKIP `<name>-pv`
+    // whenever a legacy site literally named `<name>-pv` exists (its live
+    // container wears that name) — no inspect or rm of that name.
+    let suppressed = pv_site_suppressed(env, user, name).await?;
+    let ctr = pv_container_name(env, user, name);
+    // pre-E7-S1a preview container names — skipped entirely when the slot
+    // is suppressed (a legacy site `<name>-pv` wears exactly those names).
+    let old_pv = pv_container(env, user, name);
+    let old_pv_legacy = legacy_pv_container(env, user, name);
+    let pd = shq(&pv_source_dir(env, user, name));
     // E5 (#19, r2 reviews finding 2): the preview slot's S3 podman secrets
     // go with the slot — never the live ones. Covers discard AND publish
     // (publish empties the slot through here).
@@ -2032,12 +2625,24 @@ pub async fn discard_preview(env: &Environment, user: &str, name: &str) -> Resul
     // Best effort by design (slot cleanup, like the secret sweeps above) —
     // a failure surfaces on the next discard.
     let _ = remove_lake_host_dirs(env, user, name, true).await;
+    // E7-S1a (ac282/ac284/ac285): the preview container is removed FIRST,
+    // then the preview net per the ac282 check-first rule (never `network
+    // rm -f`), all through {pb}; the LIVE net is untouched.
+    let pb = pb(env);
+    let old_sweep = if suppressed {
+        String::new()
+    } else {
+        format!(" {old_pv} {old_pv_legacy}")
+    };
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}(podman rm -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {pd}"),
+        &format!(
+            "{PODMAN_PREFIX}({pb} rm -f {ctr}{old_sweep} 2>/dev/null || true); rm -rf {pd}"
+        ),
         None,
     )
     .await?;
+    let _ = remove_network(env, &pv_network_name(user, name), &ctr).await;
     if let Ok(Some(mut meta)) = site_meta(env, user, name).await {
         meta.preview_port = None;
         let _ = write_meta(env, user, name, &meta).await;
@@ -2077,20 +2682,28 @@ pub async fn convert_static_to_app(
         return Err(anyhow!("this site is already an app"));
     }
     let static_meta = meta.clone();
-    let port = allocate_app_port(env).await?;
+    // ac280: reserved in-process until the meta write claims it.
+    let mut alloc = allocate_app_port(env).await?;
+    let port = alloc.port();
     meta.kind = Some(crate::domain::KIND_APP.to_string());
     meta.app_port = Some(port);
     meta.expose_mcp = expose_mcp;
     meta.expose_api = expose_api;
     write_meta(env, user, name, &meta).await?;
+    alloc.claim();
     write_app_files(env, user, name, files).await?;
     if let Err(e) = build_run_app(env, user, name, port, s3_env, false, lake_runtime_dir).await {
-        // Rollback: back to the identical static site.
+        // Rollback: back to the identical static site. E7-S1a
+        // (ac282/ac284/ac285): container FIRST, then the network per the
+        // check-first rule (never a forced network removal), all through {pb}.
+        let pb = pb(env);
         let cleanup = format!(
-            "{PODMAN_PREFIX}(podman rm -f {ctr} {} 2>/dev/null || true); rm -rf {ad}",
-            legacy_app_container_name(env, user, name)
+            "{PODMAN_PREFIX}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {ad}",
+            ctr_legacy = legacy_app_container_name(env, user, name)
         );
         let _ = run_ssh(env, &cleanup, None).await;
+        let _ = remove_network(env, &app_network_name(user, name), &ctr).await;
+        alloc.release();
         let restore = format!("printf '%s' {h} > {d}/index.html", h = shq(&old_html));
         let _ = run_ssh(env, &restore, None).await;
         let _ = write_meta(env, user, name, &static_meta).await;
@@ -2133,12 +2746,18 @@ pub async fn convert_app_to_static(
     // — remove it BEFORE the pv secrets and lake dirs are swept (never a
     // running container against swept mounts), and drop preview_port from
     // the meta so the nginx map stops serving a dead port (a new preview
-    // allocates a fresh slot).
-    let pv_ctr = pv_container(env, user, name);
-    let pv_ctr_legacy = legacy_pv_container(env, user, name);
+    // allocates a fresh slot). E7-S1a (ac289): the OLD `-pv` container
+    // names are SKIPPED when a legacy site `<name>-pv` exists.
+    let suppressed = pv_site_suppressed(env, user, name).await?;
+    let pv_ctr = pv_container_name(env, user, name);
+    let old_pv_sweep = if suppressed {
+        String::new()
+    } else {
+        format!(" {} {}", pv_container(env, user, name), legacy_pv_container(env, user, name))
+    };
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}({pb} rm -f {pv_ctr} {pv_ctr_legacy} 2>/dev/null || true)", pb = pb(env)),
+        &format!("{PODMAN_PREFIX}({pb} rm -f {pv_ctr}{old_pv_sweep} 2>/dev/null || true)", pb = pb(env)),
         None,
     )
     .await?;
@@ -2159,12 +2778,19 @@ pub async fn convert_app_to_static(
     // (sec r1): a half-converted site must never keep a lake dir behind.
     remove_lake_host_dirs(env, user, name, false).await?;
     let pb = pb(env);
+    // E7-S1a (ac282/ac284): containers first, then the live + preview +
+    // legacy networks per the check-first rule (never a forced network removal).
     run_ssh(
         env,
-        &format!("{PODMAN_PREFIX}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} rmi -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true); rm -rf {ad}"),
+        &format!("{PODMAN_PREFIX}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} rmi -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {ad}"),
         None,
     )
     .await?;
+    for n in [&net, &pv_network_name(user, name), &net_legacy] {
+        if let Err(e) = remove_network(env, n, &ctr).await {
+            tracing::warn!("E7-S1a ac282: network {n} of {user}/{name} not removed on convert: {e:#}");
+        }
+    }
     let html = crate::domain::inject_icon(html, meta.icon.as_deref());
     run_ssh(env, &format!("printf '%s' {h} > {d}/index.html", h = shq(&html)), None)
         .await?;
@@ -2255,13 +2881,19 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
     // inc2 r1 (bug MED 8): the PREVIEW container goes BEFORE its lake dir
     // and secrets — never a running container against a deleted bind
     // mount. The site's meta dies with the site (rm -rf below), so there
-    // is no preview_port to clear here.
+    // is no preview_port to clear here. E7-S1a (ac289): the OLD `-pv`
+    // container names are SKIPPED when a legacy site `<name>-pv` exists.
+    let suppressed = pv_site_suppressed(env, user, name).await?;
+    let old_pv_sweep = if suppressed {
+        String::new()
+    } else {
+        format!(" {} {}", pv_container(env, user, name), legacy_pv_container(env, user, name))
+    };
     run_ssh(
         env,
         &format!(
-            "{PODMAN_PREFIX}({pb} rm -f {pv} {pv_leg} 2>/dev/null || true)",
-            pv = pv_container(env, user, name),
-            pv_leg = legacy_pv_container(env, user, name)
+            "{PODMAN_PREFIX}({pb} rm -f {pv}{old_pv_sweep} 2>/dev/null || true)",
+            pv = pv_container_name(env, user, name),
         ),
         None,
     )
@@ -2295,9 +2927,17 @@ pub async fn delete_app(env: &Environment, user: &str, name: &str) -> Result<()>
         }
     };
     let remote = format!(
-        "{PODMAN_PREFIX}{sec_cleanup}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} rmi -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} network disconnect {net} oi-garage 2>/dev/null || true); ({pb} network rm -f {net} 2>/dev/null || true); ({pb} network disconnect {net_legacy} oi-garage 2>/dev/null || true); ({pb} network rm -f {net_legacy} 2>/dev/null || true); rm -rf {d} {ad}"
+        "{PODMAN_PREFIX}{sec_cleanup}({pb} rm -f {ctr} {ctr_legacy} 2>/dev/null || true); ({pb} rmi -f {ctr} {ctr_legacy} 2>/dev/null || true); rm -rf {d} {ad}"
     );
     run_ssh(env, &remote, None).await?;
+    // E7-S1a (ac282/ac284): containers first (above), then the live +
+    // preview + legacy networks per the check-first rule — order: live,
+    // preview, legacy; never a forced network removal.
+    for n in [&net, &pv_network_name(user, name), &net_legacy] {
+        if let Err(e) = remove_network(env, n, &ctr).await {
+            tracing::warn!("E7-S1a ac282: network {n} of {user}/{name} not removed on delete: {e:#}");
+        }
+    }
     regen_app_map(env).await?;
     Ok(())
 }
@@ -2316,15 +2956,22 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
         ));
     };
     let root = shq(env.webroot.trim_end_matches('/'));
+    // E7-S1a (ac289): the same scan also reports every site of ANY kind
+    // whose name ends in `-pv` (PVU|<user> lines — the discovery scans ALL
+    // site metas, not only the kind=app grep above).
     let remote = format!(
-        "grep -rl '\"kind\":\"app\"' {root} --include=.on-internet.json 2>/dev/null | sort | while IFS= read -r f; do port=$(grep -o '\"app_port\":[0-9]*' \"$f\" | cut -d: -f2); pv=$(grep -o '\"preview_port\":[0-9]*' \"$f\" | cut -d: -f2); printf '%s|%s|%s\\n' \"$f\" \"$port\" \"$pv\"; done"
+        "grep -rl '\"kind\":\"app\"' {root} --include=.on-internet.json 2>/dev/null | sort | while IFS= read -r f; do port=$(grep -o '\"app_port\":[0-9]*' \"$f\" | cut -d: -f2); pv=$(grep -o '\"preview_port\":[0-9]*' \"$f\" | cut -d: -f2); printf '%s|%s|%s\\n' \"$f\" \"$port\" \"$pv\"; done; \
+         if [ -d {root} ]; then find {root} -name .on-internet.json -type f 2>/dev/null | sort | while IFS= read -r f; do n=$(basename \"$(dirname \"$f\")\"); case \"$n\" in *-pv) u=$(basename \"$(dirname \"$(dirname \"$f\")\")\"); printf 'PVU|%s\\n' \"$u\" ;; esac; done; fi"
     );
     let out = run_ssh(env, &remote, None).await?;
-    let mut map = String::from(
-        "# Generated by on-internet (ADR-0011) — app upstreams. Do not edit.\nmap \"$host|$path_site\" $app_upstream {\n    default \"\";\n",
-    );
+    let mut suppressed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut entries: Vec<(String, String, u16, u16)> = Vec::new();
     let webroot = env.webroot.trim_end_matches('/');
     for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        if let Some(u) = line.strip_prefix("PVU|") {
+            suppressed.insert(u.trim().to_string());
+            continue;
+        }
         let mut parts = line.splitn(3, '|');
         let Some(path) = parts.next() else { continue };
         let port = parts.next().unwrap_or("");
@@ -2341,22 +2988,42 @@ pub async fn regen_app_map(env: &Environment) -> Result<()> {
             Ok(p) if p > 0 => p,
             _ => continue,
         };
-        map.push_str(&format!(
-            "    \"{user}.{domain}|{page}\" \"{APP_LOOPBACK}:{port}\";\n"
-        ));
-        // Preview slot: served on /<page>-pv/
-        if let Ok(pvp) = pv.trim().parse::<u16>() {
-            if pvp > 0 {
-                map.push_str(&format!(
-                    "    \"{user}.{domain}|{page}-pv\" \"{APP_LOOPBACK}:{pvp}\";\n"
-                ));
-            }
-        }
+        let pvp = pv.trim().parse::<u16>().ok().filter(|p| *p > 0).unwrap_or(0);
+        entries.push((user.to_string(), page.to_string(), port, pvp));
     }
-    map.push_str("}\n");
+    let map = build_app_map(&entries, domain, &suppressed);
     run_ssh(env, &format!("sudo -n tee {m} > /dev/null", m = shq(map_path)), Some(&map)).await?;
     run_ssh(env, "sudo -n nginx -t && sudo -n nginx -s reload", None).await?;
     Ok(())
+}
+
+/// E7-S1a (ac289) pure map builder: one entry per live app plus the
+/// preview slot `/<page>-pv/` — EXCEPT every preview entry of a user who
+/// has a `-pv`-suffixed site (any kind), WHATEVER preview_port says:
+/// otherwise a pre-existing foo + foo-pv pair would emit a duplicate map
+/// key and `nginx -t` would fail. Unit-pinned below.
+pub(crate) fn build_app_map(
+    entries: &[(String, String, u16, u16)],
+    domain: &str,
+    suppressed_pv_users: &std::collections::HashSet<String>,
+) -> String {
+    let mut map = String::from(
+        "# Generated by on-internet (ADR-0011) — app upstreams. Do not edit.\nmap \"$host|$path_site\" $app_upstream {\n    default \"\";\n",
+    );
+    for (user, page, port, pvp) in entries {
+        map.push_str(&format!(
+            "    \"{user}.{domain}|{page}\" \"{APP_LOOPBACK}:{port}\";\n"
+        ));
+        // Preview slot: served on /<page>-pv/ — suppressed for users with
+        // a legacy `-pv` site.
+        if *pvp > 0 && !suppressed_pv_users.contains(user) {
+            map.push_str(&format!(
+                "    \"{user}.{domain}|{page}-pv\" \"{APP_LOOPBACK}:{pvp}\";\n"
+            ));
+        }
+    }
+    map.push_str("}\n");
+    map
 }
 
 /// Renames a user's whole NAMESPACE (editable username, ADR-0009): moves webroot/<old> to webroot/<new> and updates the owner field
@@ -2592,10 +3259,12 @@ pub(crate) async fn prepare_lake_run(
     //    (pure, unit-pinned).
     let host_dir = lr::lake_host_dir(env.apps_root.trim_end_matches('/'), user, name, preview);
     let hd = shq(&host_dir);
+    // E7-S1a (ac285): the `unshare chown` goes through the podman_bin seam.
+    let pbin = pb(env);
     run_ssh(
         env,
         &format!(
-            "{}; {PODMAN_PREFIX}mkdir -p {hd} && podman unshare chown 0:65534 {hd} && chmod 2770 {hd} && (setfacl -d -m g::rwX,o::0 {hd} 2>/dev/null || true)",
+            "{}; {PODMAN_PREFIX}mkdir -p {hd} && {pbin} unshare chown 0:65534 {hd} && chmod 2770 {hd} && (setfacl -d -m g::rwX,o::0 {hd} 2>/dev/null || true)",
             lake_stale_catalog_gate_cmd(&host_dir, lake_runtime_dir, bucket)
         ),
         None,
@@ -3836,5 +4505,192 @@ mod sec99_tests {
         }
         // The preview slot follows the same join.
         assert_ne!(pv_container(&e, "mia", "blog-x"), legacy_pv_container(&e, "mia", "blog-x"));
+    }
+}
+
+#[cfg(test)]
+mod s1a_tests {
+    use super::*;
+
+    fn env() -> Environment {
+        serde_yaml::from_str(
+            "type: vps\nhost: 127.0.0.1\nwebroot: /tmp/oi-e2e-s1a\napps_root: /tmp/oi-e2e-s1a-apps\n",
+        )
+        .unwrap()
+    }
+
+    /// ac281 UNIT PIN: no `oi-pvapp-`/`oi-pvnet-` name matches an
+    /// `oi-app-`/`oi-net-` form — the prefixes differ at index 3, so the
+    /// preview-name sets are disjoint from EVERY real or legacy name
+    /// whatever the user/name charsets.
+    #[test]
+    fn ac281_pv_names_are_disjoint_from_app_and_net_forms() {
+        let e = env();
+        for (u, n) in [
+            ("admin", "foo"),
+            ("mia", "blog-x"),
+            ("a", "b"),
+            ("x-pv", "y"),
+            ("u", "a.b"),
+        ] {
+            let pvc = pv_container_name(&e, u, n);
+            let pvn = pv_network_name(u, n);
+            let ac = app_container_name(&e, u, n);
+            let an = app_network_name(u, n);
+            let acl = legacy_app_container_name(&e, u, n);
+            let anl = legacy_app_network_name(u, n);
+            for pv in [&pvc, &pvn] {
+                assert!(pv.starts_with("oi-pv"), "{pv}");
+                assert!(!pv.starts_with("oi-app-"), "{pv} must not match an oi-app- form");
+                assert!(!pv.starts_with("oi-net-"), "{pv} must not match an oi-net- form");
+                assert_eq!(pv.as_bytes()[3], b'p', "index 3 is 'p' in {pv}");
+                assert_ne!(*pv, ac);
+                assert_ne!(*pv, an);
+                assert_ne!(*pv, acl);
+                assert_ne!(*pv, anl);
+            }
+            assert_eq!(ac.as_bytes()[3], b'a');
+            assert_eq!(an.as_bytes()[3], b'n');
+            // and the reverse: no app/net name is a pv form
+            for a in [&ac, &an, &acl, &anl] {
+                assert!(!a.starts_with("oi-pvapp-") && !a.starts_with("oi-pvnet-"), "{a}");
+            }
+        }
+    }
+
+    /// ac281 UNIT PIN: the preview container carries the env_salt
+    /// formatted `{:08x}` exactly as app_container_name does.
+    #[test]
+    fn ac281_pv_container_name_carries_env_salt_08x() {
+        let e = env();
+        let salt = env_salt(&e);
+        assert_eq!(
+            pv_container_name(&e, "admin", "foo"),
+            format!("oi-pvapp-{salt:08x}-admin.foo")
+        );
+        assert_eq!(pv_container_name(&e, "admin", "foo"), format!("oi-pvapp-{:08x}-admin.foo", env_salt(&e)));
+        assert_eq!(pv_network_name("admin", "foo"), "oi-pvnet-admin.foo");
+        // the legacy `-pv` names are kept for the migration sweep and are
+        // exactly the app name of a site literally named `<name>-pv`
+        assert_eq!(pv_container(&e, "admin", "foo"), app_container_name(&e, "admin", "foo-pv"));
+    }
+
+    /// ac281: the preview SOURCE dir is `<previews_root>/<env_salt>/<user>/<name>`
+    /// and can never equal an app_dir (different root, refused at boot).
+    #[test]
+    fn ac281_pv_source_dir_is_under_previews_root_with_env_level() {
+        let e = env();
+        let salt = env_salt(&e);
+        assert_eq!(
+            pv_source_dir(&e, "admin", "foo"),
+            format!("/tmp/oi-e2e-s1a-apps/../previews/{salt:08x}/admin/foo")
+        );
+        // disjoint from every app_dir
+        assert_ne!(pv_source_dir(&e, "admin", "foo"), app_dir(&e, "admin", "foo"));
+        assert_ne!(pv_source_dir(&e, "admin", "foo"), app_dir(&e, "admin", "foo-pv"));
+        // the legacy dir is kept for the pre-upgrade detection only
+        assert_eq!(legacy_pv_app_dir(&e, "admin", "foo"), app_dir(&e, "admin", "foo-pv"));
+    }
+
+    /// ac282/ac285 CONTENT PIN: the generated removal helper NEVER emits
+    /// forced network removal and always checks before disconnecting; the
+    /// self-heal glob is the ERE `grep -E '^oi-(net|pvnet)-'`.
+    #[test]
+    fn ac282_net_lib_never_uses_rm_force_and_self_heal_covers_pvnets() {
+        let pb = "'podman'";
+        let lib = net_lib(pb);
+        assert!(!lib.contains(concat!("network rm", " -f")), "net_lib must never use rm -f:\n{lib}");
+        assert!(!lib.contains("rm --force"), "net_lib must never use rm --force:\n{lib}");
+        assert!(lib.contains("net_remove_safe"), "{lib}");
+        assert!(lib.contains("ps -a --filter network="), "fast path present: {lib}");
+        assert!(lib.contains("{{range $k,$v := .NetworkSettings.Networks}}"), "per-container inspect probe: {lib}");
+        let ensure = ensure_slot_net(pb, "oi-net-admin.foo");
+        assert!(ensure.contains("network create --internal"), "{ensure}");
+        assert!(ensure.contains("grep -E '^oi-(net|pvnet)-'"), "ERE self-heal glob over net AND pvnet: {ensure}");
+        assert!(!ensure.contains("grep '^oi-net-'"), "the old BRE glob is gone: {ensure}");
+        assert!(ensure.contains("network connect"), "{ensure}");
+        // every podman invocation in the helpers goes through the seam
+        for line in lib.lines().chain(ensure.lines()) {
+            if line.contains("podman ") {
+                assert!(line.contains(pb) || line.contains("net_peers()") || line.contains("net_remove_safe()"), "bare podman in: {line}");
+            }
+        }
+    }
+
+    /// ac282/ac286 UNIT PIN: the peer set is ps-names ∩ per-container
+    /// inspect networks (the EXACT-match filter list unioned in as fast
+    /// path) — foo vs foo-bar must NOT cross-match.
+    #[test]
+    fn ac282_peer_set_intersection_and_exact_filter() {
+        let ps = vec!["a".to_string(), "b".to_string(), "oi-garage".to_string()];
+        let inspect = vec![
+            ("a".to_string(), vec!["foo".to_string()]),
+            ("b".to_string(), vec!["foo-bar".to_string()]),
+            ("oi-garage".to_string(), vec!["foo".to_string(), "foo-bar".to_string(), "podman".to_string()]),
+        ];
+        // fast path `ps -a --filter network=foo` lists EXACTLY foo's
+        // containers (podman 6.2.1: foo-bar is NOT listed) — pinned by
+        // foo vs foo-bar.
+        let fast_foo = vec!["a".to_string(), "oi-garage".to_string()];
+        let peers = peer_set(&ps, &inspect, &fast_foo, "foo");
+        assert!(peers.contains(&"a".to_string()));
+        assert!(peers.contains(&"oi-garage".to_string()));
+        assert!(!peers.contains(&"b".to_string()), "foo-bar is not a peer of foo: {peers:?}");
+        // without the fast path, the intersection alone still decides
+        let peers2 = peer_set(&ps, &inspect, &[], "foo");
+        assert_eq!(peers2.len(), 2, "{peers2:?}");
+        // a container the filter misses but the inspect finds is still a peer
+        let ps2 = vec!["a".to_string(), "c".to_string()];
+        let inspect2 = vec![
+            ("a".to_string(), vec!["foo".to_string()]),
+            ("c".to_string(), vec!["foo".to_string(), "other".to_string()]),
+        ];
+        let peers3 = peer_set(&ps2, &inspect2, &["a".to_string()], "foo");
+        assert!(peers3.contains(&"c".to_string()), "inspect-found peer: {peers3:?}");
+    }
+
+    /// ac280 UNIT PIN: allocation counts `app_port` AND `preview_port` of
+    /// ALL metas, and skips the in-process reserved set.
+    #[test]
+    fn ac280_port_allocation_counts_both_fields_and_reservations() {
+        let grep = "\"app_port\":21001\n\"preview_port\":21002\n\"app_port\":21005\n\"preview_port\":21003\n";
+        let claimed = parse_claimed_ports(grep);
+        let mut v = claimed.clone();
+        v.sort_unstable();
+        assert_eq!(v, vec![21001, 21002, 21003, 21005], "both fields parsed: {claimed:?}");
+        // next free = max+1 over the base
+        let base = 21000u16;
+        assert_eq!(next_free_port(&claimed, &Default::default(), base), 21006);
+        // reserved set is skipped
+        let mut res = std::collections::HashSet::new();
+        res.insert(21006);
+        assert_eq!(next_free_port(&claimed, &res, base), 21007);
+        // base wins when above all claimed
+        assert_eq!(next_free_port(&[21001], &Default::default(), 21010), 21010);
+        // empty grep
+        assert_eq!(next_free_port(&[], &Default::default(), 21000), 21000);
+    }
+
+    /// ac289 UNIT PIN: regen_app_map suppresses EVERY preview entry of a
+    /// user who has a `-pv` site, WHATEVER preview_port says — meta of
+    /// `foo` with a preview_port + a site `foo-pv` ⇒ the map contains
+    /// foo's live key and NO `foo-pv` key.
+    #[test]
+    fn ac289_regen_app_map_suppresses_pv_entries_of_users_with_a_pv_site() {
+        let entries = vec![
+            ("admin".to_string(), "foo".to_string(), 21001u16, 21002u16),
+            ("admin".to_string(), "foo-pv".to_string(), 21003u16, 0u16),
+            ("mia".to_string(), "bar".to_string(), 21004u16, 21005u16),
+        ];
+        let mut suppressed = std::collections::HashSet::new();
+        suppressed.insert("admin".to_string());
+        let map = build_app_map(&entries, "example.test", &suppressed);
+        assert!(map.contains("\"admin.example.test|foo\" \"127.0.0.2:21001\""), "{map}");
+        assert!(!map.contains("\"127.0.0.2:21002\""), "foo's preview entry suppressed: {map}");
+        assert!(map.contains("\"admin.example.test|foo-pv\" \"127.0.0.2:21003\""), "the legacy site's OWN live key stays: {map}");
+        assert!(map.contains("\"mia.example.test|bar-pv\" \"127.0.0.2:21005\""), "mia's preview is not suppressed: {map}");
+        // without suppression both preview keys are present
+        let map2 = build_app_map(&entries, "example.test", &Default::default());
+        assert!(map2.contains("\"admin.example.test|foo-pv\" \"127.0.0.2:21002\""), "{map2}");
     }
 }

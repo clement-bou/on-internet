@@ -220,6 +220,9 @@ async fn create_site_impl(
                     target.name
                 ));
             }
+            // E7-S1a (ac286): the slot flag goes FALSE before any
+            // lifecycle mutation touches the site.
+            isolation_pre_mutation(target.name, ns_user, name);
             let port = crate::providers::vps::create_app(
                 target.env,
                 ns_user,
@@ -233,6 +236,8 @@ async fn create_site_impl(
                 expose_api,
             )
             .await?;
+            // E7-S1a (ac286): refreshed at every deploy.
+            isolation_post_deploy(cfg, target.name).await;
             // Post-deploy health: a startup crash fails WITH
             // the logs — never a false success followed by a mysterious 502.
             app_healthcheck_or_logs(target.env, ns_user, name, port, s3_env).await?;
@@ -339,8 +344,11 @@ async fn publish_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &
     if env.type_ != ENV_VPS || env.host.is_empty() {
         return Err(anyhow!("publish preview: VPS environment required"));
     }
+    // E7-S1a (ac286): flags false before the mutation, refreshed after.
+    isolation_pre_mutation(&env_name, user, name);
     crate::providers::vps::publish_preview(env, user, name, s3_env, &cfg.storage.lake_runtime_dir).await?;
     crate::access::invalidate_meta(&env_name, user, name);
+    isolation_post_deploy(cfg, &env_name).await;
     Ok(())
 }
 
@@ -362,6 +370,8 @@ async fn discard_preview_impl(cfg: &Config, requested_env: Option<&str>, user: &
     }
     crate::providers::vps::discard_preview(env, user, name).await?;
     crate::access::invalidate_meta(&env_name, user, name);
+    // E7-S1a (ac286): the preview slot's record dies with the slot.
+    crate::isolation::drop_slot(&env_name, user, name, crate::isolation::Slot::Preview);
     Ok(())
 }
 
@@ -421,7 +431,10 @@ pub async fn convert_site(
             if env.host.is_empty() {
                 return Err(anyhow!("environment {}: host not configured", info.environment));
             }
+            // E7-S1a (ac286): flag false before the mutation, refreshed after.
+            isolation_pre_mutation(&info.environment, ns_user, name);
             crate::providers::vps::convert_static_to_app(env, ns_user, name, files, s3_env, &cfg.storage.lake_runtime_dir, expose_mcp, expose_api).await?;
+            isolation_post_deploy(cfg, &info.environment).await;
         }
         crate::domain::KIND_STATIC => {
             if html.trim().is_empty() {
@@ -453,6 +466,8 @@ pub async fn convert_site(
             crate::secrets::with_mut(|s| {
                 s.remove_site_grants(ns_user, name);
             });
+            // E7-S1a (ac286): app -> static drops the site's isolation records.
+            crate::isolation::drop_site(&info.environment, ns_user, name);
             crate::providers::vps::convert_app_to_static(env, ns_user, name, html).await?;
         }
         other => return Err(anyhow!("unknown kind: {other}")),
@@ -478,6 +493,103 @@ async fn resolve_site_env<'a>(
                 .ok_or_else(|| anyhow!("unknown environment: {}", status.environment))
         }
     }
+}
+
+// ---------- E7-S1a (#152, ac286): isolation-flag hooks ----------
+//
+// The per-slot flag is set FALSE before ANY lifecycle mutation touches
+// the slot, the record is dropped on delete/rename, and the reconcile
+// refreshes the flags at every deploy (and at boot, and periodically).
+
+/// Set both slots of a site FALSE before a lifecycle mutation.
+fn isolation_pre_mutation(env_name: &str, user: &str, name: &str) {
+    crate::isolation::set_slot_false(env_name, user, name, crate::isolation::Slot::Live);
+    crate::isolation::set_slot_false(env_name, user, name, crate::isolation::Slot::Preview);
+}
+
+/// Refresh the flags of one env after a deploy (best-effort, surfaced).
+async fn isolation_post_deploy(cfg: &Config, env_name: &str) {
+    if let Err(e) = crate::isolation::reconcile_env(cfg, env_name).await {
+        tracing::warn!("E7-S1a ac286: post-deploy reconcile of {env_name} failed (flags false, surfaced): {e:#}");
+    }
+}
+
+/// E7-S1a (ac283): the owner-runnable "migrate all" admin action —
+/// migrates every app (and preview) still on a legacy or shared network
+/// without waiting for a redeploy. Blast radius per app: exactly one
+/// container replace (the standard deploy downtime) + one network flap
+/// without restart, plus the preview's own replace during its migration;
+/// no other app is touched; suppressed previews are NOT recreated.
+pub async fn migrate_all_networks(cfg: &Config) -> Vec<serde_json::Value> {
+    use crate::isolation::Slot;
+    let mut out = Vec::new();
+    let env_names: Vec<String> = cfg
+        .environments
+        .iter()
+        .filter(|(_, e)| e.type_ == ENV_VPS && !e.host.is_empty())
+        .map(|(n, _)| n.clone())
+        .collect();
+    for env_name in &env_names {
+        let env = match cfg.environments.get(env_name) {
+            Some(e) => e.clone(),
+            None => continue,
+        };
+        let sites = match crate::providers::vps::list_sites(&env).await {
+            Ok(s) => s,
+            Err(e) => {
+                out.push(serde_json::json!({ "env": env_name, "ok": false, "error": e.to_string() }));
+                continue;
+            }
+        };
+        for s in sites {
+            if s.kind.as_deref() != Some(crate::domain::KIND_APP) {
+                continue;
+            }
+            let site = format!("{}/{}", s.user, s.name);
+            let meta = match crate::providers::vps::site_meta(&env, &s.user, &s.name).await {
+                Ok(Some(m)) => m,
+                _ => continue,
+            };
+            let s3 = crate::storage::existing_app_s3_env(cfg, &s.user, &s.name).ok().flatten();
+            if let Some(port) = meta.app_port {
+                let needs = crate::providers::vps::slot_needs_migration(&env, &s.user, &s.name, false)
+                    .await
+                    .unwrap_or(true);
+                if !needs {
+                    out.push(serde_json::json!({ "env": env_name, "site": site, "slot": "live", "ok": true, "skipped": "already alone on its own network" }));
+                } else {
+                    crate::isolation::set_slot_false(env_name, &s.user, &s.name, Slot::Live);
+                    let r = crate::providers::vps::rerun_app_container(&env, &s.user, &s.name, port, s3.as_deref(), false, &cfg.storage.lake_runtime_dir).await;
+                    out.push(serde_json::json!({
+                        "env": env_name, "site": site, "slot": "live",
+                        "ok": r.is_ok(), "error": r.err().map(|e| e.to_string()),
+                    }));
+                }
+            }
+            if let Some(pv) = meta.preview_port.filter(|p| *p > 0) {
+                if crate::providers::vps::pv_site_suppressed(&env, &s.user, &s.name).await.unwrap_or(false) {
+                    out.push(serde_json::json!({ "env": env_name, "site": site, "slot": "preview", "ok": true, "skipped": "suppressed (a legacy -pv site exists — never recreated)" }));
+                    continue;
+                }
+                let needs = crate::providers::vps::slot_needs_migration(&env, &s.user, &s.name, true)
+                    .await
+                    .unwrap_or(true);
+                if !needs {
+                    out.push(serde_json::json!({ "env": env_name, "site": site, "slot": "preview", "ok": true, "skipped": "already alone on its own network" }));
+                } else {
+                    crate::isolation::set_slot_false(env_name, &s.user, &s.name, Slot::Preview);
+                    let pv_s3 = crate::storage::existing_preview_app_s3_env(cfg, &s.user, &s.name).ok().flatten();
+                    let r = crate::providers::vps::rerun_app_container(&env, &s.user, &s.name, pv, pv_s3.as_deref(), true, &cfg.storage.lake_runtime_dir).await;
+                    out.push(serde_json::json!({
+                        "env": env_name, "site": site, "slot": "preview",
+                        "ok": r.is_ok(), "error": r.err().map(|e| e.to_string()),
+                    }));
+                }
+            }
+        }
+        let _ = crate::isolation::reconcile_env(cfg, env_name).await;
+    }
+    out
 }
 
 /// Updates an existing site's HTML. Without an explicit environment,
@@ -533,8 +645,11 @@ async fn update_site_impl(
                         anyhow!("app preview: send files (full project directory)")
                     })?;
                     crate::domain::validate_project_files(files)?;
+                    // E7-S1a (ac286): preview slot flag false before the mutation.
+                    crate::isolation::set_slot_false(&env_name, user, name, crate::isolation::Slot::Preview);
                     let port = crate::providers::vps::update_app_preview(env, user, name, files, s3_env, &cfg.storage.lake_runtime_dir).await?;
                     crate::access::invalidate_meta(&env_name, user, name);
+                    isolation_post_deploy(cfg, &env_name).await;
                     tracing::info!("preview {user}/{name} on port {port}");
                     return Ok(());
                 }
@@ -560,6 +675,8 @@ async fn update_site_impl(
                     files.clone()
                 };
                 crate::domain::validate_project_files(&files)?;
+                // E7-S1a (ac286): live slot flag false before the mutation.
+                crate::isolation::set_slot_false(&env_name, user, name, crate::isolation::Slot::Live);
                 crate::providers::vps::update_app(env, user, name, &files, s3_env, &cfg.storage.lake_runtime_dir, expose_mcp, expose_api).await?;
                 // Post-deploy health: startup crash -> error WITH the logs.
                 if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
@@ -567,6 +684,7 @@ async fn update_site_impl(
                         app_healthcheck_or_logs(env, user, name, port, s3_env).await?;
                     }
                 }
+                isolation_post_deploy(cfg, &env_name).await;
                 return Ok(());
 
             }
@@ -634,6 +752,8 @@ async fn redeploy_site_impl(
     if env.type_.as_str() != ENV_VPS || env.host.is_empty() {
         return Err(anyhow!("redeploy: requires a VPS environment"));
     }
+    // E7-S1a (ac286): flag false before the mutation, refreshed after.
+    crate::isolation::set_slot_false(&env_name, user, name, crate::isolation::Slot::Live);
     crate::providers::vps::redeploy_app(env, user, name, s3_env, &cfg.storage.lake_runtime_dir).await?;
     if let Ok(Some(m)) = crate::providers::vps::site_meta(env, user, name).await {
         if let Some(port) = m.app_port {
@@ -641,6 +761,7 @@ async fn redeploy_site_impl(
         }
     }
     crate::access::invalidate_meta(&env_name, user, name);
+    isolation_post_deploy(cfg, &env_name).await;
     Ok(())
 }
 
@@ -889,6 +1010,8 @@ pub async fn delete_site(
                     crate::secrets::with_mut(|s| {
                         s.remove_site_grants(user, name);
                     });
+                    // E7-S1a (ac286): delete drops the site's isolation records.
+                    crate::isolation::drop_site(&env_name, user, name);
                     return crate::providers::vps::delete_app(env, user, name).await;
                 }
             }
@@ -961,7 +1084,7 @@ async fn rename_site_task(
         }
         other => return Err(RenameError::Other(anyhow!("unknown environment type: {other}"))),
     };
-    let s3_env = match finish_rename(state, env, user, from, to, app_port).await {
+    let s3_env = match finish_rename(state, &env_name, env, user, from, to, app_port).await {
         Ok(s3) => s3,
         Err(e) => {
             tracing::warn!("rename {user}/{from} -> {to}: moved, then failed: {e:#}");
@@ -999,6 +1122,7 @@ async fn rename_site_task(
 /// Returns the renamed app's s3 env (its lake contract, if any).
 async fn finish_rename(
     state: &AppState,
+    env_name: &str,
     env: &Environment,
     user: &str,
     from: &str,
@@ -1010,6 +1134,10 @@ async fn finish_rename(
         crate::secrets::with_mut(|s| s.rename_site_grants(user, from, to)).transpose()?;
     }
     let s3_env = crate::storage::rename_site_storage(state, user, from, to).await?;
+    // E7-S1a (ac286): rename drops the OLD name's records and the NEW
+    // name's flags go false before the mutation.
+    crate::isolation::drop_site(env_name, user, from);
+    crate::isolation::set_slot_false(env_name, user, to, crate::isolation::Slot::Live);
     if let Some(port) = app_port {
         let lake_runtime_dir = state
             .cfg
@@ -1019,6 +1147,10 @@ async fn finish_rename(
             .lake_runtime_dir
             .clone();
         crate::providers::vps::rename_container(env, user, from, to, port, s3_env.as_deref(), &lake_runtime_dir).await?;
+    }
+    {
+        let cfg = state.cfg.read().expect("lock config").clone();
+        isolation_post_deploy(&cfg, env_name).await;
     }
     let _ = crate::storage::delete_app_key(state, user, from).await;
     // inc2 r1 (bug LOW): the renamed app's s3 env travels back to the
@@ -1727,6 +1859,12 @@ pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<
         Ok(Some(m)) if m.kind.as_deref() == Some(crate::domain::KIND_APP) => m,
         _ => return outcomes,
     };
+    // E7-S1a (ac286/ac289): the flags go false before the rollout's
+    // mutations; a suppressed preview slot is never re-run (the provider
+    // skips it — no inspect or rm of the `<name>-pv` name either).
+    let env_name = site_status(cfg, owner, site).await.map(|s| s.environment).unwrap_or_default();
+    crate::isolation::set_slot_false(&env_name, owner, site, crate::isolation::Slot::Live);
+    crate::isolation::set_slot_false(&env_name, owner, site, crate::isolation::Slot::Preview);
     if let Some(port) = meta.app_port {
         let r = crate::providers::vps::rerun_app_container(env, owner, site, port, s3.as_deref(), false, &cfg.storage.lake_runtime_dir).await;
         outcomes.push(serde_json::json!({
@@ -1751,6 +1889,10 @@ pub async fn rollout_site_secrets(cfg: &Config, owner: &str, site: &str) -> Vec<
             "site": site, "container": "preview", "ok": r.is_ok(),
             "error": r.err().map(|e| e.to_string()),
         }));
+    }
+    // E7-S1a (ac286): refreshed at every deploy (the rollout is one).
+    if !env_name.is_empty() {
+        isolation_post_deploy(cfg, &env_name).await;
     }
     outcomes
 }
